@@ -2769,7 +2769,13 @@ class AnalysisRuntime:
         limits: RequestLimits,
     ) -> ProviderAnalysis | None:
         if operation == "summarize_coverage" and source.format == "coverage":
-            self._prune_scratch(reserved_bytes=source.size_bytes, reserved_files=1)
+            worker_bytes, worker_files = self.source_evidence.coverage_scratch_budget(
+                limits.max_output_bytes
+            )
+            self._prune_scratch(
+                reserved_bytes=source.size_bytes + worker_bytes,
+                reserved_files=1 + worker_files,
+            )
             return self.source_evidence.coverage(
                 source,
                 max_rows=max_rows,
