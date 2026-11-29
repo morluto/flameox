@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import gzip
+import io
 import math
+import zlib
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
@@ -10,6 +14,7 @@ import pyperf
 from pydantic import JsonValue
 
 from flameox.benchmark_samples import BenchmarkSampleSum
+from flameox.filesystem import open_binary
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.workers.protocol import WorkerApplication, WorkerFailureKind, run_typed_worker
 from flameox.workers.pyperf_contract import PYPERF_WORKER, PyperfWorkerRequest, PyperfWorkerResult
@@ -52,15 +57,16 @@ class _Series:
     total: BenchmarkSampleSum = field(default_factory=BenchmarkSampleSum)
     count: int = 0
     positive_count: int = 0
+    input_dimension: str | None = None
 
     def add(self, value: int | float) -> None:
         self.total.add(value)
         self.count += 1
         self.positive_count += int(value > 0)
 
-    def row(self, name: str, unit: str, loops: int) -> dict[str, Any]:
+    def row(self, name: str, unit: str, loops: int, axis: str | None) -> dict[str, Any]:
         total = self.total.total()
-        row = {
+        row: dict[str, Any] = {
             "benchmark": name,
             "unit": unit,
             "loop_count": loops,
@@ -71,13 +77,24 @@ class _Series:
         }
         if total.denominator != 1:
             row["sample_sum_denominator"] = total.denominator
+        if self.input_dimension is not None and axis is not None:
+            row["dimensions"] = {self.input_dimension: axis}
         return row
 
 
 def _handle(request: PyperfWorkerRequest, _job_root: Path) -> PyperfWorkerResult:
-    suite = pyperf.BenchmarkSuite.load(str(Path(request.artifact_path)))
+    # Preserved payloads have no filename suffix. Select the native encoding from the bytes.
+    with ExitStack() as inputs:
+        raw = inputs.enter_context(open_binary(Path(request.artifact_path)))
+        stream = (
+            inputs.enter_context(gzip.GzipFile(fileobj=raw, mode="rb"))
+            if raw.peek(2)[:2] == b"\x1f\x8b"
+            else raw
+        )
+        text = inputs.enter_context(io.TextIOWrapper(stream, encoding="utf-8"))
+        suite = pyperf.BenchmarkSuite.load(text)
     rows: list[dict[str, Any]] = []
-    series_rows: dict[tuple[str, str, int], _Series] = {}
+    series_rows: dict[tuple[str, str, int, str | None], _Series] = {}
     series_truncated = False
     measurement_count = 0
     warmup_count = 0
@@ -101,18 +118,25 @@ def _handle(request: PyperfWorkerRequest, _job_root: Path) -> PyperfWorkerResult
                         )
                     )
             loops = run.get_loops()
+            axis = None
+            if request.input_dimension is not None:
+                coordinate = run.get_metadata().get(request.input_dimension)
+                if isinstance(coordinate, (str, float, int)) and not isinstance(coordinate, bool):
+                    axis = str(coordinate)
             for value_index, value in enumerate(run.values):
                 measurement_count += 1
                 normalized_value, normalized_unit = _normalized_value(value, unit)
                 if request.projection == "series":
                     if request.metric in {None, benchmark_name}:
-                        key = (benchmark_name, normalized_unit, loops)
+                        key = (benchmark_name, normalized_unit, loops, axis)
                         aggregate = series_rows.get(key)
                         if aggregate is None:
                             if len(series_rows) >= request.max_rows:
                                 series_truncated = True
                                 continue
-                            aggregate = series_rows[key] = _Series()
+                            aggregate = series_rows[key] = _Series(
+                                input_dimension=request.input_dimension
+                            )
                         aggregate.add(normalized_value)
                     continue
                 if len(rows) < request.max_rows:
@@ -158,7 +182,7 @@ def main() -> int:
             handler=_handle,
             invalid_failure=WorkerFailureKind.INPUT_MALFORMED,
             invalid_message="pyperf benchmark suite is unsupported or invalid",
-            caught=(OSError, ValueError, TypeError),
+            caught=(OSError, ValueError, TypeError, EOFError, zlib.error),
         )
     )
 

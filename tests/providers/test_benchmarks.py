@@ -205,26 +205,44 @@ def _write_scaling_samples(path: Path) -> None:
 
 
 @pytest.mark.process
-def test_pyperf_summary_uses_native_isolated_reader(tmp_path: Path) -> None:
-    artifact = tmp_path / "benchmark.json"
-    _write_pyperf_suite(artifact, [0.010, 0.012])
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "summarize_benchmarks",
-            [PathSource(path=str(artifact), format="pyperf")],
-            {},
-        )
-    finally:
-        runtime.close()
-
+@given(
+    samples=st.lists(st.integers(1, 1_000_000_000), min_size=1, max_size=5),
+    compressed=st.booleans(),
+)
+@example(samples=[10_000_000, 12_000_000], compressed=True)
+@example(samples=[10_000_000, 12_000_000], compressed=False)
+@settings(max_examples=5, deadline=None)
+def test_pyperf_summary_replays_native_bytes_after_restart(
+    samples: list[int], compressed: bool
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / ("benchmark.json.gz" if compressed else "benchmark.json")
+        _write_pyperf_suite(artifact, [n / 1_000_000_000 for n in samples])
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            result = runtime.analyze(
+                "summarize_benchmarks", [PathSource(path=str(artifact), format="pyperf")], {}
+            )
+            assert not store.exists()
+            reference = runtime.preserve_evidence(result["analysis_id"])
+        finally:
+            runtime.close()
+        artifact.unlink()
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            replay = runtime.analyze(
+                "summarize_benchmarks",
+                [EvidenceSource(kind="evidence", evidence_id=reference["evidence_id"])],
+                {},
+            )
+        finally:
+            runtime.close()
+    assert replay["blocks"] == result["blocks"]
     assert result["provider"]["id"] == "pyperf"
-    assert result["blocks"][0]["values"]["measurement_count"] == 2
-    assert [row["value_int"] for row in result["blocks"][1]["rows"]] == [
-        10_000_000,
-        12_000_000,
-    ]
-    assert not (tmp_path / ".flameox").exists()
+    assert result["blocks"][0]["values"]["measurement_count"] == len(samples)
+    assert [row["value_int"] for row in result["blocks"][1]["rows"]] == samples
 
 
 @pytest.mark.process
@@ -719,6 +737,38 @@ def test_benchmark_scaling_excludes_nonpositive_samples_from_series_aggregates(
     row = result["blocks"][1]["rows"][0]
     assert row["point_count"] == 2
     assert row["exponent"] == pytest.approx(2.0)
+
+
+@pytest.mark.process
+@settings(max_examples=4, deadline=None)
+@given(power=st.integers(1, 3), order=st.permutations((2, 4, 8)))
+def test_pyperf_scaling_uses_the_selected_run_metadata_before_pooling(
+    power: int, order: list[int]
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "native.json"
+        runs = [
+            pyperf.Run(
+                [size**power],
+                metadata={"name": "work", "unit": "integer", "loops": 1, "elements": size},
+                collect_metadata=False,
+            )
+            for size in order
+        ]
+        pyperf.BenchmarkSuite([pyperf.Benchmark(runs)]).dump(str(artifact))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "analyze_benchmark_scaling",
+                [PathSource(path=str(artifact), format="pyperf")],
+                {"input_dimension": "elements"},
+            )
+        finally:
+            runtime.close()
+    (row,) = result["blocks"][1]["rows"]
+    assert (row["point_count"], row["input_min"], row["input_max"]) == (3, 2, 8)
+    assert row["exponent"] == pytest.approx(power)
 
 
 @pytest.mark.process

@@ -75,6 +75,7 @@ class BenchmarkProvider:
                         else "samples"
                     ),
                     metric=arguments.get("metric"),
+                    input_dimension=arguments.get("input_dimension"),
                 ),
                 timeout_seconds=timeout_seconds,
                 maximum_rss_bytes=maximum_rss_bytes,
