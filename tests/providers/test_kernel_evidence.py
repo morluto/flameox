@@ -160,6 +160,28 @@ def test_kernel_comparison_matches_exact_thresholds_across_numeric_notation(
     assert metrics["unmatched_identity_count"] == (2 if offset else 0)
 
 
+def test_kernel_comparison_counts_contradictions_beyond_the_witness_limit(tmp_path: Path) -> None:
+    sources = []
+    for index, count in enumerate((11, 17)):
+        doc: Any = _kernel_document(1)
+        case = doc["cases"][0]
+        doc["cases"] = [{**case, "case_id": str(i)} for i in range(count)]
+        path = tmp_path / f"{index}.json"
+        path.write_text(json.dumps(doc))
+        sources.append(PathSource(path=str(path), format="kernel-validation"))
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        result = runtime.analyze(
+            "compare_kernel_validation", sources, {}, limits=RequestLimits(max_rows=1)
+        )
+    finally:
+        runtime.close()
+    metrics = result["blocks"][0]["values"]
+    assert metrics["consistency_failure_count"] == 28
+    assert [row["input_index"] for row in metrics["consistency_failures"]] == [0] * 11 + [1] * 9
+    assert metrics["compatible_metric_count"] == 11
+
+
 @pytest.mark.parametrize("baseline_value", [1e-308, -1e308])
 def test_kernel_comparison_rejects_unrepresentable_derived_values(
     tmp_path: Path, baseline_value: float
