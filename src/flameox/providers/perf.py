@@ -11,6 +11,16 @@ from typing import BinaryIO
 from flameox.filesystem import open_binary
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 
+# Request the offset explicitly. It delimits the symbol even when its name ends in
+# "+0x..." or " (inlined)". DSO names have no escaping in the default text format.
+PERF_SCRIPT_FIELDS = "ip,sym,symoff"
+_CALLCHAIN_FRAME = re.compile(
+    r"(?:0x)?[0-9a-fA-F]+ "
+    r"(?:(?P<symbol>.+)\+0x[0-9a-fA-F]+(?:/0x[0-9a-fA-F]+)?"
+    r"|(?P<unresolved>\[(?:unknown|(?:0x)?[0-9a-fA-F]+)\]|\(cookie\)))"
+    r"(?: \(inlined\))?"
+)
+
 _MAX_FRAMES = 100_000
 _MAX_LINE_BYTES = 256 * 1024
 
@@ -46,28 +56,22 @@ def _collapsed_leaves(stream: BinaryIO) -> Iterator[tuple[str, int]]:
 
 
 def _script_leaves(stream: BinaryIO) -> Iterator[tuple[str, int]]:
-    leaf = None
+    inside_callchain = False
     for raw in _lines(stream):
-        if not raw.strip() or not raw[0].isspace():
-            if leaf is not None:
-                yield leaf, 1
-                leaf = None
+        if not raw.strip():
+            inside_callchain = False
             continue
-        frame, separator, dso = raw.strip().rpartition(" (")
-        address, space, symbol = frame.partition(" ")
-        if (
-            not separator
-            or not dso.endswith(")")
-            or not space
-            or not re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", address)
-        ):
+        # perf script indents callchain entries with a tab, and prefixes a
+        # standalone sampled instruction pointer with a space.
+        callchain_entry = raw.startswith("\t")
+        frame = _CALLCHAIN_FRAME.fullmatch(raw.strip())
+        if frame is None or not (callchain_entry or raw.startswith(" ")):
             raise ProviderFailure(
-                "DECODE_FAILURE", "perf script returned an unsupported callchain frame"
+                "DECODE_FAILURE", "perf script returned an unsupported CPU sample frame"
             )
-        if leaf is None:
-            leaf = re.sub(r"\+0x[0-9a-fA-F]+(?:/0x[0-9a-fA-F]+)?$", "", symbol) or "[unknown]"
-    if leaf is not None:
-        yield leaf, 1
+        if not inside_callchain or not callchain_entry:
+            yield frame["symbol"] or frame["unresolved"], 1
+        inside_callchain = callchain_entry
 
 
 def _rank(
@@ -122,7 +126,9 @@ def rank_script_output(stream: BinaryIO, *, max_rows: int, version: str) -> Prov
         max_rows=max_rows,
         provider="perf-script",
         version=version,
-        limitations=["Self samples are attributed to the first frame of each native callchain."],
+        limitations=[
+            "Each sample is attributed to its instruction pointer or the first callchain frame."
+        ],
     )
     if not result.rows_observed:
         raise ProviderFailure("DECODE_FAILURE", "perf script returned no stack samples")
