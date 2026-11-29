@@ -13,7 +13,13 @@ from hypothesis import strategies as st
 
 from flameox.providers.capture import resolve_capture_artifacts
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import CaptureTarget, RuntimeFailure, WorkloadBudget
+from flameox.runtime_contracts import (
+    MAX_INPUTS,
+    CaptureTarget,
+    EvidenceSource,
+    RuntimeFailure,
+    WorkloadBudget,
+)
 from flameox.source_files import NativeSource
 
 
@@ -116,3 +122,68 @@ def test_node_timeout_preserves_completed_child_profile(tmp_path: Path) -> None:
         assert all(artifact["format"] == "cpuprofile" for artifact in artifacts)
     finally:
         reopened.close()
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("profiles", [MAX_INPUTS, MAX_INPUTS + 1])
+def test_node_inspection_handoff_respects_analysis_source_limit(
+    tmp_path: Path, profiles: int
+) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for native profile capture")
+    script = tmp_path / "workload.cjs"
+    script.write_text(
+        "const {Worker} = require('node:worker_threads');\n"
+        "(async () => {\n"
+        "  for (let i = 1; i < Number(process.argv[2]); ++i) {\n"
+        "    await new Promise((resolve, reject) => {\n"
+        "      const worker = new Worker('Math.sqrt(4)', {eval: true});\n"
+        "      worker.once('error', reject);\n"
+        "      worker.once('exit', (code) => code ? reject(Error(String(code))) : resolve());\n"
+        "    });\n"
+        "  }\n"
+        "})().catch((error) => { console.error(error); process.exitCode = 1; });\n"
+    )
+    store = tmp_path / "store"
+
+    async def capture() -> str:
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            result = await runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=[node, str(script), str(profiles)],
+                    cwd=str(tmp_path),
+                    provider_id="node-cpu-profile",
+                ),
+                "rank_cpu_hotspots",
+                preserve=True,
+            )
+            if profiles > MAX_INPUTS:
+                assert result["analysis_failure"]["code"] == "INVALID_INPUT"
+            else:
+                assert result["analysis_failure"] is None
+            return str(result["preserved"]["evidence_id"])
+        finally:
+            runtime.close()
+
+    evidence_id = anyio.run(capture)
+    runtime = AnalysisRuntime(evidence_directory=store)
+    try:
+        inspection = runtime.read_evidence_agent_projection(evidence_id)
+        selectors = [
+            item["source"]
+            for item in inspection["logical_sources"]
+            if item["format"] == "cpuprofile"
+        ]
+        assert len(selectors) == profiles
+        assert (
+            len(runtime.read_evidence(evidence_id)["body"]["source_layout"]["analysis_sources"])
+            == profiles
+        )
+        handoff = inspection["analysis_sources"]
+        assert handoff == ([] if profiles > MAX_INPUTS else selectors)
+        selected = [EvidenceSource.model_validate(item) for item in (handoff or selectors[-1:])]
+        assert len(runtime.analyze("rank_cpu_hotspots", selected, {})["inputs"]) == len(selected)
+    finally:
+        runtime.close()

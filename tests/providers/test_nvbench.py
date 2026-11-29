@@ -191,6 +191,63 @@ def test_nvbench_comparison_preserves_an_undefined_ratio_for_zero_baselines(tmp_
         runtime.close()
 
 
+@pytest.mark.parametrize(
+    "candidate_model,sm_version,compatible",
+    [("GPU", 900, True), ("other GPU", 900, False), ("GPU", 890, False)],
+)
+@pytest.mark.parametrize("reverse_inventory", [False, True])
+def test_nvbench_comparison_binds_the_device_ordinal_to_its_declared_model(
+    tmp_path: Path, candidate_model: str, sm_version: int, compatible: bool, reverse_inventory: bool
+) -> None:
+    sources = []
+    for n, model in enumerate(("GPU", candidate_model)):
+        root = _bundle(
+            tmp_path / str(n),
+            [1.0 + n],
+            axis_values=[{"name": "device_model", "type": "int64", "value": "8"}],
+        )
+        path = root / "results.json"
+        doc = json.loads(path.read_bytes())
+        devices = [
+            {"id": 0, "name": model, "sm_version": sm_version if n else 900},
+            {"id": 1, "name": f"unselected-{n}", "sm_version": 800},
+        ]
+        doc["devices"] = devices[::-1] if n and reverse_inventory else devices
+        path.write_text(json.dumps(doc))
+        sources.append(PathSource(path=str(root), format="nvbench"))
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        result = runtime.analyze("compare_benchmarks", sources, {})
+    finally:
+        runtime.close()
+    rows = result["blocks"][1]["rows"]
+    assert result["blocks"][0]["values"]["compatible_metric_count"] == int(compatible)
+    assert [row["ratio"] for row in rows] == ([2.0] if compatible else [])
+    if compatible:
+        assert rows[0]["dimensions"]["device_model"] == {"name": "GPU", "sm_version": 900}
+        assert rows[0]["dimensions"]["axis.device_model"] == "8"
+
+
+@pytest.mark.parametrize("device_ids", [[], [1], [0, 0], [False]])
+def test_sampled_nvbench_device_must_resolve_unambiguously_in_an_existing_inventory(
+    tmp_path: Path, device_ids: list[object]
+) -> None:
+    bundle = _bundle(tmp_path / "bundle", [1.0])
+    path = bundle / "results.json"
+    doc = json.loads(path.read_bytes())
+    doc["devices"] = [{"id": ordinal, "name": "GPU"} for ordinal in device_ids]
+    path.write_text(json.dumps(doc))
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze(
+                "summarize_benchmarks", [PathSource(path=str(bundle), format="nvbench")], {}
+            )
+        assert failure.value.code == "DECODE_FAILURE"
+    finally:
+        runtime.close()
+
+
 def test_nvbench_compare_does_not_pair_different_states(tmp_path: Path) -> None:
     baseline = _bundle(tmp_path / "baseline", [1.0], elements=16)
     candidate = _bundle(tmp_path / "candidate", [2.0], elements=1_024)
