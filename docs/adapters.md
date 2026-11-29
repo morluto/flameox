@@ -313,7 +313,9 @@ lifecycle transitions at the same timestamp place the start first, followed by e
 order, then the end. See the [OTLP JSON encoding](https://opentelemetry.io/docs/specs/otlp/#json-protobuf-encoding).
 
 SARIF's implicit source root is resolved into effective analysis arguments, so preserved replay
-and continuation retain the same path scope.
+and continuation retain the same path scope. A continuation also binds the selected candidates.
+If a workspace symlink changes the candidate paths or membership between sessions, restart
+from the first page. SARIF continuations issued before candidate binding also require a restart.
 Nsight Systems rows preserve colliding native `table` columns under `value`; the outer `table`
 continues to identify the actual source table.
 
