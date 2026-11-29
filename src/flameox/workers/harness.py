@@ -93,19 +93,24 @@ class IsolatedWorkerHarness:
         if source.is_directory:
             raise DomainError(ErrorCode.INVALID_INPUT, "The worker requires a native file.")
         with self._job_scope(definition.name) as job_root:
-            if (
-                shutil.disk_usage(job_root).free - source.size_bytes
-                < self.runtime.minimum_free_bytes
-            ):
-                raise DomainError(
-                    ErrorCode.LIMIT_EXCEEDED, "Insufficient space to stage native input."
-                )
-            staged = job_root / WORKER_NATIVE_INPUT
-            copy_verified_file(source, staged)
-            if staged_suffix is not None:
-                staged = staged.rename(staged.with_suffix(staged_suffix(staged)))
-            if os.name == "posix":
-                staged.chmod(0o400)
+            try:
+                if (
+                    shutil.disk_usage(job_root).free - source.size_bytes
+                    < self.runtime.minimum_free_bytes
+                ):
+                    raise DomainError(
+                        ErrorCode.LIMIT_EXCEEDED, "Insufficient space to stage native input."
+                    )
+                staged = job_root / WORKER_NATIVE_INPUT
+                copy_verified_file(source, staged)
+                if staged_suffix is not None:
+                    staged = staged.rename(staged.with_suffix(staged_suffix(staged)))
+                if os.name == "posix":
+                    staged.chmod(0o400)
+            except OSError as error:
+                raise RuntimeFailure(
+                    "IO_FAILURE", "Could not stage the admitted native input."
+                ) from error
             response = self._execute_typed(
                 definition,
                 request,
@@ -116,7 +121,11 @@ class IsolatedWorkerHarness:
             )
             try:
                 observed = sha256_file(staged, max_bytes=source.size_bytes)
-            except (OSError, RuntimeFailure) as error:
+            except OSError as error:
+                raise RuntimeFailure(
+                    "IO_FAILURE", "Could not verify the private native input."
+                ) from error
+            except RuntimeFailure as error:
                 raise DomainError(
                     ErrorCode.DECODE_FAILURE, "Reader modified its private native input."
                 ) from error
