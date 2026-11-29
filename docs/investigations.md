@@ -85,7 +85,8 @@ enough remaining points is inconclusive. Benchmark comparison returns a typed `L
 when pooled totals or derived ratios exceed the finite numeric range. Reordering samples or
 splitting one series into repeated trials with the same identity preserves its mean and ratio. Integer samples from
 Flameox benchmark exports and pyperf keep exact sums through aggregation, including byte and
-count measurements above the JSON safe-integer range.
+count measurements above the JSON safe-integer range. An integral mean that binary64 would round
+is returned as an exact decimal string, including for mixed integer and floating-point samples.
 
 Comparison and scaling aggregate native samples into per-series summaries inside their
 bounded readers. The sample population may therefore exceed the result-row page size without being

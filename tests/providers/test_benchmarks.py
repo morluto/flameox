@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Sequence
 from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -32,7 +33,7 @@ def _write_pyperf_suite(path: Path, values: list[float], *, unit: str = "second"
 
 
 def _write_benchmark_samples(
-    path: Path, values: list[int], *, series_fields: dict[str, object] | None = None
+    path: Path, values: Sequence[int | float], *, series_fields: dict[str, object] | None = None
 ) -> None:
     path.write_text(
         json.dumps(
@@ -508,11 +509,14 @@ def test_benchmark_scaling_estimates_power_law_from_declared_numeric_dimension(
 @pytest.mark.process
 @settings(max_examples=5, deadline=None)
 @pytest.mark.parametrize(
-    ("format_name", "unit"), [("samples", "count"), ("pyperf", "integer"), ("pyperf", "byte")]
+    ("format_name", "unit"),
+    [("samples", "count"), ("samples", "ratio"), ("pyperf", "integer"), ("pyperf", "byte")],
 )
-@given(base=st.integers(2**53, 2**60), delta=st.integers(1, 8))
+@given(base=st.integers(2**53, 2**60), delta=st.integers(0, 8))
+@example(base=2**53 + 1, delta=0)
+@example(base=2**53, delta=0)
 @example(base=2**53 + 1, delta=1)
-def test_native_benchmark_mean_and_ratio_preserve_integer_samples(
+def test_native_benchmark_mean_and_ratio_preserve_integral_means(
     base: int, delta: int, format_name: str, unit: str
 ) -> None:
     with TemporaryDirectory() as directory:
@@ -521,6 +525,9 @@ def test_native_benchmark_mean_and_ratio_preserve_integer_samples(
         for path, value in zip(paths, (base, base + delta), strict=True):
             if format_name == "pyperf":
                 _write_pyperf_suite(path, [value, value], unit=unit)
+            elif unit == "ratio":
+                zero = 0 if path == paths[0] else 0.0
+                _write_benchmark_samples(path, [2 * value, zero], series_fields={"unit": unit})
             else:
                 _write_benchmark_samples(path, [value, value])
         runtime = AnalysisRuntime(evidence_directory=root / "store")
@@ -534,6 +541,8 @@ def test_native_benchmark_mean_and_ratio_preserve_integer_samples(
             runtime.close()
     row = result["blocks"][1]["rows"][0]
     assert int(row["baseline_mean"]) == base and int(row["candidate_mean"]) == base + delta
+    if unit == "ratio" and float(base + delta) == base + delta:
+        assert isinstance(row["candidate_mean"], float)
     assert row["ratio"] == float(Fraction(base + delta, base))
 
 
