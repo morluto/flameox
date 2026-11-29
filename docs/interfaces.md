@@ -229,7 +229,7 @@ A changed input cannot reuse a continuation. Preview `offset` counts logical row
 records, CSV data records, Parquet records, and projected JSON entries. Parquet map values appear as ordered arrays of
 key/value pairs, preserving repeated keys and null values.
 Parquet times of day and timestamps stored at nanosecond precision retain all nine fractional
-digits in generic previews and Nsight table rows. A timezone-aware timestamp includes its offset.
+digits in generic previews and Nsight table rows. A timezone-aware timestamp includes its offset, including seconds for historical time zones.
 Nanosecond durations use signed decimal strings counting nanoseconds. Null durations remain null.
 
 For oversized text lines, `preview_artifact` accepts the top-level

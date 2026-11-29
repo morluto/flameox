@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from flameox.filesystem import open_binary
@@ -31,8 +33,51 @@ def open_parquet(path: Path) -> Iterator[pq.ParquetFile]:
         yield reader
 
 
+class _ZonedNanosecondScalar(pa.ExtensionScalar):
+    def as_py(self, **kwargs: Any) -> str | None:
+        stamp = self.value
+        if stamp is None:
+            return None
+        assert isinstance(stamp, pa.TimestampScalar) and stamp.value is not None
+        seconds, nanos = divmod(stamp.value, 10**9)
+        zone = stamp.type.tz
+        if zone.startswith(("+", "-")):
+            tz = datetime.strptime(zone, "%z").tzinfo
+        else:
+            # Arrow's timezone database knows historical offsets down to the second.
+            instant = pa.scalar(seconds, type=pa.timestamp("s", zone))
+            # The stubs specialize this kernel to microseconds. It accepts all timestamp units.
+            local_seconds = pc.local_timestamp(instant).value  # type: ignore[arg-type]
+            assert local_seconds is not None
+            tz = timezone(timedelta(seconds=local_seconds - seconds))
+        civil = (datetime(1970, 1, 1, tzinfo=UTC) + timedelta(seconds=seconds)).astimezone(tz)
+        return f"{civil:%Y-%m-%d %H:%M:%S}.{nanos:09d}{civil:%z}"
+
+
+class _ZonedNanoseconds(pa.ExtensionType):
+    """Format zoned values at whole-second precision before reattaching their fraction."""
+
+    def __init__(self, dtype: pa.TimestampType) -> None:
+        super().__init__(dtype, "flameox.zoned-nanoseconds")
+
+    def __arrow_ext_serialize__(self) -> bytes:
+        return b""
+
+    @classmethod
+    def __arrow_ext_deserialize__(
+        cls, storage_type: pa.DataType, serialized: bytes
+    ) -> _ZonedNanoseconds:
+        assert isinstance(storage_type, pa.TimestampType)
+        return cls(storage_type)
+
+    def __arrow_ext_scalar_class__(self) -> type[_ZonedNanosecondScalar]:
+        return _ZonedNanosecondScalar
+
+
 def _projection_type(dtype: pa.DataType) -> pa.DataType:
     # Format nanoseconds before Python's temporal types lose precision.
+    if isinstance(dtype, pa.TimestampType) and dtype.unit == "ns" and dtype.tz not in (None, "UTC"):
+        return _ZonedNanoseconds(dtype)
     if isinstance(dtype, pa.Time64Type | pa.TimestampType | pa.DurationType) and dtype.unit == "ns":
         return pa.string()
     if isinstance(dtype, pa.StructType):

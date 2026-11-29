@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -70,6 +72,27 @@ def test_parquet_preserves_nanosecond_times_in_nested_rows(
             for n, t in samples
         ],
     ]
+
+
+@pytest.mark.parametrize("operation", ["preview_artifact", "inspect_gpu_launches"])
+@given(
+    ticks=st.integers(-(2**63), 2**63 - 1),
+    zone=st.sampled_from(["Europe/Paris", "Africa/Monrovia", "+14:00", "-14:00"]),
+)
+@example(ticks=-2_208_988_800_000_000_001, zone="Europe/Paris")
+@example(ticks=-2_208_988_800_000_000_001, zone="Africa/Monrovia")
+@example(ticks=2**63 - 1, zone="+14:00")
+@example(ticks=-(2**63), zone="-14:00")
+@settings(max_examples=8, deadline=None)
+def test_zoned_parquet_timestamps_preserve_civil_time_and_instant(
+    operation: str, ticks: int, zone: str
+) -> None:
+    dtype = pa.list_(pa.timestamp("ns", zone))
+    row = _project_row(operation, pa.table({"times": pa.array([[None, ticks]], type=dtype)}))
+    tz = timezone(timedelta(hours=int(zone[:3]))) if zone.startswith(("+", "-")) else ZoneInfo(zone)
+    seconds, fraction = divmod(ticks, 10**9)
+    local = (datetime(1970, 1, 1, tzinfo=UTC) + timedelta(seconds=seconds)).astimezone(tz)
+    assert row["times"] == [None, f"{local:%Y-%m-%d %H:%M:%S}.{fraction:09d}{local:%z}"]
 
 
 @pytest.mark.parametrize("operation", ["preview_artifact", "inspect_gpu_launches"])
