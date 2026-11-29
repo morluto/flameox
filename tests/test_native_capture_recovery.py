@@ -44,8 +44,8 @@ def _coverage_target(tmp_path: Path) -> CaptureTarget:
 
 
 @pytest.mark.process
-@pytest.mark.parametrize("extra_bytes", [-1, 0, 1])
-def test_coverage_support_bytes_must_fit_before_launch(
+@pytest.mark.parametrize("extra_bytes", [-1, 0, 1, 256 * 1024])
+def test_coverage_admits_capture_and_finalization_capacity_at_their_boundaries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_bytes: int
 ) -> None:
     output_budget = 1024**2
@@ -80,8 +80,12 @@ def test_coverage_support_bytes_must_fit_before_launch(
             else:
                 result = await capture
                 assert result["capture"]["outcome"]["status"] == "succeeded"
-                assert result.get("analysis_failure") is None
-                assert result["blocks"][0]["values"]["line_count"] == 5
+                if extra_bytes <= 1:
+                    assert result["analysis_failure"]["code"] == "LIMIT_EXCEEDED"
+                    assert result["inputs"]
+                else:
+                    assert result.get("analysis_failure") is None
+                    assert result["blocks"][0]["values"]["line_count"] == 5
                 assert (tmp_path / "workload-runs.txt").read_text() == "run\n"
         finally:
             runtime.close()
