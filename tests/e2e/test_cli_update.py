@@ -190,3 +190,54 @@ def test_installed_update_verifies_every_environment_before_switching_client_pin
         assert len(record.read_text().splitlines()) == 4
     assert not SetupClient.CLAUDE.config_path(tmp_path).exists()
     assert not (tmp_path / "evidence").exists()
+
+
+@pytest.mark.parametrize("source", ["argument", "registration"])
+@pytest.mark.parametrize("excess", [0, 1])
+def test_update_validates_release_numbers_at_the_interpreter_digit_limit(
+    tmp_path: Path, source: str, excess: int
+) -> None:
+    (plan,) = apply_client_setup(plan_client_setup([SetupClient.CURSOR], [], home=tmp_path))
+    long_version = "1." + "9" * (640 + excess)
+    selected_version = long_version if source == "argument" else "1.2.3"
+    if source == "registration":
+        document = json.loads(plan.path.read_text())
+        args = document["mcpServers"]["flameox"]["args"]
+        args[args.index("--from") + 1] = f"flameox=={long_version}"
+        plan.path.write_text(json.dumps(document))
+    original = plan.path.read_bytes()
+    command = [
+        str(Path(sys.executable).with_name("flameox")),
+        "update",
+        "--client",
+        "cursor",
+        "--check",
+        "--json",
+        "--version",
+        selected_version,
+    ]
+    completed = subprocess.run(
+        command,
+        env={**os.environ, "HOME": str(tmp_path), "PYTHONINTMAXSTRDIGITS": "640", "NO_COLOR": "1"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if excess:
+        assert completed.returncode == 2, completed.stdout + completed.stderr
+        expected = (
+            "Invalid Flameox release version"
+            if source == "argument"
+            else "Unrecognized Flameox launcher"
+        )
+        assert expected in completed.stderr
+        assert "Traceback" not in completed.stderr
+    else:
+        assert completed.returncode == 0, completed.stderr
+        payload = json.loads(completed.stdout)
+        assert payload["target_version"] == selected_version
+        assert payload["restart_required"] is False
+        if source == "registration":
+            assert payload["clients"][0]["previous_version"] == long_version
+    assert plan.path.read_bytes() == original
