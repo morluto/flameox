@@ -113,6 +113,10 @@ class _Result:
     field_errors: set[str] = field(default_factory=set)
 
 
+class _Excluded(Enum):
+    BY_PATH = auto()
+
+
 class _RootPhase(Enum):
     UNSEEN = auto()
     OPEN = auto()
@@ -149,7 +153,7 @@ class _Normalization:
     invalid_reasons: dict[str, int] = field(default_factory=dict)
 
     def add(self, raw: _Result, analyzer: _Run | None) -> None:
-        candidate, reason, excluded = _normalize_result(
+        candidate = _normalize_result(
             raw,
             analyzer=analyzer,
             source_root=self.source_root,
@@ -157,11 +161,11 @@ class _Normalization:
             exclude_paths=self.exclude_paths,
             default_exclude_paths=self.default_exclude_paths,
         )
-        if candidate is None:
-            if excluded:
-                self.excluded_count += 1
-            else:
-                self._invalid(reason or "invalid candidate")
+        if candidate is _Excluded.BY_PATH:
+            self.excluded_count += 1
+            return
+        if isinstance(candidate, str):
+            self._invalid(candidate)
             return
         if len(self.candidates) >= self.maximum_candidates:
             self.omitted_count += 1
@@ -554,38 +558,43 @@ def _normalize_result(
     include_paths: tuple[str, ...],
     exclude_paths: tuple[str, ...],
     default_exclude_paths: tuple[str, ...],
-) -> tuple[SarifCandidate | None, str | None, bool]:
+) -> SarifCandidate | str | _Excluded:
     if analyzer is None or analyzer.name is None:
-        return None, "the run has no SARIF tool driver identity", False
+        return "the run has no SARIF tool driver identity"
     if raw.field_errors:
-        return None, "; ".join(sorted(raw.field_errors)), False
+        return "; ".join(sorted(raw.field_errors))
     message = raw.message_text or raw.message_markdown
     if message is None:
-        return None, "the result has no bounded message", False
+        return "the result has no bounded message"
     relative_path, path_error = _relative_source_path(raw.uri, raw.uri_base_id, source_root)
     if relative_path is None:
-        return None, path_error, False
+        return path_error
     if _is_excluded(relative_path, include_paths, exclude_paths, default_exclude_paths):
-        return None, None, True
-    if raw.end_line is not None and raw.start_line is not None and raw.end_line < raw.start_line:
-        return None, "end line precedes start line", False
-    return (
-        SarifCandidate(
-            run_index=raw.run_index,
-            result_index=raw.result_index,
-            rule_id=raw.rule_id,
-            level=raw.level,
-            message=message,
-            relative_path=relative_path,
-            start_line=raw.start_line,
-            start_column=raw.start_column,
-            end_line=raw.end_line,
-            end_column=raw.end_column,
-            provider_fingerprint=raw.guid or raw.fingerprint_value,
-            provider_confidence=raw.confidence,
-        ),
-        None,
-        False,
+        return _Excluded.BY_PATH
+    if raw.start_line is None:
+        if any(value is not None for value in (raw.end_line, raw.start_column, raw.end_column)):
+            return "line and column coordinates require a start line"
+    elif raw.end_line is not None and raw.end_line < raw.start_line:
+        return "end line precedes start line"
+    elif (
+        raw.end_line in {None, raw.start_line}
+        and raw.end_column is not None
+        and raw.end_column < (raw.start_column or 1)
+    ):
+        return "end column precedes start column on the same line"
+    return SarifCandidate(
+        run_index=raw.run_index,
+        result_index=raw.result_index,
+        rule_id=raw.rule_id,
+        level=raw.level,
+        message=message,
+        relative_path=relative_path,
+        start_line=raw.start_line,
+        start_column=raw.start_column,
+        end_line=raw.end_line,
+        end_column=raw.end_column,
+        provider_fingerprint=raw.guid or raw.fingerprint_value,
+        provider_confidence=raw.confidence,
     )
 
 
@@ -606,7 +615,10 @@ def _relative_source_path(
         return None, "the result URI is not a local source path"
     if parsed.query or parsed.fragment:
         return None, "the result URI contains a query or fragment"
-    raw_path = unquote(parsed.path if parsed.scheme == "file" else uri)
+    try:
+        raw_path = unquote(parsed.path if parsed.scheme == "file" else uri, errors="strict")
+    except UnicodeDecodeError:
+        return None, "the result URI is not valid UTF-8"
     if not raw_path or "\x00" in raw_path or "\\" in raw_path:
         return None, "the result URI is not a normalized source path"
     lexical = PurePosixPath(raw_path)
