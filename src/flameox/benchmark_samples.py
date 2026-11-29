@@ -124,11 +124,14 @@ class BenchmarkSamplesV1(ContractModel):
     @classmethod
     def read_file(cls, path: Path) -> Self:
         """Reject ambiguous native evidence before import or append."""
-        with path.open(encoding="utf-8") as stream:
-            try:
-                document = json.load(stream, object_pairs_hook=unique_json_object)
-            except RecursionError as error:
-                raise ValueError("benchmark sample document exceeds JSON nesting limits") from error
+        return cls.decode(path.read_text(encoding="utf-8"))
+
+    @classmethod
+    def decode(cls, text: str) -> Self:
+        try:
+            document = json.loads(text, object_pairs_hook=unique_json_object)
+        except RecursionError as error:
+            raise ValueError("benchmark sample document exceeds JSON nesting limits") from error
         return cls.model_validate(document)
 
     @model_validator(mode="after")

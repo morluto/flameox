@@ -235,7 +235,8 @@ def test_directory_preview_rejects_members_added_after_admission(
                 limits=RequestLimits(max_input_files=1),
             )
         assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
-        assert rows == []
+        # Preview emits the admitted inventory; revalidation rejects the extra member.
+        assert rows == [{"path": "original", "size_bytes": 0}]
     finally:
         runtime.close()
 

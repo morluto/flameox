@@ -13,6 +13,7 @@ import typer
 from pydantic import TypeAdapter, ValidationError
 
 from flameox import __version__
+from flameox.canonical import unique_json_object
 from flameox.providers.environment import (
     DEFAULT_PREPARATION_TIMEOUT_SECONDS,
     MAX_PREPARATION_TIMEOUT_SECONDS,
@@ -96,12 +97,13 @@ def _startup_limits(value: str) -> RequestLimits:
 
 def _json_object(value: str, *, option: str) -> dict[str, Any]:
     try:
-        parsed = json.loads(value)
+        parsed = json.loads(value, object_pairs_hook=unique_json_object)
     except json.JSONDecodeError as error:
         raise typer.BadParameter(f"invalid JSON: {error.msg}", param_hint=option) from error
     except (ValueError, RecursionError) as error:
         raise typer.BadParameter(
-            "invalid JSON: numeric or nesting limits exceeded", param_hint=option
+            "invalid JSON: keys must be unique and numbers and nesting must fit parser limits",
+            param_hint=option,
         ) from error
     if not isinstance(parsed, dict):
         raise typer.BadParameter("value must decode to an object", param_hint=option)
@@ -803,7 +805,18 @@ def _cli_analysis_sources(
                 "--format applies to artifact paths; preserved evidence retains its format.",
             )
         projection = runtime.read_evidence_agent_projection(evidence_id)
-        return [EvidenceSource.model_validate(item) for item in projection["analysis_sources"]]
+        handoff = projection["analysis_sources"]
+        if not handoff:
+            raise RuntimeFailure(
+                "INVALID_INPUT",
+                "Evidence has no complete handoff for one analysis request.",
+                remediation=(
+                    "Subset replay requires MCP or Python. Call inspect_evidence, choose a "
+                    "bounded subset from logical_sources, and pass those sources to a named "
+                    "analysis tool or AnalysisRuntime.analyze.",
+                ),
+            )
+        return [EvidenceSource.model_validate(item) for item in handoff]
     if not paths:
         raise RuntimeFailure("INVALID_INPUT", "Provide artifact paths or --evidence EVIDENCE_ID.")
     return [PathSource(path=str(path.absolute()), format=format_name) for path in paths]
