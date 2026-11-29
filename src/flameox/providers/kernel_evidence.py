@@ -28,6 +28,7 @@ _MAX_CASES = 100_000
 _MAX_OUTPUTS_PER_CASE = 128
 _MAX_METRICS_PER_OUTPUT = 32
 _MAX_FAILURES_PER_OUTPUT = 32
+_MAX_TRITON_REASON_EXAMPLES = 4
 _MAX_TRITON_EVENTS = 100_000
 _MAX_TRITON_CANDIDATES = 64
 
@@ -442,7 +443,12 @@ class KernelEvidenceProvider:
                         )
                         unavailable = event.get("listener_unavailable")
                         if unavailable is not None:
-                            limitations.append(_text(unavailable, "listener limitation"))
+                            reason = _text(unavailable, "listener limitation")
+                            if (
+                                len(limitations) < _MAX_TRITON_REASON_EXAMPLES
+                                and reason not in limitations
+                            ):
+                                limitations.append(reason)
                             unavailable_count += 1
                             continue
                         row, complete = _triton_row(event)
@@ -490,8 +496,8 @@ class KernelEvidenceProvider:
                 {"type": "table", "rows": rows},
             ],
             rows_observed=observed,
-            complete=observed <= len(rows)
-            and not (skipped or unavailable_count or incomplete_count),
+            complete=observed == len(rows),
+            source_complete=not (skipped or unavailable_count or incomplete_count),
             limitations=limitations,
         )
 
