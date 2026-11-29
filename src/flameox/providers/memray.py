@@ -117,7 +117,8 @@ class MemrayProvider:
                 {"type": "table", "rows": rows},
             ],
             rows_observed=observed,
-            complete=within_limits and coverage.stackless_records == 0,
+            complete=within_limits,
+            source_complete=coverage.stackless_records == 0,
             limitations=limitations,
         )
 

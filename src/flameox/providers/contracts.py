@@ -14,8 +14,9 @@ class ProviderAnalysis:
     provider_version: str
     blocks: list[dict[str, Any]]
     rows_observed: int
-    complete: bool
+    complete: bool  # Whether the projection fit within provider limits.
     limitations: list[str]
+    source_complete: bool = True  # Native data needed to interpret the projection is present.
 
 
 class ProviderFailure(RuntimeError):
@@ -46,6 +47,7 @@ def canonical_provider_projection(analysis: ProviderAnalysis | None) -> Provider
         blocks=canonical_result_value(analysis.blocks),
         rows_observed=analysis.rows_observed,
         complete=analysis.complete,
+        source_complete=analysis.source_complete,
         limitations=[_canonical_text(item) for item in analysis.limitations],
     )
 

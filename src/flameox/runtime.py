@@ -581,7 +581,7 @@ class AnalysisRuntime:
             if (continuation is not None or offset > 0) and offset >= observed:
                 raise RuntimeFailure("INVALID_INPUT", "Offset is beyond the available evidence")
             continuation_available = not complete
-            truncation_reason = "row_limit"
+            truncation_reason = "row_limit" if continuation_available else None
             blocks: list[dict[str, Any]] = [
                 {
                     "type": "metrics",
@@ -609,8 +609,13 @@ class AnalysisRuntime:
             observed = provider_analysis.rows_observed
             next_offset = offset + len(rows)
             continuation_available = next_offset < len(provider_rows)
-            complete = provider_analysis.complete and not continuation_available
-            truncation_reason = "row_limit" if continuation_available else "provider_limit"
+            if continuation_available:
+                truncation_reason = "row_limit"
+            elif not provider_analysis.complete:
+                truncation_reason = "provider_limit"
+            else:
+                truncation_reason = None
+            complete = truncation_reason is None and provider_analysis.source_complete
             blocks = [*provider_analysis.blocks[:-1], {"type": "table", "rows": rows}]
             provider_identity = {
                 "id": provider_analysis.provider_id,
@@ -646,9 +651,9 @@ class AnalysisRuntime:
             "limitations": limitations,
             "continuation": None,
         }
-        if not complete:
-            if continuation_available:
-                result["continuation"] = self._encode_continuation(identity, offset + len(rows))
+        if continuation_available:
+            result["continuation"] = self._encode_continuation(identity, offset + len(rows))
+        if truncation_reason is not None:
             result["truncation"] = {
                 "reason": truncation_reason,
                 "next_offset": offset + len(rows),

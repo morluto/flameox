@@ -254,6 +254,7 @@ def test_memray_accounts_for_selected_records_without_python_stacks(
                     operation, [PathSource(path=str(path), format="memray")], {}
                 )
                 assert result["coverage"]["complete"] is False
+                assert result["truncation"] is None
                 metrics = result["blocks"][0]["values"]
                 assert metrics["selected_bytes_without_python_stack"] == sum(missing)
                 assert metrics["selected_records_without_python_stack"] == len(missing)

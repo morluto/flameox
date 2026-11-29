@@ -1022,7 +1022,7 @@ class AnalysisResult(StrictModel):
     blocks: list[EvidenceBlock] = Field(description="Bounded metrics and evidence tables.")
     coverage: Coverage
     truncation: Truncation | None = Field(
-        description="The terminating bound and next unread offset, or null when complete."
+        description="Bound and next unread offset, or null when no bound was reached."
     )
     limitations: list[str] = Field(
         description="Constraints on interpreting or generalizing the evidence."
