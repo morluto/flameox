@@ -84,6 +84,9 @@ def _handle(
                 if request.projection == "scaling":
                     samples = (value for value in series.samples if value > 0)
                 totals = _sample_totals(samples)
+                if request.projection == "scaling":
+                    totals["positive_sample_count"] = totals["sample_count"]
+                    totals["sample_count"] = len(series.samples)
                 rows.append({**fields, **totals})
             continue
         for is_warmup, values in ((True, series.warmups), (False, series.samples)):

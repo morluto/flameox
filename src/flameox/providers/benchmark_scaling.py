@@ -126,10 +126,11 @@ def scaling_projection(
         key = canonical_identity_bytes(identity)
         identities[key] = identity
         point = _positive_measurement_total(raw_input, row)
+        omitted_measurements += row["sample_count"]
         if point is None:
-            omitted_measurements += 1
             continue
         input_value, subtotal, count = point
+        omitted_measurements -= count
         prior_total, prior_count = series[key].get(input_value, (Fraction(0), 0))
         series[key][input_value] = prior_total + subtotal, prior_count + count
 
