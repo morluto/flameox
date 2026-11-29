@@ -961,12 +961,7 @@ class AnalysisRuntime:
                 probed_workloads: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
                 for sequence_number, block, case in sequence:
                     argv = case.argv or target.argv
-                    environment = {**target.environment, **case.environment}
-                    if len(environment) > 32:
-                        raise RuntimeFailure(
-                            "INVALID_INPUT",
-                            "merged capture environment must contain at most 32 entries",
-                        )
+                    environment = plan.case_environments[case.name]
                     directory = request_scratch / f"case-{sequence_number:04d}"
                     workload_binding = self._require_host_tool(
                         argv[0], cwd=cwd, environment={**os.environ, **environment}

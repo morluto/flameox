@@ -4,9 +4,12 @@ import json
 import os
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from click import unstyle
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from typer.testing import CliRunner
 
 from flameox import __version__
@@ -97,6 +100,51 @@ def test_capture_rejects_invalid_destinations_before_running_target(
     assert json.loads(result.stderr)["code"] == "INVALID_INPUT"
     assert not marker.exists()
     assert not (tmp_path / "rescue").exists()
+
+
+@given(
+    surrogate=st.characters(min_codepoint=0xD800, max_codepoint=0xDFFF),
+    in_name=st.booleans(),
+)
+@example(surrogate="\udcff", in_name=False)
+@example(surrogate="\ud800", in_name=True)
+@settings(max_examples=12, deadline=None)
+def test_capture_rejects_non_utf8_environment_before_starting(
+    surrogate: str, in_name: bool
+) -> None:
+    name = f"EXAMPLE{surrogate}" if in_name else "EXAMPLE"
+    value = "workload" if in_name else f"workload{surrogate}"
+    experiment = {
+        "cases": [{"name": "baseline", "environment": {name: value}}, {"name": "candidate"}],
+        "blocks": 1,
+        "seed": 0,
+        "metric": "wall_time_ns",
+        "estimand": "mean_difference",
+        "practical_threshold": 0,
+    }
+    with TemporaryDirectory() as directory:
+        marker = Path(directory) / "executed"
+        result = CliRunner().invoke(
+            app,
+            [
+                "capture",
+                "--provider",
+                "direct",
+                "--cwd",
+                directory,
+                "--experiment",
+                json.dumps(experiment),
+                "--",
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(marker)!r}).touch()",
+            ],
+        )
+        assert result.exit_code == 1
+        failure = json.loads(result.stderr)
+        assert failure["code"] == "INVALID_INPUT"
+        assert failure["field_path"] == ["cases", 0, "environment"]
+        assert not marker.exists()
 
 
 def test_setup_requires_an_explicit_client_without_a_tty(tmp_path: Path) -> None:
