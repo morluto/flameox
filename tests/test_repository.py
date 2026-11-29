@@ -14,6 +14,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from flameox.adapters.artifact_preview import iter_preview_rows
 from flameox.canonical import canonical_bytes
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
@@ -61,10 +62,9 @@ def test_source_kind_changed_after_decoding_cannot_return_successful_analysis(
     else:
         source.write_bytes(b"")
     runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    original = runtime._iter_rows
 
     def replaced(path: Path, format_name: str) -> Iterator[dict[str, Any]]:
-        yield from original(path, format_name)
+        yield from iter_preview_rows(path, format_name)
         if directory_first:
             path.rmdir()
             path.write_bytes(b"")
@@ -72,7 +72,7 @@ def test_source_kind_changed_after_decoding_cannot_return_successful_analysis(
             path.unlink()
             path.mkdir()
 
-    monkeypatch.setattr(runtime, "_iter_rows", replaced)
+    monkeypatch.setattr("flameox.runtime.iter_preview_rows", replaced)
     try:
         with pytest.raises(RuntimeFailure) as failure:
             runtime.analyze("preview_artifact", [PathSource(path=str(source), format="text")], {})

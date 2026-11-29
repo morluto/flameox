@@ -1,0 +1,55 @@
+"""Native format readers for generic artifact previews."""
+
+from __future__ import annotations
+
+import csv
+import json
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+from flameox.adapters.json_preview import iter_json_rows
+from flameox.filesystem import open_binary, open_text
+from flameox.source_files import directory_files
+
+
+def iter_preview_rows(path: Path, format_name: str) -> Iterator[dict[str, Any]]:
+    if path.is_dir():
+        for item in directory_files(path):
+            yield {"path": item.relative_to(path).as_posix(), "size_bytes": item.stat().st_size}
+    elif format_name == "parquet":
+        import pyarrow.parquet as parquet
+
+        with open_binary(path) as stream:
+            for batch in parquet.ParquetFile(stream).iter_batches(batch_size=256):
+                yield from (dict(row) for row in batch.to_pylist())
+    elif format_name == "csv":
+        with open_text(path, newline="", encoding="utf-8") as stream:
+            reader = csv.DictReader(stream, strict=True)
+            headers = reader.fieldnames or []
+            if len(headers) != len(set(headers)):
+                raise ValueError("CSV headers must be distinct")
+            for row in reader:
+                if None in row or any(value is None for value in row.values()):
+                    raise ValueError("CSV row does not match its headers")
+                yield dict(row)
+    elif format_name == "jsonl":
+        with open_text(path, encoding="utf-8") as stream:
+            for line in stream:
+                value = json.loads(line)
+                yield value if isinstance(value, dict) else {"value": value}
+    elif format_name in {
+        "json",
+        "sarif",
+        "pyperf",
+        "nvbench",
+        "kernel-validation",
+        "observations",
+        "pytest",
+        "coverage",
+    }:
+        yield from iter_json_rows(path)
+    else:
+        with open_text(path, encoding="utf-8", errors="replace") as stream:
+            for number, line in enumerate(stream, 1):
+                yield {"line": number, "text": line.rstrip("\n")}
