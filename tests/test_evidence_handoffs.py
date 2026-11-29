@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from mcp import Client
 
+from flameox import source_files
 from flameox.canonical import canonical_bytes
 from flameox.mcp.server import FlameoxServer
 from flameox.runtime import AnalysisRuntime
@@ -138,6 +140,79 @@ def test_directory_handoff_preserves_empty_bundles_and_exact_members(
                     assert result["blocks"][1]["rows"] == [
                         {"line": 1, "text": text_by_digest[digest], "input_sha256": digest}
                     ]
+        finally:
+            runtime.close()
+
+
+@pytest.mark.parametrize("handoff", ["cold-replay", "warm-replay", "rescue"])
+@settings(max_examples=3, deadline=None)
+@given(
+    payload=st.binary(min_size=1, max_size=64),
+    failure_errno=st.sampled_from([errno.EIO, errno.EACCES]),
+)
+def test_scratch_directory_io_failure_leaves_preserved_evidence_replayable(
+    handoff: str, payload: bytes, failure_errno: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        native = root / "native"
+        native.mkdir()
+        (native / "member").write_bytes(payload)
+        store = root / "store"
+        rescue = root / "rescue"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            first = runtime.analyze("preview_artifact", [PathSource(path=str(native))], {})
+            analysis_id = first["analysis_id"]
+            evidence_id = runtime.preserve_evidence(analysis_id)["evidence_id"]
+            saved = [EvidenceSource(kind="evidence", evidence_id=evidence_id)]
+            shutil.rmtree(native)
+            expected_rows = first["blocks"][1]["rows"]
+            if handoff == "warm-replay":
+                assert runtime.analyze("preview_artifact", saved, {})["blocks"][1]["rows"] == (
+                    expected_rows
+                )
+
+            filesystem = runtime.scratch / "evidence-sources"
+            enumerate_directory = source_files.directory_files
+            injected = False
+
+            def unavailable(_path: Path) -> Any:
+                nonlocal injected
+                injected = True
+                raise OSError(failure_errno, "test scratch directory read failed")
+
+            def enumerate_members(path: Path, *, max_files: int | None = None) -> list[Path]:
+                if not path.is_relative_to(filesystem):
+                    return enumerate_directory(path, max_files=max_files)
+                with pytest.MonkeyPatch.context() as filesystem_fault:
+                    filesystem_fault.setattr(os, "scandir", unavailable)
+                    return enumerate_directory(path, max_files=max_files)
+
+            with pytest.MonkeyPatch.context() as fault:
+                fault.setattr(source_files, "directory_files", enumerate_members)
+                with pytest.raises(RuntimeFailure) as failure:
+                    if handoff == "rescue":
+                        runtime.rescue_evidence(analysis_id, str(rescue))
+                    else:
+                        runtime.analyze("preview_artifact", saved, {})
+                assert injected
+                assert failure.value.code == "IO_FAILURE"
+                assert runtime.read_evidence(evidence_id)["evidence_id"] == evidence_id
+
+            assert not rescue.exists()
+            assert not list(filesystem.glob("*.partial-*"))
+            if handoff == "rescue":
+                receipt = runtime.rescue_evidence(analysis_id, str(rescue))
+                assert receipt["evidence_id"] == evidence_id
+                restarted = AnalysisRuntime(evidence_directory=rescue)
+                try:
+                    replay = restarted.analyze("preview_artifact", saved, {})
+                finally:
+                    restarted.close()
+            else:
+                replay = runtime.analyze("preview_artifact", saved, {})
+            assert replay["blocks"][1]["rows"] == expected_rows
         finally:
             runtime.close()
 

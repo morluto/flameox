@@ -208,7 +208,8 @@ Analysis first selects manifest metadata and admits the aggregate input and scra
 Only then does it verify the selected payloads and materialize directory members. Unselected
 payloads and derived analysis data are not read by source selection; full evidence/inspection reads
 still verify the complete bundle. Materialization uses bounded copies into session-owned staging
-and never writes more native bytes than admitted.
+and never writes more native bytes than admitted. A failure to verify the scratch copy reports
+`IO_FAILURE`. Authoritative manifest and payload checks determine repository integrity.
 
 Corruption remains fail-closed. Runtime errors include the selected configuration source, a
 path-free store identifier, and recovery instructions. `flameox evidence location` prints the
