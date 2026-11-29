@@ -35,7 +35,6 @@ class ExitedBeforeCollectionBroker(SubprocessBroker):
         request: ExecutionRequest,
         *,
         on_started: Callable[[int], Awaitable[None]] | None = None,
-        on_cleanup: Callable[[bool], Awaitable[None]] | None = None,
     ) -> ExecutionOutcome:
         async def wait_for_exit(pid: int) -> None:
             if on_started is not None:
@@ -50,12 +49,12 @@ class ExitedBeforeCollectionBroker(SubprocessBroker):
                     await anyio.sleep(0.01)
             await anyio.sleep(0)
 
-        return await super().run(request, on_started=wait_for_exit, on_cleanup=on_cleanup)
+        return await super().run(request, on_started=wait_for_exit)
 
 
 @pytest.mark.process
 @pytest.mark.skipif(os.name != "posix", reason="Uses a script with a stale interpreter path")
-@pytest.mark.parametrize("failed_launch", ["single", "scheduled", "oracle"])
+@pytest.mark.parametrize("failed_launch", ["single", "scheduled", "oracle", "console"])
 @pytest.mark.anyio
 async def test_launch_failure_preserves_completed_work_and_unreported_exit(
     tmp_path: Path, failed_launch: str
@@ -87,9 +86,18 @@ async def test_launch_failure_preserves_completed_work_and_unreported_exit(
         )
     store = tmp_path / "evidence"
     runtime = AnalysisRuntime(evidence_directory=store)
+
+    async def obstruct_console(completed: int, total: int, message: str) -> None:
+        if failed_launch == "console" and completed == 1 and message.startswith("captured "):
+            (next(runtime.scratch.glob("capture-*")) / "console-0002").write_bytes(b"occupied")
+
     try:
         result = await runtime.capture_and_analyze(
-            target, "preview_artifact", experiment=experiment, preserve=True
+            target,
+            "preview_artifact",
+            experiment=experiment,
+            preserve=True,
+            progress=obstruct_console,
         )
         evidence_id = result["preserved"]["evidence_id"]
     finally:
@@ -99,7 +107,7 @@ async def test_launch_failure_preserves_completed_work_and_unreported_exit(
     try:
         body = reopened.read_evidence(evidence_id)["body"]
         executions = body["capture_request"]["executions"]
-        if failed_launch == "scheduled":
+        if failed_launch in ("scheduled", "console"):
             healthy, failure = executions
             assert (healthy["case"], healthy["status"], healthy["returncode"]) == (
                 "baseline",
@@ -124,6 +132,10 @@ async def test_launch_failure_preserves_completed_work_and_unreported_exit(
             assert failure["failure_code"] == "EXECUTION_FAILURE"
             assert failure["returncode"] is None
             assert failure["limit"] is None
+            if failed_launch == "console":
+                assert failure.get("output_streams") is None
+                assert failure.get("console_diagnostics") is None
+                continue
             if failed_launch == "oracle":
                 console = failure["console_diagnostics"]
                 assert console["stdout_observed_bytes"] == console["stderr_observed_bytes"] == 0
@@ -134,7 +146,10 @@ async def test_launch_failure_preserves_completed_work_and_unreported_exit(
         measured_outputs = [
             a for a in body["artifacts"] if a["role"].endswith("/stdout") and a["size_bytes"]
         ]
-        assert len(measured_outputs) == {"single": 0, "scheduled": 1, "oracle": 2}[failed_launch]
+        assert (
+            len(measured_outputs)
+            == {"single": 0, "scheduled": 1, "oracle": 2, "console": 1}[failed_launch]
+        )
         for artifact in measured_outputs:
             assert artifact["sha256"] == hashlib.sha256(b"measured\n").hexdigest()
     finally:

@@ -49,6 +49,7 @@ from flameox.runtime_contracts import (
 )
 from flameox.runtime_errors import DomainError
 from flameox.source_files import (
+    InvalidDirectoryMember,
     NativeSource,
     bundle_digest,
     copy_verified_file,
@@ -289,6 +290,10 @@ class EvidenceRepository:
             return [source.path]
         try:
             return directory_files(source.path, max_files=source.directory_file_count)
+        except InvalidDirectoryMember as error:
+            raise RepositoryError(
+                "MISSING_OR_CHANGED_INPUT", "Directory membership changed before preservation."
+            ) from error
         except RuntimeFailure as error:
             if error.code != "LIMIT_EXCEEDED":
                 raise
@@ -644,12 +649,15 @@ class EvidenceRepository:
             ("operation", operation),
             ("provider_id", provider_id),
         ):
-            if text is not None and not isinstance(text, str):
+            if text is None:
+                continue
+            if not isinstance(text, str):
                 raise RepositoryError("INVALID_INPUT", f"{name} must be a string")
-        if input_sha256 is not None and (
-            not isinstance(input_sha256, str)
-            or re.fullmatch(LOWERCASE_SHA256_PATTERN, input_sha256) is None
-        ):
+            try:
+                text.encode("utf-8")
+            except UnicodeEncodeError as error:
+                raise RepositoryError("INVALID_INPUT", f"{name} must be valid UTF-8") from error
+        if input_sha256 is not None and not _is_digest(input_sha256):
             raise RepositoryError(
                 "INVALID_INPUT", "input_sha256 must be a lowercase SHA-256 digest"
             )
@@ -991,7 +999,7 @@ class EvidenceRepository:
 
     @staticmethod
     def _validate_id(value: str) -> None:
-        if len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
+        if not _is_digest(value):
             raise RepositoryError(
                 "INVALID_INPUT", "evidence_id must be a lowercase SHA-256 digest."
             )
@@ -1020,8 +1028,4 @@ def _empty_digest() -> str:
 
 
 def _is_digest(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and len(value) == 64
-        and all(character in "0123456789abcdef" for character in value)
-    )
+    return isinstance(value, str) and re.fullmatch(LOWERCASE_SHA256_PATTERN, value) is not None
