@@ -216,7 +216,8 @@ the exact `next_page.environment` needed to open its alternate evidence store. A
 sets continuation to null and reports the exact preservation or rescue rerun because its scratch is
 released at exit. Scratch can be released immediately after preserved evidence is available.
 A changed input cannot reuse a continuation. Preview `offset` counts logical rows: text lines, JSONL
-records, CSV data records, Parquet records, and projected JSON entries.
+records, CSV data records, Parquet records, and projected JSON entries. Parquet map values appear as ordered arrays of
+key/value pairs, preserving repeated keys and null values.
 
 For oversized text lines, `preview_artifact` accepts the top-level
 `text_fragment_chars` field (1–4,096 decoded characters per fragment). It requires text sources,
