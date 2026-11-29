@@ -8,7 +8,7 @@ from typing import Any
 
 import pyperf
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
@@ -16,11 +16,15 @@ from flameox.runtime_contracts import PathSource, RuntimeFailure
 
 
 @pytest.mark.process
-@pytest.mark.parametrize("encoding", ["samples", "pyperf", "pyperf-gzip"])
+@pytest.mark.parametrize(
+    ("encoding", "invalid_header"),
+    [("samples", False), ("pyperf", False), ("pyperf-gzip", False), ("pyperf-gzip", True)],
+)
 @settings(max_examples=5, deadline=None)
 @given(count=st.integers(1, 50))
+@example(count=4)
 def test_benchmark_worker_checks_the_admitted_bytes_before_reporting(
-    encoding: str, count: int
+    encoding: str, invalid_header: bool, count: int
 ) -> None:
     with TemporaryDirectory() as folder:
         root = Path(folder)
@@ -49,8 +53,11 @@ def test_benchmark_worker_checks_the_admitted_bytes_before_reporting(
 
         if encoding == "pyperf-gzip":
             original = gzip.compress(written, mtime=0)
-            # A timestamp revision changes native bytes independently of the decoded benchmark.
-            revised = original[:4] + b"\x01" + original[5:]
+            if invalid_header:
+                revised = original[:2] + b"\x00" + original[3:]
+            else:
+                # A timestamp revision leaves the decoded benchmark unchanged.
+                revised = original[:4] + b"\x01" + original[5:]
         else:
             original = written + b" "
             revised = written + b"\t"
@@ -74,6 +81,11 @@ def test_benchmark_worker_checks_the_admitted_bytes_before_reporting(
 
             for payload_bytes in (original, revised):
                 path.write_bytes(payload_bytes)
+                if invalid_header and payload_bytes == revised:
+                    with pytest.raises(RuntimeFailure) as malformed:
+                        runtime.analyze("summarize_benchmarks", [source], {})
+                    assert malformed.value.code == "DECODE_FAILURE"
+                    continue
                 result = runtime.analyze("summarize_benchmarks", [source], {})
                 (row,) = result["blocks"][1]["rows"]
                 assert row["benchmark"] == "work"

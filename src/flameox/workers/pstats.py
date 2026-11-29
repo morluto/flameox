@@ -1,20 +1,26 @@
 from __future__ import annotations
 
+import marshal
 import math
-import pstats
 import sys
 from pathlib import Path
 from typing import Any, cast
 
 from pydantic import JsonValue
 
+from flameox.workers.input_file import open_verified_worker_input
 from flameox.workers.protocol import WorkerApplication, WorkerFailureKind, run_typed_worker
 from flameox.workers.pstats_contract import PSTATS_WORKER, PstatsWorkerRequest, PstatsWorkerResult
 
 
 def _handle(request: PstatsWorkerRequest, _job_root: Path) -> PstatsWorkerResult:
-    stats = cast(Any, pstats.Stats(request.artifact_path)).stats
+    with open_verified_worker_input(request.source) as stream:
+        stats = marshal.load(stream)
+    if not isinstance(stats, dict) or not stats:
+        raise ValueError("pstats functions must be a nonempty mapping")
     for key, values in stats.items():
+        if not isinstance(values, list | tuple) or len(values) != 5:
+            raise ValueError("pstats functions must have five measurement fields")
         _validate_function_key(key)
         _measurements(*values[:4])
         if not isinstance(values[4], dict):

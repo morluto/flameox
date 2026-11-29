@@ -21,7 +21,11 @@ from flameox.workers.protocol import WorkerApplication, WorkerFailureKind, run_t
 
 
 def _handle(request: OtlpWorkerRequest, _job_root: Path) -> OtlpWorkerResult:
-    trace = read_otlp(Path(request.artifact_path))
+    trace = read_otlp(
+        Path(request.artifact_path),
+        size_bytes=request.artifact_size_bytes,
+        expected_sha256=request.artifact_sha256,
+    )
     diagnostics = SpanDiagnostics()
     if request.operation in {OtlpOperation.SUMMARY, OtlpOperation.WINDOW}:
         return _inventory(trace, diagnostics, request)
