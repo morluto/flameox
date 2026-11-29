@@ -478,7 +478,14 @@ class AnalysisRuntime:
                     "recovery": "Run `flameox mcp inspect` to select an operation.",
                 },
             )
-        spec.validate_source_count(len(sources))
+        spec.validate_source_count(
+            len(sources),
+            formats=(
+                source.format
+                for source in sources
+                if isinstance(source, PathSource) and source.format is not None
+            ),
+        )
         selected_limits = limits.lowered_against(self.limits) if limits else self.limits
         options = dict(arguments) if isinstance(arguments, Mapping) else arguments
         validated = spec.model.model_validate(options, strict=True)

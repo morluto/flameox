@@ -119,6 +119,9 @@ Each operation declaration also owns its accepted source cardinality. The named 
 schema carries that exact range before resolving paths or starting capture. Single-artifact
 summaries require exactly one source, comparison operations require at least two, and only
 intentional aggregations accept a larger bounded collection.
+CPU and allocation rankings accept multiple sources only for V8 CPU and heap profiles,
+respectively. An explicit conflicting format fails before file access. Omitted formats and
+preserved evidence selectors are checked when resolved.
 
 Operation-specific fields appear directly at the tool's top level, defaulting according to the
 shared operation model. An operation may require fields such as the start and end bounds for

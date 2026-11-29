@@ -61,7 +61,7 @@ def test_v8_profiles_rank_globally_without_merging_artifact_weights(
         path = tmp_path / f"profile-{weight}.{format_name}"
         data = json.dumps(payload).encode()
         path.write_bytes(data)
-        sources.append(PathSource(path=str(path), format=format_name))
+        sources.append(PathSource(path=str(path)))
         digests.append(hashlib.sha256(data).hexdigest())
 
     runtime = AnalysisRuntime(
@@ -75,7 +75,7 @@ def test_v8_profiles_rank_globally_without_merging_artifact_weights(
             runtime.analyze(
                 operation,
                 [
-                    sources[0],
+                    PathSource(path=str(tmp_path / "missing")),
                     sources[1].model_copy(update={"format": "pstats" if cpu else "memray"}),
                 ],
                 {},
