@@ -24,7 +24,7 @@ import pytest
         ("allocation_aliases", ["unsat"] * 2),
         ("perfetto_duration", ["unsat"] * 2),
         ("sanitizer_population", ["unsat"] * 2),
-        ("worker_output_budget", ["unsat"] * 5),
+        ("worker_output_budget", ["unsat"] * 7),
         ("worker_input_rejection", ["sat", "unsat", "unsat", "sat", "unsat"]),
         ("native_decoder_invocation", ["sat", "sat", "unsat", "unsat", "unsat", "sat"]),
         ("conversion_pagination", ["sat", "sat", "unsat", "unsat", "sat"]),
