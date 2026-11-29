@@ -9,6 +9,7 @@ from pathlib import Path
 
 import anyio
 
+from flameox.canonical import unique_json_object
 from flameox.command_binding import ExecutableResolver
 from flameox.executable_models import ResolvedExecutable
 from flameox.execution import (
@@ -146,7 +147,7 @@ class ProviderDependencies:
         ]
         output = await self._run(command, timeout)
         try:
-            receipt = json.loads(output.stdout)
+            receipt = json.loads(output.stdout, object_pairs_hook=unique_json_object)
             if receipt["version"] != PY_SPY_VERSION:
                 raise ValueError("version mismatch")
             path = Path(receipt["executable"])

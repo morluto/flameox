@@ -180,7 +180,19 @@ def test_setup_and_update_use_the_selected_client_profile(
     assert expected.read_text() == original
 
 
-@pytest.mark.parametrize("failure", [None, "missing", "version", "resolver", "output", "timeout"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        "missing",
+        "version",
+        "resolver",
+        "output",
+        "timeout",
+        "duplicate_version",
+        "duplicate_tools",
+    ],
+)
 @pytest.mark.parametrize("provider", [None, "memray"])
 def test_setup_verifies_release_before_publishing_and_settles_installer_children(
     tmp_path: Path, failure: str | None, provider: str | None
@@ -226,6 +238,12 @@ def test_setup_verifies_release_before_publishing_and_settles_installer_children
             "if failure == 'resolver':\n"
             "    print('resolver diagnostic', file=sys.stderr)\n"
             "    sys.exit(23)\n"
+            "if failure == 'duplicate_version' and sys.argv[-2] == '-c':\n"
+            f'    print(\'{{"version":"0","version":"{__version__}","extras":["memory"]}}\')\n'
+            "    sys.exit(0)\n"
+            "if failure == 'duplicate_tools' and sys.argv[-2] != '-c':\n"
+            '    print(\'{"tools":[],"tools":[{"name":"preview_artifact"}]}\')\n'
+            "    sys.exit(0)\n"
             "if sys.argv[-2] == '-c':\n"
             f"    version = '0.0.0' if failure == 'version' else {__version__!r}\n"
             "    print(json.dumps({'version': version, 'extras': ['memory']}))\n"
