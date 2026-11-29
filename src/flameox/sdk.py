@@ -38,6 +38,16 @@ _TORCH_BENCHMARK_CONFIG = "FLAMEOX_TORCH_BENCHMARK_CONFIG"
 _TORCH_BENCHMARK_OUTPUT = "FLAMEOX_BENCHMARK_OUTPUT"
 
 
+def _reset_observation_lock_after_fork() -> None:
+    # Threads other than the forking thread do not survive in the child.
+    global _WRITE_LOCK
+    _WRITE_LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_observation_lock_after_fork)
+
+
 def observe(name: str, **values: Any) -> None:
     """Emit one bounded semantic observation when capture has enabled the SDK."""
     validate_observation_label(name)
