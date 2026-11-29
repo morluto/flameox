@@ -590,6 +590,39 @@ def _analyze_pytest_events(operation: str, events: list[dict[str, Any]]) -> dict
             runtime.close()
 
 
+@pytest.mark.parametrize("operation", ["summarize_failures", "inspect_pytest_fixtures"])
+@given(
+    malformed=st.sampled_from(
+        [
+            {"event": []},
+            {"event": "collection_error"},
+            {"event": "test_collected", "nodeid": 7},
+            {"event": "test_phase", "phase": "teardown", "outcome": "failed"},
+            {"event": "test_phase", "nodeid": "case", "phase": "call"},
+            {"event": "test_phase", "nodeid": "case", "phase": "teardown", "outcome": "unknown"},
+            {"event": "test_phase", "nodeid": "case", "phase": "other", "outcome": "failed"},
+            {
+                "event": "test_phase",
+                "nodeid": "case",
+                "phase": "call",
+                "outcome": "failed",
+                "worker_id": 1,
+            },
+        ]
+    ),
+    after_finish=st.booleans(),
+)
+def test_malformed_pytest_reports_cannot_disappear_from_a_completed_run(
+    operation: str, malformed: dict[str, Any], after_finish: bool
+) -> None:
+    finish = {"event": "run_finished", "exitstatus": 0}
+    with pytest.raises(RuntimeFailure) as failure:
+        _analyze_pytest_events(
+            operation, [finish, malformed] if after_finish else [malformed, finish]
+        )
+    assert failure.value.code == "DECODE_FAILURE"
+
+
 @given(
     previous=st.lists(st.sampled_from(["setup", "call", "teardown"]), min_size=1, max_size=5),
     terminal=st.sampled_from(["passed", "setup", "call", "teardown", "skipped"]),

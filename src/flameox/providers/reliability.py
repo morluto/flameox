@@ -49,17 +49,16 @@ class ReliabilityProvider:
         invocations: dict[str, FixtureInvocation] = {}
         state: pytest_session.SessionState = pytest_session.Running.ACTIVE
         teardown_failures: set[tuple[str, str]] = set()
-        for index, event in self._events(path):
+        for index, event in self._pytest_events(path):
             state = pytest_session.observe(state, event)
-            event_name = event.get("event")
+            event_name = event["event"]
             if (
                 event_name == "test_phase"
                 and event.get("phase") == "teardown"
                 and event.get("outcome") == "failed"
-                and isinstance(event.get("nodeid"), str)
-                and isinstance(event.get("worker_id"), str)
+                and event.get("worker_id") is not None
             ):
-                teardown_failures.add((str(event["worker_id"]), str(event["nodeid"])))
+                teardown_failures.add((event["worker_id"], event["nodeid"]))
                 continue
             if event_name != "fixture_phase":
                 continue
@@ -182,31 +181,26 @@ class ReliabilityProvider:
         collection_errors: list[dict[str, Any]] = []
         global_failures: list[dict[str, Any]] = []
         state: pytest_session.SessionState = pytest_session.Running.ACTIVE
-        for index, event in self._events(path):
+        for index, event in self._pytest_events(path):
             state = pytest_session.observe(state, event)
-            event_name = event.get("event")
-            if event_name == "test_collected" and isinstance(event.get("nodeid"), str):
+            event_name = event["event"]
+            if event_name == "test_collected":
                 collected.add(event["nodeid"])
             elif event_name == "test_phase":
-                nodeid = event.get("nodeid")
-                phase = event.get("phase")
-                outcome = event.get("outcome")
-                if all(isinstance(item, str) for item in (nodeid, phase, outcome)):
-                    worker = event.get("worker_id")
-                    identity = (worker if isinstance(worker, str) else None, str(nodeid))
-                    if identity not in executions:
-                        executions[identity] = TestAttempts(index)
-                    executions[identity].observe(str(phase), str(outcome))
-            elif event_name == "collection_error" and isinstance(event.get("nodeid"), str):
+                identity = (event.get("worker_id"), event["nodeid"])
+                if identity not in executions:
+                    executions[identity] = TestAttempts(index)
+                executions[identity].observe(event["phase"], event["outcome"])
+            elif event_name == "collection_error":
                 collection_errors.append(
                     {
                         "index": index,
-                        "nodeid": str(event["nodeid"]),
+                        "nodeid": event["nodeid"],
                         "classification": "errored",
                         "failing_phase": "collection",
                         **(
                             {"worker_id": event["worker_id"]}
-                            if isinstance(event.get("worker_id"), str)
+                            if event.get("worker_id") is not None
                             else {}
                         ),
                         "phase_outcomes": {"collection": str(event.get("outcome", "failed"))},
@@ -334,6 +328,24 @@ class ReliabilityProvider:
             complete=observed <= len(rows),
             limitations=["Observation values are caller-authored semantic evidence."],
         )
+
+    def _pytest_events(self, path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
+        for index, event in self._events(path):
+            kind = event.get("event")
+            if not isinstance(kind, str):
+                raise ProviderFailure("DECODE_FAILURE", "Pytest event name must be text")
+            if kind in ("test_collected", "collection_error", "test_phase"):
+                worker = event.get("worker_id")
+                if not isinstance(event.get("nodeid"), str) or (
+                    worker is not None and not isinstance(worker, str)
+                ):
+                    raise ProviderFailure("DECODE_FAILURE", "Pytest report identity is invalid")
+            if kind == "test_phase" and (
+                event.get("phase") not in TestAttempts.phase_order
+                or event.get("outcome") not in ("passed", "failed", "skipped", "rerun")
+            ):
+                raise ProviderFailure("DECODE_FAILURE", "Pytest phase or outcome is invalid")
+            yield index, event
 
     @staticmethod
     def _events(

@@ -134,7 +134,9 @@ interpreter alone does not satisfy this requirement.
 table projects only failed, errored, interrupted, and unexecuted identities. The recorder uses
 pytest’s final selection, so deselected tests do not appear as unexecuted. Each failed collection
 report retains its collector identity and originating worker when recorded. xdist controller replays
-do not add another failure. Passing tests and skipped tests are summarized in the metrics.
+do not add another failure. Both pytest projections reject malformed collection or test-phase
+identities. Test phases must identify setup, call, or teardown and report passed, failed, skipped,
+or rerun. Older records may omit the worker ID. Passing tests and skipped tests are summarized in the metrics.
 
 Native event readers bound each line before parsing: 64 KiB for pytest and 16 KiB for SDK
 observations. Observation imports share the SDK's label and value bounds: names and non-null phases
