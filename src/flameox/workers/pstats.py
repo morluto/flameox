@@ -14,11 +14,13 @@ from flameox.workers.pstats_contract import PSTATS_WORKER, PstatsWorkerRequest, 
 
 def _handle(request: PstatsWorkerRequest, _job_root: Path) -> PstatsWorkerResult:
     stats = cast(Any, pstats.Stats(request.artifact_path)).stats
-    for values in stats.values():
+    for key, values in stats.items():
+        _validate_function_key(key)
         _measurements(*values[:4])
         if not isinstance(values[4], dict):
             raise ValueError("pstats callers must be an object")
         for caller, edge in values[4].items():
+            _validate_function_key(caller)
             if caller not in stats:
                 raise ValueError("pstats caller does not reference a recorded function")
             _edge_values(edge)
@@ -80,6 +82,7 @@ def _call_graph(request: PstatsWorkerRequest, stats: dict[Any, Any]) -> PstatsWo
             )
     rows.sort(
         key=lambda row: (
+            row["cumulative_time_seconds"] is None,
             -float(row["cumulative_time_seconds"] or 0),
             str(row["caller_file"]),
             int(row["caller_line"]),
@@ -87,6 +90,16 @@ def _call_graph(request: PstatsWorkerRequest, stats: dict[Any, Any]) -> PstatsWo
             int(row["callee_line"]),
         )
     )
+    limitations = [
+        "pstats caller edges are deterministic instrumentation, not sampled stack frequency.",
+        "pstats files have no compatibility guarantee across Python versions or profilers.",
+        "Caller relationships show observed attribution and do not prove causal dependence.",
+    ]
+    if any(row["primitive_calls"] is None for row in rows):
+        limitations.append(
+            "Count-only pstats edges record total calls. Primitive counts and timings are "
+            "unavailable. These edges follow edges with measured cumulative time."
+        )
     return PstatsWorkerResult(
         reader_version=".".join(map(str, sys.version_info[:3])),
         metric=request.metric,
@@ -94,17 +107,26 @@ def _call_graph(request: PstatsWorkerRequest, stats: dict[Any, Any]) -> PstatsWo
         edge_count=len(rows),
         rows=cast(tuple[dict[str, JsonValue], ...], tuple(rows[: request.max_rows])),
         truncated=len(rows) > request.max_rows,
-        limitations=(
-            "pstats caller edges are deterministic instrumentation, not sampled stack frequency.",
-            "pstats files have no compatibility guarantee across Python versions or profilers.",
-            "Caller relationships show observed attribution and do not prove causal dependence.",
-        ),
+        limitations=tuple(limitations),
     )
 
 
-def _identity(key: Any) -> dict[str, Any]:
+def _validate_function_key(key: object) -> None:
+    if not (
+        isinstance(key, tuple)
+        and len(key) == 3
+        and isinstance(key[0], str)
+        and type(key[1]) is int
+        and isinstance(key[2], str)
+    ):
+        raise ValueError(
+            "pstats function keys must contain a filename, an integer line and a function name"
+        )
+
+
+def _identity(key: tuple[str, int, str]) -> dict[str, Any]:
     filename, line, function = key
-    return {"function": str(function), "file": str(filename), "line": int(line)}
+    return {"function": function, "file": filename, "line": line}
 
 
 def _matches_edge(
@@ -124,13 +146,12 @@ def _matches_edge(
     return caller_matches or callee_matches
 
 
-def _edge_values(value: Any) -> tuple[int, int, float | None, float | None]:
+def _edge_values(value: Any) -> tuple[int | None, int, float | None, float | None]:
     if isinstance(value, tuple) and len(value) == 4:
         # cProfile stores (total, primitive) on an edge, the reverse of a function row.
         total, primitive, self_time, cumulative_time = value
         return _measurements(primitive, total, self_time, cumulative_time)
-    calls = _call_count(value)
-    return calls, calls, None, None
+    return None, _call_count(value), None, None
 
 
 def _measurements(

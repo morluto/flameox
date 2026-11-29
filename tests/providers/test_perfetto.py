@@ -126,6 +126,7 @@ def test_chrome_trace_projects_native_perfetto_evidence(tmp_path: Path) -> None:
         "event_loop",
     ]
     assert summary_rows[2]["input_shapes"] == "[2, 3]"
+    assert summary_rows[2]["input_shapes_status"] == "text"
     assert summary_rows[2]["filename"] == "model.py"
     assert summary_rows[2]["line"] == 42
     assert call_graph["blocks"][1]["rows"] == [
@@ -160,6 +161,59 @@ def test_chrome_trace_projects_native_perfetto_evidence(tmp_path: Path) -> None:
 
 @pytest.mark.process
 @pytest.mark.optional
+@given(amount=st.integers(-(2**62), 2**62))
+@example(amount=2**62)
+@example(amount=-8)
+@settings(max_examples=6, deadline=None)
+def test_allocation_bytes_agree_across_native_field_spellings(amount: int) -> None:
+    pytest.importorskip("perfetto")
+    if _trace_processor() is None:
+        pytest.skip("A native Trace Processor executable is required")
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "trace.json"
+        variants = [
+            {"Bytes": amount},
+            {"Allocation Bytes": amount},
+            {"Bytes": amount, "Allocation Bytes": amount},
+            {"Bytes": amount, "Allocation Bytes": amount + 1},
+        ]
+        path.write_text(
+            json.dumps(
+                {
+                    "traceEvents": [
+                        {
+                            "name": str(i),
+                            "ph": "X",
+                            "pid": 1,
+                            "tid": 1,
+                            "ts": i * 2 + 1,
+                            "dur": 1,
+                            "args": args,
+                        }
+                        for i, args in enumerate(variants)
+                    ]
+                }
+            )
+        )
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            for operation in ("summarize_trace", "summarize_pytorch_trace"):
+                result = runtime.analyze(
+                    operation, [PathSource(path=str(path), format="chrome-trace")], {}
+                )
+                observed = [row.get("allocation_bytes") for row in result["blocks"][1]["rows"]]
+                assert [None if value is None else int(value) for value in observed] == [
+                    amount,
+                    amount,
+                    amount,
+                    None,
+                ]
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.optional
 @settings(max_examples=5, deadline=None)
 @given(others=st.integers(0, 8), matches=st.integers(0, 8), origin=st.integers(5, 50))
 @example(others=1_005, matches=1_008, origin=9)
@@ -179,12 +233,13 @@ def test_projection_counts_and_window_membership_precede_pagination(
             json.dumps(
                 {
                     "traceEvents": [
-                        event("ends-at-start", origin - 2, 2),
+                        event("ends-at-start", origin - 2, 2) | {"args": {"Input Dims": [[], []]}},
                         event("left-instant", origin, 0),
                         event("right-instant", origin + 1, 0),
                         *[event("ATEN::other", origin + 2 + i * 2, 1) for i in range(others)],
                         *[
-                            event(f"aten::{i}", origin + 2 + (others + i) * 2, 1)
+                            event(f"shape-{i}", origin + 2 + (others + i) * 2, 1)
+                            | {"args": {"Input Dims": [[], [i, origin], *([[]] * (i % 3))]}}
                             for i in range(matches)
                         ],
                     ]
@@ -210,6 +265,11 @@ def test_projection_counts_and_window_membership_precede_pagination(
             )
         finally:
             runtime.close()
+    empty_arrays = summary["blocks"][1]["rows"][0]
+    assert (empty_arrays["input_shapes"], empty_arrays["input_shapes_status"]) == (
+        None,
+        "unavailable",
+    )
     positive = 1 + others + matches
     assert (
         summary["blocks"][0]["values"]["slice_count"]
@@ -226,6 +286,9 @@ def test_projection_counts_and_window_membership_precede_pagination(
         "complete": matches <= 3,
     }
     assert [r["name"] for r in torch["blocks"][1]["rows"]] == [
-        f"aten::{i}" for i in range(min(matches, 3))
+        f"shape-{i}" for i in range(min(matches, 3))
     ]
+    for row in torch["blocks"][1]["rows"]:
+        assert row["input_shapes"] is None
+        assert row["input_shapes_status"] == "indexed_only"
     assert [r["name"] for r in window["blocks"][1]["rows"]] == ["left-instant"]

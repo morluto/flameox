@@ -64,6 +64,7 @@ class StructuredWorkerProviders:
         limitations: list[str] = []
         rows_observed = 0
         complete = True
+        source_complete = True
         deadline = monotonic() + timeout_seconds
         for source in sources:
             remaining_seconds = deadline - monotonic()
@@ -92,6 +93,7 @@ class StructuredWorkerProviders:
                     str(row["frame_id"]),
                 )
             )
+            source_complete = source_complete and analysis.source_complete
             complete = complete and analysis.complete and len(rows) <= max_rows
             del rows[max_rows:]
             rows_observed += analysis.rows_observed
@@ -108,6 +110,7 @@ class StructuredWorkerProviders:
             blocks=[{"type": "metrics", "values": metrics}, {"type": "table", "rows": rows}],
             rows_observed=rows_observed,
             complete=complete,
+            source_complete=source_complete,
             limitations=list(dict.fromkeys(limitations)),
         )
 
@@ -210,8 +213,8 @@ class StructuredWorkerProviders:
                     {"type": "table", "rows": rows},
                 ],
                 rows_observed=result.frame_count,
-                complete=not result.truncated
-                and (profile_kind == "cpu" or result.unresolved_sample_count == 0),
+                complete=not result.truncated,
+                source_complete=result.unresolved_sample_count == 0,
                 limitations=list(result.limitations),
             )
         if operation == "inspect_sanitizer_failures" and format_name == "compute-sanitizer":
@@ -226,6 +229,7 @@ class StructuredWorkerProviders:
                 maximum_rss_bytes=maximum_rss_bytes,
                 maximum_writable_growth_bytes=maximum_output_bytes,
             )
+            population = sum(sanitizer_result.classifications.values())
             return ProviderAnalysis(
                 provider_id="compute-sanitizer",
                 provider_version=COMPUTE_SANITIZER_WORKER.implementation,
@@ -236,8 +240,9 @@ class StructuredWorkerProviders:
                         "rows": [dict(row) for row in sanitizer_result.records],
                     },
                 ],
-                rows_observed=len(sanitizer_result.records) + int(sanitizer_result.truncated),
-                complete=not sanitizer_result.truncated and not sanitizer_result.frames_truncated,
+                rows_observed=population,
+                complete=population == len(sanitizer_result.records)
+                and not sanitizer_result.frames_truncated,
                 limitations=[
                     *sanitizer_result.limitations,
                     "Counts cover saved XML records only. Producer print limits may omit "

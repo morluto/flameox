@@ -57,6 +57,37 @@ def _write_benchmark_samples(
 
 
 @pytest.mark.process
+@settings(max_examples=6, deadline=None)
+@given(
+    member=st.sampled_from(["samples", "elements"]),
+    value=st.integers(min_value=0, max_value=2**63 - 1),
+)
+@example(member="samples", value=303)
+@example(member="elements", value=20)
+def test_ambiguous_benchmark_measurements_fail_import(member: str, value: int) -> None:
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "ambiguous.samples.json"
+        _write_benchmark_samples(path, [303], series_fields={"dimensions": {"elements": "10"}})
+        # Even another valid observation or dimension with an equivalent escaped key is ambiguous.
+        duplicate = (
+            rf'"s\u0061mples": [{value}], '
+            if member == "samples"
+            else rf'"\u0065lements": "{value}", '
+        )
+        key = f'"{member}":'
+        path.write_text(path.read_text().replace(key, duplicate + key))
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze(
+                    "summarize_benchmarks", [PathSource(path=str(path), format="samples")], {}
+                )
+            assert failure.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
 @pytest.mark.parametrize(
     ("axis", "baseline_value", "candidate_value"),
     [
@@ -416,6 +447,68 @@ def test_benchmark_compare_retains_series_dimensions_and_timing_protocol(tmp_pat
 
 
 @pytest.mark.process
+@settings(max_examples=4, deadline=None)
+@given(small_count=st.integers(1, 16))
+@example(small_count=1)
+@pytest.mark.parametrize(
+    ("expected", "rest"),
+    [(1, 0.25), (10**308, 1), (1.7e308, 1.7e308)],
+    ids=["fractional", "wide-integer", "large-float"],
+)
+def test_scaling_pools_positive_samples_before_converting_the_axis_mean(
+    small_count: int, expected: int | float, rest: int | float
+) -> None:
+    first = expected if expected == rest else (small_count + 1) * expected - small_count * rest
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        template = {
+            "name": "operation",
+            "unit": "ratio",
+            "measurement_clock": "host_monotonic",
+            "synchronization": "not_required",
+        }
+        one = {**template, "dimensions": {"N": "1"}}
+        two = {**template, "dimensions": {"N": "2"}, "samples": [expected]}
+        rest_samples = [rest] * small_count
+        pooled = [[{**one, "samples": [first, *rest_samples]}, two]]
+        split = [[{**one, "samples": [first]}], [{**one, "samples": rest_samples}, two]]
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            for bundles in (pooled, split):
+                sources = []
+                for index, benchmarks in enumerate(bundles):
+                    path = root / f"{index}.json"
+                    path.write_text(
+                        json.dumps(
+                            {
+                                "schema_version": "flameox.benchmark-samples.v1",
+                                "producer": "control",
+                                "producer_version": "1",
+                                "benchmarks": benchmarks,
+                            }
+                        )
+                    )
+                    sources.append(PathSource(path=str(path), format="samples"))
+                result = runtime.analyze(
+                    "analyze_benchmark_scaling", sources, {"input_dimension": "N"}
+                )
+                (row,) = result["blocks"][1]["rows"]
+                assert result["coverage"]["complete"] is True
+                assert (
+                    result["blocks"][0]["values"]["scaling_status"] == row["status"] == "estimated"
+                )
+                assert row["point_count"] == 2
+                assert row["dimensions"] == {
+                    "measurement_clock": "host_monotonic",
+                    "synchronization": "not_required",
+                }
+                assert row["exponent"] == 0
+                assert row["coefficient"] == pytest.approx(float(expected), rel=1e-12)
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
 def test_benchmark_scaling_estimates_power_law_from_declared_numeric_dimension(
     tmp_path: Path,
 ) -> None:
@@ -426,57 +519,6 @@ def test_benchmark_scaling_estimates_power_law_from_declared_numeric_dimension(
         result = runtime.analyze(
             "analyze_benchmark_scaling",
             [PathSource(path=str(artifact), format="samples")],
-            {"input_dimension": "elements", "metric": "operation"},
-        )
-        large_value = 1.7e308
-
-        def large_series(size: int, samples: list[float]) -> dict[str, object]:
-            return {
-                "name": "operation",
-                "unit": "ratio",
-                "measurement_clock": "host_monotonic",
-                "synchronization": "not_required",
-                "dimensions": {"elements": str(size)},
-                "samples": samples,
-            }
-
-        large_document = {
-            "schema_version": "flameox.benchmark-samples.v1",
-            "producer": "example-benchmark",
-            "producer_version": "1.0",
-        }
-        large_sources: list[PathSource] = []
-        for index, size in enumerate((2, 2, 4)):
-            source_path = tmp_path / f"large-scaling-{index}.samples.json"
-            source_path.write_text(
-                json.dumps(
-                    {
-                        **large_document,
-                        "benchmarks": [large_series(size, [large_value])],
-                    }
-                )
-            )
-            large_sources.append(PathSource(path=str(source_path), format="samples"))
-        large_result = runtime.analyze(
-            "analyze_benchmark_scaling",
-            large_sources,
-            {"input_dimension": "elements", "metric": "operation"},
-        )
-        same_source_path = tmp_path / "same-source-large-scaling.samples.json"
-        same_source_path.write_text(
-            json.dumps(
-                {
-                    **large_document,
-                    "benchmarks": [
-                        large_series(2, [large_value, large_value]),
-                        large_series(4, [large_value]),
-                    ],
-                }
-            )
-        )
-        same_source_result = runtime.analyze(
-            "analyze_benchmark_scaling",
-            [PathSource(path=str(same_source_path), format="samples")],
             {"input_dimension": "elements", "metric": "operation"},
         )
     finally:
@@ -492,18 +534,6 @@ def test_benchmark_scaling_estimates_power_law_from_declared_numeric_dimension(
     assert row["coefficient"] == pytest.approx(2_002 / 1_002)
     assert row["r_squared"] == pytest.approx(1.0)
     assert result["coverage"]["complete"] is True
-
-    for large_analysis in (large_result, same_source_result):
-        assert large_analysis["blocks"][0]["values"]["scaling_status"] == "estimated"
-        large_row = large_analysis["blocks"][1]["rows"][0]
-        assert large_row["point_count"] == 2
-        assert large_row["exponent"] == pytest.approx(0.0, abs=1e-12)
-        assert large_row["coefficient"] == pytest.approx(large_value)
-        assert large_row["dimensions"] == {
-            "measurement_clock": "host_monotonic",
-            "synchronization": "not_required",
-        }
-        assert large_analysis["coverage"]["complete"] is True
 
 
 @pytest.mark.process
@@ -588,7 +618,7 @@ def test_benchmark_aggregates_report_inconclusive_or_limit_for_exact_large_integ
             "analyze_benchmark_scaling", [source], {"input_dimension": "elements"}
         )
         assert scaling["blocks"][1]["rows"][0]["status"] == "inconclusive"
-        assert any("3 measurement(s)" in value for value in scaling["limitations"])
+        assert any("3 pooled coordinate mean(s)" in value for value in scaling["limitations"])
         with pytest.raises(RuntimeFailure) as failure:
             runtime.analyze("compare_benchmarks", [source, source], {"metric": "operation"})
         assert failure.value.code == "LIMIT_EXCEEDED"

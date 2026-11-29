@@ -157,18 +157,15 @@ async def test_request_cancellation_joins_worker_before_releasing_state(
         max_output_bytes=1024,
     )
 
-    def operation() -> None:
+    def operation(*_args: Any, **_kwargs: Any) -> None:
         try:
             runtime.broker.run_sync(execution)
         finally:
             settled.set()
-
-    def analyze(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        operation()
         raise AssertionError("Expected cancellation before analysis completed")
 
     if request_kind == "capture_finalization":
-        monkeypatch.setattr(runtime, "analyze", analyze)
+        monkeypatch.setattr(runtime, "_provider_analysis", operation)
 
     async def request() -> None:
         with anyio.CancelScope() as scope:
