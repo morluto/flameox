@@ -146,8 +146,8 @@ class ClientSetupPlan:
     @property
     def release_environment(self) -> tuple[Requirement, dict[str, str]]:
         document = _parse_client_configuration(self.client, self.path, self.content)
-        section = document.get(self.client.server_section)
-        entry = section.get("flameox") if isinstance(section, MutableMapping) else None
+        _, section = _registration_section(self.client, document, self.path)
+        entry = section.get("flameox")
         if not isinstance(entry, MutableMapping):
             raise SetupFailure(f"Missing Flameox registration in {self.path}")
         command = _entry_command(self.client, entry)
@@ -211,7 +211,8 @@ class ClientInstallation:
                 if self.client is SetupClient.OPENCODE
                 else {"args": updated[1:]}
             )
-            content = update_mcp_entry(self.original, self.client.server_section, fields)
+            section_path, _ = _registration_section(self.client, self.document, self.path)
+            content = update_mcp_entry(self.original, section_path, fields)
         return ClientUpdatePlan(
             ClientSetupPlan(self.client, self.path, action, True, self.original, content),
             self.version,
@@ -282,10 +283,29 @@ def detect_setup_clients(home: Path | None = None) -> list[SetupClient]:
     return [client for client in SETUP_CLIENTS if client.is_detected(root)]
 
 
-def _json_entry(client: SetupClient, command: str, args: list[str]) -> dict[str, object]:
-    if client is SetupClient.OPENCODE:
-        return {"type": "local", "command": [command, *args], "enabled": True}
-    return {"command": command, "args": args}
+def _registration_section(
+    client: SetupClient, document: MutableMapping[str, Any], path: Path
+) -> tuple[tuple[str, ...], MutableMapping[str, Any]]:
+    name = client.server_section
+    section = document.get(name, {})
+    if not isinstance(section, MutableMapping):
+        raise SetupFailure(
+            f"{client.display_name} configuration {name!r} must be an object: {path}"
+        )
+    if client is SetupClient.OPENCODE and "servers" in section:
+        servers = section["servers"]
+        if not isinstance(servers, MutableMapping):
+            raise SetupFailure(f"OpenCode configuration 'mcp.servers' must be an object: {path}")
+        # In v1 a server could itself be named "servers".
+        legacy_entry = servers.get("type") in ("local", "remote") or isinstance(
+            servers.get("enabled"), bool
+        )
+        if not legacy_entry:
+            if "flameox" in section and "flameox" in servers:
+                raise SetupFailure(f"Flameox is registered in both OpenCode MCP sections: {path}")
+            if "flameox" not in section:
+                return (name, "servers"), servers
+    return (name,), section
 
 
 def _read_configuration(path: Path) -> str:
@@ -389,14 +409,17 @@ def _json_plan(
     args: list[str],
 ) -> tuple[str | None, str, Literal["create", "update", "already_current"]]:
     source, document = _read_client_configuration(client, path)
-    section_name = client.server_section
-    section = document.setdefault(section_name, {})
-    if not isinstance(section, dict):
-        raise SetupFailure(
-            f"{client.display_name} configuration {section_name!r} must be an object: {path}"
-        )
-    entry = _json_entry(client, command, args)
+    section_path, section = _registration_section(client, document, path)
     existing = section.get("flameox")
+    entry: dict[str, object]
+    if client is SetupClient.OPENCODE:
+        entry = {"type": "local", "command": [command, *args]}
+        if len(section_path) == 1:
+            entry["enabled"] = True
+        elif isinstance(existing, dict) and "disabled" in existing:
+            entry["disabled"] = False
+    else:
+        entry = {"command": command, "args": args}
     if isinstance(existing, dict):
         _client_environment(client, path, existing)
         if all(
@@ -406,9 +429,11 @@ def _json_plan(
             return source, source or "", "already_current"
     action: Literal["create", "update"] = "update" if existing is not None else "create"
     if source is None:
-        content = json.dumps({section_name: {"flameox": entry}}, indent=2, sort_keys=True) + "\n"
+        content = (
+            json.dumps({client.server_section: {"flameox": entry}}, indent=2, sort_keys=True) + "\n"
+        )
     else:
-        content = update_mcp_entry(source, section_name, entry)
+        content = update_mcp_entry(source, section_path, entry)
     return source, content, action
 
 
@@ -523,12 +548,7 @@ def read_client_installations(
     for client in clients:
         path = client.active_config_path(root)
         original, document = _read_client_configuration(client, path)
-        section_name = client.server_section
-        section = document.get(section_name, {})
-        if not isinstance(section, MutableMapping):
-            raise SetupFailure(
-                f"{client.display_name} configuration {section_name!r} must be a table."
-            )
+        _, section = _registration_section(client, document, path)
         if "flameox" not in section:
             continue
         entry = section["flameox"]
