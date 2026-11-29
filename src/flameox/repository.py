@@ -378,8 +378,17 @@ class EvidenceRepository:
         if self._inspect_state() is _RepositoryState.UNINITIALIZED:
             raise RepositoryError("MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist.")
         path = self._evidence_path(evidence_id)
-        if not path.is_dir():
-            raise RepositoryError("MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist.")
+        for component in (path.parent, path):
+            try:
+                mode = component.lstat().st_mode
+            except FileNotFoundError as error:
+                raise RepositoryError(
+                    "MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist."
+                ) from error
+            if not stat.S_ISDIR(mode):
+                raise RepositoryError(
+                    "REPOSITORY_CORRUPTION", "Evidence inventory path must be a directory."
+                )
         return path
 
     def _read_manifest(self, evidence_id: str) -> EvidenceManifest:

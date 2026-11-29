@@ -175,7 +175,21 @@ def test_preservation_rejects_input_mutation(tmp_path: Path) -> None:
         runtime.close()
 
 
-def test_corrupt_manifest_and_missing_data_are_not_returned(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("member", "replacement"),
+    [
+        ("analysis", "absent"),
+        ("shard", "absent"),
+        ("bundle", "absent"),
+        ("shard", "file"),
+        ("bundle", "file"),
+        ("shard", "dangling_link"),
+        ("bundle", "dangling_link"),
+    ],
+)
+def test_exact_evidence_reads_distinguish_absence_from_corruption(
+    tmp_path: Path, member: str, replacement: str
+) -> None:
     artifact = tmp_path / "samples.json"
     artifact.write_text("[]")
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
@@ -184,11 +198,24 @@ def test_corrupt_manifest_and_missing_data_are_not_returned(tmp_path: Path) -> N
         preserved = runtime.preserve_evidence(result["analysis_id"])
         evidence_id = preserved["evidence_id"]
         bundle = tmp_path / ".flameox" / "evidence" / "sha256" / evidence_id[:2] / evidence_id
-        (bundle / "data" / "analysis.json").unlink()
+        selected = {
+            "analysis": bundle / "data" / "analysis.json",
+            "shard": bundle.parent,
+            "bundle": bundle,
+        }[member]
+        selected.rename(tmp_path / "original")
+        if replacement == "file":
+            selected.write_text("invalid directory")
+        elif replacement == "dangling_link":
+            selected.symlink_to(tmp_path / "absent")
 
         with pytest.raises(RuntimeFailure) as failure:
             runtime.read_evidence(evidence_id)
-        assert failure.value.code == "REPOSITORY_CORRUPTION"
+        assert failure.value.code == (
+            "MISSING_EVIDENCE"
+            if member != "analysis" and replacement == "absent"
+            else "REPOSITORY_CORRUPTION"
+        )
     finally:
         runtime.close()
 
