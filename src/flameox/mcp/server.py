@@ -234,7 +234,7 @@ class FlameoxServer(Server[AnalysisRuntime]):
         self, *, evidence_directory: Path | None = None, limits: RequestLimits | None = None
     ) -> None:
         self._evidence_directory = evidence_directory
-        self._limits = limits
+        self._limits = RequestLimits.startup_snapshot(limits)
         self._tool_contracts = tool_contracts()
         self._tool_contract_by_name = {item.name: item for item in self._tool_contracts}
         super().__init__(

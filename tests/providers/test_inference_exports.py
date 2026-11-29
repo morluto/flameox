@@ -14,6 +14,7 @@ from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
+    MAX_ROWS,
     PathSource,
     RequestLimits,
     RuntimeFailure,
@@ -99,6 +100,58 @@ def test_vllm_summary_and_comparison_are_prompt_free(tmp_path: Path) -> None:
         "workload.num_prompts",
         "workload.request_rate",
     ]
+
+
+@settings(max_examples=12, deadline=None)
+@given(
+    family=st.sampled_from(
+        (
+            ("ttft", "time_to_first_token"),
+            ("tpot", "time_per_output_token"),
+            ("itl", "inter_token_latency"),
+            ("e2el", "end_to_end_latency"),
+        )
+    ),
+    rank=st.integers(0, 100),
+    latency=st.integers(1, 1_000),
+    conflict=st.booleans(),
+)
+@example(family=("ttft", "time_to_first_token"), rank=95, latency=3, conflict=False)
+@example(family=("itl", "inter_token_latency"), rank=95, latency=3, conflict=True)
+def test_vllm_percentile_rank_identifies_one_aggregate(
+    family: tuple[str, str], rank: int, latency: int, conflict: bool
+) -> None:
+    field, metric_name = family
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = []
+        for index in range(2):
+            payload = _vllm_payload()
+            metrics = payload["metrics"]
+            assert isinstance(metrics, dict)
+            other = "itl" if field == "ttft" else "ttft"
+            metrics[f"percentiles_{other}_ms"] = [[rank, latency + 10]]
+            entries: list[list[int | float]] = [[rank, latency]]
+            metrics[f"percentiles_{field}_ms"] = entries
+            if index == 1:
+                entries.append([float(rank), latency + int(conflict)])
+            path = root / f"{index}.json"
+            path.write_text(json.dumps(payload))
+            sources.append(PathSource(path=str(path), format="vllm-benchmark"))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            metric = {"metric": f"vllm.{metric_name}.p{rank}_ms"}
+            if conflict:
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("compare_inference", sources, metric)
+                assert failure.value.code == "DECODE_FAILURE"
+            else:
+                result = runtime.analyze("compare_inference", sources, metric)
+                row = result["blocks"][1]["rows"][0]
+                assert row["baseline_samples"] == row["candidate_samples"] == 1
+                assert row["baseline_mean"] == row["candidate_mean"] == latency
+        finally:
+            runtime.close()
 
 
 @settings(max_examples=24, deadline=None)
@@ -213,32 +266,86 @@ def test_inference_compare_rejects_known_differences_unless_explicit(tmp_path: P
     assert "model-b" not in json.dumps(exploratory)
 
 
-def test_inference_compare_treats_one_sided_optional_identity_as_partial(tmp_path: Path) -> None:
-    baseline = tmp_path / "baseline.json"
-    candidate = tmp_path / "candidate.json"
-    baseline_payload = _vllm_payload(throughput=5.0)
-    baseline_payload["model"] = "model-a"
-    candidate_payload = _vllm_payload(throughput=10.0)
-    candidate_payload.update({"model": "model-a", "backend": "ray"})
-    baseline.write_text(json.dumps(baseline_payload))
-    candidate.write_text(json.dumps(candidate_payload))
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+@settings(max_examples=20, deadline=None)
+@given(
+    backends=st.lists(st.sampled_from((None, "local", "remote")), min_size=3, max_size=3),
+    baseline_index=st.integers(0, 2),
+)
+@example(backends=["local", "local", "remote"], baseline_index=0)
+@example(backends=["local", None, "remote"], baseline_index=2)
+def test_inference_row_compatibility_depends_on_its_pair(
+    backends: list[str | None], baseline_index: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        sources = []
+        for index, backend in enumerate(backends):
+            payload = _vllm_payload()
+            payload.update(
+                model="model-a",
+                tokenizer="t",
+                dataset_name="d",
+                request_rate=1,
+                max_concurrency=1,
+                num_prompts=2,
+            )
+            if backend is not None:
+                payload["backend"] = backend
+            path = Path(directory) / f"{index}.json"
+            path.write_text(json.dumps(payload))
+            sources.append(PathSource(path=str(path), format="vllm-benchmark"))
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            result = runtime.analyze(
+                "compare_inference",
+                sources,
+                {"baseline_index": baseline_index, "allow_heterogeneous": True},
+            )
+        finally:
+            runtime.close()
+    baseline = backends[baseline_index]
+    for row in result["blocks"][1]["rows"]:
+        candidate = backends[row["candidate_index"]]
+        unavailable = baseline is None or candidate is None
+        different = not unavailable and baseline != candidate
+        expected = "partial" if unavailable else "heterogeneous" if different else "compatible"
+        assert row["compatibility"] == expected
+        assert row["identity_unavailable"] == (["system.backend"] if unavailable else [])
+        assert set(row["identity_differences"]) == ({"system.backend"} if different else set())
+        if different:
+            all_digests = result["blocks"][0]["values"]["identity_differences"]["system.backend"]
+            assert row["identity_differences"]["system.backend"] == [
+                all_digests[baseline_index],
+                all_digests[row["candidate_index"]],
+            ]
+
+
+@pytest.mark.parametrize(
+    ("format_name", "metric"),
+    [("vllm-benchmark", "value"), ("sglang-benchmark", "value"), ("mooncake-trace", "line_index")],
+)
+def test_inference_metric_must_identify_a_measurement(
+    tmp_path: Path, format_name: str, metric: str
+) -> None:
+    payload = {
+        "vllm-benchmark": _vllm_payload(),
+        "sglang-benchmark": {
+            "duration": 1,
+            "completed": 1,
+            "total_input_tokens": 2,
+            "total_output_tokens": 3,
+        },
+        "mooncake-trace": {"timestamp": 11, "input_length": 2, "output_length": 3},
+    }[format_name]
+    artifact = tmp_path / "input.json"
+    artifact.write_text(json.dumps(payload))
+    source = PathSource(path=str(artifact), format=format_name)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
     try:
-        result = runtime.analyze(
-            "compare_inference",
-            [
-                PathSource(path=str(baseline), format="vllm-benchmark"),
-                PathSource(path=str(candidate), format="vllm-benchmark"),
-            ],
-            {"metric": "vllm.request_throughput"},
-        )
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze("compare_inference", [source, source], {"metric": metric})
+        assert failure.value.code == "INVALID_INPUT"
     finally:
         runtime.close()
-
-    row = result["blocks"][1]["rows"][0]
-    assert row["compatibility"] == "partial"
-    assert row["identity_differences"] == {}
-    assert "system.backend" in row["identity_unavailable"]
 
 
 def test_sglang_rejects_detailed_output_and_projects_scalars(tmp_path: Path) -> None:
@@ -337,35 +444,103 @@ def test_mooncake_trace_is_streamed_without_sensitive_payloads(tmp_path: Path) -
     assert not (tmp_path / ".flameox").exists()
 
 
-def test_mooncake_summary_aggregates_beyond_returned_rows(tmp_path: Path) -> None:
-    trace = tmp_path / "trace.jsonl"
-    trace.write_text(
-        "\n".join(
-            json.dumps(
-                {
-                    "timestamp": index,
-                    "input_length": input_length,
-                    "output_length": input_length // 2,
-                }
+@settings(max_examples=20, deadline=None)
+@given(st.lists(st.integers(0, 100), min_size=2, max_size=40))
+@example([0, 8, 7, 6, 5])
+def test_mooncake_summary_counts_all_requests_and_bounds_timestamp_diagnostics(
+    timestamps: list[int],
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        trace = root / "trace.jsonl"
+        # Empty lines are valid separators. Report native line indices so the
+        # first regression can be located even when it falls outside the page.
+        trace.write_text(
+            "\n\n".join(
+                json.dumps({"timestamp": stamp, "input_length": i, "output_length": i * 2})
+                for i, stamp in enumerate(timestamps)
             )
-            for index, input_length in enumerate((10, 20, 999))
         )
-        + "\n"
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "summarize_inference",
-            [PathSource(path=str(trace), format="mooncake-trace")],
-            {},
-            limits=RequestLimits(max_rows=1),
-        )
-    finally:
-        runtime.close()
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "summarize_inference",
+                [PathSource(path=str(trace), format="mooncake-trace")],
+                {},
+                limits=RequestLimits(max_rows=1),
+            )
+        finally:
+            runtime.close()
 
-    assert result["blocks"][0]["values"]["request_count"] == 3
-    assert result["blocks"][0]["values"]["max_input_length"] == 999
+    regressions = [i for i in range(1, len(timestamps)) if timestamps[i] < timestamps[i - 1]]
+    metrics = result["blocks"][0]["values"]
+    assert metrics["request_count"] == len(timestamps)
+    assert metrics["max_input_length"] == len(timestamps) - 1
+    assert metrics["max_output_length"] == 2 * (len(timestamps) - 1)
     assert result["coverage"]["complete"] is False
+    warnings = [item for item in result["limitations"] if "regress" in item]
+    if regressions:
+        assert len(warnings) == 1
+        assert f"line index {2 * regressions[0]}." in warnings[0]
+    else:
+        assert warnings == []
+    assert metrics["timestamp_regressions"] == len(regressions)
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@settings(max_examples=3, deadline=None)
+@given(last_tokens=st.integers(min_value=2, max_value=10_000))
+@example(last_tokens=2)
+def test_aiperf_workload_identity_requires_the_full_request_population(last_tokens: int) -> None:
+    pytest.importorskip("aiperf")
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        export = root / "profile_export.jsonl"
+        record: dict[str, Any] = {
+            "metadata": {
+                "session_num": 1,
+                "request_start_ns": 1,
+                "request_end_ns": 2,
+                "worker_id": "0",
+                "record_processor_id": "0",
+                "benchmark_phase": "profiling",
+            },
+            "metrics": {
+                "input_sequence_length": {"value": 1, "unit": "tokens"},
+                "output_sequence_length": {"value": 1, "unit": "tokens"},
+            },
+        }
+        native = json.dumps(record) + "\n"
+        record["metrics"]["input_sequence_length"]["value"] = last_tokens
+        suffix = json.dumps(record) + "\n"
+        population = MAX_ROWS + 2
+        export.write_text(native * (population - 1) + suffix)
+        source = PathSource(path=str(export), format="aiperf")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            clipped = runtime.analyze(
+                "summarize_inference", [source], {}, limits=RequestLimits(max_rows=1)
+            )
+            metrics = clipped["blocks"][0]["values"]
+            projected = metrics["request_count"]
+            assert 0 < projected < population
+            assert metrics["comparison_identity"] == {}
+            assert "workload" in metrics["comparison_identity_unavailable"]
+            assert metrics["request_metrics_scope"] == "projected_requests"
+            assert metrics["input_tokens"] == projected
+            export.write_text(native + suffix)
+            page = runtime.analyze(
+                "summarize_inference", [source], {}, limits=RequestLimits(max_rows=1)
+            )
+            metrics = page["blocks"][0]["values"]
+            assert page["continuation"] is not None
+            assert metrics["request_metrics_scope"] == "all_requests"
+            assert metrics["input_tokens"] == 1 + last_tokens
+            assert "workload" in metrics["comparison_identity"]
+            assert "workload" not in metrics["comparison_identity_unavailable"]
+        finally:
+            runtime.close()
 
 
 @pytest.mark.optional
@@ -778,3 +953,39 @@ def test_repeating_a_measurement_preserves_its_mean_and_ratio(
     diluted = [measurement] + [0.0] * (count - 1)
     ratios = mean_ratios([diluted, diluted], baseline)
     assert all(ratio == expected[1] for _, ratio in ratios)
+
+
+@given(
+    separators=st.text(alphabet="\u0085\u2028\u2029", min_size=1, max_size=6),
+    newline=st.sampled_from(("\n", "\r\n")),
+)
+@settings(max_examples=12, deadline=None)
+def test_sglang_unicode_escaping_preserves_aggregate_evidence(
+    separators: str, newline: str
+) -> None:
+    record = {
+        "duration": 1,
+        "completed": 1,
+        "total_input_tokens": 4,
+        "total_output_tokens": 2,
+        "model": f"model{separators}v1",
+    }
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        export = root / "aggregate.jsonl"
+        sources = [PathSource(path=str(export), format="sglang-benchmark")]
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            escaped = json.dumps(record, ensure_ascii=True)
+            literal = json.dumps(record, ensure_ascii=False)
+            export.write_bytes((escaped + newline).encode())
+            expected = runtime.analyze("summarize_inference", sources, {})
+            export.write_bytes((literal + newline).encode())
+            actual = runtime.analyze("summarize_inference", sources, {})
+            assert actual["blocks"] == expected["blocks"]
+            export.write_bytes((literal + newline + escaped).encode())
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze("summarize_inference", sources, {})
+            assert failure.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()

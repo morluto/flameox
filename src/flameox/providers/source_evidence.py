@@ -94,6 +94,7 @@ class SourceEvidenceProvider:
                 {"type": "table", "rows": rows},
             ],
             rows_observed=coverage.normalized_count + coverage.omitted_count,
-            complete=parsed.complete and coverage.omitted_count == 0,
+            complete=coverage.omitted_count == 0,
+            source_complete=parsed.complete,
             limitations=list(parsed.limitations),
         )

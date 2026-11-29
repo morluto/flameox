@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import cProfile
 import os
 import signal
+import subprocess
 import sys
 from pathlib import Path
 from typing import Annotated
+from uuid import uuid4
 
 import anyio
 import psutil
@@ -13,6 +16,7 @@ from pydantic import Field, TypeAdapter
 
 from flameox.execution import ProcessCancelledError
 from flameox.runtime import AnalysisRuntime
+from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
 from flameox.workers.protocol import (
     TYPED_WORKER_RESPONSE,
@@ -24,6 +28,7 @@ from flameox.workers.protocol import (
     WorkerSucceeded,
     run_typed_worker,
 )
+from flameox.workers.pstats_contract import PSTATS_WORKER
 
 
 def worker_definition() -> WorkerDefinition[int, int]:
@@ -36,6 +41,72 @@ def worker_definition() -> WorkerDefinition[int, int]:
         implementation="test",
         timeout_seconds=10,
     )
+
+
+@pytest.mark.process
+@pytest.mark.parametrize(
+    "duplicate",
+    [
+        None,
+        ('"operation":', '"operation":"coverage.parse","operation":'),
+        ('"max_rows":2', '"max_rows":1,"max_rows":2'),
+        ('"max_rows":2', r'"max_rows":2,"max_\u0072ows":1'),
+    ],
+)
+def test_pstats_worker_requires_unambiguous_request_members(
+    tmp_path: Path, duplicate: tuple[str, str] | None
+) -> None:
+    native = tmp_path / "native-input"
+    profiler = cProfile.Profile()
+    profiler.runcall(sum, range(10))
+    profiler.dump_stats(native)
+    request = tmp_path / "request"
+    response = tmp_path / "response"
+    wire = WorkerRequestEnvelope(
+        request_id="a" * 32,
+        operation=PSTATS_WORKER.operation,
+        implementation=PSTATS_WORKER.implementation,
+        payload={"artifact_path": str(native), "max_rows": 2},
+    ).model_dump_json()
+    request.write_text(wire.replace(*duplicate, 1) if duplicate else wire)
+    child = subprocess.run(
+        [sys.executable, "-m", PSTATS_WORKER.module, "--request", request, "--response", response],
+        check=False,
+        timeout=10,
+    )
+    if duplicate is None:
+        assert child.returncode == 0
+        envelope = TYPED_WORKER_RESPONSE.validate_json(response.read_bytes())
+        assert isinstance(envelope, WorkerSucceeded)
+        profile = PSTATS_WORKER.response.validate_python(envelope.payload)
+        assert 0 < len(profile.rows) <= 2
+    else:
+        assert child.returncode == 2
+        assert not response.exists()
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("values", [(1,), (1, 2), (2, 1)])
+def test_harness_requires_one_result_for_a_worker_request(
+    tmp_path: Path, values: tuple[int, ...]
+) -> None:
+    members = ",".join(f'"payload":{value}' for value in values)
+    (tmp_path / "lifecycle_worker.py").write_text(
+        "import json, pathlib, sys\n"
+        "response = json.loads(pathlib.Path(sys.argv[2]).read_text())\n"
+        "del response['payload']\n"
+        "response['kind'] = 'success'\n"
+        f"wire = json.dumps(response)[:-1] + ',' + {members!r} + '}}'\n"
+        "pathlib.Path(sys.argv[4]).write_text(wire)\n"
+    )
+    harness = IsolatedWorkerHarness(WorkerRuntimeConfig(tmp_path, tmp_path, tmp_path))
+    if len(values) == 1:
+        assert harness.run_typed_sync(worker_definition(), 1) == values[0]
+    else:
+        with pytest.raises(DomainError) as failure:
+            harness.run_typed_sync(worker_definition(), 1)
+        assert failure.value.code is ErrorCode.DECODE_FAILURE
+    assert not list((tmp_path / "artifact-workers").iterdir())
 
 
 @pytest.mark.process
@@ -105,14 +176,20 @@ def test_worker_session_settles_child_before_releasing_staging(
 
 
 @pytest.mark.parametrize("excess", [-1, 0, 1])
-def test_worker_accepts_request_up_to_byte_bound(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, excess: int
+@pytest.mark.parametrize("operation_matches", [True, False], ids=["same-op", "other-op"])
+@pytest.mark.parametrize("implementation_matches", [True, False], ids=["same-impl", "other-impl"])
+def test_worker_handles_only_addressed_requests_within_byte_bound(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    excess: int,
+    operation_matches: bool,
+    implementation_matches: bool,
 ) -> None:
     definition = worker_definition()
     envelope = WorkerRequestEnvelope(
-        request_id="a" * 32,
-        operation=definition.operation,
-        implementation=definition.implementation,
+        request_id=uuid4().hex,
+        operation=definition.operation if operation_matches else WorkerOperationId.COVERAGE_PARSE,
+        implementation=definition.implementation if implementation_matches else "other",
         payload=1,
     )
     request = tmp_path / "request"
@@ -121,20 +198,33 @@ def test_worker_accepts_request_up_to_byte_bound(
     monkeypatch.setattr(
         sys, "argv", ["worker", "--request", str(request), "--response", str(response)]
     )
+    handled: list[int] = []
+
+    def handle(value: int, _: Path) -> int:
+        handled.append(value)
+        return value + 1
+
     application = WorkerApplication(
         definition=definition,
-        handler=lambda value, _: value,
+        handler=handle,
         invalid_failure=WorkerFailureKind.INVALID_REQUEST,
         invalid_message="Invalid integer",
         caught=(),
     )
     code = run_typed_worker(application)
-    if excess > 0:
+    if excess > 0 or not operation_matches or not implementation_matches:
         assert code == 2 and not response.exists()
+        assert handled == []
     else:
         assert code == 0
+        assert handled == [1]
         result = TYPED_WORKER_RESPONSE.validate_json(response.read_bytes())
-        assert isinstance(result, WorkerSucceeded) and result.payload == 1
+        assert result == WorkerSucceeded(
+            request_id=envelope.request_id,
+            operation=envelope.operation,
+            implementation=envelope.implementation,
+            payload=2,
+        )
 
 
 @pytest.mark.process

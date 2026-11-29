@@ -12,7 +12,7 @@ from mcp_types import TextContent
 
 from flameox.mcp.server import FlameoxServer
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import CaptureTarget, EvidenceSource, RequestLimits
+from flameox.runtime_contracts import CaptureTarget, EvidenceSource, RequestLimits, RuntimeFailure
 
 
 def _coverage_target(tmp_path: Path) -> CaptureTarget:
@@ -31,6 +31,36 @@ def _coverage_target(tmp_path: Path) -> CaptureTarget:
         provider_id="coverage",
         capture_arguments={"branch": True, "source": [str(tmp_path)]},
     )
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("headroom", range(7))
+def test_coverage_support_bytes_must_fit_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, headroom: int
+) -> None:
+    output_budget = 1024**2
+    monkeypatch.setattr("flameox.runtime.MAX_SESSION_SCRATCH_BYTES", output_budget + headroom)
+    target = _coverage_target(tmp_path)
+
+    async def exercise() -> None:
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+        try:
+            capture = runtime.capture_and_analyze(
+                target, "summarize_coverage", limits=RequestLimits(max_output_bytes=output_budget)
+            )
+            if headroom < len(b"[run]\n"):
+                with pytest.raises(RuntimeFailure) as failure:
+                    await capture
+                assert failure.value.code == "LIMIT_EXCEEDED"
+                assert not (tmp_path / "workload-runs.txt").exists()
+                assert not list(runtime.scratch.glob("capture-*"))
+            else:
+                assert (await capture)["capture"]["outcome"]["status"] == "succeeded"
+                assert (tmp_path / "workload-runs.txt").read_text() == "run\n"
+        finally:
+            runtime.close()
+
+    anyio.run(exercise)
 
 
 @pytest.mark.process

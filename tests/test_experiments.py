@@ -66,6 +66,58 @@ def test_paired_wall_time_is_independent_of_clock_origin_and_run_order(
     assert (row["confidence_low"], row["confidence_high"]) == expected_interval
 
 
+@given(
+    low=st.integers(-1_000, 1_000),
+    spread=st.integers(1, 100),
+    seed=st.integers(-100, 100),
+    estimand=st.sampled_from(("median_difference", "mean_difference")),
+    failed_case=st.sampled_from(("before", "after")),
+)
+def test_paired_interval_retains_variation_and_excludes_failed_blocks(
+    low: int,
+    spread: int,
+    seed: int,
+    estimand: Literal["median_difference", "mean_difference"],
+    failed_case: str,
+) -> None:
+    high = low + 10 * spread
+    design = ExperimentDesign(
+        cases=[ExperimentCase(name=name) for name in ("before", "after")],
+        blocks=11,
+        seed=seed,
+        metric="wall_time_ns",
+        estimand=estimand,
+        practical_threshold=0,
+    )
+    executions = []
+    for block, delta in enumerate([low, high] * 5 + [1_000_000], 1):
+        baseline = 2**54 + block * 100_000
+        for name, elapsed in (("after", baseline + delta), ("before", baseline)):
+            executions.append(
+                {
+                    "case": name,
+                    "block": block,
+                    "wall_time_ns": elapsed,
+                    "status": "failed" if block == 11 and name == failed_case else "succeeded",
+                }
+            )
+    report, _ = experiment_blocks(design, list(reversed(executions)))
+    (row,) = report[1]["rows"]
+    middle = (low + high) / 2
+    assert row["paired_blocks"] == 10
+    assert row["estimate"] == middle
+    assert row["confidence_level"] == 0.95
+    lower, upper = row["confidence_low"], row["confidence_high"]
+    if estimand == "mean_difference":
+        # Five low and five high differences. An extreme resampled mean requires
+        # ten identical draws (probability 1/1024 at each end).
+        assert low < lower < middle < upper < high
+    else:
+        # A strict majority determines the median. Each population value is
+        # the median in more than 2.5% of the possible resamples.
+        assert (lower, upper) == (low, high)
+
+
 @given(magnitude=st.integers(2**53, 2**62), residual=st.integers(1, 128))
 def test_paired_mean_retains_residual_after_large_opposing_differences(
     magnitude: int, residual: int

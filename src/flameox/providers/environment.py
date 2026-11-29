@@ -9,6 +9,7 @@ from typing import Literal
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion, Version
 
 from flameox import __version__
 from flameox.providers.availability import (
@@ -33,6 +34,19 @@ class ProviderSelectionFailure(SetupFailure):
 class ExternalRequirement:
     provider_id: str
     guidance: str
+
+
+class ReleaseMatch(StrEnum):
+    SAME = "same"
+    DIFFERENT = "different"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def for_running_release(cls, version: str | None) -> ReleaseMatch:
+        try:
+            return cls.SAME if Version(version or "") == Version(__version__) else cls.DIFFERENT
+        except ValueError:
+            return cls.UNKNOWN
 
 
 class ProviderActivation(StrEnum):
@@ -82,28 +96,31 @@ def active_provider_status(providers: list[str]) -> ProviderActivation:
     """Compare the active distribution against the complete requested release contract."""
     try:
         distribution = importlib.metadata.distribution("flameox")
-        if distribution.version != __version__:
+        metadata = distribution.metadata
+        if ReleaseMatch.for_running_release(metadata.get("Version")) is not ReleaseMatch.SAME:
             return ProviderActivation.UNKNOWN
         extras = {MANAGED_PROVIDER_EXTRAS[item] for item in providers}
-        advertised = {
-            canonicalize_name(name)
-            for name in distribution.metadata.get_all("Provides-Extra") or []
-        }
+        advertised = {canonicalize_name(name) for name in metadata.get_all("Provides-Extra") or []}
         if not extras.issubset(advertised):
             return ProviderActivation.UNKNOWN
         requirements = [Requirement(item) for item in distribution.requires or []]
+        status = ProviderActivation.READY if requirements else ProviderActivation.UNKNOWN
         for requirement in requirements:
             if requirement.marker is not None and not any(
                 requirement.marker.evaluate({"extra": extra}) for extra in extras | {""}
             ):
                 continue
             try:
-                version = importlib.metadata.version(requirement.name)
+                dependency = importlib.metadata.distribution(requirement.name)
+                version = Version(dependency.metadata.get("Version") or "")
             except importlib.metadata.PackageNotFoundError:
                 return ProviderActivation.RESTART_REQUIRED
+            except InvalidVersion:
+                status = ProviderActivation.UNKNOWN
+                continue
             if not requirement.specifier.contains(version, prereleases=True):
                 return ProviderActivation.RESTART_REQUIRED
-        return ProviderActivation.READY if requirements else ProviderActivation.UNKNOWN
+        return status
     except (importlib.metadata.PackageNotFoundError, ValueError):
         return ProviderActivation.UNKNOWN
 
