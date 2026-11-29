@@ -33,6 +33,10 @@ import pytest
         ("writable_admission", ["sat", "unsat", "unsat"]),
         ("writable_settlement", ["sat", "unsat", "unsat", "sat", "unsat"]),
         ("baseline_ownership", ["sat", "unsat", "unsat", "sat"]),
+        ("client_config_creation", ["sat", "unsat", "unsat", "unsat", "sat"]),
+        ("client_config_selection", ["sat", "unsat", "unsat"]),
+        ("cooperating_publication", ["sat", "unsat", "sat"]),
+        ("publication_directory", ["sat", "unsat", "unsat", "sat", "unsat"]),
         ("perfetto_process_group", ["sat", "unsat", "unsat"]),
     ],
 )
