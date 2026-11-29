@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextvars
 import json
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -100,6 +101,7 @@ def torch_benchmark(
 
     Setup, lazy initialization, and correctness checks belong to the workload before this call.
     The optional CUDA-event series is deliberately a separately named device metric.
+    Processes sharing a capture append their completed series to one benchmark document.
     """
 
     if not callable(operation):
@@ -223,13 +225,33 @@ def _cuda_event_samples(
     return device, tuple(samples)
 
 
+@contextmanager
+def _benchmark_output_lock(output: Path) -> Iterator[None]:
+    # Atomic publication replaces the output inode. Keep a stable lock in request scratch.
+    output.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = output.with_name(f".{output.name}.lock")
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
 def _append_torch_benchmark_document(
     output: Path,
     *,
     producer_version: str,
     benchmarks: tuple[BenchmarkSeries, ...],
 ) -> None:
-    with _WRITE_LOCK:
+    with _benchmark_output_lock(output):
         if output.exists():
             try:
                 existing = BenchmarkSamplesV1.model_validate_json(
