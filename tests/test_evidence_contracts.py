@@ -4,9 +4,10 @@ import hashlib
 import json
 import os
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from typing import Any
+from unittest.mock import patch
 
 import anyio
 import pytest
@@ -19,6 +20,7 @@ from flameox.runtime_contracts import (
     CaptureTarget,
     EvidenceSource,
     PathSource,
+    RequestLimits,
     RuntimeFailure,
 )
 from flameox.source_files import bundle_digest
@@ -404,7 +406,14 @@ def test_directory_sources_preserve_portable_and_legacy_windows_identities(suffi
             admitted = runtime.analyze(
                 "preview_artifact", [PathSource(path=str(source), expected_sha256=legacy)], {}
             )
-            reference = runtime.preserve_evidence(admitted["analysis_id"])
+            with patch.object(Path, "__lt__", lambda a, b: PureWindowsPath(a) < PureWindowsPath(b)):
+                first = runtime.analyze(
+                    "preview_artifact",
+                    [PathSource(path=str(source), expected_sha256=legacy)],
+                    {},
+                    limits=RequestLimits(max_rows=1),
+                )
+            reference = runtime.preserve_evidence(first["analysis_id"])
         finally:
             runtime.close()
         runtime = AnalysisRuntime(evidence_directory=store)
@@ -415,7 +424,23 @@ def test_directory_sources_preserve_portable_and_legacy_windows_identities(suffi
                 {},
             )
             assert replay["inputs"][0]["sha256"] == legacy
-            assert {row["path"] for row in replay["blocks"][1]["rows"]} == set(names)
+            assert admitted["inputs"][0]["sha256"] == legacy
+            assert [row["path"] for row in replay["blocks"][1]["rows"]] == names
+            paths = [row["path"] for row in first["blocks"][1]["rows"]]
+            token = first["continuation"]
+            for _ in names[1:]:
+                assert token is not None
+                page = runtime.analyze(
+                    "preview_artifact",
+                    [EvidenceSource(kind="evidence", evidence_id=reference["evidence_id"])],
+                    {},
+                    limits=RequestLimits(max_rows=1),
+                    continuation=token,
+                )
+                paths.extend(row["path"] for row in page["blocks"][1]["rows"])
+                token = page["continuation"]
+            assert token is None
+            assert paths == names
             saved = runtime.preserve_evidence(replay["analysis_id"])
             assert (
                 runtime.read_evidence(saved["evidence_id"])["body"]["inputs"][0]["sha256"] == legacy
