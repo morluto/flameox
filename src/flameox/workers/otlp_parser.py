@@ -4,37 +4,16 @@ import base64
 import json
 import math
 import re
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.workers.otlp_contract import OtlpRow
 
 
-@dataclass(frozen=True, slots=True)
-class ParsedOtlp:
-    resources: list[dict[str, object]]
-    scopes: list[dict[str, object]]
-    spans: list[dict[str, object]]
-    events: list[dict[str, object]]
-    links: list[dict[str, object]]
-    limitations: tuple[str, ...]
-
-
-class OtlpRowLimitExceeded(Exception):
-    def __init__(self, parsed: ParsedOtlp, counts: dict[str, int]) -> None:
-        super().__init__("OTLP normalization row limit exceeded")
-        self.parsed = parsed
-        self.counts = counts
-
-
-def parse_otlp(
-    path: Path,
-    *,
-    row_limit: int,
-    start_ns: int | None = None,
-    end_ns: int | None = None,
-) -> ParsedOtlp:
+def read_otlp(path: Path) -> Any:
     payload = path.read_bytes()
     try:
         from google.protobuf import json_format  # type: ignore[import-untyped]
@@ -55,14 +34,14 @@ def parse_otlp(
             # Protobuf tag/length bytes can resemble whitespace followed by a JSON object.
             request.Clear()
         else:
-            return _normalize(request, row_limit=row_limit, start_ns=start_ns, end_ns=end_ns)
+            return request
     try:
         request.ParseFromString(payload)
     except Exception as error:
         raise DomainError(
             ErrorCode.DECODE_FAILURE, "Malformed OTLP protobuf or protobuf JSON."
         ) from error
-    return _normalize(request, row_limit=row_limit, start_ns=start_ns, end_ns=end_ns)
+    return request
 
 
 def _otlp_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -77,40 +56,55 @@ def _otlp_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
-def _normalize(
-    request: Any, *, row_limit: int, start_ns: int | None, end_ns: int | None
-) -> ParsedOtlp:
-    resources: list[dict[str, object]] = []
-    scopes: list[dict[str, object]] = []
-    spans: list[dict[str, object]] = []
-    events: list[dict[str, object]] = []
-    links: list[dict[str, object]] = []
-    limitations: list[str] = []
-    identities: set[tuple[str, str]] = set()
-    counts = {"resources": 0, "scopes": 0, "spans": 0, "events": 0, "links": 0}
+@dataclass
+class SpanDiagnostics:
+    identities: set[tuple[str, str]] = field(default_factory=set)
+    messages: set[str] = field(default_factory=set)
 
-    def parsed() -> ParsedOtlp:
-        return ParsedOtlp(
-            resources,
-            scopes,
-            spans,
-            events,
-            links,
-            tuple(sorted(set(limitations))),
+    def warn(self, message: str) -> None:
+        # Reserve room for a summary and projection-wide limitations in the worker response.
+        if len(self.messages) < 1_000:
+            self.messages.add(message)
+        elif message not in self.messages:
+            self.messages.add("Additional OTLP diagnostic details were omitted.")
+
+    def identifier(self, raw: bytes, width: int, label: str) -> str:
+        if len(raw) != width:
+            self.warn(f"{label}:invalid_length:{len(raw)}")
+            return f"invalid-{raw.hex()}"
+        return raw.hex()
+
+    def span_ids(self, span: Any, ordinal: int) -> tuple[str, str, str | None]:
+        trace_id = self.identifier(span.trace_id, 16, "trace_id")
+        span_id = self.identifier(span.span_id, 8, "span_id")
+        parent = (
+            self.identifier(span.parent_span_id, 8, "parent_span_id")
+            if span.parent_span_id
+            else None
         )
+        identity = (trace_id, span_id)
+        if identity in self.identities:
+            self.warn(f"span:{ordinal}:duplicate_identity")
+        self.identities.add(identity)
+        if not span.start_time_unix_nano or not span.end_time_unix_nano:
+            self.warn(f"span:{ordinal}:missing_timestamp")
+        elif span.end_time_unix_nano < span.start_time_unix_nano:
+            self.warn(f"span:{ordinal}:end_before_start")
+        return trace_id, span_id, parent
 
-    def append(table: list[dict[str, object]], name: str, row: dict[str, object]) -> None:
-        counts[name] += 1
-        if sum(counts.values()) > row_limit:
-            limitations.append("otlp_row_limit_exceeded")
-            raise OtlpRowLimitExceeded(parsed(), counts.copy())
-        table.append(row)
 
+def span_duration(start: int, end: int) -> int | None:
+    return end - start if start and end and end >= start else None
+
+
+def inventory_rows(
+    request: Any, diagnostics: SpanDiagnostics, *, start_ns: int | None, end_ns: int | None
+) -> Iterator[tuple[str, OtlpRow]]:
     source_ordinal = 0
     windowed = start_ns is not None and end_ns is not None
     for resource_ordinal, resource_spans in enumerate(request.resource_spans):
         resource = resource_spans.resource
-        resource_row = {
+        resource_row: OtlpRow = {
             "resource_ordinal": resource_ordinal,
             "schema_url": resource_spans.schema_url or None,
             "attributes_json": _json(_attributes(resource.attributes)),
@@ -118,11 +112,11 @@ def _normalize(
         }
         resource_added = False
         if not windowed:
-            append(resources, "resources", resource_row)
+            yield "resources", resource_row
             resource_added = True
         for scope_ordinal, scope_spans in enumerate(resource_spans.scope_spans):
             scope = scope_spans.scope
-            scope_row = {
+            scope_row: OtlpRow = {
                 "resource_ordinal": resource_ordinal,
                 "scope_ordinal": scope_ordinal,
                 "name": scope.name,
@@ -133,40 +127,25 @@ def _normalize(
             }
             scope_added = False
             if not windowed:
-                append(scopes, "scopes", scope_row)
+                yield "scopes", scope_row
                 scope_added = True
             for span in scope_spans.spans:
                 start = int(span.start_time_unix_nano)
                 end = int(span.end_time_unix_nano)
-                duration = end - start if start and end and end >= start else None
+                duration = span_duration(start, end)
                 if start_ns is not None and end_ns is not None:
                     instant_at_start = duration == 0 and start == start_ns
                     if start >= end_ns or (end <= start_ns and not instant_at_start):
                         source_ordinal += 1
                         continue
                 if not resource_added:
-                    append(resources, "resources", resource_row)
+                    yield "resources", resource_row
                     resource_added = True
                 if not scope_added:
-                    append(scopes, "scopes", scope_row)
+                    yield "scopes", scope_row
                     scope_added = True
-                trace_id = _id(span.trace_id, 16, "trace_id", limitations)
-                span_id = _id(span.span_id, 8, "span_id", limitations)
-                parent_id = (
-                    _id(span.parent_span_id, 8, "parent_span_id", limitations)
-                    if span.parent_span_id
-                    else None
-                )
-                if start == 0 or end == 0:
-                    limitations.append(f"span:{source_ordinal}:missing_timestamp")
-                elif end < start:
-                    limitations.append(f"span:{source_ordinal}:end_before_start")
-                identity = (trace_id, span_id)
-                if identity in identities:
-                    limitations.append(f"span:{source_ordinal}:duplicate_identity")
-                identities.add(identity)
-                append(
-                    spans,
+                trace_id, span_id, parent_id = diagnostics.span_ids(span, source_ordinal)
+                yield (
                     "spans",
                     {
                         "resource_ordinal": resource_ordinal,
@@ -191,8 +170,7 @@ def _normalize(
                     },
                 )
                 for event_ordinal, event in enumerate(span.events):
-                    append(
-                        events,
+                    yield (
                         "events",
                         {
                             "trace_id": trace_id,
@@ -206,18 +184,19 @@ def _normalize(
                         },
                     )
                 for link_ordinal, link in enumerate(span.links):
-                    append(
-                        links,
+                    yield (
                         "links",
                         {
                             "trace_id": trace_id,
                             "span_id": span_id,
                             "source_ordinal": source_ordinal,
                             "link_ordinal": link_ordinal,
-                            "linked_trace_id": _id(
-                                link.trace_id, 16, "linked_trace_id", limitations
+                            "linked_trace_id": diagnostics.identifier(
+                                link.trace_id, 16, "linked_trace_id"
                             ),
-                            "linked_span_id": _id(link.span_id, 8, "linked_span_id", limitations),
+                            "linked_span_id": diagnostics.identifier(
+                                link.span_id, 8, "linked_span_id"
+                            ),
                             "trace_state": link.trace_state,
                             "flags": int(link.flags),
                             "attributes_json": _json(_attributes(link.attributes)),
@@ -225,18 +204,10 @@ def _normalize(
                         },
                     )
                 source_ordinal += 1
-    return parsed()
 
 
 def _json(value: object) -> str:
     return json.dumps(value, allow_nan=False, separators=(",", ":"), sort_keys=True)
-
-
-def _id(value: bytes, expected: int, label: str, limitations: list[str]) -> str:
-    if len(value) != expected:
-        limitations.append(f"{label}:invalid_length:{len(value)}")
-        return f"invalid-{value.hex()}"
-    return value.hex()
 
 
 def _attributes(values: Any) -> dict[str, Any]:

@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from flameox.canonical import canonical_identity_bytes
+from flameox.benchmark_samples import BenchmarkSampleSum
+from flameox.canonical import canonical_identity_bytes, unique_json_object
 from flameox.filesystem import open_binary, read_regular_bytes
 from flameox.providers.benchmark_comparison import AggregateSeries, compare_series
 from flameox.providers.benchmark_scaling import scaling_projection
@@ -62,10 +63,8 @@ class NvbenchProvider:
                 [
                     {
                         **identity,
-                        "is_warmup": False,
-                        "value_int": None,
-                        "value_float": None,
-                        "sample_sum": total,
+                        "sample_sum": total.numerator,
+                        "sample_sum_denominator": total.denominator,
                         "sample_count": count,
                     }
                     for bundle in parsed
@@ -142,7 +141,11 @@ class NvbenchProvider:
         if primary.stat().st_size > _MAX_JSON_BYTES:
             raise ProviderFailure("LIMIT_EXCEEDED", "NVBench JSON exceeds 64 MiB")
         try:
-            document = json.loads(read_regular_bytes(primary, max_bytes=_MAX_JSON_BYTES))
+            # Duplicate members would let parsers disagree about the declared sidecar or samples.
+            document = json.loads(
+                read_regular_bytes(primary, max_bytes=_MAX_JSON_BYTES),
+                object_pairs_hook=unique_json_object,
+            )
         except (OSError, ValueError, RecursionError) as error:
             raise ProviderFailure("DECODE_FAILURE", "NVBench JSON is invalid") from error
         root = _object(document, "NVBench document")
@@ -211,7 +214,8 @@ class NvbenchProvider:
                         raise ProviderFailure(
                             "DECODE_FAILURE", "NVBench state identity is invalid"
                         ) from error
-                    _previous_identity, total, seen = series.get(key, (identity, 0.0, 0))
+                    _previous_identity, total, seen = series.setdefault(key, (identity, 0, 0))
+                    subtotal = BenchmarkSampleSum()
                     for row in _sidecar_rows(
                         sidecar,
                         count=count,
@@ -223,11 +227,11 @@ class NvbenchProvider:
                         measurement_count += 1
                         value = cast(float, row["value_float"])
                         if operation != "analyze_benchmark_scaling" or value > 0:
-                            total += value
+                            subtotal.add(value)
                             seen += 1
                         if max_rows is None or len(rows) < max_rows:
                             rows.append(row)
-                    series[key] = identity, total, seen
+                    series[key] = identity, total + subtotal.total(), seen
                     if measurement_count > _MAX_SAMPLES:
                         raise ProviderFailure(
                             "LIMIT_EXCEEDED", "NVBench sample count exceeds the limit"
@@ -245,20 +249,20 @@ def _sidecar_reference(summary: Mapping[str, Any]) -> tuple[str, int]:
     data = summary.get("data")
     if not isinstance(data, list) or len(data) > 100:
         raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar metadata is invalid")
-    values: dict[str, Any] = {}
-    types: dict[str, Any] = {}
+    fields: dict[str, tuple[Any, Any]] = {}
     for datum_value in data:
         datum = _object(datum_value, "NVBench summary datum")
         name = datum.get("name")
-        if isinstance(name, str):
-            values[name] = datum.get("value")
-            types[name] = datum.get("type")
-    filename = values.get("filename")
-    raw_count = values.get("size")
-    if types.get("filename") != "string" or not isinstance(filename, str) or not filename:
+        if name in ("filename", "size"):
+            if name in fields:
+                raise ProviderFailure("DECODE_FAILURE", f"Duplicate NVBench sidecar {name}")
+            fields[name] = datum.get("type"), datum.get("value")
+    filename_type, filename = fields.get("filename", (None, None))
+    size_type, raw_count = fields.get("size", (None, None))
+    if filename_type != "string" or not isinstance(filename, str) or not filename:
         raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar filename is invalid")
     if (
-        types.get("size") != "int64"
+        size_type != "int64"
         or not isinstance(raw_count, str)
         or not raw_count.isascii()
         or not raw_count.isdigit()
