@@ -546,7 +546,6 @@ def test_perfetto_binds_reader_before_projection(change: str, tag: int) -> None:
             runtime.close()
 
 
-@pytest.mark.optional
 @pytest.mark.process
 @pytest.mark.skipif(os.name != "posix", reason="Exercises POSIX process sessions")
 @pytest.mark.parametrize("failure_mode", ["worker-crash", "request-timeout"])
