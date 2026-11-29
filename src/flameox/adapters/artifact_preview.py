@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from flameox.adapters.json_preview import iter_json_rows
-from flameox.filesystem import open_text
+from flameox.filesystem import open_binary, open_text
 from flameox.source_files import directory_files
 
 
@@ -34,11 +34,11 @@ def iter_preview_rows(path: Path, format_name: str) -> Iterator[dict[str, Any]]:
                     raise ValueError("CSV row does not match its headers")
                 yield dict(row)
     elif format_name in {"jsonl", "pytest", "observations"}:
-        with open_text(path, encoding="utf-8") as stream:
-            for line in stream:
-                if format_name != "jsonl" and not line.strip():
+        with open_binary(path) as records:
+            for record in records:
+                if format_name != "jsonl" and not record.strip():
                     continue
-                value = json.loads(line)
+                value = json.loads(record.decode("utf-8"))
                 yield value if isinstance(value, dict) else {"value": value}
     elif format_name in {
         "json",

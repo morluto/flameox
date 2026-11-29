@@ -108,3 +108,18 @@ def test_preview_native_values_stay_preservable_or_fail_with_typed_error(
             assert runtime.read_evidence(reference["evidence_id"])
     finally:
         runtime.close()
+
+
+@pytest.mark.parametrize(
+    "data", [b'{"a":1}\r{"b":2}', '{"a":1}\n\u2028\n{"b":2}'.encode(), '{"a":1}'.encode("utf-16")]
+)
+def test_jsonl_preview_rejects_records_without_valid_framing(tmp_path: Path, data: bytes) -> None:
+    path = tmp_path / "invalid.jsonl"
+    path.write_bytes(data)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze("preview_artifact", [PathSource(path=str(path))], {})
+        assert failure.value.code == "DECODE_FAILURE"
+    finally:
+        runtime.close()
