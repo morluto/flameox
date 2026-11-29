@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from flameox.canonical import unique_json_object
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.workers.otlp_contract import OtlpRow
 
@@ -17,6 +18,7 @@ def read_otlp(path: Path) -> Any:
     payload = path.read_bytes()
     try:
         from google.protobuf import json_format  # type: ignore[import-untyped]
+        from google.protobuf.message import DecodeError  # type: ignore[import-untyped]
         from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
             ExportTraceServiceRequest,
         )
@@ -26,34 +28,62 @@ def read_otlp(path: Path) -> Any:
             "OTLP extraction requires the optional trace provider packages.",
         ) from error
     request = ExportTraceServiceRequest()
-    if payload.lstrip().startswith(b"{"):
-        try:
-            document = json.loads(payload.decode("utf-8"), object_pairs_hook=_otlp_json_object)
-            json_format.ParseDict(document, request, ignore_unknown_fields=False)
-        except Exception:
-            # Protobuf tag/length bytes can resemble whitespace followed by a JSON object.
-            request.Clear()
-        else:
-            return request
     try:
+        if payload.lstrip().startswith(b"{"):
+            try:
+                document = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_json_object)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                # Binary protobuf tag/length bytes can resemble whitespace followed by a brace.
+                pass
+            else:
+                if document and not ({"resourceSpans", "resource_spans"} & document.keys()):
+                    raise ValueError("Unrecognized OTLP trace envelope")
+                _prepare_json_message(document, request.DESCRIPTOR)
+                json_format.ParseDict(document, request, ignore_unknown_fields=False)
+                return request
         request.ParseFromString(payload)
-    except Exception as error:
+    except (
+        DecodeError,
+        json_format.ParseError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        RecursionError,
+    ) as error:
         raise DomainError(
             ErrorCode.DECODE_FAILURE, "Malformed OTLP protobuf or protobuf JSON."
         ) from error
     return request
 
 
-def _otlp_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("Duplicate OTLP JSON field")
-    # OTLP uses hex for identifiers. ProtoJSON expects base64 for every bytes field.
-    for key, width in (("traceId", 32), ("spanId", 16), ("parentSpanId", 16)):
-        value = fields.get(key)
-        if isinstance(value, str) and len(value) == width and re.fullmatch(r"[0-9a-fA-F]+", value):
-            fields[key] = base64.b64encode(bytes.fromhex(value)).decode("ascii")
-    return fields
+_HEX_ID_WIDTHS = {"traceId": 32, "spanId": 16, "parentSpanId": 16}
+
+
+def _prepare_json_message(document: object, descriptor: Any) -> None:
+    if not isinstance(document, dict):
+        return
+    by_json_name = descriptor.fields_by_camelcase_name
+    by_proto_name = descriptor.fields_by_name
+    for key in tuple(document):
+        field = by_json_name.get(key) or by_proto_name.get(key)
+        if field is None:
+            # ParseDict's permissive mode also discards invalid names on known enums.
+            del document[key]
+            continue
+        value = document[key]
+        if field.message_type is not None:
+            for item in value if isinstance(value, list) else (value,):
+                _prepare_json_message(item, field.message_type)
+            continue
+        # OTLP encodes these bytes as hex; the protobuf JSON decoder expects base64.
+        width = _HEX_ID_WIDTHS.get(key)
+        if (
+            width is not None
+            and isinstance(value, str)
+            and len(value) == width
+            and re.fullmatch(r"[0-9a-fA-F]+", value)
+        ):
+            document[key] = base64.b64encode(bytes.fromhex(value)).decode("ascii")
 
 
 @dataclass

@@ -265,8 +265,10 @@ producing unrelated frame rows; temporary-allocation projections are not compute
 remain independent of which supported frame population was requested.
 
 OTLP encoding comes from native content rather than the artifact filename, including after
-preservation relocates JSON into an extensionless payload. Ambiguous protobuf prefixes are
-validated as protobuf when JSON decoding fails. The reader accepts native hexadecimal trace, span,
+preservation relocates JSON into an extensionless payload. A nonempty JSON trace request
+identifies its `resourceSpans` collection. Unknown fields in that envelope and its nested
+messages are ignored. Known fields retain protobuf validation, including enum values. Ambiguous
+protobuf prefixes are validated as protobuf when JSON decoding fails. The reader accepts native hexadecimal trace, span,
 parent, and link IDs as well as base64 IDs from generic Protobuf JSON writers. Within one span,
 lifecycle transitions at the same timestamp place the start first, followed by events in native
 order, then the end. See the [OTLP JSON encoding](https://opentelemetry.io/docs/specs/otlp/#json-protobuf-encoding).
