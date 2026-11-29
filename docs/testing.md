@@ -84,6 +84,8 @@ The [NVBench device model](../tests/proofs/nvbench_device_identity.smt2) checks 
 distinct inventory ordinals make selected device lookup independent of listing order.
 It finds a counterexample for matching states on ordinal alone. Generated comparisons use
 native reports with reordered inventories, different device models, and different SM metadata.
+The same model checks that legacy labels cannot supply reserved metadata. The label property
+covers raw label retention, typed device metadata, and continuation across the new projection.
 
 ## Evidence and limits
 

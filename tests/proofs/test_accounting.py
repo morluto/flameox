@@ -18,7 +18,7 @@ import pytest
         ("query_pagination", ["unsat"] * 2),
         ("scratch_files", ["unsat"]),
         ("native_input", ["unsat"] * 4),
-        ("nvbench_device_identity", ["sat", "unsat", "unsat"]),
+        ("nvbench_device_identity", ["sat", "unsat", "unsat", "sat", "unsat"]),
         ("trace_window", ["unsat"] * 2),
         ("int96_range", ["unsat"]),
         ("allocation_aliases", ["unsat"] * 2),

@@ -84,7 +84,7 @@ from flameox.providers.kernel_evidence import KernelEvidenceProvider
 from flameox.providers.memray import MemrayProvider
 from flameox.providers.nsight_compute import NsightComputeProvider
 from flameox.providers.nsight_systems import NsightSystemsParquetProvider
-from flameox.providers.nvbench import NvbenchProvider
+from flameox.providers.nvbench import NVBENCH_OPERATIONS, NvbenchProvider
 from flameox.providers.otlp import OtlpProvider
 from flameox.providers.perf import PERF_SCRIPT_FIELDS, rank_script_output
 from flameox.providers.perfetto import PerfettoProvider
@@ -842,6 +842,10 @@ class AnalysisRuntime:
         self, operation: str, sources: Sequence[NativeSource]
     ) -> dict[str, str]:
         identity = {"flameox": __version__}
+        if operation in NVBENCH_OPERATIONS and all(
+            source.format == "nvbench" for source in sources
+        ):
+            identity["nvbench_state_label"] = "reserved-metadata-v1"
         if operation in {"preview_artifact", "inspect_triton_autotune"} and any(
             source.is_directory for source in sources
         ):
