@@ -31,6 +31,8 @@ context. Cancellation propagates to the broker, which terminates the process
 group and settles bounded output readers before unwinding. In-progress work cannot be polled or
 resumed after restart. Analysis continuations require available inputs with matching identities
 and analysis arguments; they do not resume execution.
+Post-analysis identity checks use each source’s admitted byte and member counts. Directory
+preview uses the same member bound when enumerating rows.
 
 Root exit and request failures join the same teardown task. Root exit starts teardown while
 the readers are still active because descendants can hold the pipes open.
