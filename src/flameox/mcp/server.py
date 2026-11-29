@@ -40,7 +40,7 @@ from flameox.mcp.result_contracts import (
     WaitAndRetryAction,
 )
 from flameox.mcp.tool_registry import tool_contracts
-from flameox.mcp.validation import normalize_validation_error
+from flameox.mcp.validation import normalize_schema_error, normalize_validation_error
 from flameox.repository import RepositoryError
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
@@ -289,8 +289,10 @@ class FlameoxServer(Server[AnalysisRuntime]):
             arguments = params.arguments or {}
             request = contract.input_model.model_validate(arguments)
             contract.input_validator.validate(arguments)
-        except (ValidationError, SchemaValidationError) as error:
+        except ValidationError as error:
             return _failure_result(normalize_validation_error(error))
+        except SchemaValidationError as error:
+            return _failure_result(normalize_schema_error(error))
         try:
             value = await self._dispatch(params.name, request, ctx)
             try:

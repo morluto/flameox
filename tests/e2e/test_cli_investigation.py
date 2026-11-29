@@ -88,6 +88,7 @@ def test_invalid_cli_arguments_use_safe_typed_diagnostics(tmp_path: Path) -> Non
     for provider, options, field in (
         ("direct", ["--experiment", experiment], "practical_threshold"),
         ("direct", ["--analysis-arguments", '{"text_fragment_chars":"2"}'], "text_fragment_chars"),
+        ("direct", ["--limits", '{"max_rows":true}'], "max_rows"),
         ("direct", ["--workload-budget", '{"timeout_seconds":true}'], "timeout_seconds"),
         (
             "py-spy",

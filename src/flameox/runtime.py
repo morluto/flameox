@@ -457,7 +457,8 @@ class AnalysisRuntime:
             )
         spec.validate_source_count(len(sources))
         selected_limits = limits.lowered_against(self.limits) if limits else self.limits
-        validated = spec.model.model_validate(arguments)
+        options = dict(arguments) if isinstance(arguments, Mapping) else arguments
+        validated = spec.model.model_validate(options, strict=True)
         for source_index, request_source in enumerate(sources):
             if isinstance(request_source, PathSource) and request_source.format not in (
                 None,
@@ -802,7 +803,7 @@ class AnalysisRuntime:
         capture_arguments = self._capture_arguments(
             target.provider_id, target.capture_arguments, operation=operation
         )
-        analysis_arguments = spec.model.model_validate(target.analysis_arguments)
+        analysis_arguments = spec.model.model_validate(target.analysis_arguments, strict=True)
         output_formats = set(self._capture_output_formats(target.provider_id))
         compatible_provider_ids = [contract.id for contract in compatible_capture_providers(spec)]
         if target.provider_id not in compatible_provider_ids:
@@ -1809,7 +1810,7 @@ class AnalysisRuntime:
 
     @staticmethod
     def _capture_arguments(
-        provider_id: str, arguments: Mapping[str, Any], *, operation: str
+        provider_id: str, arguments: dict[str, Any], *, operation: str
     ) -> CaptureArguments:
         contract = CAPTURE_PROVIDER_CONTRACTS.get(provider_id)
         if contract is None:
@@ -1825,7 +1826,9 @@ class AnalysisRuntime:
                     ),
                 },
             )
-        return cast(CaptureArguments, contract.argument_model.model_validate(arguments))
+        return cast(
+            CaptureArguments, contract.argument_model.model_validate(arguments, strict=True)
+        )
 
     def _reserve_capture_capacity(
         self,
