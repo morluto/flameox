@@ -84,6 +84,7 @@ causal performance change.
 For pyperf, the selected axis comes from each run’s native metadata. Runs with different
 coordinates remain separate when they use the same benchmark name and loop count.
 
+The omission count includes each measured sample whose value or selected coordinate is ineligible. Warmups are excluded.
 Scaling uses stable positive means to avoid overflow from adding finite samples before averaging.
 It omits measurements outside its finite numeric range and reports the omission; a series without
 enough remaining points is inconclusive. Benchmark comparison returns a typed `LIMIT_EXCEEDED`
