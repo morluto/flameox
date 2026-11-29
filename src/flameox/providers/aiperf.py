@@ -54,25 +54,14 @@ class AIPerfProvider:
             int(value) for row in successful if (value := row.get("latency_ns")) is not None
         ]
         ttfts = [int(value) for row in successful if (value := row.get("ttft_ns")) is not None]
-        scheduled = [int(value) for row in rows if (value := row.get("scheduled_ns")) is not None]
-        first_scheduled = min(scheduled) if scheduled else None
-        workload = [
-            {
-                "input_tokens": row["input_tokens"],
-                "output_tokens": row["output_tokens"],
-                "scheduled_offset_ns": (
-                    int(row["scheduled_ns"]) - first_scheduled
-                    if first_scheduled is not None and row.get("scheduled_ns") is not None
-                    else None
-                ),
-            }
-            for row in rows
-        ]
         limitations = [
             "Prompt and response bodies are intentionally excluded from normalized evidence."
         ]
         if result.truncated:
-            limitations.append("AIPerf requests were truncated by the declared row bound.")
+            limitations.append(
+                "AIPerf request metrics describe the projected prefix. The complete workload "
+                "identity is unavailable because additional native requests were omitted."
+            )
         token_totals: dict[str, int | None] = {}
         missing_counts: dict[str, int] = {}
         for field in ("input_tokens", "output_tokens"):
@@ -83,6 +72,27 @@ class AIPerfProvider:
                 limitations.append(
                     f"{missing} requests lack {field}; its total and workload identity are unknown."
                 )
+        identity: dict[str, str] = {}
+        if not result.truncated and not missing_counts:
+            scheduled = [
+                int(value) for row in rows if (value := row.get("scheduled_ns")) is not None
+            ]
+            first_scheduled = min(scheduled) if scheduled else None
+            workload = [
+                {
+                    "input_tokens": row["input_tokens"],
+                    "output_tokens": row["output_tokens"],
+                    "scheduled_offset_ns": (
+                        int(row["scheduled_ns"]) - first_scheduled
+                        if first_scheduled is not None and row.get("scheduled_ns") is not None
+                        else None
+                    ),
+                }
+                for row in rows
+            ]
+            identity["workload"] = digest_model(
+                workload, projection="flameox.inference.workload/v1"
+            )
         return ProviderAnalysis(
             provider_id="aiperf",
             provider_version=result.aiperf_version,
@@ -91,21 +101,18 @@ class AIPerfProvider:
                     "type": "metrics",
                     "values": {
                         "request_count": len(rows),
+                        "request_metrics_scope": "projected_requests"
+                        if result.truncated
+                        else "all_requests",
                         "successful_requests": len(successful),
                         **token_totals,
                         **missing_counts,
                         "median_ttft_ns": statistics.median(ttfts) if ttfts else None,
                         "p95_latency_ns": self._percentile(latencies, 0.95),
-                        "comparison_identity": {}
-                        if missing_counts
-                        else {
-                            "workload": digest_model(
-                                workload, projection="flameox.inference.workload/v1"
-                            )
-                        },
-                        "comparison_identity_unavailable": ["system", "workload"]
-                        if missing_counts
-                        else ["system"],
+                        "comparison_identity": identity,
+                        "comparison_identity_unavailable": ["system"]
+                        if identity
+                        else ["system", "workload"],
                     },
                 },
                 {"type": "table", "rows": rows},

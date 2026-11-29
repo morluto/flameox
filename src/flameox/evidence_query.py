@@ -4,10 +4,18 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, fields
-from datetime import datetime
+from datetime import UTC, datetime
 
 from flameox.canonical import canonical_bytes
 from flameox.evidence_models import ManifestBody
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def creation_bounds_reversed(after: datetime | None, before: datetime | None) -> bool:
+    # Datetimes sharing a zone compare wall times and ignore fold. Subtraction
+    # from a UTC epoch gives exact instants even at the ends of the datetime range.
+    return after is not None and before is not None and after - _EPOCH > before - _EPOCH
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

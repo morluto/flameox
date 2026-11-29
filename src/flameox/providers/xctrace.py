@@ -59,7 +59,7 @@ class XctraceProvider:
                     parents.pop()
                     if parents:
                         parents[-1].remove(element)
-        except (OSError, ParseError, ValueError) as error:
+        except (LookupError, OSError, ParseError, ValueError) as error:
             raise ProviderFailure(
                 "DECODE_FAILURE", "xctrace table-of-contents XML is invalid"
             ) from error

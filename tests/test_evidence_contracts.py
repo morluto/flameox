@@ -115,6 +115,77 @@ def test_preserved_capture_can_be_rescued_after_scratch_is_released(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    "destination_state,prior_replay",
+    [
+        ("new", "absent"),
+        ("new", "live"),
+        ("new", "preserved"),
+        ("matching", "absent"),
+        ("unrelated", "absent"),
+        ("missing_parent", "absent"),
+        ("missing_parent", "live"),
+    ],
+)
+def test_rescuing_preserved_directory_preserves_scratch_lifetime(
+    tmp_path: Path, destination_state: str, prior_replay: str
+) -> None:
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / "member").write_bytes(b"native")
+    store = tmp_path / "store"
+    destination = tmp_path / "destination"
+    runtime = AnalysisRuntime(evidence_directory=store)
+    try:
+        original = runtime.analyze("preview_artifact", [PathSource(path=str(bundle))], {})
+        handle = original["analysis_id"]
+        evidence_id = runtime.preserve_evidence(handle)["evidence_id"]
+        expected_files: set[Path] = set()
+        if prior_replay != "absent":
+            replay = runtime.analyze(
+                "preview_artifact", [EvidenceSource(kind="evidence", evidence_id=evidence_id)], {}
+            )
+            member = Path(replay["inputs"][0]["path"]) / "member"
+            if prior_replay == "live":
+                expected_files.add(member)
+            else:
+                runtime.preserve_evidence(replay["analysis_id"])
+                assert not member.exists()
+
+        if destination_state == "matching":
+            # A matching store can be verified independently after the original goes offline.
+            store.rename(destination)
+        elif destination_state == "unrelated":
+            alternate = AnalysisRuntime(evidence_directory=destination)
+            try:
+                other = alternate.analyze(
+                    "preview_artifact", [PathSource(path=str(bundle / "member"))], {}
+                )
+                alternate.preserve_evidence(other["analysis_id"])
+            finally:
+                alternate.close()
+        elif destination_state == "missing_parent":
+            destination = tmp_path / "absent" / "destination"
+
+        if destination_state in {"matching", "new"}:
+            rescued = runtime.rescue_evidence(handle, str(destination))
+            assert rescued["evidence_id"] == evidence_id
+            assert rescued["artifact_count"] == 1
+        else:
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.rescue_evidence(handle, str(destination))
+            expected = (
+                "MISSING_EVIDENCE" if destination_state == "unrelated" else "REPOSITORY_IO_FAILURE"
+            )
+            assert failure.value.code == expected
+        assert {p for p in runtime.scratch.rglob("*") if p.is_file()} == expected_files
+        for path in expected_files:
+            assert path.read_bytes() == b"native"
+    finally:
+        runtime.close()
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("damage", ["missing", "corrupt"])
 def test_rescue_reports_damaged_preserved_evidence_before_creating_destination(
     tmp_path: Path, damage: str
