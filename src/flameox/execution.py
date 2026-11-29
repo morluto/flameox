@@ -1347,7 +1347,12 @@ class SubprocessBroker:
         group_stopped = group_signal is _GroupSignal.ABSENT or await self._confirm_group_exit(
             process.pid
         )
-        return process.returncode is not None and descendants_stopped and group_stopped
+        return (
+            process.returncode is not None
+            and descendants_stopped
+            and not final_population.access_denied
+            and group_stopped
+        )
 
     @staticmethod
     def _signal_root(pid: int, signum: signal.Signals) -> None:

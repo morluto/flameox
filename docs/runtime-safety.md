@@ -36,9 +36,10 @@ When the operating system denies a group signal, the broker tries the owned root
 The forceful shutdown wait is bounded. A denied signal preserves the original failure and
 records incomplete cleanup if the root exit or group settlement cannot be confirmed.
 The broker signals the root, joins any resource sample in progress, and settles
-descendants whose identities became available during that sample. In-progress work cannot be polled or
-resumed after restart. Analysis continuations require available inputs with matching identities
-and analysis arguments; they do not resume execution.
+descendants whose identities became available during that sample. If a retained descendant's
+identity is unreadable at cleanup, the broker leaves that process alone and reports incomplete
+cleanup. In-progress work cannot be polled or resumed after restart. Analysis continuations
+require available inputs with matching identities and analysis arguments. They do not resume execution.
 
 The broker settles output readers and closes subprocess transports while the event loop remains
 active. It does not collect an unbounded remainder during recovery: that could exceed diagnostic

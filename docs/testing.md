@@ -81,6 +81,9 @@ The [process population model](../tests/proofs/process_population.smt2) checks t
 union of current descendants, process-group membership, and retained identities.
 It finds counterexamples for tree-only sampling and summing overlapping populations.
 Generated workloads allocate memory after reparenting to exercise the process budget.
+The model also checks cleanup when a retained identity becomes unreadable. The broker property
+holds a sample open during root exit and generates exit statuses with readable and denied identity
+lookups. A denied lookup leaves the descendant untouched and preserves the root's exit status.
 
 The [writable-tree model](../tests/proofs/writable_tree.smt2) checks identity
 selection after a pathname change. POSIX tests replace queued or opened directories, resume
