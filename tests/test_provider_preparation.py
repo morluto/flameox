@@ -30,18 +30,28 @@ def _install_metadata(root: Path, name: str, version: str | None, fields: list[s
     (info / "METADATA").write_text("\n".join([*headers, *fields, ""]))
 
 
-@pytest.mark.parametrize("advertised", [True, False])
 @pytest.mark.parametrize(
-    ("version", "release_matches"), [("1.2.3.0", True), ("0", False), (None, False)]
+    ("version", "advertised", "dependency", "expected"),
+    [
+        ("1.2.3.0", True, "1.0", ProviderActivation.READY),
+        ("1.2.3.0", True, "0.1", ProviderActivation.RESTART_REQUIRED),
+        ("1.2.3.0", True, None, ProviderActivation.RESTART_REQUIRED),
+        ("1.2.3.0", False, None, ProviderActivation.UNKNOWN),
+        ("1.2.3.0", False, "1.0", ProviderActivation.UNKNOWN),
+        ("0", True, "1.0", ProviderActivation.UNKNOWN),
+        (None, True, "1.0", ProviderActivation.UNKNOWN),
+        ("0", False, "1.0", ProviderActivation.UNKNOWN),
+        ("0", True, None, ProviderActivation.UNKNOWN),
+        (None, True, None, ProviderActivation.UNKNOWN),
+    ],
 )
-@pytest.mark.parametrize("dependency", [None, "0.1", "1.0"])
 def test_active_environment_requires_the_release_extra_and_matching_dependencies(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    advertised: bool,
     version: str | None,
-    release_matches: bool,
+    advertised: bool,
     dependency: str | None,
+    expected: ProviderActivation,
 ) -> None:
     fields = ["Requires-Dist: flameox-test-dep>=1"]
     if advertised:
@@ -51,11 +61,6 @@ def test_active_environment_requires_the_release_extra_and_matching_dependencies
     if dependency:
         _install_metadata(tmp_path, "flameox_test_dep", dependency, [])
     monkeypatch.syspath_prepend(str(tmp_path))
-    expected = (
-        "unknown"
-        if not (release_matches and advertised)
-        else ("ready" if dependency == "1.0" else "restart_required")
-    )
     assert active_provider_status(["memray"]) == expected
 
 
@@ -319,6 +324,7 @@ def test_prepare_activates_verified_collector_for_the_live_session_and_reuses_it
     ("provider", "failure"),
     [
         ("py-spy", "deep_receipt"),
+        ("py-spy", "duplicate_version"),
         ("py-spy", "collector_version"),
         ("py-spy", "adjacent_version"),
         ("memray", "server_version"),
@@ -337,7 +343,16 @@ def test_preparation_rejects_unverified_native_responses_without_activation(
     collector = server / "py-spy" if failure == "adjacent_version" else tmp_path / "collector"
     collector.write_text(f"#!{interpreter}\nimport sys\nsys.stdout.buffer.write(b'\\xff')\n")
     collector.chmod(0o755)
-    if failure == "server_version":
+    if failure == "duplicate_version":
+        collector.write_text(f"#!{interpreter}\nprint('py-spy {PY_SPY_VERSION}')\n")
+        payload = (
+            '{"version":"0","version":'
+            + json.dumps(PY_SPY_VERSION)
+            + ',"executable":'
+            + json.dumps(str(collector))
+            + "}"
+        ).encode()
+    elif failure == "server_version":
         payload = b"\xff"
     elif failure == "other_release":
         payload = b"999!0"

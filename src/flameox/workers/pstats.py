@@ -14,11 +14,13 @@ from flameox.workers.pstats_contract import PSTATS_WORKER, PstatsWorkerRequest, 
 
 def _handle(request: PstatsWorkerRequest, _job_root: Path) -> PstatsWorkerResult:
     stats = cast(Any, pstats.Stats(request.artifact_path)).stats
-    for values in stats.values():
+    for key, values in stats.items():
+        _validate_function_key(key)
         _measurements(*values[:4])
         if not isinstance(values[4], dict):
             raise ValueError("pstats callers must be an object")
         for caller, edge in values[4].items():
+            _validate_function_key(caller)
             if caller not in stats:
                 raise ValueError("pstats caller does not reference a recorded function")
             _edge_values(edge)
@@ -109,9 +111,22 @@ def _call_graph(request: PstatsWorkerRequest, stats: dict[Any, Any]) -> PstatsWo
     )
 
 
-def _identity(key: Any) -> dict[str, Any]:
+def _validate_function_key(key: object) -> None:
+    if not (
+        isinstance(key, tuple)
+        and len(key) == 3
+        and isinstance(key[0], str)
+        and type(key[1]) is int
+        and isinstance(key[2], str)
+    ):
+        raise ValueError(
+            "pstats function keys must contain a filename, an integer line and a function name"
+        )
+
+
+def _identity(key: tuple[str, int, str]) -> dict[str, Any]:
     filename, line, function = key
-    return {"function": str(function), "file": str(filename), "line": int(line)}
+    return {"function": function, "file": filename, "line": line}
 
 
 def _matches_edge(
