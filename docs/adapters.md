@@ -244,9 +244,13 @@ NVBench reads schema major 1 and accepts a boolean skip marker on each state. Ma
 collection types are decode failures, and oversized collections report the applicable limit.
 The root report and each referenced sidecar are read from the admitted directory inventory.
 The reader checks each member's byte length and digest before decoding it.
-NVBench retains its raw state label if any meaningful component cannot be decoded,
-repeats a key, or conflicts with native dimensions. Such labels remain distinct
-even when their decoded numeric dimensions match.
+NVBench reads exact coordinate strings and their native types from `axis_values`. Its display
+label can round floats and print powers of two as exponents. The `axis_types` dimension keeps
+identically spelled values of different native types distinct. Axes named `device`,
+`type_config_index`, or `axis_types`, and names already beginning with `axis.`, gain an `axis.`
+prefix in the projection. A null or empty array declares a state without axes. For older inputs
+that omit `axis_values`, Flameox decodes the state label and retains it when a component is
+ambiguous. These label-only inputs lack native type information for matching typed series.
 
 Numeric aggregation requires compatible semantic units. Providers normalize convertible units to
 one declared output unit before pooling and reject incompatible dimensions; for example, seconds
@@ -329,6 +333,10 @@ In-process collectors, including coverage.py, PyTorch, and
 Memray, must be installed in the declared workload interpreter; capture probes
 that interpreter before execution and never substitutes Flameox's interpreter.
 
+Coverage capture preserves literal commas, dollar signs and surrounding single quotes in
+source, include and omit selectors. Selectors that require native TOML arrays use the standard
+TOML reader on Python 3.11+ or the workload interpreter's `coverage[toml]` extra on Python 3.10.
+
 With the PyTorch profiler SDK, call `session.step()` after each scheduled workload step.
 Closing the context early can flush a partial native trace. Flameox retains that trace for
 inspection and reports an incomplete schedule as a workload failure. Selecting only
@@ -348,13 +356,16 @@ preservation removes the original filename.
 Pyperf command capture preserves multiline typed argv through a metadata-safe launcher because
 pyperf rejects newline characters in its display metadata. The launcher executes the original argv
 without shell parsing, but its startup is included in each command measurement; exact Flameox
-capture provenance remains authoritative for the requested argv.
+capture provenance remains authoritative for the requested argv. Pyperf workers inherit the
+collector environment assembled by Flameox, including target and experiment-case overrides.
 
 Memray frame extraction applies record, frame, and aggregate bounds to the requested high-watermark
-or retained-end population. Allocation history counts bytes and operations for native allocations.
-Releases, including sized unmaps, contribute to neither total. Pre-aggregated captures and
-unknown allocator kinds leave the history totals unavailable. The reader streams the totals
-independently of the selected frame population. Temporary-allocation projections are not computed.
+or retained-end population. Each record contributes its bytes and allocation count once per
+distinct source location within the selected stack depth, including in recursive stacks.
+Allocation history counts bytes and operations for native allocations. Releases, including sized
+unmaps, contribute to neither total. Pre-aggregated captures and unknown allocator kinds leave the
+history totals unavailable. The reader streams the totals independently of the selected frame
+population. Temporary-allocation projections are not computed.
 
 OTLP encoding comes from native content rather than the artifact filename, including after
 preservation relocates JSON into an extensionless payload. A nonempty JSON trace request

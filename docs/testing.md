@@ -49,7 +49,7 @@ and npm checks are defined there; contributor commands are in
 Hypothesis reports minimized counterexamples. Replay a generated run with
 `uv run pytest --hypothesis-seed=<seed>` and the same test selection. With Z3 on `PATH`,
 `uv run pytest -o addopts='' -q tests/proofs` checks stream accounting, paired differences
-and request-limit recovery. The Compute Sanitizer proof checks the prefix length and per-class
+and request-limit recovery. The scaling accounting proof checks that splitting measurements at the same coordinate preserves the omission count, assuming the reader supplies accurate native and positive counts. Generated native suites exercise that assumption. The Compute Sanitizer proof checks the prefix length and per-class
 counts after every record, assuming each parsed record has exactly one class. Generated XML
 tests connect that model to the worker and runtime. The architecture CI job also runs those proofs.
 The native input proof checks the unread budget from admission through EOF and verified state.
@@ -61,6 +61,10 @@ cannot produce a successful result for the replacement.
 The Perfetto allocation proof checks the empty aggregate and each additional slice argument.
 Given SQL integer extrema that ignore nulls, the projection reports a byte count exactly when
 all observed counts agree. The trace tests exercise that assumption with the native reader.
+
+The Memray proof checks first-visit attribution for an arbitrary source location, record weight
+and bounded stack prefix. Native recursive profiles check both byte and allocation-count weights
+against Memray’s high-watermark and retained records.
 
 For a fixed inventory and predicate, the pagination proof checks the initial state and each
 scan transition. The emitted count stays within capacity and equals the number of matches

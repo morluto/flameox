@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -45,14 +45,18 @@ def _series_fields(series: BenchmarkSeries, series_index: int) -> dict[str, Any]
     }
 
 
-def _sample_totals(values: Iterable[int | float]) -> dict[str, int]:
+def _sample_totals(values: Sequence[int | float], *, positive_only: bool) -> dict[str, int]:
     sample_sum = BenchmarkSampleSum()
     count = 0
     for value in values:
+        if positive_only and value <= 0:
+            continue
         sample_sum.add(value)
         count += 1
     total = sample_sum.total()
-    fields = {"sample_sum": total.numerator, "sample_count": count}
+    fields = {"sample_sum": total.numerator, "sample_count": len(values)}
+    if positive_only:
+        fields["positive_sample_count"] = count
     if not isinstance(total, int):
         fields["sample_sum_denominator"] = total.denominator
     return fields
@@ -83,10 +87,9 @@ def _handle(
             measurement_count += len(series.samples)
             warmup_count += len(series.warmups)
             if request.metric in {None, series.name} and len(rows) < request.max_rows:
-                samples: Iterable[int | float] = series.samples
-                if request.projection == "scaling":
-                    samples = (value for value in series.samples if value > 0)
-                totals = _sample_totals(samples)
+                totals = _sample_totals(
+                    series.samples, positive_only=request.projection == "scaling"
+                )
                 rows.append({**fields, **totals})
             continue
         for is_warmup, values in ((True, series.warmups), (False, series.samples)):

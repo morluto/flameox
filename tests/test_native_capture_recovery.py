@@ -4,15 +4,25 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import anyio
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from mcp import Client
 from mcp_types import TextContent
 
 from flameox.mcp.server import FlameoxServer
+from flameox.providers.capture import build_capture_invocation
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import CaptureTarget, EvidenceSource, RequestLimits, RuntimeFailure
+from flameox.runtime_contracts import (
+    CaptureTarget,
+    CoverageCaptureArguments,
+    EvidenceSource,
+    RequestLimits,
+    RuntimeFailure,
+)
 
 
 def _coverage_target(tmp_path: Path) -> CaptureTarget:
@@ -34,13 +44,26 @@ def _coverage_target(tmp_path: Path) -> CaptureTarget:
 
 
 @pytest.mark.process
-@pytest.mark.parametrize("headroom", range(7))
+@pytest.mark.parametrize("extra_bytes", [-1, 0, 1])
 def test_coverage_support_bytes_must_fit_before_launch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, headroom: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_bytes: int
 ) -> None:
     output_budget = 1024**2
-    monkeypatch.setattr("flameox.runtime.MAX_SESSION_SCRATCH_BYTES", output_budget + headroom)
     target = _coverage_target(tmp_path)
+    if extra_bytes <= 0:
+        target.capture_arguments["source"] = [str(tmp_path), "source,with,commas"]
+    invocation = build_capture_invocation(
+        provider_id="coverage",
+        target_argv=target.argv,
+        environment=target.environment,
+        arguments=CoverageCaptureArguments.model_validate(target.capture_arguments),
+        directory=tmp_path,
+        managed_executable=lambda name, _: name,
+    )
+    support_bytes = sum(len(data) for _, data in invocation.support_files)
+    monkeypatch.setattr(
+        "flameox.runtime.MAX_SESSION_SCRATCH_BYTES", output_budget + support_bytes + extra_bytes
+    )
 
     async def exercise() -> None:
         runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
@@ -48,19 +71,63 @@ def test_coverage_support_bytes_must_fit_before_launch(
             capture = runtime.capture_and_analyze(
                 target, "summarize_coverage", limits=RequestLimits(max_output_bytes=output_budget)
             )
-            if headroom < len(b"[run]\n"):
+            if extra_bytes < 0:
                 with pytest.raises(RuntimeFailure) as failure:
                     await capture
                 assert failure.value.code == "LIMIT_EXCEEDED"
                 assert not (tmp_path / "workload-runs.txt").exists()
                 assert not list(runtime.scratch.glob("capture-*"))
             else:
-                assert (await capture)["capture"]["outcome"]["status"] == "succeeded"
+                result = await capture
+                assert result["capture"]["outcome"]["status"] == "succeeded"
+                assert result.get("analysis_failure") is None
+                assert result["blocks"][0]["values"]["line_count"] == 5
                 assert (tmp_path / "workload-runs.txt").read_text() == "run\n"
         finally:
             runtime.close()
 
     anyio.run(exercise)
+
+
+@pytest.mark.process
+@settings(max_examples=6, deadline=None)
+@given(
+    included=st.sets(st.integers(0, 2), min_size=1),
+    omitted=st.sets(st.integers(0, 2)),
+)
+@example(included={0, 1, 2}, omitted={1})
+def test_coverage_hits_equal_included_files_minus_omissions(
+    included: set[int], omitted: set[int]
+) -> None:
+    async def capture(root: Path) -> None:
+        files = [root / name for name in ("one,$HOME.py", "two,$HOME.py", "three.py")]
+        for path in files:
+            path.write_text("measured = True\n")
+        driver = root / "driver.py"
+        driver.write_text(
+            "import runpy\n" + "".join(f"runpy.run_path({str(p)!r})\n" for p in files)
+        )
+        runtime = AnalysisRuntime(evidence_directory=root / "evidence")
+        try:
+            result = await runtime.capture_and_analyze(
+                CaptureTarget(
+                    provider_id="coverage",
+                    cwd=str(root),
+                    argv=[sys.executable, str(driver)],
+                    capture_arguments={
+                        "include": [str(files[i]) for i in sorted(included)],
+                        "omit": [str(files[i]) for i in sorted(omitted)],
+                    },
+                ),
+                "summarize_coverage",
+            )
+        finally:
+            runtime.close()
+        hits = {(row["file"], row["line_from"]) for row in result["blocks"][1]["rows"]}
+        assert hits == {(str(files[i]), 1) for i in included - omitted}
+
+    with TemporaryDirectory() as directory:
+        anyio.run(capture, Path(directory).resolve())
 
 
 @pytest.mark.process
