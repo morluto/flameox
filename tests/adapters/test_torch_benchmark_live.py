@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+import time
 from collections import Counter
 from multiprocessing.synchronize import Barrier
 from pathlib import Path
@@ -88,6 +89,41 @@ def test_sdk_applies_integral_json_benchmark_controls(samples: int, threads: int
         "device_synchronize" if torch.accelerator.is_available() else "not_required"
     )
     assert 1 <= len(host["samples"]) <= samples
+
+
+def test_host_samples_include_work_completed_at_the_accelerator_barrier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    output = tmp_path / "samples.json"
+    monkeypatch.setenv("FLAMEOX_BENCHMARK_OUTPUT", str(output))
+    monkeypatch.setenv("FLAMEOX_TORCH_BENCHMARK_CONFIG", '{"min_run_time_seconds":0.001}')
+    # Each invocation queues one second of device work on a deterministic clock.
+    # Timer's real calibration and sampling run normally, without a wall-clock sleep.
+    queued = completed = 0
+    monotonic = time.perf_counter
+
+    def enqueue() -> None:
+        nonlocal queued
+        queued += 1
+
+    def synchronize() -> None:
+        nonlocal queued, completed
+        completed += queued
+        queued = 0
+
+    def read_clock() -> float:
+        assert queued == 0
+        return monotonic() + completed
+
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "synchronize", synchronize)
+    monkeypatch.setattr(time, "perf_counter", read_clock)
+    torch_benchmark("queued_work", enqueue)
+    (series,) = json.loads(output.read_bytes())["benchmarks"]
+    assert completed > 0 and queued == 0
+    assert series["synchronization"] == "device_synchronize"
+    assert min(series["samples"]) >= 1_000_000_000
 
 
 def test_torch_benchmark_records_distinct_host_and_cuda_event_series(
