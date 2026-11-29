@@ -1176,3 +1176,56 @@ def test_sglang_unicode_escaping_preserves_aggregate_evidence(
             assert failure.value.code == "DECODE_FAILURE"
         finally:
             runtime.close()
+
+
+@pytest.mark.parametrize("format_name", ["vllm-benchmark", "sglang-benchmark", "mooncake-trace"])
+@settings(max_examples=7, deadline=None)
+@given(digit=st.integers(1, 8))
+def test_inference_export_readers_use_admitted_bytes(format_name: str, digit: int) -> None:
+    def encode(value: int) -> bytes:
+        if format_name == "vllm-benchmark":
+            document = _vllm_payload(throughput=float(value))
+        elif format_name == "sglang-benchmark":
+            document = {
+                "duration": 1.0,
+                "completed": 2,
+                "total_input_tokens": 3,
+                "total_output_tokens": 4,
+                "request_throughput": float(value),
+            }
+        else:
+            document = {"timestamp": 0, "input_length": value, "output_length": 2}
+        return (json.dumps(document) + "\n").encode()
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "native.json"
+        original, revised = encode(digit), encode(digit + 1)
+        assert len(original) == len(revised) and original != revised
+        artifact.write_bytes(original)
+        sources = [PathSource(path=str(artifact), format=format_name)]
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        analyze = runtime.inference_exports.analyze
+
+        def substitute(*args: Any, **kwargs: Any) -> Any:
+            artifact.write_bytes(revised)
+            try:
+                return analyze(*args, **kwargs)
+            finally:
+                artifact.write_bytes(original)
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime.inference_exports, "analyze", substitute)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("summarize_inference", sources, {})
+                assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            projected = []
+            for payload in (original, revised):
+                artifact.write_bytes(payload)
+                result = runtime.analyze("summarize_inference", sources, {})
+                projected.append(result["blocks"][1]["rows"])
+                assert artifact.read_bytes() == payload
+            assert projected[0] != projected[1]
+        finally:
+            runtime.close()

@@ -179,6 +179,11 @@ object releases its names. A document that exceeds either bound returns `LIMIT_E
 
 ## Input and output ownership
 
+Kernel validation, Triton and inference exports use the admitted length and digest when reading
+native input. Small documents are decoded from verified byte snapshots. Streaming readers reach
+verified EOF before their results are accepted. Triton cache directory rows use member order
+from admission and verify each referenced cache against its member identity.
+
 Handlers receive resolved paths, exact digests, explicit format/producer hints,
 provider arguments, and effective limits. They return typed observed/derived
 blocks, staged native outputs, coverage, truncation, and limitations. They never

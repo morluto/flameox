@@ -925,3 +925,65 @@ def test_kernel_comparator_agrees_with_numeric_order_for_every_verdict(tmp_path:
             assert metrics["consistency_failure_count"] == int(not agrees)
     finally:
         runtime.close()
+
+
+@pytest.mark.parametrize(
+    "format_name", ["kernel-validation", "triton", "triton-cache", "cache-dir"]
+)
+@settings(max_examples=7, deadline=None)
+@given(digit=st.integers(1, 8))
+def test_kernel_and_triton_readers_use_admitted_bytes(format_name: str, digit: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        bundle = root / "cache"
+        bundle.mkdir()
+        artifact = bundle / "native.autotune.json"
+
+        def encode(value: int) -> bytes:
+            if format_name == "kernel-validation":
+                document = _kernel_document(value / 10_000)
+            elif format_name == "triton":
+                document = _triton_event()
+                document["duration_ms"] = 30 + value
+            else:
+                document = {"key": [1], "configs_timings": [[{"kwargs": {}}, [value, 1, 2]]]}
+            return (json.dumps(document) + "\n").encode()
+
+        original, revised = encode(digit), encode(digit + 1)
+        assert len(original) == len(revised) and original != revised
+        artifact.write_bytes(original)
+        operation = (
+            "inspect_kernel_validation"
+            if format_name == "kernel-validation"
+            else "inspect_triton_autotune"
+        )
+        sources = [
+            PathSource(
+                path=str(bundle if format_name == "cache-dir" else artifact),
+                format="triton-cache" if format_name == "cache-dir" else format_name,
+            )
+        ]
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        analyze = runtime.kernel_evidence.analyze
+
+        def substitute(*args: Any, **kwargs: Any) -> Any:
+            artifact.write_bytes(revised)
+            try:
+                return analyze(*args, **kwargs)
+            finally:
+                artifact.write_bytes(original)
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime.kernel_evidence, "analyze", substitute)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, sources, {})
+                assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            projected = []
+            for payload in (original, revised):
+                artifact.write_bytes(payload)
+                projected.append(runtime.analyze(operation, sources, {})["blocks"][1]["rows"])
+                assert artifact.read_bytes() == payload
+            assert projected[0] != projected[1]
+        finally:
+            runtime.close()

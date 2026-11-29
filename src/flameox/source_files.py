@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import os
 from collections.abc import Iterable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from flameox.filesystem import BoundedFileSystem
+from flameox.native_input import open_verified_file
 from flameox.paths import normalized_relative_path
 from flameox.runtime_contracts import RuntimeFailure
 from flameox.runtime_errors import DomainError, ErrorCode
@@ -23,19 +25,10 @@ class NativeMember:
 
     def read_verified(self, root: Path) -> bytes:
         """Read a bounded snapshot of this admitted directory member."""
-        try:
-            payload = BoundedFileSystem((root,)).read_bytes(
-                root / self.relative_path, max_bytes=self.size_bytes
-            )
-        except (DomainError, OSError) as error:
-            raise RuntimeFailure(
-                "MISSING_OR_CHANGED_INPUT", f"Could not read admitted member: {self.relative_path}"
-            ) from error
-        if len(payload) != self.size_bytes or hashlib.sha256(payload).hexdigest() != self.sha256:
-            raise RuntimeFailure(
-                "MISSING_OR_CHANGED_INPUT", f"Native member changed: {self.relative_path}"
-            )
-        return payload
+        with open_verified_file(
+            root / self.relative_path, root=root, size_bytes=self.size_bytes, sha256=self.sha256
+        ) as stream:
+            return stream.read()
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +48,17 @@ class NativeSource:
     @property
     def is_directory(self) -> bool:
         return self.directory_members is not None
+
+    def open_verified(self) -> AbstractContextManager[BinaryIO]:
+        if self.is_directory:
+            raise DomainError(ErrorCode.DECODE_FAILURE, "The reader requires a native file.")
+        return open_verified_file(
+            self.path, root=self.path.parent, size_bytes=self.size_bytes, sha256=self.sha256
+        )
+
+    def read_verified(self) -> bytes:
+        with self.open_verified() as stream:
+            return stream.read()
 
     def public(self) -> dict[str, Any]:
         return {
