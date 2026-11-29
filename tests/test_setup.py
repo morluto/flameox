@@ -57,9 +57,15 @@ client = SetupClient.CURSOR
 if operation == 'paused':
     commit = os.replace
     target = client.config_path(home)
+    parent_identity = target.parent.stat()
 
     def hold_first(source, destination, *args, **kwargs):
-        if Path(destination) == target:
+        directory = kwargs.get('dst_dir_fd')
+        writes_target = (
+            Path(destination) == target if directory is None else
+            destination == target.name and os.path.samestat(os.fstat(directory), parent_identity)
+        )
+        if writes_target:
             ready.touch()
             deadline = time.monotonic() + 15
             while not release.exists():
@@ -155,8 +161,12 @@ def test_setup_creation_preserves_a_configuration_published_concurrently(
                 published = True
 
         def competing_publication(operation: Callable[..., None]) -> Callable[..., None]:
-            def attempt(source: Path, destination: Path, *args: Any, **kwargs: Any) -> None:
-                publish(destination)
+            def attempt(source: str, destination: Path | str, *args: Any, **kwargs: Any) -> None:
+                directory = kwargs.get("dst_dir_fd")
+                if directory is None:
+                    publish(Path(destination))
+                elif os.path.samestat(os.fstat(directory), plan.path.parent.stat()):
+                    publish(plan.path.parent / destination)
                 operation(source, destination, *args, **kwargs)
 
             return attempt
@@ -209,6 +219,71 @@ def test_setup_rejects_edits_to_an_existing_configuration_during_staging(
         assert edited
         assert destination.read_text() == edit
         assert not list(destination.parent.glob(f".{destination.name}.*.tmp"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="The fixture renames an open directory")
+@pytest.mark.parametrize("existing", [False, True], ids=["create", "replace"])
+@pytest.mark.parametrize("boundary", ["file-sync", "commit"])
+@settings(max_examples=5, deadline=None)
+@given(preference=st.integers(0, 1024))
+def test_publication_keeps_its_stage_in_the_locked_directory(
+    existing: bool, boundary: str, preference: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        client = SetupClient.CURSOR
+        destination = client.config_path(root)
+        profile = destination.parent
+        displaced = root / "displaced-profile"
+        original = json.dumps({"preference": preference}).encode()
+        profile.mkdir()
+        if existing:
+            destination.write_bytes(original)
+        (plan,) = plan_client_setup([client], [], home=root)
+
+        def displace_profile() -> None:
+            profile.rename(displaced)
+            profile.mkdir()
+            if existing:
+                destination.write_bytes(original)
+
+        if boundary == "file-sync":
+            fsync = os.fsync
+
+            def sync_staged_file(descriptor: int) -> None:
+                fsync(descriptor)
+                if not displaced.exists() and any(
+                    os.path.samestat(path.stat(), os.fstat(descriptor))
+                    for path in profile.glob(f".{destination.name}.*.tmp")
+                ):
+                    displace_profile()
+
+            patch.setattr(os, "fsync", sync_staged_file)
+            with pytest.raises(SetupFailure, match="configuration location changed"):
+                apply_client_setup([plan])
+            assert sorted(path.name for path in displaced.iterdir()) == (
+                [destination.name] if existing else []
+            )
+            if existing:
+                assert (displaced / destination.name).read_bytes() == original
+        else:
+            operation = "replace" if existing else "link"
+            commit = getattr(os, operation)
+
+            def commit_staged_file(source: str, target: str | Path, **kwargs: Any) -> None:
+                directory_fd = kwargs.get("dst_dir_fd")
+                expected = destination if directory_fd is None else Path(destination.name)
+                if Path(target) == expected:
+                    displace_profile()
+                commit(source, target, **kwargs)
+
+            patch.setattr(os, operation, commit_staged_file)
+            apply_client_setup([plan])
+            assert [path.name for path in displaced.iterdir()] == [destination.name]
+            assert (displaced / destination.name).read_text() == plan.content
+        assert [path.name for path in profile.iterdir()] == ([destination.name] if existing else [])
+        if existing:
+            assert destination.read_bytes() == original
 
 
 @pytest.mark.parametrize(

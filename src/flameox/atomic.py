@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import tempfile
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 __all__ = [
     "PublicationBusy",
+    "PublicationDirectory",
+    "PublicationDirectoryChanged",
     "atomic_write_bytes",
     "atomic_write_json",
     "atomic_write_text",
@@ -22,13 +26,35 @@ class PublicationBusy(OSError):
     """Another cooperating writer holds the directory's publication lock."""
 
 
+class PublicationDirectoryChanged(OSError):
+    """The destination path no longer names the locked directory."""
+
+
+@dataclass(frozen=True)
+class PublicationDirectory:
+    path: Path
+    metadata: os.stat_result
+    descriptor: int | None = None
+
+    def require_current(self) -> None:
+        try:
+            current = self.path.lstat()
+        except (FileNotFoundError, NotADirectoryError) as error:
+            raise PublicationDirectoryChanged(self.path) from error
+        if not os.path.samestat(current, self.metadata):
+            raise PublicationDirectoryChanged(self.path)
+
+
 @contextmanager
-def lock_publication_directory(directory: Path) -> Iterator[None]:
+def lock_publication_directory(directory: Path) -> Iterator[PublicationDirectory]:
     """Serialize publication on this host without creating a lock file."""
     directory.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
-        with _windows_publication_lock(directory):
-            yield
+        metadata = directory.stat()
+        with _windows_publication_lock(metadata):
+            publication = PublicationDirectory(directory, metadata)
+            publication.require_current()
+            yield publication
         return
 
     import fcntl
@@ -39,17 +65,18 @@ def lock_publication_directory(directory: Path) -> Iterator[None]:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise PublicationBusy from error
-        yield
+        publication = PublicationDirectory(directory, os.fstat(descriptor), descriptor)
+        publication.require_current()
+        yield publication
     finally:
         os.close(descriptor)
 
 
 @contextmanager
-def _windows_publication_lock(directory: Path) -> Iterator[None]:
+def _windows_publication_lock(metadata: os.stat_result) -> Iterator[None]:
     import ctypes
     from ctypes import wintypes
 
-    metadata = directory.stat()
     name = f"Global\\Flameox.ClientPublication.{metadata.st_dev:x}.{metadata.st_ino:x}"
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
     create, wait = kernel.CreateMutexW, kernel.WaitForSingleObject
@@ -111,35 +138,64 @@ def atomic_write_bytes(
     mode: int = 0o600,
     replace_existing: bool = True,
     before_publish: Callable[[], None] | None = None,
+    publication: PublicationDirectory | None = None,
 ) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path: Path | None = None
+    if publication is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    elif publication.path != path.parent:
+        raise ValueError("The publication directory must be the destination's parent")
+    directory_fd = publication.descriptor if publication is not None else None
+    descriptor, temporary_path = _open_staged_file(path, directory_fd)
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as stream:
-            temporary_path = Path(stream.name)
-            os.chmod(temporary_path, mode)
+        with os.fdopen(descriptor, "wb") as stream:
+            if directory_fd is None:
+                os.chmod(temporary_path, mode)
+            else:
+                os.fchmod(stream.fileno(), mode)
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
+        if publication is not None:
+            publication.require_current()
         if before_publish is not None:
             before_publish()
-        if replace_existing:
-            os.replace(temporary_path, path)
-        elif os.name == "nt":
-            os.rename(temporary_path, path)
-        else:
-            os.link(temporary_path, path)
-            temporary_path.unlink()
-        fsync_directory(path.parent)
+        if publication is not None:
+            publication.require_current()
+        _publish_staged_file(temporary_path, path, directory_fd, replace_existing=replace_existing)
     finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+        with suppress(FileNotFoundError):
+            os.unlink(temporary_path, dir_fd=directory_fd)
+
+
+def _open_staged_file(path: Path, directory_fd: int | None) -> tuple[int, str]:
+    prefix = f".{path.name}."
+    if directory_fd is None:
+        return tempfile.mkstemp(dir=path.parent, prefix=prefix, suffix=".tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    for _ in range(tempfile.TMP_MAX):
+        name = f"{prefix}{secrets.token_hex(8)}.tmp"
+        try:
+            return os.open(name, flags, 0o600, dir_fd=directory_fd), name
+        except FileExistsError:
+            continue
+    raise FileExistsError("Could not allocate a temporary sibling for publication")
+
+
+def _publish_staged_file(
+    temporary_path: str, path: Path, directory_fd: int | None, *, replace_existing: bool
+) -> None:
+    target = path if directory_fd is None else path.name
+    if replace_existing:
+        os.replace(temporary_path, target, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+    elif os.name == "nt":
+        os.rename(temporary_path, path)
+    else:
+        os.link(temporary_path, target, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        os.unlink(temporary_path, dir_fd=directory_fd)
+    if directory_fd is None:
+        fsync_directory(path.parent)
+    else:
+        os.fsync(directory_fd)
 
 
 def atomic_write_text(
@@ -149,6 +205,7 @@ def atomic_write_text(
     mode: int = 0o600,
     replace_existing: bool = True,
     before_publish: Callable[[], None] | None = None,
+    publication: PublicationDirectory | None = None,
 ) -> None:
     atomic_write_bytes(
         path,
@@ -156,6 +213,7 @@ def atomic_write_text(
         mode=mode,
         replace_existing=replace_existing,
         before_publish=before_publish,
+        publication=publication,
     )
 
 

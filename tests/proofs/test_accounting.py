@@ -26,6 +26,7 @@ import pytest
         ("client_config_creation", ["sat", "unsat", "unsat", "unsat", "sat"]),
         ("client_config_selection", ["sat", "unsat", "unsat"]),
         ("cooperating_publication", ["sat", "unsat", "sat"]),
+        ("publication_directory", ["sat", "unsat", "unsat", "sat", "unsat"]),
     ],
 )
 def test_model_verdicts_match(problem: str, verdicts: list[str]) -> None:

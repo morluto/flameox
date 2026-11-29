@@ -536,7 +536,7 @@ def test_update_rejects_unforwardable_index_credentials_without_disclosing_value
 def test_update_reports_partial_publication_if_later_file_write_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from flameox.atomic import atomic_write_text
+    from flameox.atomic import PublicationDirectory, atomic_write_text
 
     monkeypatch.setenv("HOME", str(tmp_path))
     plans = plan_client_setup([SetupClient.CURSOR, SetupClient.CODEX], [], home=tmp_path)
@@ -549,12 +549,21 @@ def test_update_reports_partial_publication_if_later_file_write_fails(
     )
 
     def fail_codex(
-        path: Path, content: str, *, replace_existing: bool, before_publish: Callable[[], None]
+        path: Path,
+        content: str,
+        *,
+        replace_existing: bool,
+        before_publish: Callable[[], None],
+        publication: PublicationDirectory,
     ) -> None:
         if path == plans[-1].path:
             raise OSError("disk write failed")
         atomic_write_text(
-            path, content, replace_existing=replace_existing, before_publish=before_publish
+            path,
+            content,
+            replace_existing=replace_existing,
+            before_publish=before_publish,
+            publication=publication,
         )
 
     monkeypatch.setattr("flameox.setup.atomic_write_text", fail_codex)
