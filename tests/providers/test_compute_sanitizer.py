@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import PathSource
@@ -85,3 +88,31 @@ def test_compute_sanitizer_nested_stack_omission_marks_coverage_incomplete(
         assert result["coverage"]["complete"] is (frame_count == 1001)
     finally:
         runtime.close()
+
+
+@pytest.mark.process
+@settings(max_examples=5, deadline=None)
+@given(st.integers(1001, 1005), st.integers(1, 7))
+def test_sanitizer_histogram_counts_records_beyond_the_retained_witnesses(
+    memory: int, races: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        artifact = Path(directory) / "report.xml"
+        artifact.write_text(
+            "<ComputeSanitizerOutput>"
+            + "<record><kind>Precise</kind></record>" * memory
+            + "<record><kind>Race</kind></record>" * races
+            + "</ComputeSanitizerOutput>"
+        )
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            result = runtime.analyze(
+                "inspect_sanitizer_failures",
+                [PathSource(path=str(artifact), format="compute-sanitizer")],
+                {},
+            )
+        finally:
+            runtime.close()
+    assert result["blocks"][0]["values"] == {"memory_access": memory, "race": races}
+    assert result["coverage"]["rows_observed"] == memory + races
+    assert result["coverage"]["complete"] is False
