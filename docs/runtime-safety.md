@@ -132,10 +132,10 @@ resolves and hashes its sources before and after analysis. Cached perf, xctrace,
 conversions are reused only when the decoder’s timeout, RSS, and output ceilings match.
 Page size changes can reuse the conversion. If the cached output and
 its private copy cannot fit together, the runtime evicts the output and applies normal scratch
-admission to a fresh conversion.
+admission to a fresh conversion. Filesystem failures while preparing or verifying a private
+converter input report `IO_FAILURE`.
 Each V8 profile pass verifies the length and digest of the bytes it reads. The pstats and
 Compute Sanitizer workers also verify the admitted input before returning a successful result.
-
 
 Capture performs compatibility, invocation binding, executable, aggregate scratch, and provenance
 admission before allocating request scratch or executing workload and oracle processes. These

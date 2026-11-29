@@ -125,6 +125,7 @@ from flameox.runtime_contracts import (
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.scratch_usage import regular_file_sizes
 from flameox.source_files import (
+    DirectoryReadFailure,
     NativeMember,
     NativeSource,
     copy_verified_file,
@@ -2875,11 +2876,19 @@ class AnalysisRuntime:
             reserved_bytes=source.size_bytes + output_bytes,
             reserved_files=input_files + int(output_bytes > 0),
         )
-        if shutil.disk_usage(self.scratch).free - source.size_bytes < MINIMUM_FREE_STORAGE_BYTES:
-            raise RuntimeFailure("LIMIT_EXCEEDED", "Insufficient space to stage a native input.")
-        with tempfile.TemporaryDirectory(prefix="native-input-", dir=self.scratch) as directory:
-            staged = Path(directory) / input_name
+        with ExitStack() as scope:
             try:
+                if (
+                    shutil.disk_usage(self.scratch).free - source.size_bytes
+                    < MINIMUM_FREE_STORAGE_BYTES
+                ):
+                    raise RuntimeFailure(
+                        "LIMIT_EXCEEDED", "Insufficient space to stage a native input."
+                    )
+                directory = scope.enter_context(
+                    tempfile.TemporaryDirectory(prefix="native-input-", dir=self.scratch)
+                )
+                staged = Path(directory) / input_name
                 copy_verified_source(source, staged)
             except OSError as error:
                 raise RuntimeFailure(
@@ -2890,7 +2899,11 @@ class AnalysisRuntime:
                 digest, size, members = hash_path_members(
                     staged, max_bytes=source.size_bytes, max_files=input_files
                 )
-            except (OSError, RuntimeFailure) as error:
+            except (DirectoryReadFailure, OSError) as error:
+                raise RuntimeFailure(
+                    "IO_FAILURE", "Could not verify the private native input."
+                ) from error
+            except RuntimeFailure as error:
                 raise RuntimeFailure(
                     "DECODE_FAILURE", "Reader modified its private native input."
                 ) from error
