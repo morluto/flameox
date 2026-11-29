@@ -300,7 +300,9 @@ remain independent of which supported frame population was requested.
 OTLP encoding comes from native content rather than the artifact filename, including after
 preservation relocates JSON into an extensionless payload. Ambiguous protobuf prefixes are
 validated as protobuf when JSON decoding fails. The reader accepts native hexadecimal trace, span,
-parent, and link IDs as well as base64 IDs from generic Protobuf JSON writers. Within one span,
+parent, and link IDs as well as base64 IDs from generic Protobuf JSON writers. A supplied all-zero
+identifier carries the invalid-ID prefix and a field-specific limitation. An omitted parent ID
+identifies a root span. Within one span,
 lifecycle transitions at the same timestamp place the start first, followed by events in native
 order, then the end. See the [OTLP JSON encoding](https://opentelemetry.io/docs/specs/otlp/#json-protobuf-encoding).
 
