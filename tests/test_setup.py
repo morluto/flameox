@@ -55,39 +55,31 @@ else:
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("client", [SetupClient.CLAUDE, SetupClient.CURSOR, SetupClient.GEMINI])
-def test_json_clients_get_a_pinned_global_launcher(client: SetupClient, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "client", [SetupClient.CLAUDE, SetupClient.CURSOR, SetupClient.GEMINI, SetupClient.ANTIGRAVITY]
+)
+def test_json_launcher_lifecycle_preserves_neighbors_and_current_bytes(
+    client: SetupClient, tmp_path: Path
+) -> None:
+    path = client.active_config_path(tmp_path)
+    if client is not SetupClient.CLAUDE:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"theme":"dark","mcpServers":{"other":{"command":"other"}}}')
     plan = plan_client_setup([client], [], home=tmp_path)[0]
-    result = apply_client_setup([plan])[0]
-
-    entry = json.loads(plan.path.read_text())["mcpServers"]["flameox"]
-    assert result.action == "created"
+    assert apply_client_setup([plan])[0].action == "created"
+    document = json.loads(path.read_bytes())
+    entry = document["mcpServers"]["flameox"]
     assert entry["command"] == "uvx"
     assert entry["args"][-3:] == ["flameox", "mcp", "serve"]
     assert f"flameox=={__version__}" in entry["args"]
-
-
-def test_setup_preserves_existing_client_configuration_and_is_idempotent(
-    tmp_path: Path,
-) -> None:
-    config = tmp_path / ".cursor" / "mcp.json"
-    config.parent.mkdir(parents=True)
-    original = '{"theme":"dark","mcpServers":{"other":{"command":"other"}}}'
-    config.write_text(original)
-
-    plan = plan_client_setup([SetupClient.CURSOR], [], home=tmp_path)[0]
-    assert apply_client_setup([plan])[0].action == "created"
-    updated = json.loads(config.read_text())
-    assert updated["theme"] == "dark"
-    assert updated["mcpServers"]["other"] == {"command": "other"}
-    assert "flameox" in updated["mcpServers"]
-
-    custom_format = json.dumps(updated, separators=(",", ":"))
-    config.write_text(custom_format)
-    repeated = plan_client_setup([SetupClient.CURSOR], [], home=tmp_path)[0]
-    assert repeated.content == custom_format
+    if client is not SetupClient.CLAUDE:
+        assert document["theme"] == "dark"
+        assert document["mcpServers"]["other"] == {"command": "other"}
+    reformatted = json.dumps(document, separators=(",", ":")).encode()
+    path.write_bytes(reformatted)
+    repeated = plan_client_setup([client], [], home=tmp_path)[0]
     assert apply_client_setup([repeated])[0].action == "already_current"
-    assert config.read_text() == custom_format
+    assert repeated.content.encode() == path.read_bytes() == reformatted
 
 
 @pytest.mark.parametrize("prefix", ["", "\ufeff"])
@@ -224,3 +216,80 @@ def test_path_cli_advisory_is_bounded_nonfatal_and_settles_children(
         release.touch()
         time.sleep(1)
         assert not finished.exists()
+
+
+@pytest.mark.parametrize("ending", ["\r", "\r\n", "\n"])
+def test_apply_compares_original_configuration_bytes(tmp_path: Path, ending: str) -> None:
+
+    path = SetupClient.CURSOR.active_config_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(("{}" + ending).encode())
+    plans = plan_client_setup([SetupClient.CURSOR], [], home=tmp_path)
+    changed = b"{}\r\n" if ending == "\n" else b"{}\n"
+    path.write_bytes(changed)
+    with pytest.raises(SetupFailure, match="changed during setup"):
+        apply_client_setup(plans)
+    assert path.read_bytes() == changed
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"])
+def test_opencode_repairs_launcher_types_and_retains_unowned_fields(
+    tmp_path: Path, ending: str
+) -> None:
+    client = SetupClient.OPENCODE
+    setup = plan_client_setup([client], [], home=tmp_path)[0]
+    entry = json5.loads(setup.content)["mcp"]["flameox"]
+    entry["enabled"] = 1
+    source = json.dumps({"mcp": {"flameox": entry}}).replace(
+        '"enabled": 1', '"enabled": 1, "environment": { // keep me' + ending + '"KEY": "value" }'
+    )
+    setup.path.parent.mkdir(parents=True, exist_ok=True)
+    setup.path.write_bytes(source.encode())
+    repaired = plan_client_setup([client], [], home=tmp_path)[0]
+    assert repaired.content == source.replace('"enabled": 1', '"enabled": true')
+    apply_client_setup([repaired])
+    assert plan_client_setup([client], [], home=tmp_path)[0].action == "already_current"
+
+
+@pytest.mark.parametrize("key", [r"\u0061", "a\u0301"])
+def test_opencode_edits_json5_identifiers_by_decoded_key(tmp_path: Path, key: str) -> None:
+    path = SetupClient.OPENCODE.active_config_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(r"{mcp:{flameox:{\u0063ommand:[], " + key + ":42}}}")
+    plan = plan_client_setup([SetupClient.OPENCODE], [], home=tmp_path)[0]
+    assert key + ":42" in plan.content
+    assert json5.loads(plan.content, allow_duplicate_keys=False)["mcp"]["flameox"]["command"][
+        -2:
+    ] == ["mcp", "serve"]
+
+
+@pytest.mark.parametrize("client", list(SetupClient))
+def test_preparation_rejects_provider_drift_before_verifying_or_writing(
+    client: SetupClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from flameox.setup import prepare_providers
+
+    plans = plan_client_setup([client], ["memray"], home=tmp_path)
+
+    def unexpected_verify(*args: object, **kwargs: object) -> None:
+        pytest.fail("Launch plan drift reached release verification")
+
+    monkeypatch.setattr("flameox.setup.verify_releases", unexpected_verify)
+    with pytest.raises(SetupFailure, match="Provider selection"):
+        prepare_providers(plans, [], 10)
+    assert not plans[0].path.exists()
+
+
+@pytest.mark.parametrize("trivia", ["/* launcher */ ", "// installed provider\r\n", "\t"])
+def test_opencode_changing_provider_only_edits_the_pin(tmp_path: Path, trivia: str) -> None:
+    client = SetupClient.OPENCODE
+    plan = plan_client_setup([client], [], home=tmp_path)[0]
+    source = plan.content.replace('"uvx"', trivia + "'uvx'").replace(
+        '"--from"', "'--from'" + trivia
+    )
+    plan.path.parent.mkdir(parents=True, exist_ok=True)
+    plan.path.write_bytes(source.encode())
+    changed = plan_client_setup([client], ["memray"], home=tmp_path)[0]
+    assert changed.content == source.replace(
+        f"flameox=={__version__}", f"flameox[memory]=={__version__}"
+    )
