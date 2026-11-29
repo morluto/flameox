@@ -53,8 +53,10 @@ def _duration_ns(metric: MetricValue | None) -> int | None:
     factor = _TIME_FACTORS.get(metric.unit)
     if factor is None or value < 0:
         return None
-    scaled = value * factor
-    if not 0 <= scaled <= sys.float_info.max:
+    if not value <= sys.float_info.max:
+        raise ValueError("duration exceeds finite nanosecond bounds")
+    scaled = (Fraction(value) if isinstance(value, float) else value) * factor
+    if scaled > sys.float_info.max:
         raise ValueError("duration exceeds finite nanosecond bounds")
     return round(scaled)
 
