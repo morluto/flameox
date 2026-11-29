@@ -380,31 +380,51 @@ def test_slice_native_identifiers_are_independent_across_pages(
         pytest.skip("A native Trace Processor executable is required")
     correlation_text, external_text = str(correlation), str(external)
     observations = [
-        ({"correlation": correlation, "external id": external}, (correlation_text, external_text)),
         (
-            {"correlationId": external_text, "External id": correlation_text},
-            (external_text, correlation_text),
+            {"correlation": correlation, "external id": external, "device": 4, "stream": 23},
+            (correlation_text, external_text, "4", "23"),
         ),
         (
-            {"Correlation ID": correlation_text, "correlation": correlation},
-            (correlation_text, None),
+            {
+                "correlationId": external_text,
+                "External id": correlation_text,
+                "deviceId": "10",
+                "streamId": "9",
+            },
+            (external_text, correlation_text, "10", "9"),
         ),
-        ({"External id": external}, (None, external_text)),
+        (
+            {
+                "Correlation ID": correlation_text,
+                "correlation": correlation,
+                "Device": "4",
+                "device": 4,
+                "stream": 11,
+                "streamId": 9,
+            },
+            (correlation_text, None, "4", None),
+        ),
+        ({"External id": external, "Stream": 23}, (None, external_text, None, "23")),
         (
             {
                 "correlation": correlation_text,
                 "Correlation ID": correlation_text + "x",
                 "external id": external_text,
+                "device": 2,
+                "deviceId": "10",
+                "stream": 11,
             },
-            (None, external_text),
+            (None, external_text, None, "11"),
         ),
         (
             {
                 "correlationId": correlation_text,
                 "External id": external_text,
                 "external id": external_text + "x",
+                "streamId": "9",
+                "Stream": 9,
             },
-            (correlation_text, None),
+            (correlation_text, None, None, "9"),
         ),
     ]
     with TemporaryDirectory() as directory:
@@ -424,7 +444,7 @@ def test_slice_native_identifiers_are_independent_across_pages(
         finally:
             runtime.close()
     observed = [
-        (row["correlation_id"], row.get("external_id"))
+        (row["correlation_id"], row.get("external_id"), row["device"], row["stream"])
         for page in (first, second)
         for row in page["blocks"][1]["rows"]
     ]
