@@ -981,10 +981,10 @@ class ExperimentDesign(StrictModel):
 
 def _valid_environment(value: dict[str, str]) -> dict[str, str]:
     if any(
-        not is_valid_environment_entry(key, item) or len(key) > 256 or len(item) > 8192
+        len(key) > 256 or len(item) > 8192 or not is_valid_environment_entry(key, item)
         for key, item in value.items()
     ):
-        raise ValueError("environment overrides must be bounded names and values")
+        raise ValueError("environment overrides must be bounded UTF-8 names and values")
     blocked = blocked_environment_override(value)
     if blocked is not None:
         raise ValueError("an environment override name is blocked by policy")
