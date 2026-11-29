@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 from urllib.parse import quote
 
 import pytest
@@ -113,6 +115,92 @@ def test_sarif_decodes_escaped_path_delimiters_once_in_relative_and_file_uris(
         (0, filename),
         (4, filename),
     ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Uses native source names containing ASCII controls")
+@given(control=st.sampled_from(["\t", "\r", "\n"]), stem=st.text("abc", min_size=1, max_size=8))
+@example(control="\t", stem="src")
+def test_sarif_uri_controls_require_percent_encoding(control: str, stem: str) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        artifact = root / "native.sarif"
+        filename = f"{stem}{control}work.py"
+        prefix = root.as_uri() + "/"
+        uris = [prefix + quote(filename), prefix + filename, " " + prefix + quote(filename)]
+        run = {
+            "tool": {"driver": {"name": "scanner"}},
+            "results": [
+                {
+                    "message": {"text": "candidate"},
+                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
+                }
+                for uri in uris
+            ],
+        }
+        artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "inspect_performance_candidates", [PathSource(path=str(artifact))], {}
+            )
+        finally:
+            runtime.close()
+    values = result["blocks"][0]["values"]
+    assert (values["normalized_count"], values["invalid_count"]) == (1, 2)
+    assert [row["relative_path"] for row in result["blocks"][1]["rows"]] == [filename]
+
+
+@given(first=st.sampled_from([None, False, 7, "bad", []]))
+@example(first=[])
+def test_sarif_never_promotes_a_later_location_over_a_malformed_first(first: object) -> None:
+    location = {"physicalLocation": {"artifactLocation": {"uri": "work.py"}}}
+    run = {
+        "tool": {"driver": {"name": "scanner"}},
+        "results": [
+            {"message": {"text": "invalid first"}, "locations": [first, location]},
+            {"message": {"text": "valid first"}, "locations": [location, first]},
+        ],
+    }
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "native.sarif"
+        artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "inspect_performance_candidates", [PathSource(path=str(artifact))], {}
+            )
+        finally:
+            runtime.close()
+    values = result["blocks"][0]["values"]
+    assert (values["normalized_count"], values["invalid_count"]) == (1, 1)
+    assert [row["result_index"] for row in result["blocks"][1]["rows"]] == [1]
+
+
+@pytest.mark.parametrize("native_value", ["native_excerpt_marker", "1e9999999999999999999"])
+def test_sarif_partial_diagnostics_keep_rows_without_backend_excerpts(
+    tmp_path: Path, native_value: str
+) -> None:
+    artifact = tmp_path / "native.sarif"
+    finding = {
+        "message": {"text": "candidate"},
+        "locations": [{"physicalLocation": {"artifactLocation": {"uri": "work.py"}}}],
+    }
+    prefix = json.dumps(
+        {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "scan"}}, "results": [finding]}]}
+    )
+    artifact.write_text(prefix[:-1] + ',"properties":{"nativeOnly":' + native_value + "}}")
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        result = runtime.analyze(
+            "inspect_performance_candidates", [PathSource(path=str(artifact))], {}
+        )
+    finally:
+        runtime.close()
+    assert result["coverage"]["complete"] is False
+    assert [row["relative_path"] for row in result["blocks"][1]["rows"]] == ["work.py"]
+    assert "parsing stopped" in " ".join(result["limitations"])
+    assert native_value not in json.dumps(result)
 
 
 @pytest.mark.golden
@@ -273,9 +361,14 @@ def test_sarif_malformed_collections_never_claim_complete_empty_evidence(
         runtime.close()
 
 
+@pytest.mark.parametrize("change", ["unchanged", "renamed", "excluded"])
 def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
     tmp_path: Path,
+    change: str,
 ) -> None:
+    (tmp_path / "src").mkdir()
+    alias = tmp_path / "generated"
+    alias.symlink_to(tmp_path / "src", target_is_directory=True)
     artifact = tmp_path / "native.sarif"
     artifact.write_text(
         json.dumps(
@@ -295,7 +388,7 @@ def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
                                     }
                                 ],
                             }
-                            for name in ("first.py", "second.py")
+                            for name in ("generated/first.py", "src/second.py", "src/third.py")
                         ],
                     }
                 ],
@@ -307,7 +400,7 @@ def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
         first = runtime.analyze(
             "inspect_performance_candidates",
             [PathSource(path=str(artifact))],
-            {},
+            {"include_paths": ["src/*"]},
             limits=RequestLimits(max_rows=1),
         )
         runtime.preserve_evidence(first["analysis_id"])
@@ -316,17 +409,34 @@ def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
         assert handoff["options"]["source_root"] == str(tmp_path.resolve())
     finally:
         runtime.close()
+    artifact.unlink()
+    if change != "unchanged":
+        target = tmp_path / ("src/renamed" if change == "renamed" else "excluded")
+        target.mkdir()
+        alias.unlink()
+        alias.symlink_to(target, target_is_directory=True)
     reopened = AnalysisRuntime(evidence_directory=tmp_path / "store")
     try:
-        second = reopened.analyze(
-            handoff["operation"],
-            [EvidenceSource.model_validate(item) for item in handoff["sources"]],
-            handoff["options"],
-            limits=RequestLimits.model_validate(handoff["limits"]),
-            continuation=handoff["continuation"],
-        )
-        assert second["blocks"][1]["rows"][0]["relative_path"] == "second.py"
-        assert second["coverage"]["complete"] is True
+
+        def resume(token: str) -> dict[str, Any]:
+            return reopened.analyze(
+                handoff["operation"],
+                [EvidenceSource.model_validate(item) for item in handoff["sources"]],
+                handoff["options"],
+                limits=RequestLimits.model_validate(handoff["limits"]),
+                continuation=token,
+            )
+
+        if change == "unchanged":
+            second = resume(handoff["continuation"])
+            assert second["blocks"][1]["rows"][0]["relative_path"] == "src/second.py"
+            third = resume(second["continuation"])
+            assert third["blocks"][1]["rows"][0]["relative_path"] == "src/third.py"
+            assert third["coverage"]["complete"] is True
+        else:
+            with pytest.raises(RuntimeFailure) as error:
+                resume(handoff["continuation"])
+            assert error.value.code == "INVALID_INPUT"
     finally:
         reopened.close()
 

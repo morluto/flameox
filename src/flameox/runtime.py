@@ -33,7 +33,12 @@ from flameox.adapters.artifact_preview import iter_preview_rows
 from flameox.adapters.text_preview import iter_text_fragments
 from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
-from flameox.capture_outcome import CaptureSucceeded, assess_capture, oracle_status
+from flameox.capture_outcome import (
+    CaptureProcessAttempt,
+    CaptureSucceeded,
+    assess_capture,
+    oracle_status,
+)
 from flameox.capture_plan import plan_capture
 from flameox.capture_provenance import artifact_rejection, limit_receipt, terminal_metadata_envelope
 from flameox.command_binding import ExecutableResolver
@@ -53,10 +58,10 @@ from flameox.execution import (
     SubprocessBroker,
 )
 from flameox.experiments import experiment_blocks
-from flameox.filesystem import open_binary
+from flameox.filesystem import open_binary, resolve_directory
 from flameox.pagination import analysis_continuation, analysis_offset
 from flameox.paths import default_data_directory
-from flameox.process_models import ProcessResult, process_exit_code, process_returncode
+from flameox.process_models import ProcessResult, process_exit_code
 from flameox.providers.aiperf import AIPerfProvider
 from flameox.providers.availability import (
     SYSTEM_PROVIDER_GUIDANCE,
@@ -120,10 +125,12 @@ from flameox.runtime_contracts import (
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.scratch_usage import ScratchCommitment, ScratchReservation, scratch_commitment
 from flameox.source_files import (
+    NativeMember,
     NativeSource,
     copy_verified_file,
-    hash_path,
+    hash_path_members,
     sha256_file,
+    verify_source_identity,
 )
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
 
@@ -187,6 +194,27 @@ class BoundCapture:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class AdmittedCapture:
+    executions: tuple[BoundCapture, ...]
+    diagnostic_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class _CaptureSettled:
+    """The root stays pinned while finalization reads its captured artifacts."""
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedConversion:
+    path: Path
+    output: NativeSource
+
+
+type _ScratchKey = tuple[str, str] | ConversionKey
+type _ScratchArtifact = NativeSource | _CachedConversion
+
+
 class _SessionState(Enum):
     ACTIVE = auto()
     CLOSING = auto()
@@ -248,7 +276,7 @@ class AnalysisRuntime:
         self.rescues: OrderedDict[tuple[str, str], RescueReceipt] = OrderedDict()
         self.scratch_artifacts: OrderedDict[tuple[str, str], Path] = OrderedDict()
         self._protected_sources: set[Path] = set()
-        self._capture_reservations: dict[Path, ScratchReservation] = {}
+        self._active_capture_scratch: dict[Path, ScratchReservation | _CaptureSettled] = {}
         self._request_lock = anyio.Lock()
         self._active_preparations = 0
         self.dependencies = ProviderDependencies(
@@ -299,7 +327,7 @@ class AnalysisRuntime:
             return
         if (
             self._request_lock.statistics().locked
-            or self._capture_reservations
+            or self._active_capture_scratch
             or self._active_preparations
         ):
             raise RuntimeFailure("SESSION_BUSY", "Finish or cancel active requests before closing")
@@ -384,7 +412,7 @@ class AnalysisRuntime:
         for root in capture_roots:
             if not self._analysis_retains_scratch(root) and not any(
                 self._scratch_paths_overlap(path, root)
-                for path in self._protected_sources | self._capture_reservations.keys()
+                for path in self._protected_sources | self._active_capture_scratch.keys()
             ):
                 shutil.rmtree(root, ignore_errors=True)
                 for key, path in list(self.scratch_artifacts.items()):
@@ -423,7 +451,7 @@ class AnalysisRuntime:
         reserved_bytes: int = 0,
         reserved_files: int = 0,
     ) -> None:
-        commitments = self._capture_reservations.values()
+        commitments = self._pending_capture_reservations().values()
         if (
             reserved_bytes + sum(reservation.size_bytes for reservation in commitments)
             > MAX_SESSION_SCRATCH_BYTES
@@ -436,7 +464,7 @@ class AnalysisRuntime:
         usage = self._scratch_commitment()
         protected = (
             self._protected_sources
-            | self._capture_reservations.keys()
+            | self._active_capture_scratch.keys()
             | ({protected_root} if protected_root is not None else set())
         )
         while (
@@ -576,7 +604,8 @@ class AnalysisRuntime:
             validated = validated.model_copy(update={"source_root": str(resolved[0].path.parent)})
         if isinstance(validated, CpuHotspotArguments):
             validated.validate_formats(item.format for item in resolved)
-        identity = {
+        implementation = self._projection_runtime_identity(operation, resolved)
+        identity: dict[str, Any] = {
             "operation": operation,
             "inputs": [
                 {
@@ -591,8 +620,28 @@ class AnalysisRuntime:
             ],
             "arguments": validated.model_dump(mode="json"),
             "limits": selected_limits.model_dump(mode="json"),
-            "projection_implementation": self._projection_runtime_identity(operation, resolved),
+            "projection_implementation": implementation,
         }
+        projection_key = hashlib.sha256(canonical_bytes(identity)).hexdigest()
+
+        def project() -> ProviderAnalysis | None:
+            return self._provider_projection(
+                projection_key,
+                operation=operation,
+                sources=resolved,
+                arguments=validated.model_dump(mode="python"),
+                limits=selected_limits,
+            )
+
+        # SARIF resolves source paths against the live workspace. The same native
+        # report and filters can select different rows when a symlink changes.
+        provider_analysis = project() if isinstance(validated, StaticArguments) else None
+        if provider_analysis is not None:
+            population = hashlib.sha256(canonical_bytes(provider_analysis.blocks)).hexdigest()
+            identity = {
+                **identity,
+                "projection_implementation": {**implementation, "candidate_population": population},
+            }
         default_offset = validated.offset if isinstance(validated, PreviewArguments) else 0
         offset = analysis_offset(continuation, identity, default_offset)
         analysis_request = {**identity, "offset": offset}
@@ -616,14 +665,8 @@ class AnalysisRuntime:
         if cached := self.analyses.get(analysis_id):
             self.analyses.move_to_end(analysis_id)
             return self._copy_result(cached.result)
-        projection_key = hashlib.sha256(canonical_bytes(identity)).hexdigest()
-        provider_analysis = self._provider_projection(
-            projection_key,
-            operation=operation,
-            sources=resolved,
-            arguments=validated.model_dump(mode="python"),
-            limits=selected_limits,
-        )
+        if provider_analysis is None:
+            provider_analysis = project()
         if provider_analysis is None and spec.name != "preview_artifact":
             raise RuntimeFailure(
                 "UNSUPPORTED_FORMAT",
@@ -696,19 +739,7 @@ class AnalysisRuntime:
             }
             limitations = provider_analysis.limitations
         for source in resolved:
-            current_identity = hash_path(
-                source.path,
-                max_bytes=selected_limits.max_input_bytes,
-                max_files=selected_limits.max_input_files,
-            )
-            if current_identity != (
-                source.sha256,
-                source.size_bytes,
-                source.directory_file_count,
-            ):
-                raise RuntimeFailure(
-                    "MISSING_OR_CHANGED_INPUT", f"Input changed during analysis: {source.path}"
-                )
+            verify_source_identity(source)
         result: dict[str, Any] = {
             "analysis_id": analysis_id,
             "operation": operation,
@@ -804,6 +835,18 @@ class AnalysisRuntime:
         self, operation: str, sources: Sequence[NativeSource]
     ) -> dict[str, str]:
         identity = {"flameox": __version__}
+        if operation in {"preview_artifact", "inspect_triton_autotune"} and any(
+            source.is_directory for source in sources
+        ):
+            identity["directory_order"] = "posix-parts-v1"
+        if operation == "inspect_trace_window" and any(
+            source.format == "otlp" for source in sources
+        ):
+            identity["otlp_window"] = "valid-interval-v1"
+        if operation in NSYS_OPERATIONS and any(
+            source.format in {"nsys-parquet", "nsys-rep"} for source in sources
+        ):
+            identity["nsys_table_order"] = "filename-v1"
         required_tools: list[tuple[str, NativeSource]] = []
         for source in sources:
             if source.format == "perf-data" and operation in {
@@ -923,22 +966,15 @@ class AnalysisRuntime:
             target.console_output == "full" or target.provider_id == "direct" or has_oracle
         )
         full_oracle_output = target.console_output == "full"
-        diagnostic_bytes = 0
         cwd = self._resolve_capture_cwd(target.cwd)
         async with self._capture_scope() as request_scratch:
 
-            def admit() -> list[BoundCapture]:
-                nonlocal diagnostic_bytes
+            def admit() -> AdmittedCapture:
                 bound_captures: list[BoundCapture] = []
                 probed_workloads: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
                 for sequence_number, block, case in sequence:
                     argv = case.argv or target.argv
-                    environment = {**target.environment, **case.environment}
-                    if len(environment) > 32:
-                        raise RuntimeFailure(
-                            "INVALID_INPUT",
-                            "merged capture environment must contain at most 32 entries",
-                        )
+                    environment = plan.case_environments[case.name]
                     directory = request_scratch / f"case-{sequence_number:04d}"
                     workload_binding = self._require_host_tool(
                         argv[0], cwd=cwd, environment={**os.environ, **environment}
@@ -1039,13 +1075,13 @@ class AnalysisRuntime:
                 for item in bound_captures:
                     item.directory.mkdir()
                     item.invocation.prepare_support()
-                return bound_captures
+                return AdmittedCapture(tuple(bound_captures), diagnostic_bytes)
 
-            bound_captures = await self.run_in_request(admit)
+            admitted = await self.run_in_request(admit)
             captured: list[NativeSource] = []
             analysis_sources: list[NativeSource] = []
             executions: list[dict[str, Any]] = []
-            for item in bound_captures:
+            for item in admitted.executions:
                 sequence_number, block, case = item.sequence_number, item.block, item.case
                 role_prefix = capture_role_prefix(sequence_number)
                 if progress:
@@ -1053,10 +1089,6 @@ class AnalysisRuntime:
                 environment, directory = item.environment, item.directory
                 invocation = item.invocation
                 binding = item.collector_binding
-                failure_code: str | None = None
-                receipt: ExecutionOutcome | ProcessExecutionError | None = None
-                process = None
-                containment = "broker"
                 try:
                     self._revalidate_executable(item.workload_binding)
                     request = ExecutionRequest(
@@ -1068,7 +1100,7 @@ class AnalysisRuntime:
                         allowed_working_roots=(cwd,),
                         timeout_seconds=target.budget.timeout_seconds,
                         max_output_bytes=selected_limits.max_output_bytes,
-                        diagnostic_bytes=None if full_output else diagnostic_bytes,
+                        diagnostic_bytes=None if full_output else admitted.diagnostic_bytes,
                         output_directory=request_scratch / f"console-{sequence_number:04d}"
                         if full_output
                         else None,
@@ -1082,22 +1114,16 @@ class AnalysisRuntime:
                             )
                         ),
                     )
-                    outcome = await self.broker.run(request)
-                    receipt = outcome
-                    process = outcome.process
-                    containment = outcome.containment.value
+                    attempt = CaptureProcessAttempt(await self.broker.run(request))
                 except ProcessExecutionError as error:
-                    receipt = error
-                    process = error.process
-                    containment = "broker"
-                    failure_code = error.code.value
+                    attempt = CaptureProcessAttempt(error)
                 except (DomainError, RuntimeFailure) as error:
                     if not executions:
                         raise
-                    failure_code = str(error.code)
+                    attempt = CaptureProcessAttempt(error)
                 output_sources: list[NativeSource] = []
                 console_metadata: dict[str, Any] = {}
-                if receipt is not None:
+                if (receipt := attempt.receipt) is not None:
                     output_sources, console_metadata = await self.run_in_request(
                         partial(
                             self._capture_console_output,
@@ -1148,10 +1174,11 @@ class AnalysisRuntime:
                         captured_native = replace(native, role=role_prefix + native.role)
                         captured.append(captured_native)
                         analysis_sources.append(captured_native)
-                returncode = process_returncode(process.termination) if process else None
+                process = attempt.process
+                returncode = attempt.returncode
                 verdict = assess_capture(
                     returncode,
-                    failure_code,
+                    attempt.failure_code,
                     missing_artifacts=bool(missing_artifact_roles),
                     rejected_artifacts=bool(artifact_rejections),
                 )
@@ -1162,16 +1189,18 @@ class AnalysisRuntime:
                     and experiment.semantic_oracle is not None
                 ):
                     oracle_argv = experiment.semantic_oracle
+                    sink = receipt.output_sink if receipt is not None else None
+                    if sink is None:
+                        raise RuntimeFailure(
+                            "EXECUTION_FAILURE", "Semantic oracle requires disk-backed output."
+                        )
                     oracle_environment = {
                         **environment,
-                        SEMANTIC_ORACLE_STDOUT_ENV: str(output_sources[0].path),
-                        SEMANTIC_ORACLE_STDERR_ENV: str(output_sources[1].path),
+                        SEMANTIC_ORACLE_STDOUT_ENV: str(sink.stdout_path),
+                        SEMANTIC_ORACLE_STDERR_ENV: str(sink.stderr_path),
                     }
                     oracle_binding = item.oracle_binding
                     assert oracle_binding is not None
-                    oracle_process = None
-                    oracle_receipt: ExecutionOutcome | ProcessExecutionError | None = None
-                    oracle_failure_code: str | None = None
                     try:
                         oracle_request = ExecutionRequest(
                             argv=tuple(oracle_argv),
@@ -1182,7 +1211,9 @@ class AnalysisRuntime:
                             allowed_working_roots=(cwd,),
                             timeout_seconds=target.budget.timeout_seconds,
                             max_output_bytes=selected_limits.max_output_bytes,
-                            diagnostic_bytes=None if full_oracle_output else diagnostic_bytes,
+                            diagnostic_bytes=None
+                            if full_oracle_output
+                            else admitted.diagnostic_bytes,
                             output_directory=request_scratch
                             / f"oracle-console-{sequence_number:04d}"
                             if full_oracle_output
@@ -1197,19 +1228,13 @@ class AnalysisRuntime:
                                 )
                             ),
                         )
-                        oracle_outcome = await self.broker.run(oracle_request)
-                        oracle_receipt = oracle_outcome
-                        oracle_process = oracle_outcome.process
-                    except ProcessExecutionError as error:
-                        oracle_receipt = error
-                        oracle_process = error.process
-                        oracle_failure_code = error.code.value
-                    except (DomainError, RuntimeFailure) as error:
-                        oracle_failure_code = (
-                            error.code.value if isinstance(error, DomainError) else error.code
+                        oracle_attempt = CaptureProcessAttempt(
+                            await self.broker.run(oracle_request)
                         )
+                    except (DomainError, RuntimeFailure) as error:
+                        oracle_attempt = CaptureProcessAttempt(error)
                     oracle_metadata: dict[str, Any] = {}
-                    if oracle_receipt is not None:
+                    if (oracle_receipt := oracle_attempt.receipt) is not None:
                         oracle_sources, oracle_metadata = await self.run_in_request(
                             partial(
                                 self._capture_console_output,
@@ -1219,18 +1244,15 @@ class AnalysisRuntime:
                             )
                         )
                         captured.extend(oracle_sources)
-                    oracle_returncode = (
-                        process_returncode(oracle_process.termination)
-                        if oracle_process is not None
-                        else None
-                    )
-                    oracle_verdict = oracle_status(oracle_returncode, oracle_failure_code)
+                    oracle_process = oracle_attempt.process
+                    oracle_returncode = oracle_attempt.returncode
+                    oracle_verdict = oracle_status(oracle_returncode, oracle_attempt.failure_code)
                     verdict = verdict.after_oracle(oracle_verdict)
                     oracle = {
                         "argv": oracle_argv,
                         "returncode": oracle_returncode,
                         "status": oracle_verdict,
-                        "failure_code": oracle_failure_code,
+                        "failure_code": oracle_attempt.failure_code,
                         "limit": self._terminated_limit(
                             oracle_process, selected_limits, target.budget
                         )
@@ -1255,7 +1277,7 @@ class AnalysisRuntime:
                         "artifact_rejections": artifact_rejections,
                         "semantic_oracle": oracle,
                         "wall_time_ns": process.wall_time_ns if process else None,
-                        "containment": containment,
+                        "containment": attempt.containment,
                         "limit": self._terminated_limit(process, selected_limits, target.budget)
                         if process
                         else None,
@@ -1272,6 +1294,7 @@ class AnalysisRuntime:
                     await progress(sequence_number, total, f"captured {case.name} block {block}")
 
             def finish_analysis() -> tuple[dict[str, Any], dict[str, Any] | None] | RuntimeFailure:
+                self._active_capture_scratch[request_scratch] = _CaptureSettled()
                 try:
                     if not analysis_sources:
                         raise RuntimeFailure(
@@ -1399,7 +1422,14 @@ class AnalysisRuntime:
             ("stdout", sink.stdout_path, sink.stdout_bytes),
             ("stderr", sink.stderr_path, sink.stderr_bytes),
         ):
-            digest, size = sha256_file(path)
+            try:
+                digest, size = sha256_file(path, max_bytes=expected_size)
+            except RuntimeFailure as error:
+                if error.code != "LIMIT_EXCEEDED":
+                    raise
+                raise RuntimeFailure(
+                    "MISSING_OR_CHANGED_INPUT", "Captured output changed after broker settlement."
+                ) from error
             if size != expected_size:
                 raise RuntimeFailure(
                     "MISSING_OR_CHANGED_INPUT", "Captured output changed after broker settlement."
@@ -1748,7 +1778,7 @@ class AnalysisRuntime:
             reserved_bytes += sum(len(content) for _, content in invocation.support_files)
             reserved_files += len(invocation.support_files)
         self._prune_scratch(reserved_bytes=reserved_bytes, reserved_files=reserved_files)
-        self._capture_reservations[request_scratch] = ScratchReservation(
+        self._active_capture_scratch[request_scratch] = ScratchReservation(
             reserved_bytes, reserved_files
         )
 
@@ -1866,16 +1896,15 @@ class AnalysisRuntime:
     def preflight_rescue_destination(self, destination: str) -> str:
         """Validate a new rescue store before an expensive request begins."""
         self._require_active_session()
-        selected = self._rescue_destination(destination)
         try:
-            parent_is_directory = selected.parent.is_dir()
+            selected = self._rescue_destination(destination)
             destination_exists = os.path.lexists(selected)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise RuntimeFailure("INVALID_INPUT", "Rescue destination parent must exist") from exc
         except OSError as exc:
             raise RuntimeFailure(
                 "REPOSITORY_IO_FAILURE", "Rescue destination could not be validated."
             ) from exc
-        if not parent_is_directory:
-            raise RuntimeFailure("INVALID_INPUT", "Rescue destination parent must exist")
         if destination_exists:
             raise RuntimeFailure(
                 "INVALID_INPUT", "Rescue destination must be a new path that does not exist"
@@ -1890,7 +1919,12 @@ class AnalysisRuntime:
         self, analysis_id: str, destination: str
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         self._require_active_session()
-        selected = self._rescue_destination(destination)
+        try:
+            selected = self._rescue_destination(destination)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise RuntimeFailure(
+                "REPOSITORY_IO_FAILURE", "Session evidence could not be rescued."
+            ) from exc
         rescue_key = (analysis_id, str(selected))
         rescues = self.rescues
         previous = rescues.get(rescue_key)
@@ -1999,12 +2033,21 @@ class AnalysisRuntime:
         supplied = Path(destination)
         if not supplied.is_absolute():
             raise RuntimeFailure("INVALID_INPUT", "Rescue destination must be an absolute path")
-        selected = Path(os.path.abspath(supplied))
-        configured = self.repository.root
         try:
-            overlaps = self._paths_overlap(selected, configured) or self._paths_overlap(
+            parent = supplied.parent
+            # Check the native path first. Even strict realpath can fold "file/..".
+            if not parent.is_dir():
+                raise NotADirectoryError(str(parent))
+            resolved_parent = parent.resolve(strict=True)
+            # Leave the final component for the repository to validate on publication.
+            selected = (
+                resolved_parent.parent if supplied.name == ".." else resolved_parent / supplied.name
+            )
+            overlaps = self._paths_overlap(selected, self.repository.root) or self._paths_overlap(
                 selected, self.scratch
             )
+        except (FileNotFoundError, NotADirectoryError):
+            raise
         except (OSError, ValueError, RuntimeError) as error:
             raise RuntimeFailure(
                 "INVALID_INPUT", "Rescue destination cannot be resolved"
@@ -2266,13 +2309,14 @@ class AnalysisRuntime:
                     raise RuntimeFailure(
                         "MISSING_OR_CHANGED_INPUT", f"Source could not be resolved: {source.path}"
                     ) from exc
-                digest, size, directory_count = hash_path(
+                digest, size, members = hash_path_members(
                     path,
+                    expected_sha256=source.expected_sha256,
                     max_bytes=limits.max_input_bytes - total_size,
                     max_files=limits.max_input_files - total_files,
                 )
                 total_size += size
-                total_files += 1 if directory_count is None else directory_count
+                total_files += 1 if members is None else len(members)
                 if source.expected_sha256 and digest != source.expected_sha256:
                     raise RuntimeFailure(
                         "MISSING_OR_CHANGED_INPUT", f"SHA-256 mismatch: {source.path}"
@@ -2285,7 +2329,8 @@ class AnalysisRuntime:
                         source.format or self._sniff(path),
                         source.producer,
                         "input" if len(sources) == 1 else f"input-{source_index + 1:04d}",
-                        directory_file_count=directory_count,
+                        directory_file_count=None if members is None else len(members),
+                        directory_members=members,
                     )
                 )
         # Admit the entire request before allocating any bundle. Pin every source so
@@ -2368,12 +2413,16 @@ class AnalysisRuntime:
         key = (selection.evidence_id, f"evidence:{selection.source.role}")
         source = selection.source
         try:
-            if not destination.exists():
-                self._stage_evidence_bundle(selection, destination)
-            elif not self._matches_bundle(destination, selection):
-                raise self._repository_failure(
-                    RepositoryError("REPOSITORY_CORRUPTION", "Evidence materialization is invalid.")
-                )
+            if destination.exists():
+                members = self._matching_bundle_members(destination, selection)
+                if members is None:
+                    raise self._repository_failure(
+                        RepositoryError(
+                            "REPOSITORY_CORRUPTION", "Evidence materialization is invalid."
+                        )
+                    )
+            else:
+                members = self._stage_evidence_bundle(selection, destination)
         except OSError as error:
             raise RuntimeFailure(
                 "IO_FAILURE", "Could not materialize the preserved directory in session scratch."
@@ -2387,10 +2436,13 @@ class AnalysisRuntime:
             source.format,
             source.producer,
             source.role,
-            directory_file_count=len(selection.members),
+            directory_file_count=len(members),
+            directory_members=members,
         )
 
-    def _stage_evidence_bundle(self, selection: EvidenceSelection, destination: Path) -> None:
+    def _stage_evidence_bundle(
+        self, selection: EvidenceSelection, destination: Path
+    ) -> tuple[NativeMember, ...]:
         destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(
             prefix=f"{destination.name}.partial-", dir=destination.parent
@@ -2407,23 +2459,36 @@ class AnalysisRuntime:
                         RepositoryError("REPOSITORY_CORRUPTION", error.message)
                     ) from error
             # A volume can silently coalesce distinct directory names.
-            if not self._matches_bundle(stage, selection):
+            members = self._matching_bundle_members(stage, selection)
+            if members is None:
                 raise RuntimeFailure(
                     "IO_FAILURE", "Scratch cannot represent the preserved directory layout."
                 )
             stage.rename(destination)
+            return members
 
-    def _matches_bundle(self, path: Path, selection: EvidenceSelection) -> bool:
+    def _matching_bundle_members(
+        self, path: Path, selection: EvidenceSelection
+    ) -> tuple[NativeMember, ...] | None:
         source = selection.source
         try:
-            identity = hash_path(
-                path, max_bytes=source.size_bytes, max_files=len(selection.members)
+            digest, size, members = hash_path_members(
+                path,
+                max_bytes=source.size_bytes,
+                max_files=len(selection.members),
+                expected_sha256=source.sha256,
             )
         except RuntimeFailure as error:
             raise self._repository_failure(
                 RepositoryError("REPOSITORY_CORRUPTION", "Evidence materialization is invalid.")
             ) from error
-        return identity == (source.sha256, source.size_bytes, len(selection.members))
+        if (
+            (digest, size) == (source.sha256, source.size_bytes)
+            and members is not None
+            and len(members) == len(selection.members)
+        ):
+            return members
+        return None
 
     def _read_rows(
         self,
@@ -2439,7 +2504,7 @@ class AnalysisRuntime:
             source_rows = (
                 iter_text_fragments(source.path, text_fragment_chars)
                 if text_fragment_chars is not None
-                else iter_preview_rows(source.path, source.format)
+                else iter_preview_rows(source)
             )
             for row in source_rows:
                 if observed >= offset and len(rows) < limit:
@@ -2466,24 +2531,21 @@ class AnalysisRuntime:
                 return cpu_profile
             if kernel_evidence := self.kernel_evidence.analyze(
                 operation,
-                [source.path for source in sources],
-                [source.format for source in sources],
+                sources,
                 arguments,
                 max_rows=max_rows,
             ):
                 return kernel_evidence
             if nvbench := self.nvbench.analyze(
                 operation,
-                [source.path for source in sources],
-                [source.format for source in sources],
+                sources,
                 arguments,
                 max_rows=max_rows,
             ):
                 return nvbench
             if benchmark := self.benchmarks.analyze(
                 operation,
-                [source.path for source in sources],
-                [source.format for source in sources],
+                sources,
                 arguments,
                 max_rows=max_rows,
                 timeout_seconds=limits.timeout_seconds,
@@ -2492,32 +2554,11 @@ class AnalysisRuntime:
             ):
                 return benchmark
             if len(sources) == 1 and (
-                source_evidence := self.source_evidence.analyze(
-                    operation,
-                    sources[0].path,
-                    sources[0].format,
-                    arguments,
-                    max_rows=max_rows,
-                    timeout_seconds=limits.timeout_seconds,
-                    maximum_rss_bytes=limits.max_memory_bytes,
-                    maximum_output_bytes=limits.max_output_bytes,
+                reliability := self._reliability_analysis(
+                    operation, sources[0], arguments, max_rows=max_rows, limits=limits
                 )
             ):
-                return source_evidence
-            if (
-                len(sources) == 1
-                and sources[0].format in {"pytest", "observations"}
-                and operation
-                in {
-                    "summarize_failures",
-                    "inspect_pytest_fixtures",
-                    "summarize_coverage",
-                    "inspect_performance_candidates",
-                }
-            ):
-                return self.reliability.analyze(
-                    operation, sources[0].path, sources[0].format, max_rows=max_rows
-                )
+                return reliability
             if (
                 len(sources) == 1
                 and sources[0].format == "otlp"
@@ -2530,7 +2571,7 @@ class AnalysisRuntime:
                 }
             ):
                 return self.otlp.analyze(
-                    sources[0].path,
+                    sources[0],
                     operation,
                     arguments,
                     max_rows=max_rows,
@@ -2544,7 +2585,7 @@ class AnalysisRuntime:
                 and operation == "summarize_inference"
             ):
                 return self.aiperf.analyze(
-                    sources[0].path,
+                    sources[0],
                     max_rows=max_rows,
                     timeout_seconds=limits.timeout_seconds,
                     maximum_rss_bytes=limits.max_memory_bytes,
@@ -2555,7 +2596,7 @@ class AnalysisRuntime:
             ):
                 analyses = [
                     self.aiperf.analyze(
-                        source.path,
+                        source,
                         max_rows=max_rows,
                         timeout_seconds=limits.timeout_seconds,
                         maximum_rss_bytes=limits.max_memory_bytes,
@@ -2566,8 +2607,7 @@ class AnalysisRuntime:
                 return self.aiperf.compare(analyses, arguments, max_rows=max_rows)
             if inference_export := self.inference_exports.analyze(
                 operation,
-                [source.path for source in sources],
-                [source.format for source in sources],
+                sources,
                 arguments,
                 max_rows=max_rows,
             ):
@@ -2577,9 +2617,17 @@ class AnalysisRuntime:
                 and sources[0].format == "memray"
                 and operation in {"rank_allocation_hotspots", "rank_retained_memory"}
             ):
+                source = sources[0]
+                worker_bytes, worker_files = self.memray.worker_scratch_budget(
+                    limits.max_output_bytes
+                )
+                self._prune_scratch(
+                    reserved_bytes=source.size_bytes + worker_bytes,
+                    reserved_files=1 + worker_files,
+                )
                 return self.memray.analyze(
                     operation,
-                    sources[0].path,
+                    source,
                     max_rows=max_rows,
                     max_input_bytes=limits.max_input_bytes,
                     max_output_bytes=limits.max_output_bytes,
@@ -2627,7 +2675,7 @@ class AnalysisRuntime:
                 return None
             return self.perfetto.analyze(
                 operation,
-                sources[0].path,
+                sources[0],
                 arguments,
                 max_rows=max_rows,
                 timeout_seconds=limits.timeout_seconds,
@@ -2644,8 +2692,8 @@ class AnalysisRuntime:
                 if error.code is ErrorCode.UNAVAILABLE_CAPABILITY
                 else "EXECUTION_FAILURE"
                 if isinstance(error, ProcessExecutionError)
-                else "LIMIT_EXCEEDED"
-                if error.code is ErrorCode.LIMIT_EXCEEDED
+                else error.code.value
+                if error.code in {ErrorCode.LIMIT_EXCEEDED, ErrorCode.MISSING_OR_CHANGED_INPUT}
                 else "DECODE_FAILURE"
             )
             raise RuntimeFailure(
@@ -2657,6 +2705,37 @@ class AnalysisRuntime:
                 details={},
                 remediation=error.remediation,
             ) from error
+
+    def _reliability_analysis(
+        self,
+        operation: str,
+        source: NativeSource,
+        arguments: Mapping[str, Any],
+        *,
+        max_rows: int,
+        limits: RequestLimits,
+    ) -> ProviderAnalysis | None:
+        if operation == "summarize_coverage" and source.format == "coverage":
+            self._prune_scratch(reserved_bytes=source.size_bytes, reserved_files=1)
+            return self.source_evidence.coverage(
+                source,
+                max_rows=max_rows,
+                timeout_seconds=limits.timeout_seconds,
+                maximum_rss_bytes=limits.max_memory_bytes,
+                maximum_output_bytes=limits.max_output_bytes,
+            )
+        if operation == "inspect_performance_candidates" and source.format == "sarif":
+            return self.source_evidence.sarif(source.path, arguments, max_rows=max_rows)
+        if source.format in {"pytest", "observations"} and operation in {
+            "summarize_failures",
+            "inspect_pytest_fixtures",
+            "summarize_coverage",
+            "inspect_performance_candidates",
+        }:
+            return self.reliability.analyze(
+                operation, source.path, source.format, max_rows=max_rows
+            )
+        return None
 
     def _platform_trace_analysis(
         self,
@@ -2873,19 +2952,22 @@ class AnalysisRuntime:
 
     @staticmethod
     def _resolve_capture_cwd(value: str) -> Path:
-        candidate = Path(value)
         try:
-            resolved = candidate.resolve(strict=True)
+            return resolve_directory(Path(value))
         except (OSError, ValueError, RuntimeError) as exc:
             raise RuntimeFailure("INVALID_INPUT", "cwd must be an existing directory") from exc
-        if not resolved.is_dir():
-            raise RuntimeFailure("INVALID_INPUT", "cwd must be a directory")
-        return resolved
+
+    def _pending_capture_reservations(self) -> dict[Path, ScratchReservation]:
+        return {
+            path: state
+            for path, state in self._active_capture_scratch.items()
+            if isinstance(state, ScratchReservation)
+        }
 
     def _scratch_commitment(self, *, consuming_root: Path | None = None) -> ScratchCommitment:
         try:
             return scratch_commitment(
-                self.scratch, self._capture_reservations, consuming_root=consuming_root
+                self.scratch, self._pending_capture_reservations(), consuming_root=consuming_root
             )
         except OSError as error:
             raise RuntimeFailure(
@@ -2908,6 +2990,6 @@ class AnalysisRuntime:
             for analysis_id, cached in list(self.analyses.items()):
                 if any(self._scratch_paths_overlap(source.path, root) for source in cached.sources):
                     del self.analyses[analysis_id]
-        self._capture_reservations.pop(root, None)
+        self._active_capture_scratch.pop(root, None)
         if not self._analysis_retains_scratch(root):
             shutil.rmtree(root, ignore_errors=True)

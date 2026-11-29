@@ -285,6 +285,7 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
             assert previewed_values == [1, 2]
 
             rejected_kind = "unlisted-kind-sentinel"
+            benchmark_name_path: list[str | int] = ["provider", "name"]
             invalid_calls: tuple[tuple[str, dict[str, Any], list[str | int] | None], ...] = (
                 ("preview_artifact", {}, None),
                 ("inspect_evidence", {"evidence_id": "bad-id"}, ["evidence_id"]),
@@ -388,14 +389,28 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
                     {"sources": [{"path": str(artifact)}]},
                     None,
                 ),
-                (
-                    "capture_and_summarize_benchmarks",
-                    {
-                        "target": {"argv": [sys.executable, "-c", "pass"], "cwd": str(tmp_path)},
-                        "provider": {"kind": "pyperf", "name": "bad\x00name"},
-                    },
-                    ["provider", "name"],
-                ),
+                *[
+                    (
+                        "capture_and_summarize_benchmarks",
+                        {
+                            "target": {
+                                "argv": [sys.executable, "-c", command, str(marker), "0"],
+                                "cwd": str(tmp_path),
+                            },
+                            "provider": {"kind": "pyperf", "name": name},
+                        },
+                        benchmark_name_path,
+                    )
+                    for name in (
+                        "bad\x00name",
+                        "two\nlines",
+                        "end\r",
+                        " leading",
+                        "only space ",
+                        "\u2003",
+                        "\x1cname",
+                    )
+                ],
                 (
                     "capture_and_rank_cpu_hotspots",
                     {
@@ -505,6 +520,41 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
                 )
                 for value in ("", "x" * (maximum + 1), "bad\x00selector")
             )
+            valid_capture: dict[str, Any] = {
+                "target": {
+                    "argv": [sys.executable, "-c", command, str(marker), "0"],
+                    "cwd": str(tmp_path),
+                },
+                "provider": {"kind": "direct"},
+            }
+            experiment = {
+                "cases": [{"name": "baseline"}, {"name": "candidate"}],
+                "blocks": 1,
+                "seed": 1,
+                "metric": "wall_time_ns",
+                "estimand": "median_difference",
+                "practical_threshold": 0,
+            }
+            invalid_calls += tuple(
+                (
+                    "capture_and_preview_artifact",
+                    {**valid_capture, "experiment": {**experiment, **overrides}},
+                    ["experiment", *path],
+                )
+                for overrides, path in (
+                    ({"seed": 2**53}, ["seed"]),
+                    ({"semantic_oracle": ["bad\x00command"]}, ["semantic_oracle", 0]),
+                    (
+                        {
+                            "cases": [
+                                {"name": "baseline", "argv": ["bad\x00argument"]},
+                                {"name": "candidate"},
+                            ]
+                        },
+                        ["cases", 0, "argv", 0],
+                    ),
+                )
+            )
             for tool_name, arguments, expected_field_path in invalid_calls:
                 assert not Draft202012Validator(by_name[tool_name].input_schema).is_valid(
                     arguments
@@ -531,6 +581,40 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
                     )
                 if tool_name == "rank_cpu_hotspots" and arguments["sources"][0].get("format"):
                     assert "pstats" in result.structured_content["accepted_values"]
+            runtime_invalid_calls: list[tuple[dict[str, Any], list[str | int]]] = [
+                (
+                    {**valid_capture, "target": {**valid_capture["target"], **override}},
+                    ["target", field],
+                )
+                for override, field in (
+                    ({"cwd": "."}, "cwd"),
+                    ({"environment": {"PYTHONPATH": str(tmp_path)}}, "environment"),
+                    ({"environment": {"BAD=NAME": "value"}}, "environment"),
+                )
+            ]
+            runtime_invalid_calls.append(
+                (
+                    {
+                        **valid_capture,
+                        "experiment": {
+                            **experiment,
+                            "cases": [
+                                {"name": "baseline", "environment": {"BAD=NAME": "value"}},
+                                {"name": "candidate"},
+                            ],
+                        },
+                    },
+                    ["experiment", "cases", 0, "environment"],
+                )
+            )
+            capture_tool = "capture_and_preview_artifact"
+            schema = Draft202012Validator(by_name[capture_tool].input_schema)
+            for arguments, path in runtime_invalid_calls:
+                assert schema.is_valid(arguments)
+                result = await call(capture_tool, arguments)
+                assert result.is_error is True
+                assert result.structured_content["code"] == "INVALID_REQUEST"
+                assert result.structured_content["field_path"] == path
             assert not marker.exists(), (
                 "invalid capture requests must fail before workload execution"
             )

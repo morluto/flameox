@@ -8,7 +8,7 @@ import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -191,30 +191,69 @@ async def test_broker_bounds_stdin_transfer_when_child_does_not_read(tmp_path: P
 
 
 @pytest.mark.anyio
-async def test_output_limit_interrupts_a_slow_resource_observer(tmp_path: Path) -> None:
-    with anyio.fail_after(5), pytest.raises(ProcessExecutionError) as error:
-        await SubprocessBroker().run(
-            request(
-                tmp_path,
-                "-c",
-                "import sys,time; time.sleep(0.1); "
-                "sys.stdout.write('x' * 100_000); sys.stdout.flush(); time.sleep(30)",
-                max_output_bytes=1_000,
-                timeout_seconds=None,
-                resource_policy=ResourcePolicy(
-                    filesystem_path=tmp_path,
-                    minimum_free_bytes=0,
-                    sampling_interval_ms=10_000,
-                ),
-            )
-        )
+async def test_output_limit_settles_cleanup_and_interrupts_a_slow_resource_observer(
+    tmp_path: Path,
+) -> None:
+    cleanup_tasks: list[asyncio.Task[Any]] = []
+    competing_cleanup = asyncio.Event()
+    release_cleanup = asyncio.Event()
 
-    assert error.value.code is ErrorCode.LIMIT_EXCEEDED
-    assert isinstance(error.value.details["process"], dict)
-    assert error.value.details["process"]["cancellation_cause"] == "output_limit"
-    assert any(item.snapshot_phase == "running" for item in error.value.process_observations)
-    assert error.value.stdout == b"x" * 1_000
-    assert error.value.stderr == b""
+    class CleanupProbe(SubprocessBroker):
+        async def _terminate(
+            self,
+            process: asyncio.subprocess.Process,
+            request: ExecutionRequest,
+            tracked_descendants: dict[int, float | None],
+            *,
+            finish_sampling: Callable[[], Awaitable[None]],
+        ) -> bool:
+            task = asyncio.current_task()
+            assert task is not None
+            cleanup_tasks.append(task)
+            if len(cleanup_tasks) > 1:
+                competing_cleanup.set()
+                await release_cleanup.wait()
+                return await super()._terminate(
+                    process, request, tracked_descendants, finish_sampling=finish_sampling
+                )
+            complete = await super()._terminate(
+                process, request, tracked_descendants, finish_sampling=finish_sampling
+            )
+            # A reaped root wakes the exit observer. Keep this teardown open while
+            # checking whether another teardown has been started for the same child.
+            with anyio.move_on_after(0.25):
+                await competing_cleanup.wait()
+            return complete
+
+    try:
+        with anyio.fail_after(5), pytest.raises(ProcessExecutionError) as error:
+            await CleanupProbe().run(
+                request(
+                    tmp_path,
+                    "-c",
+                    "import sys,time; time.sleep(0.1); "
+                    "sys.stdout.write('x' * 100_000); sys.stdout.flush(); time.sleep(30)",
+                    max_output_bytes=1_000,
+                    timeout_seconds=None,
+                    resource_policy=ResourcePolicy(
+                        filesystem_path=tmp_path,
+                        minimum_free_bytes=0,
+                        sampling_interval_ms=10_000,
+                    ),
+                )
+            )
+
+        assert error.value.code is ErrorCode.LIMIT_EXCEEDED
+        assert error.value.process.cleanup_complete is True
+        assert len(cleanup_tasks) == 1 and cleanup_tasks[0].done()
+        assert isinstance(error.value.details["process"], dict)
+        assert error.value.details["process"]["cancellation_cause"] == "output_limit"
+        assert any(item.snapshot_phase == "running" for item in error.value.process_observations)
+        assert error.value.stdout == b"x" * 1_000
+        assert error.value.stderr == b""
+    finally:
+        release_cleanup.set()
+        await asyncio.gather(*cleanup_tasks)
 
 
 def test_run_cleans_up_descendants_after_parent_exits(tmp_path: Path) -> None:
