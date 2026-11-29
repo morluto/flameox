@@ -282,12 +282,18 @@ def test_nsight_parquet_projection_reads_the_admitted_members(value: int) -> Non
         ("xcrun", "xctrace", "summarize_trace"),
     ],
 )
+@pytest.mark.parametrize("fail_after_rebuild", [False, True], ids=["repair", "failed-rebuild"])
 @settings(max_examples=3, deadline=None)
 @given(native=st.text(alphabet="abcdef", min_size=1, max_size=8), remove=st.booleans())
 @example(native="a", remove=False)
 @example(native="b", remove=True)
 def test_warm_conversion_rebuilds_a_changed_output(
-    converter: str, format_name: str, operation: str, native: str, remove: bool
+    converter: str,
+    format_name: str,
+    operation: str,
+    fail_after_rebuild: bool,
+    native: str,
+    remove: bool,
 ) -> None:
     def measured(result: dict[str, Any]) -> list[str]:
         rows = result["blocks"][-1]["rows"]
@@ -321,7 +327,8 @@ def test_warm_conversion_rebuilds_a_changed_output(
         )
         executable.chmod(0o755)
         source = root / "native"
-        source.write_bytes(b"unchanged native input")
+        payload = b"unchanged native input"
+        source.write_bytes(payload)
         inputs = [PathSource(path=str(source), format=format_name)]
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
@@ -338,10 +345,27 @@ def test_warm_conversion_rebuilds_a_changed_output(
                     pq.write_table(pa.table({"name": [revised]}), artifact)
                 else:
                     artifact.write_text(artifact.read_text().replace(original, revised))
-                repaired = runtime.analyze(operation, inputs, {}, limits=RequestLimits(max_rows=2))
+                limits = RequestLimits(max_rows=2)
+                if fail_after_rebuild:
+                    project = runtime._provider_analysis
+
+                    def change_after_projection(*args: Any, **kwargs: Any) -> Any:
+                        result = project(*args, **kwargs)
+                        source.write_bytes(payload[:-1] + b"!")
+                        return result
+
+                    with pytest.MonkeyPatch.context() as failure:
+                        failure.setattr(runtime, "_provider_analysis", change_after_projection)
+                        with pytest.raises(RuntimeFailure) as error:
+                            runtime.analyze(operation, inputs, {}, limits=limits)
+                    assert error.value.code == "MISSING_OR_CHANGED_INPUT"
+                    assert not list(conversions.iterdir())
+                    assert not runtime.scratch_artifacts
+                    source.write_bytes(payload)
+                repaired = runtime.analyze(operation, inputs, {}, limits=limits)
             assert repaired["inputs"][0]["sha256"] == initial["inputs"][0]["sha256"]
             assert measured(repaired) == [original]
-            assert calls.read_text().splitlines() == ["run", "run"]
+            assert calls.read_text().splitlines() == ["run"] * (3 if fail_after_rebuild else 2)
             assert not artifact.exists()
         finally:
             runtime.close()
