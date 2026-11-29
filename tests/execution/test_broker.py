@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import Any
 from uuid import uuid4
 
 import anyio
@@ -143,8 +144,6 @@ def test_broker_preserves_literal_argument_vectors(arguments: list[str]) -> None
         assert json.loads(outcome.stdout) == vector
         assert not marker.exists()
         assert outcome.process.termination == ExitedProcessTermination(exit_code=0)
-        assert any(item.snapshot_phase == "running" for item in outcome.process_observations)
-        assert any(item.snapshot_phase == "post_root_exit" for item in outcome.process_observations)
 
 
 @pytest.mark.anyio
@@ -201,7 +200,7 @@ async def test_output_limit_interrupts_a_slow_resource_observer(tmp_path: Path) 
     assert error.value.code is ErrorCode.LIMIT_EXCEEDED
     assert isinstance(error.value.details["process"], dict)
     assert error.value.details["process"]["cancellation_cause"] == "output_limit"
-    assert error.value.details["process_observations"]
+    assert any(item.snapshot_phase == "running" for item in error.value.process_observations)
     assert error.value.stdout == b"x" * 1_000
     assert error.value.stderr == b""
 
@@ -337,6 +336,7 @@ async def test_resource_policy_records_descendant_rss_disk_floor_and_root_growth
     assert resources.writable_root_growth_bytes[str(output)] == 4096
     assert resources.policy_termination is None
     assert outcome.process.peak_rss_bytes == resources.peak_rss_bytes
+    assert any(item.snapshot_phase == "post_root_exit" for item in outcome.process_observations)
 
 
 @pytest.mark.anyio
@@ -366,37 +366,89 @@ async def test_resource_policy_terminates_process_tree_above_memory_limit(
 
 
 @pytest.mark.anyio
-async def test_resource_policy_terminates_process_tree_above_writable_growth_limit(
+@pytest.mark.parametrize(
+    ("file_sizes", "cause"),
+    [([1_000_000], "writable_limit_exceeded"), ([0, 0], "writable_file_limit_exceeded")],
+)
+@pytest.mark.parametrize("keep_alive", [True, False])
+async def test_writable_policy_reports_the_limit_it_observed(
     tmp_path: Path,
+    file_sizes: list[int],
+    cause: str,
+    keep_alive: bool,
 ) -> None:
     output = tmp_path / "bounded-output"
     output.mkdir()
     code = (
-        "import pathlib,sys,time; "
-        "pathlib.Path(sys.argv[1]).write_bytes(b'x' * 1000000); time.sleep(10)"
+        "from pathlib import Path; import sys; "
+        "[(Path(sys.argv[1])/str(i)).write_bytes(bytes(int(n))) "
+        "for i,n in enumerate(sys.argv[2:])]"
     )
 
-    with pytest.raises(DomainError) as error:
+    if keep_alive:
+        code += "; import time; time.sleep(30)"
+
+    with pytest.raises(ProcessExecutionError) as error:
         await SubprocessBroker().run(
             request(
                 tmp_path,
                 "-c",
                 code,
-                str(output / "oversized.bin"),
+                str(output),
+                *map(str, file_sizes),
                 resource_policy=ResourcePolicy(
                     filesystem_path=tmp_path,
                     writable_roots=(output,),
                     minimum_free_bytes=0,
+                    max_observed_files=1,
                     maximum_writable_growth_bytes=1024,
                     sampling_interval_ms=25,
                 ),
             )
         )
 
+    assert error.value.process.cleanup_complete
     assert error.value.code is ErrorCode.LIMIT_EXCEEDED
     process = error.value.details["process"]
-    assert process["cancellation_cause"] == "writable_limit_exceeded"
-    assert process["resources"]["policy_termination"] == "writable_limit_exceeded"
+    assert process["cancellation_cause"] == cause
+    assert process["resources"]["policy_termination"] == cause
+    resources = process["resources"]
+    if len(file_sizes) > 1:
+        assert resources["observed_file_limit"] == 1
+        assert resources["triggering_writable_growth_bytes"] is None
+    else:
+        assert resources["triggering_writable_growth_bytes"] == sum(file_sizes)
+
+
+def test_unreadable_writable_root_has_no_observed_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "output"
+    root.mkdir()
+    walk = Path.walk
+
+    def denied(path: Path, **kwargs: Any) -> Any:
+        if path == root:
+            raise PermissionError("test directory unavailable")
+        return walk(path, **kwargs)
+
+    monkeypatch.setattr(Path, "walk", denied)
+    with pytest.raises(ProcessExecutionError) as failure:
+        SubprocessBroker().run_sync(
+            request(
+                tmp_path,
+                "-c",
+                "pass",
+                resource_policy=ResourcePolicy(
+                    filesystem_path=tmp_path,
+                    writable_roots=(root,),
+                    maximum_writable_growth_bytes=1024,
+                    minimum_free_bytes=0,
+                ),
+            )
+        )
+    assert failure.value.code is ErrorCode.EXECUTION_FAILURE
+    assert failure.value.process.cancellation_cause == "writable_scan_unavailable"
 
 
 @pytest.mark.anyio

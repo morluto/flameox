@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import json
 import multiprocessing
+import os
 from collections import Counter
 from multiprocessing.synchronize import Barrier
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from flameox.sdk import torch_benchmark
 
@@ -16,6 +21,70 @@ pytestmark = [
     pytest.mark.serial,
     pytest.mark.requires_torch,
 ]
+
+
+@pytest.mark.parametrize(
+    "failure", ["name", "event_name", "reserved_dimension", "unavailable_device"]
+)
+def test_invalid_benchmark_never_invokes_the_workload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    torch = pytest.importorskip("torch")
+    if failure == "unavailable_device" and torch.cuda.is_available():
+        pytest.skip("requires a host without CUDA")
+    output = tmp_path / "samples.json"
+    monkeypatch.setenv("FLAMEOX_BENCHMARK_OUTPUT", str(output))
+    monkeypatch.setenv(
+        "FLAMEOX_TORCH_BENCHMARK_CONFIG",
+        json.dumps({"cuda_event_timing": failure in {"event_name", "unavailable_device"}}),
+    )
+
+    def unexpected() -> None:
+        pytest.fail("invalid benchmark ran the workload")
+
+    name = {"name": "invalid name", "event_name": "a" * 200}.get(failure, "valid")
+    dimensions = {"producer": "native"} if failure == "reserved_dimension" else {}
+    expected_error = RuntimeError if failure == "unavailable_device" else ValueError
+    message = {
+        "name": "name",
+        "event_name": "at most 200 characters",
+        "reserved_dimension": "reserved keys: producer",
+        "unavailable_device": "CUDA is unavailable",
+    }[failure]
+    with pytest.raises(expected_error, match=message):
+        torch_benchmark(name, unexpected, dimensions=dimensions)
+    assert not output.exists()
+
+
+@settings(max_examples=4, deadline=None)
+@given(samples=st.integers(1, 8), threads=st.integers(1, 3))
+@example(samples=2, threads=1)
+def test_sdk_applies_integral_json_benchmark_controls(samples: int, threads: int) -> None:
+    torch = pytest.importorskip("torch")
+    observed_threads: set[int] = set()
+
+    def workload() -> None:
+        observed_threads.add(torch.get_num_threads())
+
+    with TemporaryDirectory() as directory:
+        output = Path(directory) / "samples.json"
+        config = {
+            "min_run_time_seconds": 0.01,
+            "max_samples": float(samples),
+            "num_threads": float(threads),
+        }
+        with patch.dict(
+            os.environ,
+            {
+                "FLAMEOX_BENCHMARK_OUTPUT": str(output),
+                "FLAMEOX_TORCH_BENCHMARK_CONFIG": json.dumps(config),
+            },
+        ):
+            torch_benchmark("host", workload)
+        (host,) = json.loads(output.read_bytes())["benchmarks"]
+    assert observed_threads == {threads}
+    assert host["measurement_clock"] == "host_monotonic"
+    assert 1 <= len(host["samples"]) <= samples
 
 
 def test_torch_benchmark_records_distinct_host_and_cuda_event_series(

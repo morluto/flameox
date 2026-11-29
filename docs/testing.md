@@ -60,6 +60,9 @@ during a scan.
 
 ## Evidence and limits
 
+Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with
+a simulated executable. Native recording and symbol resolution require a Linux perf host.
+
 The maintained workflows cover these boundaries:
 
 | Surface | Evidence exercised | Limit of that proof |
@@ -80,7 +83,10 @@ cleanup and retry behavior, not installed xctrace or Nsight compatibility. Setup
 do not establish project or administrator policy precedence, Windows behavior, or private-index
 resolution. Real uvx preparation and native-client loading require separate matching host checks.
 
+The V8 worker tests exercise exact and one-over node and sample limits in CPU and heap profiles
+whose nodes aggregate to a single frame. They use lowered worker budgets.
+
 Other proof gaps include resource-baseline races and unavailable metrics, cancellation during
-process startup, V8 traversal-ceiling overflow, perf demangled/unknown frames, and a managed
+process startup, and a managed
 dependency reconnect branch. Vendor hardware, permissions, and other platforms require matching
 host workflows. A skipped provider test is not provider verification.

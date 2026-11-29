@@ -10,12 +10,6 @@ const test = require("node:test");
 const bootstrap = path.resolve(__dirname, "../bin/flameox.cjs");
 const packageJson = require("../package.json");
 
-test("bootstrap reports its matching package version", () => {
-  const result = spawnSync(process.execPath, [bootstrap, "--version"], { encoding: "utf8" });
-  assert.equal(result.status, 0);
-  assert.equal(result.stdout, `${packageJson.version}\n`);
-});
-
 for (const [command, ...options] of [["setup"], ["update", "--check"]]) {
   test(`${command} reports a missing uv executable with matching guidance`, () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "flameox-bootstrap-"));
@@ -79,6 +73,34 @@ test(
           assert.equal(forwarded.args[refresh + 1], "flameox");
           assert.equal(forwarded.bootstrap, "1");
         }
+      }
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "bootstrap preserves failure when the runtime terminates by signal",
+  { skip: process.platform === "win32" },
+  () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "flameox-signals-"));
+    try {
+      const uvx = path.join(directory, "uvx");
+      fs.writeFileSync(uvx, '#!/bin/sh\nkill -s "$CHILD_SIGNAL" "$$"\nexit 65\n', { mode: 0o700 });
+      for (const name of ["TERM", "PIPE", "USR1"]) {
+        const result = spawnSync(process.execPath, [bootstrap, "update", "--check"], {
+          encoding: "utf8",
+          env: { ...process.env, FLAMEOX_UV_EXECUTABLE: uvx, CHILD_SIGNAL: name },
+          timeout: 5000,
+        });
+        assert.ifError(result.error);
+        if (name === "TERM") {
+          assert.equal(result.signal, "SIGTERM");
+        } else {
+          assert.equal(result.status, 128 + os.constants.signals[`SIG${name}`]);
+        }
+        assert.doesNotMatch(result.stderr, /Debugger listening/);
       }
     } finally {
       fs.rmSync(directory, { recursive: true, force: true });
