@@ -21,6 +21,7 @@ import pytest
         ("trace_window", ["unsat"] * 2),
         ("int96_range", ["unsat"] * 1),
         ("allocation_aliases", ["unsat"] * 2),
+        ("perfetto_duration", ["unsat"] * 2),
         ("sanitizer_population", ["unsat"] * 2),
         ("native_decoder_invocation", ["sat", "sat", "unsat", "unsat", "unsat", "sat"]),
     ],

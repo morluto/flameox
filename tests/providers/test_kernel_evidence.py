@@ -207,6 +207,40 @@ def test_kernel_integer_verdict_and_delta_follow_native_values(
     assert row["delta"] == offset
 
 
+@settings(max_examples=18, deadline=None)
+@given(
+    integer=st.integers(2**53, 2**80),
+    whole_float=st.integers(-16, 16),
+    reversed_pair=st.booleans(),
+)
+@example(integer=2**53 + 1, whole_float=0, reversed_pair=False)
+@example(integer=2**53 + 1, whole_float=0, reversed_pair=True)
+def test_kernel_mixed_integral_delta_preserves_native_difference(
+    integer: int, whole_float: int, reversed_pair: bool
+) -> None:
+    values: tuple[int | float, int | float] = (float(whole_float), integer)
+    if reversed_pair:
+        values = (integer, float(whole_float))
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = []
+        for index, value in enumerate(values):
+            path = root / f"{index}.json"
+            path.write_text(json.dumps(_kernel_document(value)))
+            sources.append(PathSource(path=str(path), format="kernel-validation"))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            comparison = runtime.analyze("compare_kernel_validation", sources, {})
+        finally:
+            runtime.close()
+
+    delta = comparison["blocks"][1]["rows"][0]["delta"]
+    difference = integer - whole_float
+    assert (int(delta) if isinstance(delta, str) else delta) == (
+        -difference if reversed_pair else difference
+    )
+
+
 @pytest.mark.parametrize("offset", [0, 1])
 def test_kernel_comparison_matches_exact_thresholds_across_numeric_notation(
     tmp_path: Path, offset: int
@@ -842,8 +876,9 @@ def test_native_triton_cache_preserves_integer_selection_order(
 
 
 @pytest.mark.parametrize("max_rows", [1, 10])
+@pytest.mark.parametrize("best_index", [0, 1])
 def test_triton_cache_bundle_keeps_distinct_native_paths_and_global_counts(
-    tmp_path: Path, max_rows: int
+    tmp_path: Path, max_rows: int, best_index: int
 ) -> None:
     bundle = tmp_path / "cache"
     bundle.mkdir()
@@ -852,7 +887,13 @@ def test_triton_cache_bundle_keeps_distinct_native_paths_and_global_counts(
         member.mkdir()
         (member / "scatter.autotune.json").write_text(
             json.dumps(
-                {"key": [128], "configs_timings": [[{"kwargs": {"BLOCK": 128}}, [1, 0.5, 2]]]}
+                {
+                    "key": [128],
+                    "configs_timings": [
+                        [{"kwargs": {"BLOCK": 128, "WIDTH": 2}}, [1 if best_index == 0 else 2]],
+                        [{"kwargs": {"WIDTH": 2, "BLOCK": 128}}, [1 if best_index == 1 else 2]],
+                    ],
+                }
             )
         )
     (bundle / "compiled.cubin").write_bytes(b"not an analysis record")
@@ -866,14 +907,17 @@ def test_triton_cache_bundle_keeps_distinct_native_paths_and_global_counts(
         )
     finally:
         runtime.close()
-    assert result["blocks"][0]["values"] == {"cache_count": 2, "candidate_count": 2}
-    rows = result["blocks"][1]["rows"]
-    assert rows[0]["cache_path"] == "first/scatter.autotune.json"
-    assert rows[0]["derived_best"] is True
-    assert result["coverage"]["rows_observed"] == 2
-    assert result["coverage"]["complete"] == (max_rows >= 2)
-    if max_rows >= 2:
-        assert rows[1]["cache_path"] == "second/scatter.autotune.json"
+    assert result["blocks"][0]["values"] == {"cache_count": 2, "candidate_count": 4}
+    assert result["coverage"]["rows_observed"] == 4
+    assert result["coverage"]["complete"] == (max_rows >= 4)
+    assert [
+        (row["cache_path"], row["candidate_index"], row["derived_best"])
+        for row in result["blocks"][1]["rows"]
+    ] == [
+        (f"{name}/scatter.autotune.json", index, index == best_index)
+        for name in ("first", "second")
+        for index in (0, 1)
+    ][:max_rows]
 
 
 def test_triton_compilation_without_autotuning_is_not_complete_negative_evidence(
