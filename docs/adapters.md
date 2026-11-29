@@ -202,7 +202,7 @@ descriptor-bound reads. Workers receive only declared inputs and budgets.
 Conversions are cached for the server session by input digest and provider
 version.
 
-Perf conversion accepts output only after `perf script` exits successfully. Its callchain parser
+Perf conversion accepts output only after `perf script` exits successfully. Native reports use the perf executable digest as the provider version. Their callchain parser
 preserves complete demangled symbol text and explicit unknown frames, so unresolved leaves do not
 transfer samples to callers. Failed or ambiguous decoder output is never installed in the session
 conversion cache. A nonzero decoder exit reports at most 4 KiB of replacement-decoded stderr with

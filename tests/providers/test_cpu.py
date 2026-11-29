@@ -507,6 +507,47 @@ def test_wrapped_capture_revalidates_workload_after_admission(
 
 
 @pytest.mark.process
+@settings(max_examples=8, deadline=None)
+@example(["a;b", "a:b", "[unknown]"])
+@given(
+    st.lists(
+        st.sampled_from(["a;b", "a:b", "ns::fn(int, int)", "[unknown]"]), min_size=1, max_size=12
+    )
+)
+def test_perf_data_counts_native_leaf_symbols_without_aliasing(symbols: list[str]) -> None:
+    from collections import Counter
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        native = root / "perf.data"
+        native.write_text(
+            "".join(
+                f"app 1 [000] 1.000: cycles:\n   7f01 {leaf}+0x10 (/app)\n   7f02 caller (/app)\n\n"
+                for leaf in symbols
+            )
+        )
+        decoder = root / "perf"
+        decoder.write_text(
+            f"#!{sys.executable}\nfrom pathlib import Path\nimport sys\n"
+            "sys.stdout.buffer.write(Path(sys.argv[-1]).read_bytes())\n"
+        )
+        decoder.chmod(0o755)
+        patch.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "rank_cpu_hotspots", [PathSource(path=str(native), format="perf-data")], {}
+            )
+        finally:
+            runtime.close()
+    assert result["blocks"][0]["values"]["sample_count"] == len(symbols)
+    assert {row["function"]: row["self_samples"] for row in result["blocks"][1]["rows"]} == Counter(
+        symbols
+    )
+
+
+@pytest.mark.process
 def test_perf_analysis_rejects_failed_decoder_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
