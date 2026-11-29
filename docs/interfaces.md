@@ -231,8 +231,9 @@ and observation streams split at LF (including CRLF). A carriage return inside a
 whitespace between tokens. Parquet map values appear as ordered arrays of
 key/value pairs, preserving repeated keys and null values.
 Parquet times of day and timestamps stored at nanosecond precision retain all nine fractional
-digits in generic previews and Nsight table rows. A timezone-aware timestamp includes its offset.
-Nanosecond durations use signed decimal strings counting nanoseconds. Null durations remain null.
+digits in generic previews and Nsight table rows. A timezone-aware timestamp includes its offset, including seconds for historical time zones.
+Legacy INT96 timestamps must fit the signed 64-bit nanosecond range. The reader checks the
+whole second independently and reports a decoding failure if the two resolutions disagree. Nanosecond durations use signed decimal strings counting nanoseconds. Null durations remain null.
 
 For oversized text lines, `preview_artifact` accepts the top-level
 `text_fragment_chars` field (1–4,096 decoded characters per fragment). It requires text sources,
@@ -417,9 +418,9 @@ under `XDG_CONFIG_HOME` (default `~/.config`). Within a selected directory, an e
 Relative override paths are relative to the setup/update working directory. These commands edit
 the selected user configuration; they do not establish whether project or administrator policy
 overrides that registration in a running client.
-Claude Code, Codex, and Gemini CLI setup and update check the transport of the existing
-Flameox registration. Move or remove a remote registration before configuring a local
-launcher under the same name. Gemini also recognizes the legacy URL fields.
+Setup and update check the transport of the active Flameox registration for all supported
+clients. Move or remove a remote registration before configuring a local launcher under the same
+name. The check recognizes the client-specific transport fields and both OpenCode layouts.
 OpenCode JSON/JSONC files retain their comments and unrelated settings while setup creates or
 updates the active registration. Setup and update recognize both `mcp.flameox` (V1) and
 `mcp.servers.flameox` (V2). Fresh profiles use the V1-compatible form. A profile with both
@@ -473,7 +474,8 @@ or preparation it validates the startup limits, including unique fields, and rej
 Provider extras, client environment, disabled state, server limits, unrelated settings, and TOML/JSONC
 comments are retained. Preparation failure leaves all client configurations unchanged; publication
 checks for intervening configuration edits and replaces each file atomically. If selected clients
-need different changes to the same file, select one at a time or use distinct configuration files. Multiple client
+need different changes to the same file, select one at a time or use distinct configuration files. A planned file also cannot serve as a parent directory for
+another selected file. Setup and update reject that conflict before writing. Multiple client
 files are not one transaction: a later write failure can leave earlier clients updated.
 Changed clients must restart or reconnect; running sessions continue on their current release.
 

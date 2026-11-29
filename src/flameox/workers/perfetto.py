@@ -88,18 +88,37 @@ _SLICE_QUERY = f"""
         t.name, tt.name, t.tid, p.name, p.pid, pp.name, pp.pid, pt.name
 """
 
+_DURATION_CHUNK_BITS = 21
+_DURATION_CHUNK_MASK = (1 << _DURATION_CHUNK_BITS) - 1
+
+# A child slice joins at most one parent via the 32-bit slice ID. Each sum
+# therefore adds at most 2**32 pieces of at most 21 bits. Carry before sorting
+# so ranking and LIMIT use the exact sum without constructing it in SQL.
 _CALL_GRAPH_QUERY = f"""
-    WITH bounded_slices AS ({_SLICE_QUERY})
-    SELECT
-        parent.name AS parent,
-        child.name AS child,
-        count(*) AS sample_count,
-        sum(child.dur) AS inclusive_duration_ns,
+    WITH edge_totals AS (
+        SELECT
+            coalesce(nullif(parent.name, ''), '<unnamed>') AS parent,
+            coalesce(nullif(child.name, ''), '<unnamed>') AS child,
+            count(*) AS sample_count,
+            sum(child.dur & {_DURATION_CHUNK_MASK}) AS low,
+            sum((child.dur >> {_DURATION_CHUNK_BITS}) & {_DURATION_CHUNK_MASK}) AS middle,
+            sum(child.dur >> {2 * _DURATION_CHUNK_BITS}) AS high
+        FROM slice AS child
+        JOIN slice AS parent ON parent.id = child.parent_id
+        WHERE child.dur > 0 AND parent.dur > 0
+        GROUP BY 1, 2
+    ), carried AS (
+        SELECT parent, child, sample_count, low, high,
+            middle + (low >> {_DURATION_CHUNK_BITS}) AS middle
+        FROM edge_totals
+    )
+    SELECT parent, child, sample_count,
+        low & {_DURATION_CHUNK_MASK} AS duration_low,
+        middle & {_DURATION_CHUNK_MASK} AS duration_middle,
+        high + (middle >> {_DURATION_CHUNK_BITS}) AS duration_high,
         count(*) OVER () AS total
-    FROM bounded_slices AS child
-    JOIN bounded_slices AS parent ON parent.id = child.parent_id
-    GROUP BY parent.name, child.name
-    ORDER BY inclusive_duration_ns DESC, parent.name, child.name
+    FROM carried
+    ORDER BY duration_high DESC, duration_middle DESC, duration_low DESC, parent, child
     LIMIT {{limit:d}}
 """
 
@@ -163,11 +182,15 @@ def _query(request: PerfettoWorkerRequest) -> PerfettoWorkerResult:
                 return PerfettoCallGraphResult(
                     total=total,
                     rows=tuple(
-                        PerfettoCallGraphRow.model_validate(
-                            _row(
-                                row,
-                                ("parent", "child", "sample_count", "inclusive_duration_ns"),
-                            )
+                        PerfettoCallGraphRow(
+                            parent=row.parent,
+                            child=row.child,
+                            sample_count=row.sample_count,
+                            inclusive_duration_ns=(
+                                (row.duration_high << (2 * _DURATION_CHUNK_BITS))
+                                + (row.duration_middle << _DURATION_CHUNK_BITS)
+                                + row.duration_low
+                            ),
                         )
                         for row in rows
                     ),

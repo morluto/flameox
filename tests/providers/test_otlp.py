@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,7 @@ def _write_otlp_trace(
     timestamp_offset: int = 0,
     json_encoding: bool = False,
     duration_ns: int = 10,
+    malformed_window_start: int | None = None,
 ) -> None:
     from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
         ExportTraceServiceRequest,
@@ -42,6 +44,17 @@ def _write_otlp_trace(
             event = span.events.add()
             event.name = "checkpoint"
             event.time_unix_nano = timestamp_offset + start + 5
+    if malformed_window_start is not None:
+        bad_scope = request.resource_spans.add().scope_spans.add()
+        for index, start in enumerate((0, malformed_window_start + 2), 1):
+            span = bad_scope.spans.add(
+                name="invalid-window-span",
+                trace_id=b"r" * 16,
+                span_id=index.to_bytes(8),
+                start_time_unix_nano=start,
+                end_time_unix_nano=malformed_window_start + 1,
+            )
+            span.events.add(name="invalid-window-event", time_unix_nano=malformed_window_start)
     if json_encoding:
         from google.protobuf.json_format import MessageToJson  # type: ignore[import-untyped]
 
@@ -263,7 +276,11 @@ def test_native_otlp_window_returns_exactly_overlapping_spans(
         root = Path(directory)
         artifact = root / "trace"
         _write_otlp_trace(
-            artifact, timestamp_offset=origin, json_encoding=use_json, duration_ns=duration
+            artifact,
+            timestamp_offset=origin,
+            json_encoding=use_json,
+            duration_ns=duration,
+            malformed_window_start=origin + start,
         )
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
@@ -284,10 +301,14 @@ def test_native_otlp_window_returns_exactly_overlapping_spans(
         )
     ]
     rows = result["blocks"][1]["rows"]
+    assert all(row.get("resource_ordinal", 0) == 0 for row in rows)
+    assert all(row.get("source_ordinal", 0) < 3 for row in rows)
     assert (
         sorted(int(row["start_time_unix_nano"]) for row in rows if row["table"] == "spans")
         == expected
     )
+    assert result["blocks"][0]["values"]["spans_without_valid_interval"] == 2
+    assert not result["coverage"]["complete"]
 
 
 @pytest.mark.process
@@ -433,12 +454,14 @@ def test_otlp_lifecycle_orders_boundary_events_in_native_order(
 @pytest.mark.process
 @pytest.mark.parametrize("operation", ["summarize_trace_operations", "summarize_trace_lifecycle"])
 @given(
-    repeated=st.sampled_from((1, 1_003)),
+    repeated=st.sampled_from((1, 2, 3, 1_003)),
     padding=st.sampled_from(("resources", "links")),
-    duration=st.integers(1, 7),
+    duration=st.one_of(st.integers(1, 7), st.integers(2**53, 2**63)),
 )
 @example(repeated=1, padding="resources", duration=1)
 @example(repeated=1_003, padding="links", duration=7)
+@example(repeated=1, padding="resources", duration=2**53 + 1)
+@example(repeated=3, padding="links", duration=2**53)
 @settings(max_examples=4, deadline=None)
 def test_otlp_projections_rank_the_full_native_population(
     operation: str, repeated: int, padding: str, duration: int
@@ -452,14 +475,15 @@ def test_otlp_projections_rank_the_full_native_population(
         for _ in range(1_001):
             request.resource_spans.add()
     scope = request.resource_spans.add().scope_spans.add()
-    for index in range(repeated):
+    durations = [duration + index % 3 for index in range(repeated)]
+    for index, span_duration in enumerate(durations):
         start = 50 + index * 10
         span = scope.spans.add(
             name="repeat",
             trace_id=b"t" * 16,
             span_id=(index + 1).to_bytes(8),
             start_time_unix_nano=start,
-            end_time_unix_nano=start + duration,
+            end_time_unix_nano=start + span_duration,
         )
     if padding == "links":
         for _ in range(1_001):
@@ -490,9 +514,26 @@ def test_otlp_projections_rank_the_full_native_population(
     if operation == "summarize_trace_operations":
         assert result["coverage"] == {"rows_observed": 2, "rows_returned": 2, "complete": True}
         assert metrics["values"]["span_count"] == repeated + 1
-        assert [
-            (row["operation"], row["call_count"], row["total_duration_ns"]) for row in table["rows"]
-        ] == [("late-record", 1, 19_990), ("repeat", repeated, repeated * duration)]
+        total = sum(durations)
+        mean_ns = Fraction(total, repeated)
+        expected = [
+            ("late-record", 1, 19_990, 19_990, 19_990),
+            (
+                "repeat",
+                repeated,
+                total,
+                mean_ns if mean_ns.denominator == 1 else float(mean_ns),
+                max(durations),
+            ),
+        ]
+        for row, (name, calls, total_ns, mean, maximum) in zip(
+            table["rows"], sorted(expected, key=lambda item: (-item[2], item[0])), strict=True
+        ):
+            assert (row["operation"], row["call_count"]) == (name, calls)
+            assert int(row["total_duration_ns"]) == total_ns
+            assert int(row["max_duration_ns"]) == maximum
+            actual_mean = row["mean_duration_ns"]
+            assert (int(actual_mean) if isinstance(actual_mean, str) else actual_mean) == mean
     else:
         assert result["coverage"] == {
             "rows_observed": 2 * (repeated + 1) + 1,
