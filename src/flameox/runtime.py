@@ -1385,17 +1385,20 @@ class AnalysisRuntime:
                 }
             )
             return [], {"console_diagnostics": metadata.model_dump(mode="json")}
+        sink = receipt.output_sink
+        if sink is None:
+            if isinstance(receipt, ProcessExecutionError):
+                return [], {}
+            raise RuntimeFailure("EXECUTION_FAILURE", "Capture did not return disk-backed output.")
         sources, streams = AnalysisRuntime._capture_output_sources(
-            receipt.output_sink, provider_id=provider_id, role_prefix=role_prefix
+            sink, provider_id=provider_id, role_prefix=role_prefix
         )
         return sources, {"output_streams": streams.model_dump(mode="json")}
 
     @staticmethod
     def _capture_output_sources(
-        sink: OutputSink | None, *, provider_id: str, role_prefix: str
+        sink: OutputSink, *, provider_id: str, role_prefix: str
     ) -> tuple[list[NativeSource], OutputStreams]:
-        if sink is None:
-            raise RuntimeFailure("EXECUTION_FAILURE", "Capture did not return disk-backed output.")
         sources = []
         for role, path, expected_size in (
             ("stdout", sink.stdout_path, sink.stdout_bytes),
