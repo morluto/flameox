@@ -22,10 +22,10 @@ from flameox.runtime_contracts import (
 )
 
 
-def _write_pyperf_suite(path: Path, values: list[float]) -> None:
+def _write_pyperf_suite(path: Path, values: list[float], *, unit: str = "second") -> None:
     run = pyperf.Run(
         values,
-        metadata={"name": "workload", "unit": "second", "loops": 1},
+        metadata={"name": "workload", "unit": unit, "loops": 1},
         collect_metadata=False,
     )
     pyperf.BenchmarkSuite([pyperf.Benchmark([run])]).dump(str(path), replace=True)
@@ -252,12 +252,40 @@ def test_pyperf_compare_reads_explicit_artifacts_directly(tmp_path: Path) -> Non
 
 
 @pytest.mark.process
+@settings(max_examples=6, deadline=None)
+@given(
+    integer=st.integers(-(10**350), 10**350),
+    fraction=st.floats(allow_nan=False, allow_infinity=False),
+)
+@example(integer=2**53 + 1, fraction=0.5)
+@example(integer=10**350, fraction=-0.5)
+def test_ratio_sample_rows_preserve_native_numbers(integer: int, fraction: float) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "ratio.samples.json"
+        _write_benchmark_samples(
+            path, [integer], series_fields={"unit": "ratio", "warmups": [fraction]}
+        )
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            summary = runtime.analyze(
+                "summarize_benchmarks", [PathSource(path=str(path), format="samples")], {}
+            )
+        finally:
+            runtime.close()
+    warmup, measurement = summary["blocks"][1]["rows"]
+    assert warmup["value_float"] == fraction and warmup["value_int"] is None
+    assert int(measurement["value_int"]) == integer and measurement["value_float"] is None
+
+
+@pytest.mark.process
 def test_structured_benchmark_samples_are_isolated_and_comparable(tmp_path: Path) -> None:
     baseline = tmp_path / "baseline.samples.json"
     candidate = tmp_path / "candidate.samples.json"
     _write_benchmark_samples(baseline, [10, 12])
     _write_benchmark_samples(candidate, [5, 6])
     sum_overflow = tmp_path / "sum-overflow.samples.json"
+    mixed_overflow = tmp_path / "mixed-overflow.samples.json"
     ratio_baseline = tmp_path / "ratio-baseline.samples.json"
     ratio_candidate = tmp_path / "ratio-candidate.samples.json"
 
@@ -282,6 +310,7 @@ def test_structured_benchmark_samples_are_isolated_and_comparable(tmp_path: Path
         )
 
     write_ratio(sum_overflow, [1.7e308, 1.7e308])
+    write_ratio(mixed_overflow, [10**350, 1.0])
     write_ratio(ratio_baseline, [1e-308])
     write_ratio(ratio_candidate, [1e308])
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
@@ -299,15 +328,12 @@ def test_structured_benchmark_samples_are_isolated_and_comparable(tmp_path: Path
             ],
             {"metric": "operation"},
         )
-        with pytest.raises(RuntimeFailure) as sum_failure:
-            runtime.analyze(
-                "compare_benchmarks",
-                [
-                    PathSource(path=str(sum_overflow), format="samples"),
-                    PathSource(path=str(sum_overflow), format="samples"),
-                ],
-                {"metric": "operation"},
-            )
+        for overflowing in (sum_overflow, mixed_overflow):
+            source = PathSource(path=str(overflowing), format="samples")
+            with pytest.raises(RuntimeFailure) as sum_failure:
+                runtime.analyze("compare_benchmarks", [source, source], {"metric": "operation"})
+            assert sum_failure.value.code == "LIMIT_EXCEEDED"
+            assert "sample sum" in sum_failure.value.message
         with pytest.raises(RuntimeFailure) as ratio_failure:
             runtime.analyze(
                 "compare_benchmarks",
@@ -323,8 +349,6 @@ def test_structured_benchmark_samples_are_isolated_and_comparable(tmp_path: Path
     assert summary["provider"]["id"] == "benchmark-samples"
     assert summary["blocks"][0]["values"]["measurement_count"] == 2
     assert comparison["blocks"][1]["rows"][0]["ratio"] == 0.5
-    assert sum_failure.value.code == "LIMIT_EXCEEDED"
-    assert "sample sum" in sum_failure.value.message
     assert ratio_failure.value.code == "LIMIT_EXCEEDED"
     assert "ratio" in ratio_failure.value.message
     assert not (tmp_path / ".flameox").exists()
@@ -483,19 +507,27 @@ def test_benchmark_scaling_estimates_power_law_from_declared_numeric_dimension(
 
 @pytest.mark.process
 @settings(max_examples=5, deadline=None)
-@given(st.integers(2**53, 2**60), st.integers(1, 8))
-@example(2**53 + 1, 1)
-def test_native_benchmark_mean_and_ratio_preserve_integer_samples(base: int, delta: int) -> None:
+@pytest.mark.parametrize(
+    ("format_name", "unit"), [("samples", "count"), ("pyperf", "integer"), ("pyperf", "byte")]
+)
+@given(base=st.integers(2**53, 2**60), delta=st.integers(1, 8))
+@example(base=2**53 + 1, delta=1)
+def test_native_benchmark_mean_and_ratio_preserve_integer_samples(
+    base: int, delta: int, format_name: str, unit: str
+) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory)
         paths = [root / "base.json", root / "candidate.json"]
         for path, value in zip(paths, (base, base + delta), strict=True):
-            _write_benchmark_samples(path, [value, value])
+            if format_name == "pyperf":
+                _write_pyperf_suite(path, [value, value], unit=unit)
+            else:
+                _write_benchmark_samples(path, [value, value])
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
             result = runtime.analyze(
                 "compare_benchmarks",
-                [PathSource(path=str(path), format="samples") for path in paths],
+                [PathSource(path=str(path), format=format_name) for path in paths],
                 {},
             )
         finally:
@@ -903,3 +935,51 @@ def test_pooled_comparison_emits_only_series_measured_in_every_input(
         assert row["ratio"] == (
             float(Fraction(sum(right) * len(left), sum(left) * len(right))) if sum(left) else None
         )
+
+
+@pytest.mark.process
+@given(exponent=st.integers(54, 100), remainder=st.floats(0.125, 3.0))
+@example(exponent=54, remainder=1.0)
+@example(exponent=54, remainder=2.0**-1074)
+@settings(max_examples=5, deadline=None)
+def test_benchmark_comparison_is_invariant_to_sample_grouping(
+    exponent: int, remainder: float
+) -> None:
+    large = float(2**exponent)
+    samples = [large, remainder, -large]
+    expected_mean = float(sum(map(Fraction, samples)) / len(samples))
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = []
+        for index, groups in enumerate(
+            ([samples], [samples[:2], samples[2:]], [[samples[0]], [samples[2]], [samples[1]]])
+        ):
+            path = root / f"{index}.samples.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "flameox.benchmark-samples.v1",
+                        "producer": "example",
+                        "benchmarks": [
+                            {
+                                "name": "work",
+                                "unit": "ratio",
+                                "measurement_clock": "unknown",
+                                "synchronization": "unknown",
+                                "samples": group,
+                            }
+                            for group in groups
+                        ],
+                    }
+                )
+            )
+            sources.append(PathSource(path=str(path), format="samples"))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze("compare_benchmarks", sources, {})
+        finally:
+            runtime.close()
+    rows = result["blocks"][-1]["rows"]
+    assert len(rows) == 2
+    assert all(row["baseline_mean"] == row["candidate_mean"] == expected_mean for row in rows)
+    assert all(row["ratio"] == 1.0 for row in rows)

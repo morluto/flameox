@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-import importlib.metadata
 import json
 import os
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import anyio
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 from mcp import Client, StdioServerParameters
 from mcp.client.session import ClientSession
 from mcp.client.stdio import stdio_client
@@ -19,40 +21,72 @@ from flameox.providers.environment import ProviderActivation, active_provider_st
 from flameox.providers.preparation import PY_SPY_VERSION
 
 
-def _install_metadata(root: Path, name: str, version: str, fields: list[str]) -> None:
-    info = root / f"{name}-{version}.dist-info"
+def _install_metadata(root: Path, name: str, version: str | None, fields: list[str]) -> None:
+    info = root / f"{name}-{version or '0'}.dist-info"
     info.mkdir()
-    (info / "METADATA").write_text(
-        "\n".join(["Metadata-Version: 2.3", f"Name: {name}", f"Version: {version}", *fields, ""])
-    )
+    headers = ["Metadata-Version: 2.3", f"Name: {name}"]
+    if version is not None:
+        headers.append(f"Version: {version}")
+    (info / "METADATA").write_text("\n".join([*headers, *fields, ""]))
 
 
 @pytest.mark.parametrize("advertised", [True, False])
-@pytest.mark.parametrize("release_matches", [True, False])
+@pytest.mark.parametrize(
+    ("version", "release_matches"), [("1.2.3.0", True), ("0", False), (None, False)]
+)
 @pytest.mark.parametrize("dependency", [None, "0.1", "1.0"])
 def test_active_environment_requires_the_release_extra_and_matching_dependencies(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     advertised: bool,
+    version: str | None,
     release_matches: bool,
     dependency: str | None,
 ) -> None:
     fields = ["Requires-Dist: flameox-test-dep>=1"]
     if advertised:
         fields.append("Provides-Extra: memory")
-    _install_metadata(tmp_path, "flameox", __version__ if release_matches else "0", fields)
+    monkeypatch.setattr("flameox.providers.environment.__version__", "1.2.3")
+    _install_metadata(tmp_path, "flameox", version, fields)
     if dependency:
         _install_metadata(tmp_path, "flameox_test_dep", dependency, [])
     monkeypatch.syspath_prepend(str(tmp_path))
-    assert importlib.metadata.distribution("flameox").version == (
-        __version__ if release_matches else "0"
-    )
     expected = (
         "unknown"
         if not (release_matches and advertised)
         else ("ready" if dependency == "1.0" else "restart_required")
     )
     assert active_provider_status(["memray"]) == expected
+
+
+@given(
+    versions=st.lists(st.sampled_from([None, "", "bad", "0", "1"]), min_size=1, max_size=3),
+    constrained=st.booleans(),
+)
+@example(versions=[""], constrained=False)
+@example(versions=["bad"], constrained=False)
+@example(versions=["bad"], constrained=True)
+@example(versions=["bad", None], constrained=True)
+def test_active_dependencies_distinguish_invalid_metadata_from_a_known_mismatch(
+    versions: list[str | None], constrained: bool
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        fields = ["Provides-Extra: memory"]
+        for i, version in enumerate(versions):
+            name = f"flameox_audit_dep{i}"
+            fields.append(f"Requires-Dist: {name}{'>=1' if constrained else ''}; extra == 'memory'")
+            if version is not None:
+                _install_metadata(root, name, version or None, [])
+        _install_metadata(root, "flameox", __version__, fields)
+        patch.syspath_prepend(directory)
+        observed = active_provider_status(["memray"])
+    if None in versions or (constrained and "0" in versions):
+        assert observed is ProviderActivation.RESTART_REQUIRED
+    elif "" in versions or "bad" in versions:
+        assert observed is ProviderActivation.UNKNOWN
+    else:
+        assert observed is ProviderActivation.READY
 
 
 @pytest.mark.e2e
@@ -64,7 +98,7 @@ def test_stdio_returns_conditional_reconnect_for_an_unadvertised_extra(tmp_path:
     uvx.write_text(
         f"#!{sys.executable}\nimport sys\n"
         f"assert 'flameox[memory]=={__version__}' in sys.argv and sys.argv[-1] == '--version'\n"
-        f"print({__version__!r})\n"
+        f"print('v{__version__}')\n"
     )
     uvx.chmod(0o755)
 
@@ -242,10 +276,17 @@ def test_prepare_activates_verified_collector_for_the_live_session_and_reuses_it
 @pytest.mark.process
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable fixtures")
 @pytest.mark.parametrize(
-    "failure", ["deep_receipt", "collector_version", "server_version", "adjacent_version"]
+    ("provider", "failure"),
+    [
+        ("py-spy", "deep_receipt"),
+        ("py-spy", "collector_version"),
+        ("py-spy", "adjacent_version"),
+        ("memray", "server_version"),
+        ("memray", "other_release"),
+    ],
 )
-def test_preparation_rejects_malformed_native_responses_without_activation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+def test_preparation_rejects_unverified_native_responses_without_activation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, failure: str
 ) -> None:
     interpreter = sys.executable
     server = tmp_path / "server"
@@ -256,13 +297,14 @@ def test_preparation_rejects_malformed_native_responses_without_activation(
     collector = server / "py-spy" if failure == "adjacent_version" else tmp_path / "collector"
     collector.write_text(f"#!{interpreter}\nimport sys\nsys.stdout.buffer.write(b'\\xff')\n")
     collector.chmod(0o755)
-    payload = (
-        b"\xff"
-        if failure == "server_version"
-        else ("[" * 10_000 + "0" + "]" * 10_000).encode()
-        if failure in {"deep_receipt", "adjacent_version"}
-        else json.dumps({"version": PY_SPY_VERSION, "executable": str(collector)}).encode()
-    )
+    if failure == "server_version":
+        payload = b"\xff"
+    elif failure == "other_release":
+        payload = b"999!0"
+    elif failure == "collector_version":
+        payload = json.dumps({"version": PY_SPY_VERSION, "executable": str(collector)}).encode()
+    else:
+        payload = ("[" * 10_000 + "0" + "]" * 10_000).encode()
     uvx = tmp_path / "uvx"
     uvx.write_text(f"#!{interpreter}\nimport sys\nsys.stdout.buffer.write({payload!r})\n")
     uvx.chmod(0o755)
@@ -277,7 +319,7 @@ def test_preparation_rejects_malformed_native_responses_without_activation(
         ) as client:
             result = await client.call_tool(
                 "prepare_providers",
-                {"provider_ids": ["memray" if failure == "server_version" else "py-spy"]},
+                {"provider_ids": [provider]},
             )
             assert result.is_error
             assert result.structured_content["code"] == "SETUP_FAILURE"

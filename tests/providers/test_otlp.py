@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
@@ -20,6 +20,7 @@ def _write_otlp_trace(
     include_event: bool = False,
     timestamp_offset: int = 0,
     json_encoding: bool = False,
+    duration_ns: int = 10,
 ) -> None:
     from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
         ExportTraceServiceRequest,
@@ -35,7 +36,7 @@ def _write_otlp_trace(
         span.span_id = index.to_bytes(8, "big")
         span.name = f"span-{index}"
         span.start_time_unix_nano = timestamp_offset + start
-        span.end_time_unix_nano = timestamp_offset + start + 10
+        span.end_time_unix_nano = timestamp_offset + start + duration_ns
         if include_event and index == 2:
             event = span.events.add()
             event.name = "checkpoint"
@@ -278,17 +279,21 @@ def test_otlp_nonfinite_attributes_preserve_native_types(
     start=st.integers(75, 325),
     width=st.integers(1, 110),
     use_json=st.booleans(),
+    duration=st.integers(0, 10),
 )
+@example(origin=1, start=100, width=100, use_json=False, duration=0)
 @settings(max_examples=20, deadline=None)
 def test_native_otlp_window_returns_exactly_overlapping_spans(
-    origin: int, start: int, width: int, use_json: bool
+    origin: int, start: int, width: int, use_json: bool, duration: int
 ) -> None:
     from tempfile import TemporaryDirectory
 
     with TemporaryDirectory() as directory:
         root = Path(directory)
         artifact = root / "trace"
-        _write_otlp_trace(artifact, timestamp_offset=origin, json_encoding=use_json)
+        _write_otlp_trace(
+            artifact, timestamp_offset=origin, json_encoding=use_json, duration_ns=duration
+        )
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
             result = runtime.analyze(
@@ -301,10 +306,148 @@ def test_native_otlp_window_returns_exactly_overlapping_spans(
     expected = [
         origin + tick
         for tick in (100, 200, 300)
-        if max(start, tick) < min(start + width, tick + 10)
+        if (
+            start <= tick < start + width
+            if duration == 0
+            else max(start, tick) < min(start + width, tick + duration)
+        )
     ]
     rows = result["blocks"][1]["rows"]
     assert (
         sorted(int(row["start_time_unix_nano"]) for row in rows if row["table"] == "spans")
         == expected
     )
+
+
+@pytest.mark.process
+@given(
+    trace_ids=st.lists(
+        st.binary(min_size=16, max_size=16).filter(any), min_size=2, max_size=2, unique=True
+    ),
+    span_ids=st.lists(
+        st.binary(min_size=8, max_size=8).filter(any), min_size=3, max_size=3, unique=True
+    ),
+)
+@settings(max_examples=10, deadline=None)
+def test_native_json_and_protobuf_preserve_the_same_otlp_identities(
+    trace_ids: list[bytes], span_ids: list[bytes]
+) -> None:
+    import base64
+    import json
+    from tempfile import TemporaryDirectory
+
+    from google.protobuf.json_format import MessageToDict, MessageToJson
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+
+    trace_id, linked_trace_id = trace_ids
+    span_id, parent_id, linked_span_id = span_ids
+    request = ExportTraceServiceRequest()
+    scope = request.resource_spans.add().scope_spans.add()
+    span = scope.spans.add(
+        trace_id=trace_id,
+        span_id=span_id,
+        parent_span_id=parent_id,
+        start_time_unix_nano=1,
+        end_time_unix_nano=2,
+    )
+    span.links.add(trace_id=linked_trace_id, span_id=linked_span_id)
+    span.attributes.add(key="traceId").value.bytes_value = trace_id
+    document = MessageToDict(request)
+    json_span = document["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+    json_span.update(
+        traceId=trace_id.hex().upper(),
+        spanId=span_id.hex(),
+        parentSpanId=parent_id.hex().upper(),
+        links=[{"traceId": linked_trace_id.hex(), "spanId": linked_span_id.hex().upper()}],
+    )
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "trace"
+        source = PathSource(path=str(path), format="otlp")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        projections = []
+        try:
+            for payload in (
+                request.SerializeToString(),
+                json.dumps(document).encode(),
+                MessageToJson(request).encode(),
+            ):
+                path.write_bytes(payload)
+                observed = runtime.analyze("summarize_trace", [source], {})
+                assert observed["limitations"] == []
+                projections.append(observed["blocks"])
+        finally:
+            runtime.close()
+
+    protobuf, native_json, proto_json = projections
+    assert protobuf == native_json == proto_json
+    rows = protobuf[1]["rows"]
+    (span_row,) = [row for row in rows if row["table"] == "spans"]
+    (link_row,) = [row for row in rows if row["table"] == "links"]
+    for row in (span_row, link_row):
+        assert (row["trace_id"], row["span_id"]) == (trace_id.hex(), span_id.hex())
+    assert span_row["parent_span_id"] == parent_id.hex()
+    assert (link_row["linked_trace_id"], link_row["linked_span_id"]) == (
+        linked_trace_id.hex(),
+        linked_span_id.hex(),
+    )
+    assert json.loads(span_row["attributes_json"]) == {
+        "traceId": {"type": "bytes", "base64": base64.b64encode(trace_id).decode("ascii")}
+    }
+
+
+@pytest.mark.process
+@given(
+    start=st.integers(1, 2**63),
+    duration=st.integers(0, 3),
+    event_at_end=st.lists(st.booleans(), min_size=1, max_size=5),
+)
+@settings(max_examples=10, deadline=None)
+def test_otlp_lifecycle_orders_boundary_events_in_native_order(
+    start: int, duration: int, event_at_end: list[bool]
+) -> None:
+    from tempfile import TemporaryDirectory
+
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+
+    request = ExportTraceServiceRequest()
+    scope = request.resource_spans.add().scope_spans.add()
+    for trace_number in (2, 1):
+        span = scope.spans.add(
+            trace_id=trace_number.to_bytes(16),
+            span_id=b"i" * 8,
+            name=f"span-{trace_number}",
+            start_time_unix_nano=start,
+            end_time_unix_nano=start + duration,
+        )
+        for ordinal, at_end in enumerate(event_at_end):
+            span.events.add(name=f"event-{ordinal}", time_unix_nano=start + duration * at_end)
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "trace"
+        path.write_bytes(request.SerializeToString())
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "summarize_trace_lifecycle", [PathSource(path=str(path), format="otlp")], {}
+            )
+        finally:
+            runtime.close()
+    rows = result["blocks"][1]["rows"]
+    timeline = [(int(row["time_unix_nano"]), row["trace_id"]) for row in rows]
+    assert timeline == sorted(timeline)
+    for span in scope.spans:
+        transitions = [
+            (row["transition"], row["operation"])
+            for row in rows
+            if row["trace_id"] == span.trace_id.hex()
+        ]
+        assert transitions == [
+            ("span_started", span.name),
+            *(
+                ("span_event", event.name)
+                for event in sorted(span.events, key=lambda e: e.time_unix_nano)
+            ),
+            ("span_ended", span.name),
+        ]

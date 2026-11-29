@@ -26,7 +26,7 @@
   },
   "dependencies": {},
   "devDependencies": {
-    "oxfmt": "^0.60.0",
+    "oxfmt": "^0.67.0",
     "oxlint": "^1.75.0"
   },
   "engines": {

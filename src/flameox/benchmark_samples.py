@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from fractions import Fraction
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -27,6 +28,32 @@ DimensionValue = Annotated[str, StringConstraints(max_length=200)]
 SampleValue = StrictInt | StrictFloat
 
 
+class BenchmarkSampleSum:
+    """Sum native integers and binary floating-point samples without intermediate rounding."""
+
+    def __init__(self) -> None:
+        self._integers = 0
+        self._numerators: dict[int, int] = {}
+
+    def add(self, value: int | float) -> None:
+        if isinstance(value, int):
+            self._integers += value
+        else:
+            numerator, denominator = value.as_integer_ratio()
+            self._numerators[denominator] = self._numerators.get(denominator, 0) + numerator
+
+    def total(self) -> int | Fraction:
+        if not self._numerators:
+            return self._integers
+        # Finite binary floats have power-of-two denominators; the largest is
+        # a common denominator. There are at most 1,075 denominator buckets.
+        denominator = max(self._numerators)
+        numerator = self._integers * denominator + sum(
+            partial * (denominator // divisor) for divisor, partial in self._numerators.items()
+        )
+        return Fraction(numerator, denominator)
+
+
 def benchmark_series_identity(
     row: Mapping[str, Any], *, input_dimension: str | None = None
 ) -> dict[str, Any]:
@@ -49,8 +76,22 @@ class BenchmarkDevice(ContractModel):
     stream: Annotated[str, StringConstraints(max_length=200)] | None = None
 
 
-class BenchmarkSeries(ContractModel):
+class BenchmarkSeriesLabel(ContractModel):
     name: MetricName
+    dimensions: dict[MetricName, DimensionValue] = Field(default_factory=dict, max_length=32)
+
+    @field_validator("dimensions")
+    @classmethod
+    def user_dimensions(cls, dimensions: dict[str, str]) -> dict[str, str]:
+        reserved = {"measurement_clock", "producer", "producer_version", "synchronization"}
+        if conflicts := sorted(
+            key for key in dimensions if key in reserved or key.startswith("device.")
+        ):
+            raise ValueError("benchmark dimensions use reserved keys: " + ", ".join(conflicts))
+        return dimensions
+
+
+class BenchmarkSeries(BenchmarkSeriesLabel):
     unit: Literal["ns", "bytes", "count", "ratio"]
     measurement_clock: Literal[
         "host_monotonic", "cuda_event", "hip_event", "device_event", "unknown"
@@ -73,7 +114,6 @@ class BenchmarkSeries(ContractModel):
     variant_id: Annotated[str, StringConstraints(max_length=200)] | None = None
     order_in_block: Annotated[int, Field(ge=0)] | None = None
     device: BenchmarkDevice | None = None
-    dimensions: dict[MetricName, DimensionValue] = Field(default_factory=dict, max_length=32)
     warmups: Annotated[tuple[SampleValue, ...], Field(max_length=1_000_000)] = ()
     samples: Annotated[tuple[SampleValue, ...], Field(min_length=1, max_length=1_000_000)]
 
@@ -91,16 +131,6 @@ class BenchmarkSeries(ContractModel):
             not isinstance(value, int) for value in values
         ):
             raise ValueError(f"{self.unit} samples require exact integer values")
-        reserved = {
-            "measurement_clock",
-            "producer",
-            "producer_version",
-            "synchronization",
-        }
-        if conflicts := sorted(
-            key for key in self.dimensions if key in reserved or key.startswith("device.")
-        ):
-            raise ValueError("benchmark dimensions use reserved keys: " + ", ".join(conflicts))
         return self
 
 

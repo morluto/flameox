@@ -21,8 +21,11 @@ from uuid import uuid4
 
 from pydantic import BaseModel
 
-from flameox.canonical import canonical_bytes
+from flameox.canonical import canonical_bytes, unique_json_object
 from flameox.evidence_models import (
+    ANALYSIS_DATA_PATH,
+    EVIDENCE_MEDIA_TYPE,
+    REPOSITORY_FORMAT,
     AnalysisRequest,
     ArtifactMetadata,
     CaptureExecution,
@@ -32,7 +35,7 @@ from flameox.evidence_models import (
     SourceLayout,
     VersionHeader,
 )
-from flameox.evidence_query import EvidenceQueryFilters
+from flameox.evidence_query import EvidenceQueryFilters, creation_bounds_reversed
 from flameox.filesystem import BoundedFileSystem
 from flameox.runtime_contracts import LOWERCASE_SHA256_PATTERN, RuntimeFailure
 from flameox.runtime_errors import DomainError
@@ -43,9 +46,6 @@ from flameox.source_files import (
     directory_files,
     sha256_file,
 )
-
-REPOSITORY_FORMAT = "4"
-EVIDENCE_MEDIA_TYPE = "application/vnd.flameox.evidence+json;version=4"
 
 
 class RepositoryError(RuntimeError):
@@ -191,7 +191,7 @@ class EvidenceRepository:
             stage = self._new_stage("evidence")
             try:
                 (stage / "data").mkdir()
-                self._write_file(stage / "data" / "analysis.json", analysis_bytes)
+                self._write_file(stage / ANALYSIS_DATA_PATH, analysis_bytes)
                 _fsync_directory(stage / "data")
                 self._write_file(stage / "manifest.json", canonical_bytes(manifest))
                 self._validate_evidence(stage, expected=manifest)
@@ -248,7 +248,7 @@ class EvidenceRepository:
         body["source_layout"] = layout.model_dump(mode="json")
         body["data_files"] = [
             {
-                "path": "data/analysis.json",
+                "path": ANALYSIS_DATA_PATH,
                 "sha256": hashlib.sha256(analysis_bytes).hexdigest(),
                 "size_bytes": len(analysis_bytes),
                 "media_type": EVIDENCE_MEDIA_TYPE,
@@ -623,11 +623,7 @@ class EvidenceRepository:
         for name, bound in (("created_after", created_after), ("created_before", created_before)):
             if bound is not None and (not isinstance(bound, datetime) or bound.utcoffset() is None):
                 raise RepositoryError("INVALID_INPUT", f"{name} must include a timezone")
-        if (
-            created_after is not None
-            and created_before is not None
-            and created_after > created_before
-        ):
+        if creation_bounds_reversed(created_after, created_before):
             raise RepositoryError("INVALID_INPUT", "created_after must not exceed created_before")
         if not self._require_metadata_or_absent():
             if cursor is not None:
@@ -767,7 +763,7 @@ class EvidenceRepository:
                 BoundedFileSystem((self.root,)).open_regular(path) as descriptor,
                 os.fdopen(descriptor, "rb", closefd=False) as stream,
             ):
-                value = json.load(stream)
+                value = json.load(stream, object_pairs_hook=unique_json_object)
             header = VersionHeader.model_validate(value)
             if header.format_version != REPOSITORY_FORMAT:
                 raise RepositoryError(

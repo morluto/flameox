@@ -19,11 +19,10 @@ def iter_preview_rows(path: Path, format_name: str) -> Iterator[dict[str, Any]]:
         for item in directory_files(path):
             yield {"path": item.relative_to(path).as_posix(), "size_bytes": item.stat().st_size}
     elif format_name == "parquet":
-        from flameox.adapters.parquet import open_parquet
+        from flameox.adapters.parquet import open_parquet, parquet_rows
 
         with open_parquet(path) as parquet:
-            for batch in parquet.iter_batches(batch_size=256):
-                yield from (dict(row) for row in batch.to_pylist())
+            yield from parquet_rows(parquet, batch_size=256)
     elif format_name == "csv":
         with open_text(path, newline="", encoding="utf-8") as stream:
             reader = csv.DictReader(stream, strict=True)
@@ -34,9 +33,11 @@ def iter_preview_rows(path: Path, format_name: str) -> Iterator[dict[str, Any]]:
                 if None in row or any(value is None for value in row.values()):
                     raise ValueError("CSV row does not match its headers")
                 yield dict(row)
-    elif format_name == "jsonl":
+    elif format_name in {"jsonl", "pytest", "observations"}:
         with open_text(path, encoding="utf-8") as stream:
             for line in stream:
+                if format_name != "jsonl" and not line.strip():
+                    continue
                 value = json.loads(line, object_pairs_hook=unique_json_object)
                 yield value if isinstance(value, dict) else {"value": value}
     elif format_name in {
@@ -45,8 +46,6 @@ def iter_preview_rows(path: Path, format_name: str) -> Iterator[dict[str, Any]]:
         "pyperf",
         "nvbench",
         "kernel-validation",
-        "observations",
-        "pytest",
         "coverage",
     }:
         yield from iter_json_rows(path)

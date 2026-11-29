@@ -1,21 +1,59 @@
 from __future__ import annotations
 
 import json
+import sys
+from datetime import UTC, datetime
 from itertools import product
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zoneinfo import ZoneInfo
 
+import anyio
 import pytest
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
 from flameox.mcp.request_contracts import QueryArguments, analysis_arguments
+from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     OPERATION_BY_NAME,
+    CaptureTarget,
+    PathSource,
     RequestLimits,
     RuntimeFailure,
     WindowArguments,
 )
+
+
+@pytest.mark.parametrize("entry", ["analysis", "captured_analysis", "collector"])
+@given(value=st.one_of(st.just(True), st.integers(min_value=1, max_value=10).map(str)))
+def test_runtime_rejects_coercible_nonintegers_in_raw_options(
+    entry: str, value: bool | str
+) -> None:
+    field = "rate" if entry == "collector" else "text_fragment_chars"
+    options = {field: value}
+    runtime = AnalysisRuntime()
+    try:
+        with pytest.raises(ValidationError) as failure:
+            if entry == "analysis":
+                runtime.analyze(
+                    "preview_artifact", [PathSource(path=__file__, format="text")], options
+                )
+            else:
+                target = CaptureTarget(
+                    provider_id="py-spy" if entry == "collector" else "direct",
+                    argv=[sys.executable, "-c", "pass"],
+                    cwd=str(runtime.scratch),
+                    capture_arguments=options if entry == "collector" else {},
+                    analysis_arguments=options if entry == "captured_analysis" else {},
+                )
+                operation = "rank_cpu_hotspots" if entry == "collector" else "preview_artifact"
+                anyio.run(runtime.capture_and_analyze, target, operation)
+        assert failure.value.errors()[0]["loc"] == (field,)
+    finally:
+        runtime.close()
 
 
 @given(start=st.integers(0, 2**63 - 2), width=st.integers(1, 10000))
@@ -98,3 +136,39 @@ def test_query_date_filters_reject_epoch_strings(bound: str, epoch: int) -> None
     assert not Draft202012Validator(QueryArguments.model_json_schema()).is_valid(values)
     with pytest.raises(ValidationError):
         QueryArguments.model_validate(values)
+
+
+@given(
+    first=st.integers(0, 59),
+    second=st.integers(0, 59),
+    reverse=st.booleans(),
+)
+@example(first=0, second=0, reverse=True)
+@example(first=55, second=5, reverse=False)
+def test_query_creation_bounds_follow_elapsed_time_across_a_clock_fold(
+    first: int, second: int, reverse: bool
+) -> None:
+    zone = ZoneInfo("America/New_York")
+    early = datetime(2025, 11, 2, 1, first, tzinfo=zone, fold=0)
+    late = datetime(2025, 11, 2, 1, second, tzinfo=zone, fold=1)
+    after, before = (late, early) if reverse else (early, late)
+    with TemporaryDirectory() as directory:
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            if reverse:
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.query_evidence(created_after=after, created_before=before)
+                assert failure.value.code == "INVALID_INPUT"
+                with pytest.raises(ValidationError):
+                    QueryArguments(created_after=after, created_before=before)
+            else:
+                assert (
+                    QueryArguments(created_after=after, created_before=before).created_before
+                    == before
+                )
+                local = runtime.query_evidence(created_after=after, created_before=before)
+                assert local == runtime.query_evidence(
+                    created_after=after.astimezone(UTC), created_before=before.astimezone(UTC)
+                )
+        finally:
+            runtime.close()

@@ -11,7 +11,7 @@ from flameox.workers.protocol import WorkerDefinition, WorkerOperationId
 class BenchmarkSamplesWorkerRequest(ContractModel):
     artifact_path: str = Field(min_length=1, max_length=4_096)
     max_rows: Annotated[int, Field(gt=0, le=100_000)]
-    projection: Literal["samples", "series"] = "samples"
+    projection: Literal["samples", "comparison", "scaling"] = "samples"
     metric: str | None = Field(default=None, min_length=1, max_length=200)
 
 
@@ -32,5 +32,5 @@ BENCHMARK_SAMPLES_WORKER = WorkerDefinition(
     request=TypeAdapter(BenchmarkSamplesWorkerRequest),
     response=TypeAdapter(BenchmarkSamplesWorkerResult),
     name="benchmark samples",
-    implementation="flameox.workers.benchmark_samples/v1",
+    implementation="flameox.workers.benchmark_samples/v2",
 )

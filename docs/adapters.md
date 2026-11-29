@@ -56,8 +56,8 @@ Artifact analysis and typed capture are separate contracts:
 
 | Evidence family | Explicit artifact analysis | Typed capture provider |
 | --- | --- | --- |
-| CPU profiles | Node/V8, cProfile pstats, py-spy Speedscope, perf collapsed stacks, perf data | `node-cpu-profile`, `py-spy`, `perf` |
-| CPU caller edges | cProfile pstats, py-spy Speedscope | `py-spy` |
+| CPU profiles | Node/V8, cProfile/profile pstats, py-spy Speedscope, perf collapsed stacks, perf data | `node-cpu-profile`, `py-spy`, `perf` |
+| CPU caller edges | cProfile/profile pstats, py-spy Speedscope | `py-spy` |
 | Memory profiles | Memray, Node/V8 sampling heap profiles | `memray`, `node-heap-profile` |
 | Benchmarks | pyperf, benchmark samples, PyTorch samples, NVBench | `pyperf`, `benchmark-samples`, `nvbench` |
 | Execution traces | Perfetto/Chrome, PyTorch, OTLP, ROCprof PFTrace, xctrace, Nsight Systems | `torch-profiler`, `rocprofv3`, `xctrace`, `nsight-systems` |
@@ -72,7 +72,15 @@ the format is unsupported. The offline inference readers omit prompts,
 generations, error text, endpoints, tools, payloads, and prefix-hash values.
 
 Pstats ranks integer call counts at native precision. On recursive cProfile edges, total calls
-include every invocation and primitive calls exclude recursive re-entry.
+include every invocation and primitive calls exclude recursive re-entry. The standard-library
+`profile` producer records only total calls for each caller edge. These edges report null
+primitive counts and timings and sort after edges with a measured cumulative time, including
+a measured zero. Function-level hotspot counts remain available from both producers.
+V8 CPU profiles must form a single connected call tree. The reader identifies its root from
+child references, so the node array can be reordered. For pstats function and cProfile edge
+measurements, primitive calls are a subset of total calls. An inconsistent pair invalidates the
+profile before ranking or caller filtering.
+
 CPU hotspot metric selection applies only to pstats. Node, py-spy, and perf
 captures reject an explicit metric before running the workload; omit it to use
 the native fixed weight. Saved artifacts can be reanalyzed with corrected
@@ -102,7 +110,9 @@ remain in the total counts and estimated bytes, with separate `unresolved_sample
 `unresolved_sampled_bytes` metrics, incomplete coverage, and an explicit attribution limitation.
 
 `inspect_triton_autotune` reads native `*.autotune.json` caches (`triton-cache`) emitted
-by Triton's `cache_results=True`, and listener events.
+by Triton's `cache_results=True`, and listener events. Listener rows retain the reported candidate
+population, truncation flags, and nullable millisecond timings. A missing measurement or a
+truncated timing vector leaves its mean unavailable and coverage incomplete.
 Native timing values retain producer order, including positive-infinity sentinels;
 they are not averaged as repeated samples. The best configuration is derived
 using Triton's lexicographic comparison. Native caches do not prove cache hits,
@@ -121,9 +131,12 @@ interpreter before invoking the collector; installing pytest in the server
 interpreter alone does not satisfy this requirement.
 
 `summarize_failures` scans the complete bounded pytest event artifact for aggregate outcomes, but its
-table projects only failed, errored, interrupted, and unexecuted identities. Failed collection
-reports retain their collector identity; successful collection events, passing tests, and skipped
-tests cannot consume the diagnostic row budget.
+table projects only failed, errored, interrupted, and unexecuted identities. The recorder uses
+pytest’s final selection, so deselected tests do not appear as unexecuted. Each failed collection
+report retains its collector identity and originating worker when recorded. xdist controller replays
+do not add another failure. Both pytest projections reject malformed collection or test-phase
+identities. Test phases must identify setup, call, or teardown and report passed, failed, skipped,
+or rerun. Older records may omit the worker ID. Passing tests and skipped tests are summarized in the metrics.
 
 Native event readers bound each line before parsing: 64 KiB for pytest and 16 KiB for SDK
 observations. Observation imports share the SDK's label and value bounds: names and non-null phases
@@ -135,6 +148,10 @@ oversized records produce `DECODE_FAILURE`; they do not become successful eviden
 Support is honest rather than substitutive. A missing Trace Processor does not
 turn a Perfetto request into a JSON preview; a missing `ncu` does not become an
 empty kernel report.
+
+Memray attributes selected allocation records to their recorded Python frames. Selected records
+without a Python stack contribute to native byte totals and mark frame attribution incomplete.
+The metrics report both the number of these records and their bytes for the requested ranking.
 
 The Speedscope, NVBench, kernel, inference-export and reliability readers reject duplicate JSON
 members. Streaming previews, SARIF and V8 CPU profiles check each object as its member names
@@ -154,11 +171,18 @@ before applying row, byte, or worker limits, and `rows_observed`, `complete`, an
 describe that same projected population. A bounded prefix of unrelated native rows is not evidence
 that the requested activity is absent. OTLP time windows apply their span predicate before resource
 and scope rows consume the normalization budget; only owning context for retained spans is emitted.
+Trace windows include instants at the start and exclude instants at the end. Positive-duration
+spans and slices match when their intervals overlap. Perfetto counts matching rows before paging.
+For PyTorch, `source_slice_count` counts all positive-duration slices and `pytorch_event_count`
+counts the subset matching the PyTorch selection.
 
 Nsight Systems CUDA runtime, driver, and synchronization tables feed `summarize_trace_operations`.
 `inspect_gpu_launches` selects device kernel and memory activity; CUDA API calls and profiler overhead
 cannot establish that a GPU launch occurred. The native `CUPTI_ACTIVITY_KIND_*` table family
 contains both host and device evidence and must not be selected as one accelerator population.
+Lifecycle rows include session start, thread scheduling, and GPU context switches. Device inventory,
+target environment, process and thread names, and process streams are available in the general trace
+summary. See the [Nsight Systems export schema](https://docs.nvidia.com/nsight-systems/AnalysisGuide/).
 
 Projection identity includes every non-axis dimension that can distinguish a series, including
 device, dtype, variant, scope, and worker identity where applicable. Providers must not blend those
@@ -208,7 +232,7 @@ descriptor-bound reads. Workers receive only declared inputs and budgets.
 Conversions are cached for the server session by input digest and provider
 version.
 
-Perf conversion accepts output only after `perf script` exits successfully. Its callchain parser
+Perf conversion accepts output only after `perf script` exits successfully. Native reports use the perf executable digest as the provider version. Their callchain parser
 preserves complete demangled symbol text and explicit unknown frames, so unresolved leaves do not
 transfer samples to callers. Failed or ambiguous decoder output is never installed in the session
 conversion cache. A nonzero decoder exit reports at most 4 KiB of replacement-decoded stderr with
@@ -241,6 +265,11 @@ In-process collectors, including coverage.py, PyTorch, and
 Memray, must be installed in the declared workload interpreter; capture probes
 that interpreter before execution and never substitutes Flameox's interpreter.
 
+With the PyTorch profiler SDK, call `session.step()` after each scheduled workload step.
+Closing the context early can flush a partial native trace. Flameox retains that trace for
+inspection and reports an incomplete schedule as a workload failure. Selecting only
+`cuda_if_available` records CPU activity when CUDA is unavailable.
+
 Pyperf command capture preserves multiline typed argv through a metadata-safe launcher because
 pyperf rejects newline characters in its display metadata. The launcher executes the original argv
 without shell parsing, but its startup is included in each command measurement; exact Flameox
@@ -253,8 +282,13 @@ remain independent of which supported frame population was requested.
 
 OTLP encoding comes from native content rather than the artifact filename, including after
 preservation relocates JSON into an extensionless payload. Ambiguous protobuf prefixes are
-validated as protobuf when JSON decoding fails. SARIF's implicit source root is resolved into
-effective analysis arguments, so preserved replay and continuation retain the same path scope.
+validated as protobuf when JSON decoding fails. The reader accepts native hexadecimal trace, span,
+parent, and link IDs as well as base64 IDs from generic Protobuf JSON writers. Within one span,
+lifecycle transitions at the same timestamp place the start first, followed by events in native
+order, then the end. See the [OTLP JSON encoding](https://opentelemetry.io/docs/specs/otlp/#json-protobuf-encoding).
+
+SARIF's implicit source root is resolved into effective analysis arguments, so preserved replay
+and continuation retain the same path scope.
 Nsight Systems rows preserve colliding native `table` columns under `value`; the outer `table`
 continues to identify the actual source table.
 
