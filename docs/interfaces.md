@@ -419,7 +419,9 @@ Claude Code, Codex, and Gemini CLI setup and update check the transport of the e
 Flameox registration. Move or remove a remote registration before configuring a local
 launcher under the same name. Gemini also recognizes the legacy URL fields.
 OpenCode JSON/JSONC files retain their comments and unrelated settings while setup creates or
-updates the `mcp.flameox` entry. OpenCode JSONC accepts JSON5 whitespace, including U+FEFF between
+updates the active registration. Setup and update recognize both `mcp.flameox` (V1) and
+`mcp.servers.flameox` (V2). Fresh profiles use the V1-compatible form. A profile with both
+registrations requires choosing one before setup or update. OpenCode JSONC accepts JSON5 whitespace, including U+FEFF between
 tokens and its native numeric constants. Clients using strict JSON reject unquoted
 `NaN`, `Infinity`, and `-Infinity` during setup and update planning. Ambiguous duplicate JSON or JSONC keys and configuration nesting beyond
 parser limits are rejected before provider preparation or writes. Setup and update also validate
