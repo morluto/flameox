@@ -26,6 +26,13 @@ import pytest
         ("worker_output_budget", ["unsat"] * 7),
         ("worker_input_rejection", ["sat", "unsat", "unsat", "sat", "unsat"]),
         ("provider_activation", ["unsat"] * 2),
+        ("process_group_settlement", ["sat", "sat", "unsat", "sat", "unsat"]),
+        ("process_population", ["sat", "sat", "unsat", "unsat", "sat", "unsat"]),
+        ("writable_tree", ["sat", "unsat", "sat"]),
+        ("scratch_commitment", ["unsat"] * 4),
+        ("writable_admission", ["sat", "unsat", "unsat"]),
+        ("writable_settlement", ["sat", "unsat", "unsat", "sat", "unsat"]),
+        ("baseline_ownership", ["sat", "unsat", "unsat", "sat"]),
     ],
 )
 def test_model_verdicts_match(problem: str, verdicts: list[str]) -> None:
