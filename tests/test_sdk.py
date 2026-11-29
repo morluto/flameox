@@ -447,6 +447,7 @@ def test_forked_benchmark_writer_can_publish_after_its_parent_releases_the_lock(
     parent_exits: bool, sample: int
 ) -> None:
     script = """
+import fcntl
 import os
 import sys
 import threading
@@ -481,11 +482,29 @@ sdk.atomic_write_json = hold_parent
 writer = threading.Thread(target=append, args=('parent', sample + 1))
 writer.start()
 assert paused.wait(10)
+checked_read, checked_write = os.pipe()
 child = os.fork()
 if child == 0:
+    os.close(checked_read)
+    flock = fcntl.flock
+    def check_parent_still_owns_lock(descriptor, operation):
+        try:
+            flock(descriptor, operation | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.write(checked_write, b'1')
+        else:
+            raise AssertionError('child acquired the still-active parent lock')
+        finally:
+            os.close(checked_write)
+        return flock(descriptor, operation)
+
+    fcntl.flock = check_parent_still_owns_lock
     sdk.atomic_write_json = commit
     append('child', sample + 2)
     os._exit(0)
+os.close(checked_write)
+assert os.read(checked_read, 1) == b'1'
+os.close(checked_read)
 if parent_exits:
     os._exit(0)
 release.set()
