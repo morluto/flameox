@@ -2560,7 +2560,7 @@ class AnalysisRuntime:
                 }
             ):
                 return self.otlp.analyze(
-                    sources[0].path,
+                    sources[0],
                     operation,
                     arguments,
                     max_rows=max_rows,
