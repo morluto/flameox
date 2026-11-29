@@ -535,6 +535,17 @@ class SubprocessBroker:
         if request.stdin_bytes is not None:
             assert process.stdin is not None
             stdin_task = asyncio.create_task(self._write_stdin(process.stdin, request.stdin_bytes))
+        exit_task: asyncio.Task[None] | None = None
+        teardown_task: asyncio.Task[bool] | None = None
+
+        def begin_teardown() -> asyncio.Task[bool]:
+            nonlocal teardown_task
+            if teardown_task is None:
+                teardown_task = asyncio.create_task(
+                    self._terminate(process, request, tracked_descendants)
+                )
+            return teardown_task
+
         try:
             async with asyncio.timeout_at(deadline):
                 if on_started is not None:
@@ -556,31 +567,32 @@ class SubprocessBroker:
                 )
                 observed_identities = self._observation_identities(process_observations)
 
-                async def wait_for_exit() -> int:
+                async def wait_for_exit() -> None:
                     await self._wait_root_exit(process)
                     stop_observation.set()
-                    if not await self._terminate(process, request, tracked_descendants):
+                    # Descendants may still hold the pipes open when the root exits.
+                    if not await asyncio.shield(begin_teardown()):
                         raise OSError("Descendant cleanup did not complete")
-                    assert process.returncode is not None
-                    return process.returncode
 
-                results = await asyncio.gather(
+                exit_task = asyncio.create_task(wait_for_exit())
+                await asyncio.gather(
                     asyncio.shield(stdout_task),
                     asyncio.shield(stderr_task),
-                    wait_for_exit(),
+                    asyncio.shield(exit_task),
                     asyncio.shield(resource_task),
                     *([asyncio.shield(stdin_task)] if stdin_task is not None else []),
                 )
-                stdout = cast(bytes, results[0])
-                stderr = cast(bytes, results[1])
-                resources = cast(RuntimeResourceSummary | None, results[3])
+                stdout = stdout_task.result()
+                stderr = stderr_task.result()
+                resources = resource_task.result()
         except BaseException as exc:
             # Cleanup belongs to the broker, including under AnyIO's repeated
             # cancellation. Callers must not need their own task/shield wrappers.
             with anyio.CancelScope(shield=True):
                 try:
+                    await self._settle_task(exit_task)
                     cleanup_complete = await self._terminate_with_observation(
-                        process, request, process_observations, on_cleanup, tracked_descendants
+                        process, process_observations, on_cleanup, begin_teardown
                     )
                 finally:
                     stop_observation.set()
@@ -704,10 +716,9 @@ class SubprocessBroker:
     async def _terminate_with_observation(
         self,
         process: asyncio.subprocess.Process,
-        request: ExecutionRequest,
         observations: list[ProcessObservation],
         on_cleanup: Callable[[bool], Awaitable[None]] | None,
-        tracked_descendants: dict[int, float | None],
+        begin_teardown: Callable[[], asyncio.Task[bool]],
     ) -> bool:
         observations.extend(
             self._snapshot_processes(
@@ -719,9 +730,7 @@ class SubprocessBroker:
             )
         )
         identities = self._observation_identities(observations)
-        cleanup_complete = await asyncio.shield(
-            self._terminate(process, request, tracked_descendants)
-        )
+        cleanup_complete = await asyncio.shield(begin_teardown())
         observations.extend(
             self._snapshot_known_processes(
                 identities,

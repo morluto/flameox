@@ -30,6 +30,8 @@ group and settles bounded output readers before unwinding. In-progress work cann
 resumed after restart. Analysis continuations require available inputs with matching identities
 and analysis arguments; they do not resume execution.
 
+Root exit and request failures join the same teardown task. Root exit starts teardown while
+the readers are still active because descendants can hold the pipes open.
 The broker settles output readers and closes subprocess transports while the event loop remains
 active. It does not collect an unbounded remainder during recovery: that could exceed diagnostic
 bounds or wait for inherited pipe writers.
