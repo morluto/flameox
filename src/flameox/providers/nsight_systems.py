@@ -33,6 +33,11 @@ _ACCELERATOR_TABLE_PREFIXES = (
     "CUPTI_ACTIVITY_KIND_MEMCPY",
     "CUPTI_ACTIVITY_KIND_MEMSET",
 )
+_ACCELERATOR_TABLES = {
+    "CUPTI_ACTIVITY_KIND_GRAPH_TRACE",
+    "CUPTI_ACTIVITY_KIND_GRAPH_HOST_NODE_AND_HOST_LAUNCH",
+    "CUPTI_ACTIVITY_KIND_MEM_DECOMPRESS",
+}
 _LIFECYCLE_FAMILIES = ("PROCESS", "THREAD", "SESSION", "CONTEXT_SWITCH")
 _LIFECYCLE_TABLE_PREFIXES = tuple(f"{family}_" for family in _LIFECYCLE_FAMILIES)
 _LIFECYCLE_TABLES = {
@@ -65,7 +70,10 @@ class NsightSystemsParquetProvider:
             )
         if operation == "inspect_gpu_launches":
             files = [
-                file for file in files if file.stem.upper().startswith(_ACCELERATOR_TABLE_PREFIXES)
+                file
+                for file in files
+                if (name := file.stem.upper()) in _ACCELERATOR_TABLES
+                or name.startswith(_ACCELERATOR_TABLE_PREFIXES)
             ]
         elif operation == "summarize_trace_operations":
             files = [
