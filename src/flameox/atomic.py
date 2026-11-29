@@ -19,6 +19,9 @@ __all__ = [
     "atomic_write_text",
     "fsync_directory",
     "lock_publication_directory",
+    "open_windows_publication_lock",
+    "publication_lock_path",
+    "windows_publication_lock_unavailable",
 ]
 
 
@@ -45,14 +48,35 @@ class PublicationDirectory:
             raise PublicationDirectoryChanged(self.path)
 
 
+_PUBLICATION_LOCK_NAME = ".flameox-publication.lock"
+_WINDOWS_ERROR_SHARING_VIOLATION = 32
+_WINDOWS_GENERIC_READ_WRITE = 0xC0000000
+_WINDOWS_OPEN_ALWAYS = 4
+_WINDOWS_FILE_ATTRIBUTE_NORMAL = 0x80
+
+
+def publication_lock_path(directory: Path) -> Path:
+    """Return the Windows publication lock file path inside ``directory``."""
+    return directory / _PUBLICATION_LOCK_NAME
+
+
+def windows_publication_lock_unavailable(last_error: int) -> bool:
+    """True when exclusive CreateFile access is already held."""
+    return last_error == _WINDOWS_ERROR_SHARING_VIOLATION
+
+
 @contextmanager
 def lock_publication_directory(directory: Path) -> Iterator[PublicationDirectory]:
-    """Serialize publication on this host without creating a lock file."""
+    """Serialize publication on this host.
+
+    POSIX locks the directory itself. Windows opens an exclusive lock file inside
+    the directory so another local user cannot reserve the lock without write
+    access to that directory.
+    """
     directory.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
-        metadata = directory.stat()
-        with _windows_publication_lock(metadata):
-            publication = PublicationDirectory(directory, metadata)
+        with _windows_publication_lock(directory):
+            publication = PublicationDirectory(directory, directory.stat())
             publication.require_current()
             yield publication
         return
@@ -72,35 +96,58 @@ def lock_publication_directory(directory: Path) -> Iterator[PublicationDirectory
         os.close(descriptor)
 
 
+def open_windows_publication_lock(
+    directory: Path,
+    *,
+    create_file: Callable[..., object],
+    get_last_error: Callable[[], int],
+    invalid_handle: object,
+) -> object:
+    """Open an exclusive lock file inside ``directory`` using Windows CreateFile."""
+    handle = create_file(
+        str(publication_lock_path(directory)),
+        _WINDOWS_GENERIC_READ_WRITE,
+        0,
+        None,
+        _WINDOWS_OPEN_ALWAYS,
+        _WINDOWS_FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if handle == invalid_handle:
+        last_error = get_last_error()
+        if windows_publication_lock_unavailable(last_error):
+            raise PublicationBusy
+        raise OSError(last_error, "Could not lock the publication directory")
+    return handle
+
+
 @contextmanager
-def _windows_publication_lock(metadata: os.stat_result) -> Iterator[None]:
+def _windows_publication_lock(directory: Path) -> Iterator[None]:
     import ctypes
     from ctypes import wintypes
 
-    name = f"Global\\Flameox.ClientPublication.{metadata.st_dev:x}.{metadata.st_ino:x}"
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
-    create, wait = kernel.CreateMutexW, kernel.WaitForSingleObject
-    release, close = kernel.ReleaseMutex, kernel.CloseHandle
-    create.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    create, close = kernel.CreateFileW, kernel.CloseHandle
+    create.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
     create.restype = wintypes.HANDLE
-    wait.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    wait.restype = wintypes.DWORD
-    release.argtypes = close.argtypes = [wintypes.HANDLE]
-    release.restype = close.restype = wintypes.BOOL
-    handle = create(None, False, name)
-    if not handle:
-        raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    handle = open_windows_publication_lock(
+        directory,
+        create_file=create,
+        get_last_error=ctypes.get_last_error,  # type: ignore[attr-defined]
+        invalid_handle=wintypes.HANDLE(-1).value,
+    )
     try:
-        result = wait(handle, 0)
-        if result == 0x102:  # WAIT_TIMEOUT
-            raise PublicationBusy
-        if result not in (0, 0x80):  # WAIT_OBJECT_0 or WAIT_ABANDONED
-            raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
-        try:
-            yield
-        finally:
-            if not release(handle):
-                raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
+        yield
     finally:
         close(handle)
 
