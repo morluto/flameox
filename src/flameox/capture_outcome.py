@@ -9,7 +9,50 @@ from typing import ClassVar, Literal
 from flameox.execution import ExecutionOutcome, ProcessContainment, ProcessExecutionError
 from flameox.process_models import ProcessResult, process_returncode
 from flameox.runtime_contracts import RuntimeFailure
-from flameox.runtime_errors import DomainError
+from flameox.runtime_errors import DomainError, ErrorCode
+
+
+@dataclass(frozen=True, slots=True)
+class CaptureLimitSemantics:
+    unit: str
+    failure_code: ErrorCode
+    recovery: str
+
+
+CAPTURE_LIMITS = {
+    "timeout": CaptureLimitSemantics(
+        "seconds",
+        ErrorCode.EXECUTION_TIMEOUT,
+        "Adjust target.budget.timeout_seconds if the workload duration is expected.",
+    ),
+    "output_limit": CaptureLimitSemantics(
+        "bytes",
+        ErrorCode.LIMIT_EXCEEDED,
+        "Reduce target output or raise limits.max_output_bytes within the server ceiling. "
+        "A higher server ceiling requires restart or reconnect with --limits.",
+    ),
+    "memory_limit_exceeded": CaptureLimitSemantics(
+        "bytes",
+        ErrorCode.LIMIT_EXCEEDED,
+        "Adjust target.budget.max_memory_bytes only if the workload is trusted.",
+    ),
+    "writable_file_limit_exceeded": CaptureLimitSemantics(
+        "files",
+        ErrorCode.LIMIT_EXCEEDED,
+        "Reduce the number of regular files produced in each writable root.",
+    ),
+    "writable_limit_exceeded": CaptureLimitSemantics(
+        "bytes",
+        ErrorCode.LIMIT_EXCEEDED,
+        "Reduce capture artifacts or raise limits.max_output_bytes within the server ceiling. "
+        "A higher server ceiling requires restart or reconnect with --limits.",
+    ),
+    "storage_reserve_exceeded": CaptureLimitSemantics(
+        "bytes_free",
+        ErrorCode.LIMIT_EXCEEDED,
+        "Free storage before retrying; do not lower the reserve blindly.",
+    ),
+}
 
 
 @dataclass(frozen=True, slots=True)

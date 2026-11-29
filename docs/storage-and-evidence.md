@@ -115,8 +115,10 @@ analysis inputs. Failed capture analyses inventory every retained source, includ
 that were outside the requested analysis.
 
 Published capture executions carry terminal verdicts. A recorded exit includes elapsed wall
-time. Workload and oracle limit receipts distinguish an observed value, including zero, from an
-unavailable measurement. Capture and oracle verdicts must agree
+time. Workload and oracle limit receipts bind the termination kind to its measurement unit and
+process failure code. The configured threshold is positive. An observed measurement is
+nonnegative, and the availability flag distinguishes zero from an unavailable measurement.
+Capture and oracle verdicts must agree
 with their process outcomes, required artifacts and retained failure reasons. Experiment receipts
 are recorded in ascending block order, preserving the observed case order within each block. Each workload argv
 must match the case override or the target default. An oracle receipt must identify the declared

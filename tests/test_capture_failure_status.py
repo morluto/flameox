@@ -278,6 +278,21 @@ def test_zero_exit_output_limit_is_preserved_as_failed_capture(
                         request | {"executions": [changed_execution, *stored[1:]]}
                     )
 
+            bad_receipts = [
+                failed | {"limit": failed["limit"] | {"kind": "unknown_limit"}},
+                failed | {"limit": failed["limit"] | {"kind": "timeout", "unit": "seconds"}},
+                failed | {"limit": failed["limit"] | {"unit": "files"}},
+                failed | {"limit": failed["limit"] | {"configured": 0}},
+                failed | {"limit": failed["limit"] | {"observed": -1}},
+                failed | {"failure_code": "EXECUTION_TIMEOUT"},
+            ]
+            for invalid in bad_receipts:
+                execution = raw | {"semantic_oracle": invalid} if noisy_oracle else invalid
+                with pytest.raises(ValidationError):
+                    CaptureRequest.model_validate(
+                        request | {"executions": [execution, *stored[1:]]}
+                    )
+
             assert CaptureRequest.model_validate(request | {"executions": stored[::-1]})
             for mutation in (
                 {"experiment": None},
