@@ -6,11 +6,12 @@ from pydantic import Field, JsonValue, TypeAdapter
 
 from flameox.models import ContractModel
 from flameox.runtime_contracts import PstatsMetric
+from flameox.workers.input_file import WorkerInputFile
 from flameox.workers.protocol import WorkerDefinition, WorkerOperationId
 
 
 class PstatsWorkerRequest(ContractModel):
-    artifact_path: str = Field(min_length=1, max_length=4_096)
+    source: WorkerInputFile
     projection: Literal["hotspots", "call_graph"] = "hotspots"
     metric: PstatsMetric = "self_time_seconds"
     function: str | None = Field(default=None, min_length=1, max_length=200)
@@ -34,5 +35,5 @@ PSTATS_WORKER = WorkerDefinition(
     request=TypeAdapter(PstatsWorkerRequest),
     response=TypeAdapter(PstatsWorkerResult),
     name="pstats",
-    implementation="flameox.workers.pstats/v4",
+    implementation="flameox.workers.pstats/v5",
 )
