@@ -2098,7 +2098,7 @@ class AnalysisRuntime:
         )
 
     def _rescue_destination(self, destination: str) -> Path:
-        supplied = Path(destination).expanduser()
+        supplied = Path(destination)
         if not supplied.is_absolute():
             raise RuntimeFailure("INVALID_INPUT", "Rescue destination must be an absolute path")
         selected = Path(os.path.abspath(supplied))
