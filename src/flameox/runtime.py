@@ -1868,14 +1868,11 @@ class AnalysisRuntime:
         self._require_active_session()
         selected = self._rescue_destination(destination)
         try:
-            parent_is_directory = selected.parent.is_dir()
             destination_exists = os.path.lexists(selected)
         except OSError as exc:
             raise RuntimeFailure(
                 "REPOSITORY_IO_FAILURE", "Rescue destination could not be validated."
             ) from exc
-        if not parent_is_directory:
-            raise RuntimeFailure("INVALID_INPUT", "Rescue destination parent must exist")
         if destination_exists:
             raise RuntimeFailure(
                 "INVALID_INPUT", "Rescue destination must be a new path that does not exist"
@@ -1999,12 +1996,21 @@ class AnalysisRuntime:
         supplied = Path(destination)
         if not supplied.is_absolute():
             raise RuntimeFailure("INVALID_INPUT", "Rescue destination must be an absolute path")
-        selected = Path(os.path.abspath(supplied))
-        configured = self.repository.root
         try:
-            overlaps = self._paths_overlap(selected, configured) or self._paths_overlap(
+            parent = supplied.parent
+            # Check the native path first. Even strict realpath can fold "file/..".
+            if not parent.is_dir():
+                raise NotADirectoryError(str(parent))
+            resolved_parent = parent.resolve(strict=True)
+            # Leave the final component for the repository to validate on publication.
+            selected = (
+                resolved_parent.parent if supplied.name == ".." else resolved_parent / supplied.name
+            )
+            overlaps = self._paths_overlap(selected, self.repository.root) or self._paths_overlap(
                 selected, self.scratch
             )
+        except (FileNotFoundError, NotADirectoryError) as error:
+            raise RuntimeFailure("INVALID_INPUT", "Rescue destination parent must exist") from error
         except (OSError, ValueError, RuntimeError) as error:
             raise RuntimeFailure(
                 "INVALID_INPUT", "Rescue destination cannot be resolved"
