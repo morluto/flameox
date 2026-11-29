@@ -9,7 +9,7 @@ from typing import Literal
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
-from packaging.version import InvalidVersion, Version
+from packaging.version import Version
 
 from flameox import __version__
 from flameox.providers.availability import (
@@ -117,7 +117,7 @@ def active_provider_status(providers: list[str]) -> ProviderActivation:
                 version = Version(dependency.metadata.get("Version") or "")
             except importlib.metadata.PackageNotFoundError:
                 return ProviderActivation.RESTART_REQUIRED
-            except InvalidVersion:
+            except ValueError:
                 status = ProviderActivation.UNKNOWN
                 continue
             if not requirement.specifier.contains(version, prereleases=True):

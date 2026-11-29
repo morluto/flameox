@@ -42,6 +42,7 @@ def benchmark_series_identity(
         "benchmark": str(row["benchmark"]),
         "unit": str(row["unit"]),
         "dimensions": {key: value for key, value in dimensions.items() if key != input_dimension},
+        **({"intra_op_threads": row["intra_op_threads"]} if "intra_op_threads" in row else {}),
         **{
             field: row.get(field)
             for field in ("scope", "phase", "loop_count", "worker_id", "variant_id")
@@ -85,6 +86,7 @@ class BenchmarkSeries(BenchmarkSeriesLabel):
     ]
     scope: Literal["process", "thread", "operator", "device", "workload"] = "workload"
     phase: Annotated[str, StringConstraints(max_length=100)] | None = "steady_state"
+    intra_op_threads: Annotated[StrictInt, Field(gt=0)] | None = None
     loop_count: Annotated[int, Field(gt=0)] | None = None
     worker_id: Annotated[str, StringConstraints(max_length=200)] | None = None
     worker_run_index: Annotated[int, Field(ge=0)] | None = None
@@ -122,11 +124,14 @@ class BenchmarkSamplesV1(ContractModel):
     @classmethod
     def read_file(cls, path: Path) -> Self:
         """Reject ambiguous native evidence before import or append."""
-        with path.open(encoding="utf-8") as stream:
-            try:
-                document = json.load(stream, object_pairs_hook=unique_json_object)
-            except RecursionError as error:
-                raise ValueError("benchmark sample document exceeds JSON nesting limits") from error
+        return cls.decode(path.read_text(encoding="utf-8"))
+
+    @classmethod
+    def decode(cls, text: str) -> Self:
+        try:
+            document = json.loads(text, object_pairs_hook=unique_json_object)
+        except RecursionError as error:
+            raise ValueError("benchmark sample document exceeds JSON nesting limits") from error
         return cls.model_validate(document)
 
     @model_validator(mode="after")

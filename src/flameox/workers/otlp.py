@@ -21,7 +21,7 @@ from flameox.workers.protocol import WorkerApplication, WorkerFailureKind, run_t
 
 
 def _handle(request: OtlpWorkerRequest, _job_root: Path) -> OtlpWorkerResult:
-    trace = read_otlp(Path(request.artifact_path))
+    trace = read_otlp(request.source)
     diagnostics = SpanDiagnostics()
     if request.operation in {OtlpOperation.SUMMARY, OtlpOperation.WINDOW}:
         return _inventory(trace, diagnostics, request)
@@ -57,6 +57,8 @@ def _inventory(
             diagnostics.messages.add("otlp_row_limit_exceeded")
             break
         tables[table].append({"table": table, **row})
+    if malformed := diagnostics.spans_without_valid_interval:
+        diagnostics.messages.add(f"Skipped {malformed} span(s) without a valid time interval.")
     return OtlpWorkerResult(
         rows=tuple(row for rows in tables.values() for row in rows),
         metrics=OtlpInventoryCounts(
@@ -66,6 +68,9 @@ def _inventory(
             events_count=counts["events"],
             links_count=counts["links"],
             counts_are_lower_bounds=observed > request.row_limit,
+            spans_without_valid_interval=diagnostics.spans_without_valid_interval
+            if request.operation is OtlpOperation.WINDOW
+            else None,
         ),
         limitations=tuple(sorted(diagnostics.messages)),
     )
@@ -92,6 +97,7 @@ def _operations(spans: Iterator[Any], diagnostics: SpanDiagnostics, limit: int) 
     for (name, kind, status), (calls, total, maximum) in nsmallest(
         limit, aggregates.items(), key=lambda item: (-item[1][1], item[0])
     ):
+        whole_ns, remainder = divmod(total, calls)
         rows.append(
             {
                 "operation": name,
@@ -99,7 +105,7 @@ def _operations(spans: Iterator[Any], diagnostics: SpanDiagnostics, limit: int) 
                 "status_code": status,
                 "call_count": calls,
                 "total_duration_ns": total,
-                "mean_duration_ns": total / calls,
+                "mean_duration_ns": total / calls if remainder else whole_ns,
                 "max_duration_ns": maximum,
             }
         )
