@@ -20,6 +20,7 @@ from tomlkit.items import InlineTable
 from flameox import __version__
 from flameox.atomic import atomic_write_text
 from flameox.command_binding import ExecutableResolver
+from flameox.environment_policy import is_valid_environment_entry
 from flameox.execution import ExecutionRequest, SubprocessBroker
 from flameox.filesystem import BoundedFileSystem
 from flameox.installation import verify_releases
@@ -330,7 +331,8 @@ def _client_environment(client: SetupClient, path: Path, entry: Any) -> dict[str
     environment_key = "environment" if client is SetupClient.OPENCODE else "env"
     environment = entry.get(environment_key, {})
     if not isinstance(environment, MutableMapping) or not all(
-        isinstance(key, str) and isinstance(value, str) for key, value in environment.items()
+        isinstance(key, str) and isinstance(value, str) and is_valid_environment_entry(key, value)
+        for key, value in environment.items()
     ):
         raise SetupFailure(f"Invalid Flameox environment in {path}; repair it before preparation.")
     return dict(environment)
@@ -351,11 +353,13 @@ def _json_plan(
         )
     entry = _json_entry(client, command, args)
     existing = section.get("flameox")
-    if isinstance(existing, dict) and all(
-        type(existing.get(key)) is type(value) and existing[key] == value
-        for key, value in entry.items()
-    ):
-        return source, source or "", "already_current"
+    if isinstance(existing, dict):
+        _client_environment(client, path, existing)
+        if all(
+            type(existing.get(key)) is type(value) and existing[key] == value
+            for key, value in entry.items()
+        ):
+            return source, source or "", "already_current"
     action: Literal["create", "update"] = "update" if existing is not None else "create"
     section["flameox"] = {**existing, **entry} if isinstance(existing, dict) else entry
     if client is SetupClient.OPENCODE and source is not None:
@@ -380,10 +384,10 @@ def _codex_plan(
     entry = servers.get("flameox")
     expected = {"command": command, "args": args}
     if entry is not None:
-        if isinstance(entry, MutableMapping) and all(
-            entry.get(key) == value for key, value in expected.items()
-        ):
-            return source, source or "", "already_current"
+        if isinstance(entry, MutableMapping):
+            _client_environment(SetupClient.CODEX, path, entry)
+            if all(entry.get(key) == value for key, value in expected.items()):
+                return source, source or "", "already_current"
         action: Literal["create", "update", "already_current"] = "update"
     else:
         action = "create"

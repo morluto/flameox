@@ -32,6 +32,7 @@ pytestmark = [
         *(
             (SetupClient.CODEX, failure)
             for failure in (
+                "invalid_environment",
                 "resolver",
                 "version",
                 "extras",
@@ -71,6 +72,8 @@ def test_installed_update_verifies_every_environment_before_switching_client_pin
             "UV_DEFAULT_INDEX": f"https://{setup_plan.client.value}.example.invalid/simple",
             "UV_CACHE_DIR": str(tmp_path / f"cache-{setup_plan.client.value}"),
         }
+        if setup_plan.client == second_client and failure == "invalid_environment":
+            entry[environment_key]["PRIVATE_SETTING"] = "private-value\x00"
         setup_plan.path.write_text(
             tomlkit.dumps(document)
             if setup_plan.client is SetupClient.CODEX
@@ -133,6 +136,10 @@ def test_installed_update_verifies_every_environment_before_switching_client_pin
         assert completed.returncode == 2, completed.stdout + completed.stderr
         assert {path: path.read_text() for path in originals} == originals
         assert "Traceback" not in completed.stderr
+        if failure == "invalid_environment":
+            assert "Invalid Flameox environment" in completed.stderr
+            assert "private-value" not in completed.stderr
+            assert not record.exists()
         if failure == "resolver":
             assert "resolver diagnostic" in completed.stderr
     else:
