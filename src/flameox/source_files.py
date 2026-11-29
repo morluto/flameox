@@ -18,6 +18,10 @@ from flameox.runtime_contracts import RuntimeFailure
 from flameox.runtime_errors import DomainError, ErrorCode
 
 
+class DirectoryReadFailure(RuntimeFailure):
+    """Filesystem I/O failed while enumerating directory members."""
+
+
 class InvalidDirectoryMember(RuntimeFailure):
     """A readable directory contains a member outside the native input contract."""
 
@@ -144,6 +148,8 @@ def _copy_admitted_input(opened: AbstractContextManager[BinaryIO], target: Path)
         with opened as reader, target.open("xb") as writer:
             shutil.copyfileobj(reader, writer, length=1024 * 1024)
     except DomainError as error:
+        if error.code is not ErrorCode.MISSING_OR_CHANGED_INPUT:
+            raise
         raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", "Input changed during copying") from error
 
 
@@ -175,8 +181,12 @@ def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
         raise InvalidDirectoryMember(
             "INVALID_INPUT", "Directory members must have normalized relative POSIX paths"
         ) from error
-    except OSError as error:
+    except (FileNotFoundError, NotADirectoryError) as error:
         raise RuntimeFailure(
+            "INVALID_INPUT", "Could not enumerate the complete source directory"
+        ) from error
+    except OSError as error:
+        raise DirectoryReadFailure(
             "INVALID_INPUT", "Could not enumerate the complete source directory"
         ) from error
     return sorted(files, key=lambda member: PurePosixPath(member.relative_to(path).as_posix()))

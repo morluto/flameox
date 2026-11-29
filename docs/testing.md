@@ -127,6 +127,21 @@ requested count. Filesystem tests exercise size changes between the descriptor c
 read, and verify that later writes leave the consumer's byte snapshot unchanged. The snapshot
 accounting checks that all retained bytes fit the admitted bundle total.
 
+The [native decoder model](../tests/proofs/native_decoder_invocation.smt2) finds two
+counterexamples to byte-only identity and checks that an admitted invocation fixes both the
+executed program and its forwarded `PATH`. The cache argument assumes collision-free
+digests and unchanged dependencies of the invoked program. Generated tests exercise
+installation changes, symlink retargeting, and a `PATH` change after admission.
+The [converter continuation model](../tests/proofs/conversion_pagination.smt2) checks
+that a cursor cannot admit a page with a different projection, including on a warm
+analysis-cache hit. Generated tests cover relocated native inputs and changed decoder dependencies.
+
+The [converter inventory model](../tests/proofs/converter_inventory_bound.smt2) checks
+that file admission uses the same member count as the verified copy. The model assumes
+that a successful copy materializes exactly the admitted inventory and checks the regular
+file and empty-directory cases. The Nsight property pages multi-table directories and
+verifies reused output from a generated exporter without running it again.
+
 ## Evidence and limits
 
 Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with
