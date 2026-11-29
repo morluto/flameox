@@ -20,6 +20,8 @@ sandbox.
 
 ## Request-owned work
 
+Capture snapshots the target and experiment design at admission. Later edits to the caller’s
+request objects cannot change workload arguments, oracle execution or recorded provenance.
 Capture and analysis run inside the live MCP request. Progress uses the request
 context. Cancellation propagates to the broker, which terminates the process
 group and settles bounded output readers before unwinding. In-progress work cannot be polled or
