@@ -779,7 +779,8 @@ def test_obsolete_repository_formats_are_rejected_without_migration(
             path = next((store / "evidence").rglob("manifest.json"))
         payload = json.loads(path.read_bytes())
         payload["format_version"] = "3"
-        path.write_bytes(canonical_bytes(payload))
+        payload["obsolete_field"] = 10**400 + 1
+        path.write_text(json.dumps(payload))
         original = path.read_bytes()
         with pytest.raises(RuntimeFailure) as failure:
             runtime.read_evidence(reference["evidence_id"])

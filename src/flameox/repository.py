@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -69,9 +70,9 @@ def _manifest_integer(token: str) -> int | float:
         return number
     # RFC 8785 sometimes emits a wide binary64 measurement without an exponent.
     value = float(token)
-    if Decimal(canonical_bytes(value).decode("ascii")) != number:
-        raise ValueError("Manifest integer is not an exact canonical binary64 spelling")
-    return value
+    if math.isfinite(value) and Decimal(canonical_bytes(value).decode("ascii")) == number:
+        return value
+    return number
 
 
 def artifact_selector(evidence_id: str, collection: str, index: int) -> str:
