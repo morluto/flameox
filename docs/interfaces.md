@@ -435,9 +435,10 @@ When another `flameox` executable on `PATH` reports a different version, setup e
 advisory in human and JSON output. It never upgrades or removes that independently managed CLI.
 
 `update` changes existing setup-owned MCP registrations. Without `--client`, it targets every
-configured Flameox client; it does not add registrations for merely detected clients. It reads
-the selected configurations before checking PyPI for the latest stable release. `--version`
-selects an exact published version, including prereleases and intentional rollback. Automatic
+configured Flameox client. Update skips clients without a `flameox` entry. A present entry must
+be a launcher object. Update checks every selected configuration before looking up the latest
+stable release on PyPI. `--version` selects an exact published version, including prereleases
+and intentional rollback. Automatic
 selection never downgrades a newer configured release. `--check` and `--dry-run` report paths,
 old versions, and planned requirements without preparing environments or writing configuration.
 No startup or MCP request performs a background update check.
