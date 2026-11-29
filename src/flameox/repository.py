@@ -85,6 +85,18 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+# Children present during first-use initialization, before repository.json is published.
+# Independent publishers can have active work in their own staging directories.
+_INITIAL_DIRECTORIES: dict[str, tuple[str, ...] | None] = {
+    "": ("artifacts", "evidence", ".staging"),
+    "artifacts": ("sha256",),
+    "artifacts/sha256": (),
+    "evidence": ("sha256",),
+    "evidence/sha256": (),
+    ".staging": None,
+}
+
+
 class EvidenceRepository:
     """Content-addressed repository with no mutable catalog or control plane."""
 
@@ -97,17 +109,24 @@ class EvidenceRepository:
         return (self.root / "repository.json").is_file()
 
     def _metadata_missing_is_corruption(self) -> bool:
-        if not self.root.exists():
-            return False
-        if self.root.is_symlink() or not self.root.is_dir():
+        if self.root.is_symlink():
             return True
-        for relative in ("artifacts/sha256", "evidence/sha256"):
-            path = self.root / relative
-            if path.exists() and any(path.iterdir()):
+        for relative, allowed in _INITIAL_DIRECTORIES.items():
+            if allowed is None:
+                continue
+            try:
+                with os.scandir(self.root / relative) as entries:
+                    if any(
+                        entry.name not in allowed or not entry.is_dir(follow_symlinks=False)
+                        for entry in entries
+                    ):
+                        return True
+            except FileNotFoundError:
+                if not relative:
+                    return False
+            except NotADirectoryError:
                 return True
-        return any(
-            child.name not in {"artifacts", "evidence", ".staging"} for child in self.root.iterdir()
-        )
+        return False
 
     def _require_metadata_or_absent(self) -> bool:
         if self.exists:
@@ -122,18 +141,8 @@ class EvidenceRepository:
         return False
 
     def initialize(self) -> None:
-        directories = [
-            self.root / relative
-            for relative in (
-                "",
-                "artifacts",
-                "artifacts/sha256",
-                "evidence",
-                "evidence/sha256",
-                ".staging",
-                f".staging/{self.session_id}",
-            )
-        ]
+        directories = [self.root / relative for relative in _INITIAL_DIRECTORIES]
+        directories.append(self.root / ".staging" / self.session_id)
         for path in directories:
             self._assert_no_symlink_path(path)
             if os.path.lexists(path) and not path.is_dir():
@@ -850,14 +859,8 @@ class EvidenceRepository:
         return manifest
 
     def _validate_repository_layout(self) -> None:
-        for path in (
-            self.root,
-            self.root / "artifacts",
-            self.root / "artifacts" / "sha256",
-            self.root / "evidence",
-            self.root / "evidence" / "sha256",
-            self.root / ".staging",
-        ):
+        for relative in _INITIAL_DIRECTORIES:
+            path = self.root / relative
             self._assert_no_symlink_path(path)
             if not path.is_dir():
                 raise RepositoryError(
