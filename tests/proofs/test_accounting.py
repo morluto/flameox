@@ -21,6 +21,7 @@ import pytest
         ("allocation_aliases", ["unsat"] * 2),
         ("sanitizer_population", ["unsat"] * 2),
         ("native_decoder_invocation", ["sat", "sat", "unsat", "unsat", "unsat", "sat"]),
+        ("conversion_pagination", ["sat", "unsat", "unsat"]),
     ],
 )
 def test_model_verdicts_match(problem: str, expected_verdicts: list[str]) -> None:

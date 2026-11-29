@@ -74,6 +74,9 @@ counterexamples to byte-only identity and checks that an admitted invocation fix
 executed program and its forwarded `PATH`. The cache argument assumes collision-free
 digests and unchanged dependencies of the invoked program. Generated tests exercise
 installation changes, symlink retargeting, and a `PATH` change after admission.
+The [converter continuation model](../tests/proofs/conversion_pagination.smt2) checks
+that a cursor cannot admit a page with a different projection, including on a warm
+analysis-cache hit. Generated tests cover relocated native inputs and changed decoder dependencies.
 
 ## Evidence and limits
 

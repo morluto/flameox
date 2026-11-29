@@ -14,7 +14,7 @@ from hypothesis import strategies as st
 
 from flameox.execution import ProcessExecutionError
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import PathSource, RequestLimits, RuntimeFailure
+from flameox.runtime_contracts import EvidenceSource, PathSource, RequestLimits, RuntimeFailure
 
 
 @pytest.mark.process
@@ -504,3 +504,92 @@ def test_native_conversion_uses_its_admitted_invocation(change: str, tag: str) -
                 assert resized == second
         finally:
             runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Uses a local converter executable")
+@pytest.mark.parametrize("change", ["working-directory", "decoder-dependency"])
+@settings(max_examples=3, deadline=None)
+@given(tag=st.text(alphabet="abcdef", min_size=1, max_size=6))
+def test_native_continuation_rejects_a_different_projection(change: str, tag: str) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        original_context = f"original-{tag}"
+        original = root / original_context / "recording.trace"
+        original.parent.mkdir()
+        original.write_bytes(b"native trace")
+        marker = root / "dependency"
+        marker.write_text(original_context)
+        script = root / "xcrun"
+        script.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"label = Path({str(marker)!r}).read_text()\n"
+            + ("label = Path.cwd().name\n" if change == "working-directory" else "")
+            + "output = Path(sys.argv[sys.argv.index('--output')+1])\n"
+            "rows = ''.join(f'<run label=\"{label}-{i}\"/>' for i in range(2))\n"
+            "output.write_text('<trace>' + rows + '</trace>')\n"
+        )
+        script.chmod(0o755)
+        patch.setenv("PATH", os.pathsep.join((str(root), os.environ.get("PATH", os.defpath))))
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        limits = RequestLimits(max_rows=1)
+
+        def label(result: dict[str, Any]) -> str:
+            return str(result["blocks"][-1]["rows"][0]["attributes"]["label"])
+
+        try:
+            first = runtime.analyze(
+                "summarize_trace",
+                [PathSource(path=str(original), format="xctrace")],
+                {},
+                limits=limits,
+            )
+            assert label(first) == f"{original_context}-0"
+            _, next_page = runtime.preserve_evidence_page(first["analysis_id"])
+            assert next_page is not None
+        finally:
+            runtime.close()
+        original.unlink()
+        original.parent.rmdir()
+        preserved = [EvidenceSource.model_validate(item) for item in next_page["sources"]]
+        token = next_page["continuation"]
+
+        if change == "decoder-dependency":
+            stable = AnalysisRuntime(evidence_directory=store)
+            try:
+                second = stable.analyze(
+                    "summarize_trace", preserved, {}, limits=limits, continuation=token
+                )
+                assert label(second) == f"{original_context}-1"
+            finally:
+                stable.close()
+            marker.write_text(f"revised-{tag}")
+
+        restarted = AnalysisRuntime(evidence_directory=store)
+        try:
+            with pytest.raises(RuntimeFailure) as cold:
+                restarted.analyze(
+                    "summarize_trace", preserved, {}, limits=limits, continuation=token
+                )
+            assert cold.value.code == "MISSING_OR_CHANGED_INPUT"
+
+            revised = restarted.analyze("summarize_trace", preserved, {}, limits=limits)
+            assert label(revised) != label(first)
+            second = restarted.analyze(
+                "summarize_trace",
+                preserved,
+                {},
+                limits=limits,
+                continuation=revised["continuation"],
+            )
+            assert label(second) == label(revised).removesuffix("-0") + "-1"
+            with pytest.raises(RuntimeFailure) as warm:
+                restarted.analyze(
+                    "summarize_trace", preserved, {}, limits=limits, continuation=token
+                )
+            assert warm.value.code == cold.value.code
+        finally:
+            restarted.close()
