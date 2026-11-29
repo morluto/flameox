@@ -88,6 +88,15 @@ def test_early_writable_scan_exit_closes_descriptors(deny_stat: bool, limit: int
         identity = root.stat()
         opened: set[int] = set()
         original_stat = os.stat
+        original_open = os.open
+
+        def open_entry(
+            path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+        ) -> int:
+            descriptor = original_open(path, flags, mode, dir_fd=dir_fd)
+            if path == root:
+                opened.add(descriptor)
+            return descriptor
 
         def stat_entry(
             path: Any, *, dir_fd: int | None = None, follow_symlinks: bool = True
@@ -98,6 +107,7 @@ def test_early_writable_scan_exit_closes_descriptors(deny_stat: bool, limit: int
                     raise PermissionError("test file metadata unavailable")
             return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
+        patch.setattr(os, "open", open_entry)
         patch.setattr(os, "stat", stat_entry)
         expected = TreeScanFailure.UNAVAILABLE if deny_stat else TreeScanFailure.FILE_LIMIT
         assert bounded_tree_size(root, max_files=limit) is expected
@@ -106,3 +116,18 @@ def test_early_writable_scan_exit_closes_descriptors(deny_stat: bool, limit: int
             with pytest.raises(OSError) as invalid:
                 os.fstat(descriptor)
             assert invalid.value.errno == errno.EBADF
+
+
+@pytest.mark.parametrize("regular_file_instead", [False, True], ids=["missing", "regular-file"])
+@settings(max_examples=5, deadline=None)
+@given(data=st.binary(max_size=128))
+def test_only_a_missing_writable_root_counts_as_empty(
+    regular_file_instead: bool, data: bytes
+) -> None:
+    with TemporaryDirectory() as directory:
+        path = Path(directory).resolve() / "not-a-directory"
+        if regular_file_instead:
+            path.write_bytes(data)
+            assert bounded_tree_size(path, max_files=1) is TreeScanFailure.UNAVAILABLE
+        else:
+            assert bounded_tree_size(path, max_files=1) == 0
