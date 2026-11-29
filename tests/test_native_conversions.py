@@ -3,10 +3,14 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from flameox.execution import ProcessExecutionError
 from flameox.runtime import AnalysisRuntime
@@ -15,7 +19,7 @@ from flameox.runtime_contracts import PathSource, RequestLimits, RuntimeFailure
 
 @pytest.mark.process
 @pytest.mark.parametrize("exporter", ["xcrun", "nsys"])
-@pytest.mark.parametrize("failure_mode", ["nonzero", "missing", "timeout"])
+@pytest.mark.parametrize("failure_mode", ["nonzero", "missing", "timeout", "mutate-input"])
 def test_native_export_failure_discards_partial_files_and_retry_reuses_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exporter: str, failure_mode: str
 ) -> None:
@@ -41,6 +45,10 @@ def test_native_export_failure_discards_partial_files_and_retry_reuses_success(
         f"        shutil.copyfile({str(fixture)!r}, output / 'CUDA_GPU_KERN_SUM.parquet')\n"
         "    else:\n"
         "        output.write_text('<trace><run name=\"sample\"/></trace>')\n"
+        "if mode == 'mutate-input':\n"
+        f"    source = Path(sys.argv[-1] if {exporter!r} == 'nsys' "
+        "else sys.argv[sys.argv.index('--input') + 1])\n"
+        "    source.write_bytes(b'staged artifact')\n"
         "if mode == 'timeout': time.sleep(30)\n"
         "if mode == 'success': print('x' * 2048)\n"
         "sys.exit(7 if mode == 'nonzero' else 0)\n"
@@ -60,7 +68,7 @@ def test_native_export_failure_discards_partial_files_and_retry_reuses_success(
                 limits=RequestLimits(timeout_seconds=2 if failure_mode == "timeout" else 20),
             )
         assert failure.value.code == (
-            "DECODE_FAILURE" if failure_mode == "nonzero" else "EXECUTION_FAILURE"
+            "DECODE_FAILURE" if failure_mode in {"nonzero", "mutate-input"} else "EXECUTION_FAILURE"
         )
         if failure_mode == "timeout":
             cause = failure.value.__cause__
@@ -69,6 +77,8 @@ def test_native_export_failure_discards_partial_files_and_retry_reuses_success(
             assert cause.process.cancellation_cause.value == "timeout"
             assert cause.process.cleanup_complete
         assert not list((runtime.scratch / "conversions").iterdir())
+        assert not list(runtime.scratch.glob("native-input-*"))
+        assert native.read_bytes() == b"native artifact"
 
         mode.write_text("success")
         first = runtime.analyze("summarize_trace", [source], {}, limits=RequestLimits(max_rows=1))
@@ -119,3 +129,140 @@ def test_perf_decoder_budget_applies_after_an_unconstrained_conversion(
         assert warm.value.code == cold.value.code
     finally:
         runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Uses a local converter executable")
+@pytest.mark.parametrize(
+    ("converter", "format_name", "operation", "bundle"),
+    [
+        ("perf", "perf-data", "rank_cpu_hotspots", False),
+        ("nsys", "nsys-rep", "summarize_trace", False),
+        ("xcrun", "xctrace", "summarize_trace", False),
+        ("xcrun", "xctrace", "summarize_trace", True),
+    ],
+)
+@pytest.mark.parametrize("restore", [False, True])
+@settings(max_examples=4, deadline=None)
+@given(value=st.integers(2, 8))
+def test_native_converter_does_not_cache_output_from_replaced_input(
+    converter: str, format_name: str, operation: str, bundle: bool, restore: bool, value: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / ("recording.trace" if bundle else "native")
+        if bundle:
+            source.mkdir()
+        artifact = source / "marker" if bundle else source
+        original, revised = str(value), str(value ^ 1)
+        artifact.write_text(original)
+        calls = root / "reads"
+        if converter == "nsys":
+            for item in (original, revised):
+                pq.write_table(pa.table({"value": [int(item)]}), root / f"{item}.parquet")
+
+        executable = root / converter
+        executable.write_text(
+            f"#!{sys.executable}\n"
+            "import shutil, sys\n"
+            "from pathlib import Path\n"
+            f"converter = {converter!r}\n"
+            "source = Path(sys.argv[-1] if converter == 'nsys' "
+            "else sys.argv[sys.argv.index('--input') + 1])\n"
+            "if source.is_dir(): source = source / 'marker'\n"
+            "measurement = source.read_text()\n"
+            f"with Path({str(calls)!r}).open('a') as log: log.write(measurement + '\\n')\n"
+            "if converter == 'perf':\n"
+            "    print(' 1 value-' + measurement + '+0x0')\n"
+            "else:\n"
+            "    output = Path(sys.argv[sys.argv.index('--output') + 1])\n"
+            "    if converter == 'nsys':\n"
+            "        output = output.with_suffix('.parquetdir')\n"
+            "        output.mkdir()\n"
+            f"        shutil.copyfile(Path({str(root)!r}) / (measurement + '.parquet'), "
+            "output / 'CUDA_GPU_KERN_SUM.parquet')\n"
+            "    else:\n"
+            "        output.write_text('<trace><run value=\"' + measurement + '\"/></trace>')\n"
+        )
+        executable.chmod(0o755)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])
+            runtime = AnalysisRuntime(evidence_directory=root / "store")
+            subject = "_perf_data_hotspots" if converter == "perf" else "_export_trace"
+            decode = getattr(runtime, subject)
+            inputs = [PathSource(path=str(source), format=format_name)]
+
+            def substitute(*args: Any, **kwargs: Any) -> Any:
+                artifact.write_text(revised)
+                try:
+                    return decode(*args, **kwargs)
+                finally:
+                    if restore:
+                        artifact.write_text(original)
+
+            try:
+                with pytest.MonkeyPatch.context() as mutation:
+                    mutation.setattr(runtime, subject, substitute)
+                    with pytest.raises(RuntimeFailure) as failure:
+                        runtime.analyze(operation, inputs, {})
+                    assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+                artifact.write_text(original)
+                result = runtime.analyze(operation, inputs, {})
+                rows = result["blocks"][1]["rows"]
+                if converter == "perf":
+                    assert rows[0]["function"] == f"value-{original}"
+                elif converter == "nsys":
+                    assert rows[0]["value"] == value
+                else:
+                    assert rows[0]["attributes"]["value"] == original
+                assert calls.read_text().splitlines() == [original]
+            finally:
+                runtime.close()
+
+
+@settings(max_examples=6, deadline=None)
+@given(value=st.integers(2, 8))
+def test_nsight_parquet_projection_reads_the_admitted_members(value: int) -> None:
+    def encode(number: int) -> bytes:
+        sink = pa.BufferOutputStream()
+        pq.write_table(
+            pa.table({"value": [number]}),
+            sink,
+            compression="none",
+            use_dictionary=False,
+            write_statistics=False,
+        )
+        return sink.getvalue().to_pybytes()
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        bundle = root / "native.parquetdir"
+        bundle.mkdir()
+        table = bundle / "CUDA_GPU_KERN_SUM.parquet"
+        original, revised = encode(value), encode(value ^ 1)
+        assert len(original) == len(revised) and original != revised
+        table.write_bytes(original)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        sources = [PathSource(path=str(bundle), format="nsys-parquet")]
+        decode = runtime._platform_trace_analysis
+
+        def substitute(*args: Any, **kwargs: Any) -> Any:
+            table.write_bytes(revised)
+            try:
+                return decode(*args, **kwargs)
+            finally:
+                table.write_bytes(original)
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime, "_platform_trace_analysis", substitute)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("summarize_trace", sources, {})
+                assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            for data, expected in ((original, value), (revised, value ^ 1)):
+                table.write_bytes(data)
+                result = runtime.analyze("summarize_trace", sources, {})
+                assert result["blocks"][1]["rows"][0]["value"] == expected
+        finally:
+            runtime.close()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -27,11 +28,14 @@ class NativeMember:
     sha256: str
     size_bytes: int
 
+    def open_verified(self, root: Path) -> AbstractContextManager[BinaryIO]:
+        return open_verified_file(
+            root / self.relative_path, root=root, size_bytes=self.size_bytes, sha256=self.sha256
+        )
+
     def read_verified(self, root: Path) -> bytes:
         """Read a bounded snapshot of this admitted directory member."""
-        with open_verified_file(
-            root / self.relative_path, root=root, size_bytes=self.size_bytes, sha256=self.sha256
-        ) as stream:
+        with self.open_verified(root) as stream:
             return stream.read()
 
 
@@ -119,28 +123,28 @@ def sha256_file(path: Path, *, max_bytes: int | None = None) -> tuple[str, int]:
 
 
 def copy_verified_file(source: NativeSource, target: Path) -> None:
-    """Copy no more than the admitted bytes, rejecting changed native inputs."""
-    digest = hashlib.sha256()
-    remaining = source.size_bytes
+    """Copy only the admitted bytes of a regular file."""
+    _copy_admitted_input(source.open_verified(), target)
+
+
+def copy_verified_source(source: NativeSource, target: Path) -> None:
+    """Materialize the admitted file or exact directory member inventory."""
+    if source.directory_members is None:
+        copy_verified_file(source, target)
+        return
+    target.mkdir()
+    for member in source.directory_members:
+        destination = target / member.relative_path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        _copy_admitted_input(member.open_verified(source.path), destination)
+
+
+def _copy_admitted_input(opened: AbstractContextManager[BinaryIO], target: Path) -> None:
     try:
-        with (
-            BoundedFileSystem((source.path.parent,)).open_regular(
-                source.path, max_bytes=source.size_bytes
-            ) as descriptor,
-            os.fdopen(descriptor, "rb", closefd=False) as reader,
-            target.open("xb") as writer,
-        ):
-            while remaining:
-                chunk = reader.read(min(1024 * 1024, remaining))
-                if not chunk:
-                    break
-                writer.write(chunk)
-                digest.update(chunk)
-                remaining -= len(chunk)
-            if remaining or reader.read(1) or digest.hexdigest() != source.sha256:
-                raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", "Input changed during copying")
+        with opened as reader, target.open("xb") as writer:
+            shutil.copyfileobj(reader, writer, length=1024 * 1024)
     except DomainError as error:
-        raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", "Input changed before copying") from error
+        raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", "Input changed during copying") from error
 
 
 def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
