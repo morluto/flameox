@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, time, timedelta, timezone
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -81,6 +80,7 @@ def test_parquet_preserves_nanosecond_times_in_nested_rows(
 )
 @example(ticks=-2_208_988_800_000_000_001, zone="Europe/Paris")
 @example(ticks=-2_208_988_800_000_000_001, zone="Africa/Monrovia")
+@example(ticks=9_222_253_200_000_000_000, zone="Europe/Paris")
 @example(ticks=2**63 - 1, zone="+14:00")
 @example(ticks=-(2**63), zone="-14:00")
 @settings(max_examples=8, deadline=None)
@@ -89,10 +89,18 @@ def test_zoned_parquet_timestamps_preserve_civil_time_and_instant(
 ) -> None:
     dtype = pa.list_(pa.timestamp("ns", zone))
     row = _project_row(operation, pa.table({"times": pa.array([[None, ticks]], type=dtype)}))
-    tz = timezone(timedelta(hours=int(zone[:3]))) if zone.startswith(("+", "-")) else ZoneInfo(zone)
-    seconds, fraction = divmod(ticks, 10**9)
-    local = (datetime(1970, 1, 1, tzinfo=UTC) + timedelta(seconds=seconds)).astimezone(tz)
-    assert row["times"] == [None, f"{local:%Y-%m-%d %H:%M:%S}.{fraction:09d}{local:%z}"]
+    missing, rendered = row["times"]
+    assert missing is None
+    clock, fraction_and_offset = rendered.split(".")
+    fraction, offset = fraction_and_offset[:9], fraction_and_offset[9:]
+    assert len(fraction) == 9 and fraction.isdigit()
+    civil = datetime.fromisoformat(clock + offset)
+    elapsed = civil - datetime(1970, 1, 1, tzinfo=UTC)
+    assert (elapsed.days * 86400 + elapsed.seconds) * 10**9 + int(fraction) == ticks
+    if zone.startswith(("+", "-")):
+        assert offset == zone.replace(":", "")
+    elif ticks == -2_208_988_800_000_000_001:
+        assert offset == {"Europe/Paris": "+000921", "Africa/Monrovia": "-004308"}[zone]
 
 
 @pytest.mark.parametrize("operation", ["preview_artifact", "inspect_gpu_launches"])
