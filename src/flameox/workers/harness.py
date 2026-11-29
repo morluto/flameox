@@ -142,15 +142,16 @@ class IsolatedWorkerHarness:
             max_bytes=output.byte_length,
             require_single_link=True,
         ) as descriptor:
-            metadata = os.fstat(descriptor)
+            remaining = output.byte_length
             digest = hashlib.sha256()
-            while chunk := os.read(descriptor, 1024 * 1024):
+            while remaining and (chunk := os.read(descriptor, min(1024 * 1024, remaining))):
                 digest.update(chunk)
-        if metadata.st_size != output.byte_length:
-            raise DomainError(
-                ErrorCode.MISSING_OR_CHANGED_INPUT,
-                "Worker output size does not match its declaration.",
-            )
+                remaining -= len(chunk)
+            if remaining or os.read(descriptor, 1):
+                raise DomainError(
+                    ErrorCode.MISSING_OR_CHANGED_INPUT,
+                    "Worker output size does not match its declaration.",
+                )
         actual = sha256_id(digest.hexdigest())
         if actual != output.sha256:
             raise DomainError(

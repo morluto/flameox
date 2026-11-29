@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import cProfile
+import hashlib
 import os
 import signal
 import subprocess
@@ -25,6 +26,7 @@ from flameox.workers.protocol import (
     WorkerFailed,
     WorkerFailureKind,
     WorkerOperationId,
+    WorkerOutputFile,
     WorkerRequestEnvelope,
     WorkerSucceeded,
     run_typed_worker,
@@ -108,6 +110,43 @@ def test_harness_requires_one_result_for_a_worker_request(
             harness.run_typed_sync(worker_definition(), 1)
         assert failure.value.code is ErrorCode.DECODE_FAILURE
     assert not list((tmp_path / "artifact-workers").iterdir())
+
+
+@pytest.mark.parametrize("length", [1, 16_384])
+@pytest.mark.parametrize("size_delta", [-1, 0, 1, 100_000])
+def test_worker_file_verification_rejects_size_changes_after_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, length: int, size_delta: int
+) -> None:
+    path = tmp_path / "projection.jsonl"
+    path.write_bytes(b"x" * length)
+    changed_payload = b"x" * (length + size_delta)
+    # A digest for the actual bytes cannot authorize a different byte count.
+    receipt = WorkerOutputFile(
+        role="projection",
+        relative_path=path.name,
+        byte_length=length,
+        media_type="application/jsonl",
+        sha256="sha256:" + hashlib.sha256(changed_payload).hexdigest(),
+    )
+    native_read = os.read
+    bytes_read: list[int] = []
+
+    def mutate_during_read(descriptor: int, count: int) -> bytes:
+        if not bytes_read and size_delta:
+            path.write_bytes(changed_payload)
+        chunk = native_read(descriptor, count)
+        bytes_read.append(len(chunk))
+        return chunk
+
+    monkeypatch.setattr("flameox.workers.harness.os.read", mutate_during_read)
+    harness = IsolatedWorkerHarness(WorkerRuntimeConfig(tmp_path, tmp_path, tmp_path))
+    if size_delta:
+        with pytest.raises(DomainError) as failure:
+            harness.validate_output_file(tmp_path, receipt)
+        assert failure.value.code is ErrorCode.MISSING_OR_CHANGED_INPUT
+    else:
+        assert harness.validate_output_file(tmp_path, receipt) == path
+    assert sum(bytes_read) <= length + 1
 
 
 @pytest.mark.process
