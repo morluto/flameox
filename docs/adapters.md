@@ -197,7 +197,9 @@ Semantic selection happens before bounding. A provider must filter for the reque
 before applying row, byte, or worker limits, and `rows_observed`, `complete`, and truncation must
 describe that same projected population. A bounded prefix of unrelated native rows is not evidence
 that the requested activity is absent. OTLP time windows apply their span predicate before resource
-and scope rows consume the normalization budget; only owning context for retained spans is emitted.
+and scope rows consume the normalization budget. Window queries skip spans with missing or
+reversed timestamps and flag incomplete source coverage when they encounter one. Full summaries
+retain those native spans for inspection. Only owning context for retained spans is emitted.
 OTLP operation summaries group all timed spans by operation, kind, and status before ranking
 by total duration. Integral mean durations retain exact nanoseconds, including values above the
 JSON safe-integer range. Fractional means use floating point. Lifecycle summaries count all transitions and return the earliest transitions

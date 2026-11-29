@@ -6,7 +6,12 @@ from typing import Any
 
 from flameox.providers.contracts import ProviderAnalysis
 from flameox.workers.harness import IsolatedWorkerHarness
-from flameox.workers.otlp_contract import OTLP_WORKER, OtlpOperation, OtlpWorkerRequest
+from flameox.workers.otlp_contract import (
+    OTLP_WORKER,
+    OtlpInventoryCounts,
+    OtlpOperation,
+    OtlpWorkerRequest,
+)
 
 
 class OtlpProvider:
@@ -43,10 +48,14 @@ class OtlpProvider:
             provider_id="otlp",
             provider_version=OTLP_WORKER.implementation,
             blocks=[
-                {"type": "metrics", "values": response.metrics.model_dump()},
+                {"type": "metrics", "values": response.metrics.model_dump(exclude_none=True)},
                 {"type": "table", "rows": list(response.rows)},
             ],
             rows_observed=response.metrics.rows_observed,
             complete=len(response.rows) == response.metrics.rows_observed,
             limitations=list(response.limitations),
+            source_complete=not (
+                isinstance(response.metrics, OtlpInventoryCounts)
+                and response.metrics.spans_without_valid_interval
+            ),
         )
