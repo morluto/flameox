@@ -34,12 +34,15 @@ def _coverage_target(tmp_path: Path) -> CaptureTarget:
 
 
 @pytest.mark.process
-@pytest.mark.parametrize("headroom", range(7))
-def test_coverage_support_bytes_must_fit_before_launch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, headroom: int
+@pytest.mark.parametrize("extra_bytes", [-1, 0, 1, 256 * 1024])
+def test_coverage_admits_capture_and_finalization_capacity_at_their_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_bytes: int
 ) -> None:
     output_budget = 1024**2
-    monkeypatch.setattr("flameox.runtime.MAX_SESSION_SCRATCH_BYTES", output_budget + headroom)
+    support_bytes = len(b"[run]\n")
+    monkeypatch.setattr(
+        "flameox.runtime.MAX_SESSION_SCRATCH_BYTES", output_budget + support_bytes + extra_bytes
+    )
     target = _coverage_target(tmp_path)
 
     async def exercise() -> None:
@@ -48,7 +51,7 @@ def test_coverage_support_bytes_must_fit_before_launch(
             capture = runtime.capture_and_analyze(
                 target, "summarize_coverage", limits=RequestLimits(max_output_bytes=output_budget)
             )
-            if headroom < len(b"[run]\n"):
+            if extra_bytes < 0:
                 with pytest.raises(RuntimeFailure) as failure:
                     await capture
                 assert failure.value.code == "LIMIT_EXCEEDED"
@@ -57,8 +60,12 @@ def test_coverage_support_bytes_must_fit_before_launch(
             else:
                 result = await capture
                 assert result["capture"]["outcome"]["status"] == "succeeded"
-                assert result.get("analysis_failure") is None
-                assert result["blocks"][0]["values"]["line_count"] == 5
+                if extra_bytes <= 1:
+                    assert result["analysis_failure"]["code"] == "LIMIT_EXCEEDED"
+                    assert result["inputs"]
+                else:
+                    assert result.get("analysis_failure") is None
+                    assert result["blocks"][0]["values"]["line_count"] == 5
                 assert (tmp_path / "workload-runs.txt").read_text() == "run\n"
         finally:
             runtime.close()

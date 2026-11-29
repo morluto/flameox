@@ -85,6 +85,47 @@ def test_rejected_coverage_preserves_native_bytes_across_retries(prefix_length: 
 
 
 @pytest.mark.process
+@pytest.mark.parametrize("ceiling", ["bytes", "files"])
+@settings(max_examples=4, deadline=None)
+@given(lines=st.integers(1, 8), headroom=st.integers(0, 1))
+def test_coverage_preflights_input_and_protocol_scratch_together(
+    ceiling: str, lines: int, headroom: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / ".coverage"
+        data = CoverageData(basename=str(path))
+        data.add_lines({"unit.py": set(range(1, lines + 1))})
+        data.write()
+        original = path.read_bytes()
+        sources = [PathSource(path=str(path), format="coverage")]
+        limits = RequestLimits(max_output_bytes=16_384)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                if ceiling == "bytes":
+                    patch.setattr(
+                        "flameox.runtime.MAX_SESSION_SCRATCH_BYTES", len(original) + headroom
+                    )
+                else:
+                    patch.setattr("flameox.runtime.MAX_SESSION_SCRATCH_FILES", 1 + headroom)
+                patch.setattr(
+                    runtime.broker,
+                    "run_sync",
+                    lambda *_args, **_kwargs: pytest.fail("worker launched before admission"),
+                )
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("summarize_coverage", sources, {}, limits=limits)
+                assert failure.value.code == "LIMIT_EXCEEDED"
+                assert not (runtime.scratch / "artifact-workers").exists()
+            result = runtime.analyze("summarize_coverage", sources, {}, limits=limits)
+            assert result["blocks"][0]["values"]["line_count"] == lines
+            assert path.read_bytes() == original
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
 @given(
     additional=st.sets(st.tuples(st.integers(1, 8), st.integers(1, 8)), max_size=5),
     page_size=st.integers(3, 10),

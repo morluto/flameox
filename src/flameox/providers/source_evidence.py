@@ -11,12 +11,19 @@ from flameox.source_files import NativeSource
 from flameox.workers.coverage_contract import COVERAGE_WORKER, CoverageWorkerRequest
 from flameox.workers.harness import IsolatedWorkerHarness
 
+# Coverage's request envelope carries a 32-character ID and one bounded integer.
+_COVERAGE_REQUEST_BYTES = 512
+
 
 class SourceEvidenceProvider:
     """Bounded projections for native coverage.py and SARIF artifacts."""
 
     def __init__(self, harness: IsolatedWorkerHarness) -> None:
         self.harness = harness
+
+    @staticmethod
+    def coverage_scratch_budget(max_output_bytes: int) -> tuple[int, int]:
+        return _COVERAGE_REQUEST_BYTES + max_output_bytes, 2
 
     def coverage(
         self,
