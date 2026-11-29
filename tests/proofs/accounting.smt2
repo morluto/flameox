@@ -1,5 +1,4 @@
 ; Each query searches for a counterexample over arbitrary mathematical integers.
-; Pair these formulas with the executable properties listed in docs/regression-properties.md.
 (set-logic QF_LIA)
 (define-fun smaller ((a Int) (b Int)) Int (ite (< a b) a b))
 (define-fun positive-part ((a Int)) Int (ite (> a 0) a 0))
