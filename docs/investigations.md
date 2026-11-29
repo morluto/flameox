@@ -88,9 +88,11 @@ enough remaining points is inconclusive. Benchmark comparison returns a typed `L
 when pooled totals or derived ratios exceed the finite numeric range. Reordering samples or
 splitting one series into repeated trials with the same identity preserves its mean and ratio. Integer samples from
 Flameox benchmark exports and pyperf keep exact sums through aggregation, including byte and
-count measurements above the JSON safe-integer range.
+count measurements above the JSON safe-integer range. Fractional per-loop byte and count
+measurements in pyperf exports retain their native values in sample rows and pooled comparisons.
 
-For a PyTorch benchmark capture, the SDK reads the same limits advertised by the capture tool.
+For a PyTorch benchmark capture, the SDK validates the advertised limits before invoking the
+measured callable. Duplicate configuration keys are invalid even when both values agree.
 The host timer synchronizes the current PyTorch accelerator before each clock reading when one
 is available. The series records this as `device_synchronize`, including on MPS.
 Integral JSON numbers such as `2.0` are valid sample and thread counts. Enabling CUDA-event
