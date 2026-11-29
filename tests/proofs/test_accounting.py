@@ -18,6 +18,7 @@ import pytest
         ("query_pagination", 2),
         ("scratch_files", 1),
         ("trace_window", 2),
+        ("int96_range", 1),
         ("allocation_aliases", 2),
         ("sanitizer_population", 2),
     ],
