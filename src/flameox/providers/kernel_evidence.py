@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from statistics import mean
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from flameox.canonical import (
     canonical_identity_bytes,
@@ -33,11 +33,29 @@ _MAX_TRITON_EVENTS = 100_000
 _MAX_TRITON_CANDIDATES = 64
 
 
+type _KernelValue = int | float | Literal["positive_infinity"] | None
+
+
 @dataclass(frozen=True, slots=True)
 class _KernelMeasurement:
     identity: dict[str, Any]
-    value: int | float
+    value: _KernelValue
     status: str
+
+    def changes_from(self, baseline: _KernelMeasurement) -> tuple[int | float | None, float | None]:
+        value, previous = self.value, baseline.value
+        if not isinstance(value, int | float) or not isinstance(previous, int | float):
+            return None, None
+        try:
+            if isinstance(value, int) and isinstance(previous, int):
+                return value - previous, value / previous if previous else None
+            # Preserve native integer precision in mixed arithmetic until final projection.
+            left, right = Fraction(value), Fraction(previous)
+            return float(left - right), float(left / right) if right else None
+        except OverflowError as error:
+            raise ProviderFailure(
+                "LIMIT_EXCEEDED", "Kernel comparison exceeds finite numeric bounds"
+            ) from error
 
 
 class KernelEvidenceProvider:
@@ -283,6 +301,7 @@ class KernelEvidenceProvider:
             ],
             rows_observed=len(rows),
             complete=len(rows) <= max_rows,
+            source_complete=document["coverage_complete"],
             limitations=limitations,
         )
 
@@ -325,12 +344,10 @@ class KernelEvidenceProvider:
                 }
                 if requested_metric is not None and identity["metric"] != requested_metric:
                     continue
-                value = row["value"]
-                if isinstance(value, int | float) and not isinstance(value, bool):
-                    key = canonical_identity_bytes(
-                        {**identity, "threshold": _threshold_identity(row["threshold"])}
-                    )
-                    values[key] = _KernelMeasurement(identity, value, row["metric_status"])
+                key = canonical_identity_bytes(
+                    {**identity, "threshold": _threshold_identity(row["threshold"])}
+                )
+                values[key] = _KernelMeasurement(identity, row["value"], row["metric_status"])
             series.append(values)
         common = set(series[baseline_index])
         for values in series:
@@ -338,26 +355,16 @@ class KernelEvidenceProvider:
         all_identities = set().union(*(set(values) for values in series))
         unmatched = all_identities.difference(common)
         rows: list[dict[str, Any]] = []
+        unavailable_pairs = 0
         for key in sorted(common):
             baseline = series[baseline_index][key]
             for input_index, values in enumerate(series):
                 if input_index == baseline_index:
                     continue
                 candidate = values[key]
-                # Mixed arithmetic coerces the integer before subtraction. Compute from
-                # the native values and round only the final floating-point projection.
-                try:
-                    if isinstance(candidate.value, int) and isinstance(baseline.value, int):
-                        delta: int | float = candidate.value - baseline.value
-                        ratio = candidate.value / baseline.value if baseline.value else None
-                    else:
-                        left, right = Fraction(candidate.value), Fraction(baseline.value)
-                        delta = float(left - right)
-                        ratio = float(left / right) if right else None
-                except OverflowError as error:
-                    raise ProviderFailure(
-                        "LIMIT_EXCEEDED", "Kernel comparison exceeds finite numeric bounds"
-                    ) from error
+                delta, ratio = candidate.changes_from(baseline)
+                if delta is None:
+                    unavailable_pairs += 1
                 if len(rows) >= max_rows:
                     continue
                 rows.append(
@@ -374,6 +381,7 @@ class KernelEvidenceProvider:
                     }
                 )
         observed = len(common) * (len(series) - 1)
+        incomplete_inputs = [i for i, doc in enumerate(documents) if not doc["coverage_complete"]]
         return ProviderAnalysis(
             provider_id="kernel-validation",
             provider_version="flameox.kernel-validation.v2",
@@ -383,6 +391,7 @@ class KernelEvidenceProvider:
                     "values": {
                         "status": "inconclusive" if contradictions.count else "consistent",
                         "input_count": len(documents),
+                        "incomplete_coverage_inputs": incomplete_inputs,
                         "compatible_metric_count": len(common),
                         "unmatched_identity_count": len(unmatched),
                         "consistency_failure_count": contradictions.count,
@@ -393,9 +402,15 @@ class KernelEvidenceProvider:
             ],
             rows_observed=observed,
             complete=observed <= max_rows,
+            source_complete=not incomplete_inputs,
             limitations=[
                 "Metric deltas compare declared validation outputs; they do not establish "
                 "performance.",
+                *(
+                    [f"{unavailable_pairs} pair(s) lack two finite values for a delta or ratio."]
+                    if unavailable_pairs
+                    else []
+                ),
                 *(
                     ["Measurements absent from one or more inputs were not compared."]
                     if unmatched
@@ -754,7 +769,7 @@ def _finite_or_none(value: object, subject: str) -> int | float | None:
     return None if value is None else _finite(value, subject)
 
 
-def _metric_value(value: object) -> int | float | str | None:
+def _metric_value(value: object) -> _KernelValue:
     if value is None:
         return None
     payload = _object(value, "kernel metric value")
