@@ -359,8 +359,9 @@ result identifies the omission.
 
 Benchmark sample and pyperf workers verify the admitted native bytes before returning results.
 The pyperf reader recognizes plain JSON and gzip suites from their bytes, including after
-preservation removes the original filename. The reader validates warmup values across the whole
-suite before applying the sample page or series projection.
+preservation removes the original filename. It finishes verifying admitted bytes before reporting
+a decoder failure. The reader validates warmup values across the whole suite before applying the
+sample page or series projection.
 
 Pyperf benchmark names must fit on one line without leading or trailing whitespace.
 Capture validates the name before starting the workload.

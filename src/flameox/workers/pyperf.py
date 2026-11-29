@@ -21,6 +21,8 @@ from flameox.workers.input_file import open_verified_worker_input
 from flameox.workers.protocol import WorkerApplication, WorkerFailureKind, run_typed_worker
 from flameox.workers.pyperf_contract import PYPERF_WORKER, PyperfWorkerRequest, PyperfWorkerResult
 
+_DECODER_ERRORS = (OSError, ValueError, TypeError, EOFError, zlib.error)
+
 
 def _normalized_value(value: int | float, unit: str) -> tuple[int | float, str]:
     if isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):
@@ -90,7 +92,10 @@ def _handle(request: PyperfWorkerRequest, _job_root: Path) -> PyperfWorkerResult
     # Preserved payloads have no filename suffix. Select the native encoding from the bytes.
     with ExitStack() as inputs:
         raw = cast(
-            io.BufferedReader, inputs.enter_context(open_verified_worker_input(request.source))
+            io.BufferedReader,
+            inputs.enter_context(
+                open_verified_worker_input(request.source, verify_on_error=_DECODER_ERRORS)
+            ),
         )
         stream = (
             inputs.enter_context(gzip.GzipFile(fileobj=raw, mode="rb"))
@@ -190,7 +195,7 @@ def main() -> int:
             handler=_handle,
             invalid_failure=WorkerFailureKind.INPUT_MALFORMED,
             invalid_message="pyperf benchmark suite is unsupported or invalid",
-            caught=(OSError, ValueError, TypeError, EOFError, zlib.error),
+            caught=_DECODER_ERRORS,
         )
     )
 
