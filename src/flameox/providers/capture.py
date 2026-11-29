@@ -99,6 +99,7 @@ def _pyperf(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoca
         "pyperf",
         "command",
         "--quiet",
+        "--copy-env",
         "--output",
         str(output),
         "--processes",
