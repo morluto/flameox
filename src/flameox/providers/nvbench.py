@@ -14,6 +14,7 @@ from flameox.filesystem import open_binary, read_regular_bytes
 from flameox.providers.benchmark_comparison import AggregateSeries, compare_series
 from flameox.providers.benchmark_scaling import scaling_projection
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
+from flameox.source_files import NativeSource
 
 _MAX_JSON_BYTES = 64 * 1024 * 1024
 _MAX_BENCHMARKS = 10_000
@@ -41,8 +42,7 @@ class NvbenchProvider:
     def analyze(
         self,
         operation: str,
-        paths: Sequence[Path],
-        formats: Sequence[str],
+        sources: Sequence[NativeSource],
         arguments: Mapping[str, Any],
         *,
         max_rows: int,
@@ -53,11 +53,20 @@ class NvbenchProvider:
             "compare_benchmarks",
         }:
             return None
-        if not paths or any(format_name != "nvbench" for format_name in formats):
+        if not sources or any(source.format != "nvbench" for source in sources):
             return None
-        parsed = [self._read_bundle(path, operation=operation, max_rows=max_rows) for path in paths]
+        parsed = [
+            self._read_bundle(source.path, operation=operation, max_rows=max_rows)
+            for source in sources
+        ]
         if operation == "compare_benchmarks":
-            return self._compare(parsed, arguments, max_rows=max_rows)
+            return compare_series(
+                [bundle.series for bundle in parsed],
+                arguments,
+                max_rows=max_rows,
+                provider_id="nvbench",
+                provider_version=parsed[0].version,
+            )
         if operation == "analyze_benchmark_scaling":
             return scaling_projection(
                 [
@@ -104,23 +113,6 @@ class NvbenchProvider:
                 "NVBench sample times and frequencies are provider measurements; device "
                 "synchronization semantics come from NVBench."
             ],
-        )
-
-    @staticmethod
-    def _compare(
-        bundles: Sequence[_NvbenchBundle],
-        arguments: Mapping[str, Any],
-        *,
-        max_rows: int,
-    ) -> ProviderAnalysis:
-        if len(bundles) < 2:
-            raise ProviderFailure("INVALID_INPUT", "compare_benchmarks requires at least 2 inputs")
-        return compare_series(
-            [bundle.series for bundle in bundles],
-            arguments,
-            max_rows=max_rows,
-            provider_id="nvbench",
-            provider_version=bundles[0].version,
         )
 
     @staticmethod

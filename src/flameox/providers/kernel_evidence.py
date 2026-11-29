@@ -19,7 +19,7 @@ from flameox.canonical import (
 from flameox.filesystem import open_binary, read_regular_bytes
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.providers.kernel_verdicts import KernelContradictions
-from flameox.source_files import directory_files
+from flameox.source_files import NativeSource, directory_files
 
 _MAX_LINE_BYTES = 64 * 1024
 _MAX_KERNEL_BYTES = 64 * 1024 * 1024
@@ -64,30 +64,28 @@ class KernelEvidenceProvider:
     def analyze(
         self,
         operation: str,
-        paths: Sequence[Path],
-        formats: Sequence[str],
+        sources: Sequence[NativeSource],
         arguments: Mapping[str, Any],
         *,
         max_rows: int,
     ) -> ProviderAnalysis | None:
-        if not paths:
+        if not sources:
             return None
-        if all(format_name == "kernel-validation" for format_name in formats):
-            documents = [self._kernel_document(path) for path in paths]
+        if all(source.format == "kernel-validation" for source in sources):
+            documents = [self._kernel_document(source.path) for source in sources]
             if operation == "compare_kernel_validation":
                 return self._compare_kernel(documents, arguments, max_rows=max_rows)
             if operation == "inspect_kernel_validation" and len(documents) == 1:
                 return self._summarize_kernel(documents[0], max_rows=max_rows)
-        if operation == "inspect_triton_autotune" and len(paths) == 1 and formats[0] == "triton":
-            return self._triton(paths[0], max_rows=max_rows)
-        if (
-            operation == "inspect_triton_autotune"
-            and len(paths) == 1
-            and formats[0] == "triton-cache"
-        ):
-            if paths[0].is_dir():
-                return _triton_cache_directory(paths[0], max_rows=max_rows)
-            return _triton_cache(paths[0], max_rows=max_rows)
+        if operation != "inspect_triton_autotune" or len(sources) != 1:
+            return None
+        source = sources[0]
+        if source.format == "triton":
+            return self._triton(source.path, max_rows=max_rows)
+        if source.format == "triton-cache":
+            if source.is_directory:
+                return _triton_cache_directory(source.path, max_rows=max_rows)
+            return _triton_cache(source.path, max_rows=max_rows)
         return None
 
     @staticmethod
