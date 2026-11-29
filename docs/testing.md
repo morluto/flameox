@@ -74,6 +74,11 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The [rescue lookup model](../tests/proofs/rescue_lookup.smt2) distinguishes a
+known missing destination from a failed lookup. Generated faults exercise both
+parent resolution and the final entry check. They assert that an unavailable
+lookup prevents publication and that the same analysis can be rescued after recovery.
+
 The [group settlement model](../tests/proofs/process_group_settlement.smt2) checks
 that a graceful root exit or a pending signal alone cannot yield complete cleanup.
 The broker test reparents a group member between polls and generates root exit statuses.

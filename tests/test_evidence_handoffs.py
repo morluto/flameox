@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -26,6 +27,54 @@ from flameox.runtime_contracts import (
     RequestLimits,
     RuntimeFailure,
 )
+
+
+@pytest.mark.parametrize("phase", ["parent", "destination"])
+@settings(max_examples=6, deadline=None)
+@given(
+    name=st.text(alphabet="abcdefghij", min_size=1, max_size=12),
+    error_number=st.sampled_from([errno.EACCES, errno.EIO]),
+)
+def test_rescue_reports_path_lookup_outages_without_publication(
+    phase: str, name: str, error_number: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        parent = root / "selected"
+        parent.mkdir()
+        destination = parent / name
+        source = root / "rows.txt"
+        source.write_text("one\ntwo\n")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+            handle = result["analysis_id"]
+            target = parent if phase == "parent" else destination
+            probe = "stat" if phase == "parent" else "lstat"
+            inspect = os.stat if phase == "parent" else os.lstat
+
+            def fail(path: Any, /, *args: Any, **kwargs: Any) -> os.stat_result:
+                if isinstance(path, (str, Path)) and Path(path) == target:
+                    raise OSError(error_number, "temporary lookup error", str(target))
+                return inspect(path, *args, **kwargs)
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(os, probe, fail)
+                with pytest.raises(RuntimeFailure) as preflight:
+                    runtime.preflight_rescue_destination(str(destination))
+                assert preflight.value.code == "REPOSITORY_IO_FAILURE"
+                assert str(root) not in preflight.value.message
+                with pytest.raises(RuntimeFailure) as rescue:
+                    runtime.rescue_evidence(handle, str(destination))
+                assert rescue.value.code == "REPOSITORY_IO_FAILURE"
+                assert str(root) not in rescue.value.message
+            assert not list(parent.iterdir())
+            assert runtime.preflight_rescue_destination(str(destination)) == str(destination)
+            rescued = runtime.rescue_evidence(handle, str(destination))
+            assert destination.is_dir()
+            assert runtime.rescue_evidence(handle, str(destination)) == rescued
+        finally:
+            runtime.close()
 
 
 @settings(max_examples=8, deadline=None)
