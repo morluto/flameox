@@ -13,6 +13,8 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from flameox.adapters.torch_profiler import decode_config, encode_config
+from flameox.runtime_contracts import TorchProfilerCaptureArguments
 from flameox.sdk import observe, phase, torch_profiler
 
 
@@ -103,58 +105,49 @@ def test_capture_analyzes_real_sdk_observations(tmp_path: Path) -> None:
         assert json.loads(rejected.stderr)["code"] == "DECODE_FAILURE"
 
 
-@settings(max_examples=16, deadline=None)
-@given(
-    fault=st.one_of(
-        st.tuples(
+# Envelope accepted by the workload SDK before the provider and SDK shared a model.
+_LEGACY_PROFILER_CONFIG = (
+    '{"mode":"sdk","activities":["cpu"],'
+    '"schedule":{"wait":0,"warmup":0,"active":1,"skip_first":0,"repeat":2},'
+    '"record_shapes":false,"profile_memory":false,"with_stack":false,'
+    '"with_flops":false,"with_modules":false}'
+)
+
+
+@st.composite
+def _invalid_profiler_setting(draw: st.DrawFn) -> str:
+    config = json.loads(_LEGACY_PROFILER_CONFIG)
+    if draw(st.booleans()):
+        field = draw(st.sampled_from(("wait", "warmup", "active", "skip_first")))
+        config["schedule"][field] = draw(st.integers(-1000, -1))
+    else:
+        field = draw(
             st.sampled_from(
                 ("record_shapes", "profile_memory", "with_stack", "with_flops", "with_modules")
-            ),
-            st.sampled_from(("false", 0, 1)),
-        ),
-        st.tuples(
-            st.sampled_from(("wait", "warmup", "active", "skip_first")),
-            st.integers(max_value=-1, min_value=-1000),
-        ),
-        st.tuples(
-            st.just("activities"),
-            st.lists(st.sampled_from(("cpu", "cuda_if_available")), min_size=1, max_size=2).map(
-                lambda items: [*items, "unknown"]
-            ),
-        ),
-    )
-)
-@example(fault=("activities", ["cpu", "unknown"]))
-@example(fault=("wait", True))
+            )
+        )
+        config[field] = draw(st.sampled_from(("false", 0, 1)))
+    return json.dumps(config)
+
+
+@settings(max_examples=16, deadline=None)
+@given(raw=_invalid_profiler_setting())
+@example(raw=_LEGACY_PROFILER_CONFIG.replace('["cpu"]', '["cpu","unknown"]'))
+@example(raw=_LEGACY_PROFILER_CONFIG.replace('"wait":0', '"wait":true'))
+@example(raw=_LEGACY_PROFILER_CONFIG.replace('"wait":0,', ""))
+@example(raw=_LEGACY_PROFILER_CONFIG.replace('"schedule":{"wait":0,', '"wait":0,"schedule":{'))
+@example(raw=_LEGACY_PROFILER_CONFIG.replace('"mode":"sdk"', '"mode":"sdk","mode":"sdk"'))
+@example(raw=_LEGACY_PROFILER_CONFIG.replace('"mode":"sdk"', '"mode":"sdk","unknown":false'))
 def test_invalid_profiler_settings_fail_before_creating_output_or_entering_workload(
-    fault: tuple[str, object],
+    raw: str,
 ) -> None:
-    key, value = fault
-    schedule: dict[str, object] = {
-        "wait": 0,
-        "warmup": 0,
-        "active": 1,
-        "skip_first": 0,
-        "repeat": 1,
-    }
-    config: dict[str, object] = {
-        "mode": "sdk",
-        "activities": ["cpu"],
-        "schedule": schedule,
-        "record_shapes": False,
-        "profile_memory": False,
-        "with_stack": False,
-        "with_flops": False,
-        "with_modules": False,
-    }
-    (schedule if key in schedule else config)[key] = value
     with TemporaryDirectory() as directory:
         output = Path(directory) / "trace"
         with (
             patch.dict(
                 os.environ,
                 {
-                    "FLAMEOX_TORCH_PROFILER_CONFIG": json.dumps(config),
+                    "FLAMEOX_TORCH_PROFILER_CONFIG": raw,
                     "FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT": str(output),
                 },
             ),
@@ -163,6 +156,38 @@ def test_invalid_profiler_settings_fail_before_creating_output_or_entering_workl
         ):
             pytest.fail("invalid profiler configuration entered the workload")
         assert not output.exists()
+
+
+def test_provider_profiler_envelope_round_trips_through_the_existing_sdk_format() -> None:
+    args = TorchProfilerCaptureArguments(activities=["cpu"], warmup=0)
+    expected = json.loads(_LEGACY_PROFILER_CONFIG)
+    expected["schedule"]["repeat"] = 1
+    encoded = encode_config(args)
+    assert json.loads(encoded) == expected
+    assert decode_config(encoded) == (args, 1)
+
+
+@pytest.mark.optional
+@pytest.mark.requires_torch
+def test_legacy_profiler_envelope_records_each_requested_cycle(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    with (
+        patch.dict(
+            os.environ,
+            FLAMEOX_TORCH_PROFILER_CONFIG=_LEGACY_PROFILER_CONFIG,
+            FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT=str(tmp_path),
+        ),
+        torch_profiler() as session,
+    ):
+        for _ in range(2):
+            torch.ones(3).sum()
+            session.step()
+    traces = sorted(tmp_path.iterdir())
+    assert [p.name for p in traces] == [
+        "torch-trace-cycle-0000.json",
+        "torch-trace-cycle-0001.json",
+    ]
+    assert all(json.loads(p.read_bytes())["traceEvents"] for p in traces)
 
 
 @given(st.lists(st.sampled_from(("load", "build", "emit")), max_size=8), st.booleans())
