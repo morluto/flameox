@@ -1,16 +1,81 @@
 from __future__ import annotations
 
+import sys
 from fractions import Fraction
 from itertools import product
+from pathlib import Path
 from statistics import median
 from typing import Literal
 
+import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.capture_plan import capture_sequence
 from flameox.experiments import experiment_blocks
-from flameox.runtime_contracts import ExperimentCase, ExperimentDesign
+from flameox.runtime import AnalysisRuntime
+from flameox.runtime_contracts import CaptureTarget, ExperimentCase, ExperimentDesign, RequestLimits
+
+
+@given(st.permutations(list("ABCDE")))
+def test_signed_block_seed_orders_are_reproducible_across_zero(labels: list[str]) -> None:
+    design = ExperimentDesign(
+        cases=[ExperimentCase(name=label) for label in labels],
+        blocks=5,
+        seed=-2,
+        metric="wall_time_ns",
+        estimand="mean_difference",
+        practical_threshold=0,
+    )
+    # Positions in declaration order. Blocks 3 through 5 pin the historical nonnegative orders.
+    expected = ["30142", "24310", "21043", "23401", "21340"]
+    blocks: list[list[str]] = [[] for _ in expected]
+    for _, block, case in capture_sequence(design):
+        blocks[block - 1].append(str(labels.index(case.name)))
+    assert ["".join(order) for order in blocks] == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.process
+async def test_signed_schedule_matches_workload_order_and_durable_receipts(tmp_path: Path) -> None:
+    order_file = tmp_path / "order.txt"
+    command = [
+        sys.executable,
+        "-c",
+        "import sys\nwith open(sys.argv[1], 'a') as log:\n    log.write(sys.argv[2])",
+        str(order_file),
+    ]
+    design = ExperimentDesign(
+        cases=[ExperimentCase(name=name, argv=[*command, name]) for name in "ABCDE"],
+        blocks=2,
+        seed=-2,
+        metric="wall_time_ns",
+        estimand="mean_difference",
+        practical_threshold=0,
+    )
+    store = tmp_path / "store"
+    runtime = AnalysisRuntime(evidence_directory=store)
+    try:
+        captured = await runtime.capture_and_analyze(
+            CaptureTarget(argv=command, provider_id="direct", cwd=str(tmp_path)),
+            "preview_artifact",
+            limits=RequestLimits(max_output_bytes=1024),
+            experiment=design,
+            preserve=True,
+        )
+        evidence_id = captured["preserved"]["evidence_id"]
+    finally:
+        runtime.close()
+
+    assert order_file.read_text() == "DABECCEDBA"
+    reopened = AnalysisRuntime(evidence_directory=store)
+    try:
+        receipts = reopened.read_evidence(evidence_id)["body"]["capture_request"]["executions"]
+        assert [(r["block"], r["case"]) for r in receipts] == [
+            (block, case) for block, cases in enumerate(("DABEC", "CEDBA"), 1) for case in cases
+        ]
+    finally:
+        reopened.close()
 
 
 @given(

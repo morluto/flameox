@@ -208,45 +208,32 @@ def _update_fields(
 
 
 def update_mcp_entry(
-    source: str, section_name: str, entry: dict[str, object], decode: Callable[[str], Any]
+    source: str,
+    section_path: tuple[str, ...],
+    entry: dict[str, object],
+    decode: Callable[[str], Any],
 ) -> str:
-    root_start = _jsonc_skip_trivia(source, 0)
-    root_properties, root_end = _jsonc_object_properties(source, root_start, decode)
-    root_indent = (
-        _jsonc_line_indent(source, root_properties[0].key_start, "  ") if root_properties else "  "
-    )
-    section = next((item for item in root_properties if item.key == section_name), None)
-    if section is None:
-        entry_indent = f"{root_indent}  "
-        section_value = (
-            f"{{\n{_jsonc_property_text('flameox', entry, entry_indent)}\n{root_indent}}}"
+    start = _jsonc_skip_trivia(source, 0)
+    indent = ""
+    keys = (*section_path, "flameox")
+    for index, name in enumerate(keys):
+        properties, end = _jsonc_object_properties(source, start, decode)
+        child_indent = (
+            _jsonc_line_indent(source, properties[0].key_start, indent + "  ")
+            if properties
+            else indent + "  "
         )
-        return _jsonc_insert_property(
-            source,
-            root_end,
-            root_properties,
-            f"{root_indent}{json.dumps(section_name)}: {section_value}",
-            "",
-        )
-
-    section_start = _jsonc_skip_trivia(source, section.value_start)
-    section_properties, section_end = _jsonc_object_properties(source, section_start, decode)
-    entry_indent = (
-        _jsonc_line_indent(source, section_properties[0].key_start, f"{root_indent}  ")
-        if section_properties
-        else f"{root_indent}  "
-    )
-    existing = next((item for item in section_properties if item.key == "flameox"), None)
-    if existing is not None:
-        if source[existing.value_start] == "{":
-            return _update_fields(source, existing.value_start, entry, entry_indent, decode)
-        rendered_entry = json.dumps(entry, ensure_ascii=False, indent=2)
-        rendered_entry = rendered_entry.replace(chr(10), chr(10) + entry_indent)
-        return f"{source[: existing.value_start]}{rendered_entry}{source[existing.value_end :]}"
-    return _jsonc_insert_property(
-        source,
-        section_end,
-        section_properties,
-        _jsonc_property_text("flameox", entry, entry_indent),
-        root_indent,
-    )
+        prop = next((item for item in properties if item.key == name), None)
+        if prop is None:
+            subtree = entry
+            for key in reversed(keys[index + 1 :]):
+                subtree = {key: subtree}
+            return _jsonc_insert_property(
+                source, end, properties, _jsonc_property_text(name, subtree, child_indent), indent
+            )
+        start = prop.value_start
+        indent = child_indent
+    if source[start] == "{":
+        return _update_fields(source, start, entry, indent, decode)
+    rendered = json.dumps(entry, ensure_ascii=False, indent=2).replace("\n", "\n" + indent)
+    return source[:start] + rendered + source[_jsonc_value_end(source, start) :]

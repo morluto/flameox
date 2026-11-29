@@ -13,7 +13,7 @@ import stat
 import tempfile
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import Enum, auto
@@ -286,6 +286,23 @@ class EvidenceRepository:
         return artifacts, layout, artifact_refs, analysis_bytes, manifest
 
     @staticmethod
+    def _publication_files(source: NativeSource) -> list[Path]:
+        if source.path.is_dir() != source.is_directory:
+            raise RepositoryError(
+                "MISSING_OR_CHANGED_INPUT", "Input kind changed before preservation."
+            )
+        if source.directory_file_count is None:
+            return [source.path]
+        try:
+            return directory_files(source.path, max_files=source.directory_file_count)
+        except RuntimeFailure as error:
+            if error.code != "LIMIT_EXCEEDED":
+                raise
+            raise RepositoryError(
+                "MISSING_OR_CHANGED_INPUT", "Directory grew beyond its admitted file count."
+            ) from error
+
+    @staticmethod
     def _publication_layout(
         sources: Sequence[NativeSource],
         body: Mapping[str, Any],
@@ -293,12 +310,8 @@ class EvidenceRepository:
     ) -> tuple[list[NativeSource], SourceLayout]:
         groups: list[list[tuple[str | None, NativeSource]]] = []
         for source in sources:
-            if source.path.is_dir() != source.is_directory:
-                raise RepositoryError(
-                    "MISSING_OR_CHANGED_INPUT", "Input kind changed before preservation."
-                )
+            files = EvidenceRepository._publication_files(source)
             is_directory = source.is_directory
-            files = directory_files(source.path) if is_directory else [source.path]
             members = []
             remaining = source.size_bytes
             for path in files:
@@ -341,14 +354,15 @@ class EvidenceRepository:
         artifacts: list[NativeSource] = []
         logical: list[LogicalSource] = []
         for index, (source, members) in enumerate(zip(sources, groups, strict=True)):
-            role = f"source-{index + 1:04d}/{source.role}" if namespace else source.role
+            prefix = f"source-{index + 1:04d}/" if namespace else ""
             indices = list(range(len(artifacts), len(artifacts) + len(members)))
-            for relative, member in members:
-                member.role = role if relative is None else f"{role}:{relative}"
-                artifacts.append(member)
+            artifacts.extend(
+                replace(member, role=prefix + member.role) if namespace else member
+                for _, member in members
+            )
             logical.append(
                 LogicalSource(
-                    role=role,
+                    role=prefix + source.role,
                     sha256=source.sha256,
                     size_bytes=source.size_bytes,
                     format=source.format,
@@ -602,6 +616,7 @@ class EvidenceRepository:
                 "missing_artifact_roles": True,
                 "artifact_rejections": True,
                 "wall_time_ns": True,
+                "limit": True,
                 "containment": True,
                 "output_streams": True,
                 "console_diagnostics": diagnostic_counts,

@@ -23,6 +23,7 @@ from flameox.runtime_contracts import (
     ExperimentDesign,
     RequestLimits,
     RuntimeFailure,
+    WorkloadBudget,
 )
 
 
@@ -141,6 +142,35 @@ async def test_launch_failure_preserves_completed_work_and_unreported_exit(
 
 
 @pytest.mark.process
+@pytest.mark.anyio
+async def test_capture_retains_a_zero_elapsed_timeout_measurement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Hold only the elapsed-time observations steady. The real asyncio deadline still fires.
+    monkeypatch.setattr("flameox.execution.time.monotonic_ns", lambda: 42)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "evidence")
+    try:
+        result = await runtime.capture_and_analyze(
+            CaptureTarget(
+                argv=[sys.executable, "-c", "import time; time.sleep(5)"],
+                cwd=str(tmp_path),
+                provider_id="direct",
+                budget=WorkloadBudget(timeout_seconds=0.05),
+            ),
+            "preview_artifact",
+            preserve=True,
+        )
+        saved = runtime.read_evidence(result["preserved"]["evidence_id"])
+        (execution,) = saved["body"]["capture_request"]["executions"]
+        assert execution["wall_time_ns"] == 0
+        assert execution["limit"]["kind"] == "timeout"
+        assert execution["limit"]["observed"] == 0
+        assert execution["limit"]["observation_available"] is True
+    finally:
+        runtime.close()
+
+
+@pytest.mark.process
 @pytest.mark.parametrize("noisy_oracle", [False, True])
 @settings(max_examples=5, deadline=None)
 @given(stdout_bytes=st.integers(513, 1024), stderr_bytes=st.integers(512, 1024))
@@ -209,10 +239,29 @@ def test_zero_exit_output_limit_is_preserved_as_failed_capture(
             )
             stored = request["executions"]
             assert stored == result["capture"]["executions"]
+            projected = reopened.read_evidence_agent_projection(evidence_id)["body"][
+                "capture_request"
+            ]["executions"]
+            raw, safe = stored[0], projected[0]
+            failed = raw["semantic_oracle"] if noisy_oracle else raw
+            safe_failed = safe["semantic_oracle"] if noisy_oracle else safe
+            assert safe_failed["limit"] == failed["limit"]
+            for observed, available in ((0, False), (None, True)):
+                changed = failed | {
+                    "limit": failed["limit"]
+                    | {"observed": observed, "observation_available": available}
+                }
+                changed_execution = raw | {"semantic_oracle": changed} if noisy_oracle else changed
+                with pytest.raises(ValidationError):
+                    CaptureRequest.model_validate(
+                        request | {"executions": [changed_execution, *stored[1:]]}
+                    )
+
             assert CaptureRequest.model_validate(request | {"executions": stored[::-1]})
             for mutation in (
                 {"experiment": None},
                 {"mode": "single"},
+                {"executions": [stored[0] | {"wall_time_ns": None}, *stored[1:]]},
                 {"executions": stored[:-1]},
                 {"executions": [*stored, stored[0]]},
                 {"executions": [stored[0], stored[0]]},

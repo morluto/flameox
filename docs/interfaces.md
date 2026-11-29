@@ -226,7 +226,9 @@ the exact `next_page.environment` needed to open its alternate evidence store. A
 sets continuation to null and reports the exact preservation or rescue rerun because its scratch is
 released at exit. Scratch can be released immediately after preserved evidence is available.
 A changed input cannot reuse a continuation. Preview `offset` counts logical rows: text lines, JSONL
-records, CSV data records, Parquet records, and projected JSON entries. Parquet map values appear as ordered arrays of
+records, CSV data records, Parquet records, and projected JSON entries. JSONL and native pytest
+and observation streams split at LF (including CRLF). A carriage return inside a record is JSON
+whitespace between tokens. Parquet map values appear as ordered arrays of
 key/value pairs, preserving repeated keys and null values.
 Parquet times of day and timestamps stored at nanosecond precision retain all nine fractional
 digits in generic previews and Nsight table rows. A timezone-aware timestamp includes its offset.
@@ -421,8 +423,11 @@ launcher under the same name. Gemini also recognizes the legacy URL fields.
 Setup and update use the client's document grammar when editing individual keys and values.
 Strict JSON clients accept literal Unicode line and paragraph separators inside strings.
 OpenCode JSON/JSONC files retain their comments and unrelated settings while setup creates or
-updates the `mcp.flameox` entry. OpenCode JSONC accepts JSON5 whitespace, including U+FEFF between
-tokens. Ambiguous duplicate JSON or JSONC keys and configuration nesting beyond
+updates the active registration. Setup and update recognize both `mcp.flameox` (V1) and
+`mcp.servers.flameox` (V2). Fresh profiles use the V1-compatible form. A profile with both
+registrations requires choosing one before setup or update. OpenCode JSONC accepts JSON5 whitespace, including U+FEFF between
+tokens and its native numeric constants. Clients using strict JSON reject unquoted
+`NaN`, `Infinity`, and `-Infinity` during setup and update planning. Ambiguous duplicate JSON or JSONC keys and configuration nesting beyond
 parser limits are rejected before provider preparation or writes. Setup and update also validate
 the saved Flameox environment during planning, including dry runs. Escaped Unicode characters in environment names
 and values have the same meaning as their literal spellings. Unpaired surrogates and duplicate
@@ -449,7 +454,9 @@ stable release on PyPI. `--version` selects an exact published version, includin
 and intentional rollback. Automatic
 selection never downgrades a newer configured release. `--check` and `--dry-run` report paths,
 old versions, and planned requirements without preparing environments or writing configuration.
-No startup or MCP request performs a background update check.
+An interrupted release lookup exits before changing the selected configurations and suggests
+retrying or supplying an explicit `--version`. No startup or MCP request performs a background
+update check.
 
 Before changing any pin, update prepares each selected release and provider-extra environment
 through `uvx`, verifies its distribution version and advertised extras, and checks that its CLI

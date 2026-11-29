@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Sequence
 from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -32,7 +33,7 @@ def _write_pyperf_suite(path: Path, values: list[float], *, unit: str = "second"
 
 
 def _write_benchmark_samples(
-    path: Path, values: list[int], *, series_fields: dict[str, object] | None = None
+    path: Path, values: Sequence[int | float], *, series_fields: dict[str, object] | None = None
 ) -> None:
     path.write_text(
         json.dumps(
@@ -246,6 +247,36 @@ def test_pyperf_summary_replays_native_bytes_after_restart(
 
 
 @pytest.mark.process
+@settings(max_examples=5, deadline=None)
+@given(unit=st.sampled_from(["integer", "byte"]), quarters=st.integers(0, 100))
+@example(unit="byte", quarters=1)
+def test_pyperf_fractional_counts_survive_summary_and_comparison(unit: str, quarters: int) -> None:
+    baseline = quarters + 0.25
+    candidate = quarters + 0.75
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = []
+        for name, value in (("base", baseline), ("candidate", candidate)):
+            path = root / f"{name}.json"
+            _write_pyperf_suite(path, [value, value], unit=unit)
+            sources.append(PathSource(path=str(path), format="pyperf"))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            single = runtime.analyze("summarize_benchmarks", sources[:1], {})
+            comparison = runtime.analyze("compare_benchmarks", sources, {})
+        finally:
+            runtime.close()
+    samples = single["blocks"][1]["rows"]
+    assert [(r["value_int"], r["value_float"]) for r in samples] == [(None, baseline)] * 2
+    (row,) = comparison["blocks"][1]["rows"]
+    assert (row["baseline_mean"], row["candidate_mean"], row["ratio"]) == (
+        baseline,
+        candidate,
+        candidate / baseline,
+    )
+
+
+@pytest.mark.process
 def test_pyperf_compare_reads_explicit_artifacts_directly(tmp_path: Path) -> None:
     baseline = tmp_path / "baseline.json"
     candidate = tmp_path / "candidate.json"
@@ -286,6 +317,14 @@ def test_pyperf_compare_reads_explicit_artifacts_directly(tmp_path: Path) -> Non
                 ],
                 {"metric": "workload"},
             )
+        _write_pyperf_suite(overflowing_baseline, [1e300])
+        with pytest.raises(RuntimeFailure) as sample_failure:
+            runtime.analyze(
+                "summarize_benchmarks",
+                [PathSource(path=str(overflowing_baseline), format="pyperf")],
+                {},
+            )
+        assert sample_failure.value.code == "LIMIT_EXCEEDED"
     finally:
         runtime.close()
 
@@ -556,11 +595,14 @@ def test_benchmark_scaling_estimates_power_law_from_declared_numeric_dimension(
 @pytest.mark.process
 @settings(max_examples=5, deadline=None)
 @pytest.mark.parametrize(
-    ("format_name", "unit"), [("samples", "count"), ("pyperf", "integer"), ("pyperf", "byte")]
+    ("format_name", "unit"),
+    [("samples", "count"), ("samples", "ratio"), ("pyperf", "integer"), ("pyperf", "byte")],
 )
-@given(base=st.integers(2**53, 2**60), delta=st.integers(1, 8))
+@given(base=st.integers(2**53, 2**60), delta=st.integers(0, 8))
+@example(base=2**53 + 1, delta=0)
+@example(base=2**53, delta=0)
 @example(base=2**53 + 1, delta=1)
-def test_native_benchmark_mean_and_ratio_preserve_integer_samples(
+def test_native_benchmark_mean_and_ratio_preserve_integral_means(
     base: int, delta: int, format_name: str, unit: str
 ) -> None:
     with TemporaryDirectory() as directory:
@@ -569,6 +611,9 @@ def test_native_benchmark_mean_and_ratio_preserve_integer_samples(
         for path, value in zip(paths, (base, base + delta), strict=True):
             if format_name == "pyperf":
                 _write_pyperf_suite(path, [value, value], unit=unit)
+            elif unit == "ratio":
+                zero = 0 if path == paths[0] else 0.0
+                _write_benchmark_samples(path, [2 * value, zero], series_fields={"unit": unit})
             else:
                 _write_benchmark_samples(path, [value, value])
         runtime = AnalysisRuntime(evidence_directory=root / "store")
@@ -582,6 +627,8 @@ def test_native_benchmark_mean_and_ratio_preserve_integer_samples(
             runtime.close()
     row = result["blocks"][1]["rows"][0]
     assert int(row["baseline_mean"]) == base and int(row["candidate_mean"]) == base + delta
+    if unit == "ratio" and float(base + delta) == base + delta:
+        assert isinstance(row["candidate_mean"], float)
     assert row["ratio"] == float(Fraction(base + delta, base))
 
 
@@ -699,6 +746,38 @@ def test_benchmark_scaling_excludes_nonpositive_samples_from_series_aggregates(
     row = result["blocks"][1]["rows"][0]
     assert row["point_count"] == 2
     assert row["exponent"] == pytest.approx(2.0)
+
+
+@pytest.mark.process
+@settings(max_examples=4, deadline=None)
+@given(power=st.integers(1, 3), order=st.permutations((2, 4, 8)))
+def test_pyperf_scaling_uses_the_selected_run_metadata_before_pooling(
+    power: int, order: list[int]
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "native.json"
+        runs = [
+            pyperf.Run(
+                [size**power],
+                metadata={"name": "work", "unit": "integer", "loops": 1, "elements": size},
+                collect_metadata=False,
+            )
+            for size in order
+        ]
+        pyperf.BenchmarkSuite([pyperf.Benchmark(runs)]).dump(str(artifact))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "analyze_benchmark_scaling",
+                [PathSource(path=str(artifact), format="pyperf")],
+                {"input_dimension": "elements"},
+            )
+        finally:
+            runtime.close()
+    (row,) = result["blocks"][1]["rows"]
+    assert (row["point_count"], row["input_min"], row["input_max"]) == (3, 2, 8)
+    assert row["exponent"] == pytest.approx(power)
 
 
 @pytest.mark.process

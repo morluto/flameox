@@ -109,7 +109,9 @@ returned row counts cannot exceed observed counts. Successful analyses inventory
 analysis inputs. Failed capture analyses inventory every retained source, including console files
 that were outside the requested analysis.
 
-Published capture executions carry terminal verdicts. Capture and oracle verdicts must agree
+Published capture executions carry terminal verdicts. A recorded exit includes elapsed wall
+time. Workload and oracle limit receipts distinguish an observed value, including zero, from an
+unavailable measurement. Capture and oracle verdicts must agree
 with their process outcomes, required artifacts and retained failure reasons. Experiment receipts
 are recorded in ascending block order, preserving the observed case order within each block. Each workload argv
 must match the case override or the target default. An oracle receipt must identify the declared
@@ -128,6 +130,10 @@ provider identity. It replaces capture requests with digests and bounded status 
 returns argv, environment values, working directories, input paths, or scratch paths.
 
 ## Publication
+
+Preservation and rescue retain the file count measured for each native directory at admission.
+If a directory gains enough files to exceed that count, publication reports
+`MISSING_OR_CHANGED_INPUT` before hashing its members.
 
 Artifact and evidence directories are assembled beneath the same-filesystem
 `.staging` tree. Files are flushed and fsynced, the complete staged bundle is

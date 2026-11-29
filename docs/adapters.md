@@ -118,6 +118,10 @@ Native heap samples can reference nodes absent from the exported call tree. Thos
 remain in the total counts and estimated bytes, with separate `unresolved_sample_count` and
 `unresolved_sampled_bytes` metrics, incomplete coverage, and an explicit attribution limitation.
 
+Triton listener summaries count all malformed or unavailable records and retain the first four
+distinct native unavailability messages. Unusable records and incomplete selections leave coverage
+incomplete. Truncation describes only selections withheld by a page or provider row limit.
+
 `inspect_triton_autotune` reads native `*.autotune.json` caches (`triton-cache`) emitted
 by Triton's `cache_results=True`, and listener events. Listener rows retain the reported candidate
 population, truncation flags, and nullable millisecond timings. A missing measurement or a
@@ -162,9 +166,14 @@ Memray attributes selected allocation records to their recorded Python frames. S
 without a Python stack contribute to native byte totals and mark frame attribution incomplete.
 The metrics report both the number of these records and their bytes for the requested ranking.
 
+For coverage.py, `line_count` and `arc_count` count distinct line and branch-arc observations
+per file and measurement context. An arc executed under two contexts produces two rows carrying
+their native context names. Rows from the default unnamed context use `null`. The counts cover
+the full input when only a page of rows is returned.
 The Speedscope, NVBench, kernel, inference-export and reliability readers reject duplicate JSON
 members. Streaming previews, SARIF and V8 CPU profiles check each object as its member names
-arrive. Across open objects, the streaming reader
+arrive. These readers reject unpaired UTF-16 surrogate escapes in JSON keys and values.
+Across open objects, the streaming reader
 retains up to 65,536 names and object scopes and 1,048,576 characters of member names. Closing an
 object releases its names. A document that exceeds either bound returns `LIMIT_EXCEEDED`.
 
@@ -196,11 +205,16 @@ empty arrays, so full argument shapes and scalar positions require the native tr
 With `unavailable`, Perfetto exposes no shape values. This includes both absent arguments
 and arrays made up entirely of empty arrays.
 
+Perfetto slice rows preserve native `correlation_id` and `external_id` independently as text.
+Kineto can export a CUDA correlation ID and the ID of a linked CPU activity on the same slice.
+An absent ID or disagreement between spellings of the same ID yields null for that field.
+
 Nsight Systems CUDA runtime, driver, and synchronization tables feed `summarize_trace_operations`.
 MPI rank and communicator mappings, OS runtime callchains and arguments, NVTX schema and scope
 metadata, and Vulkan memory type entries remain available in `summarize_trace`. They do not
 contribute to operation counts. An empty event table contributes zero observed events.
-`inspect_gpu_launches` selects device kernel and memory activity; CUDA API calls and profiler overhead
+`inspect_gpu_launches` includes device-side graph execution, host-launch device records,
+kernels, memory transfers, and memory decompression; CUDA API calls and profiler overhead
 cannot establish that a GPU launch occurred. The native `CUPTI_ACTIVITY_KIND_*` table family
 contains both host and device evidence and must not be selected as one accelerator population.
 Lifecycle rows include session start, thread scheduling, and GPU context switches. Device inventory,
@@ -220,6 +234,9 @@ even when their decoded numeric dimensions match.
 Numeric aggregation requires compatible semantic units. Providers normalize convertible units to
 one declared output unit before pooling and reject incompatible dimensions; for example, seconds
 and nanoseconds may become seconds, while bytes and elapsed time cannot share a CPU-hotspot total.
+Speedscope sample counts written with integral decimal or exponent notation retain their integer precision during aggregation.
+Fractional sampled weights are accumulated without intermediate rounding. Reordering samples
+therefore preserves frame and caller-edge totals.
 Rows and metrics expose the normalized unit so consumers never have to infer it from the format.
 
 Native selectors such as table families, event categories, and field names require a representative
@@ -299,6 +316,8 @@ With the PyTorch profiler SDK, call `session.step()` after each scheduled worklo
 Closing the context early can flush a partial native trace. Flameox retains that trace for
 inspection and reports an incomplete schedule as a workload failure. Selecting only
 `cuda_if_available` records CPU activity when CUDA is unavailable.
+If the workload and partial trace export both fail, the SDK raises the workload exception
+with a note identifying the secondary profiler failure.
 The PyTorch SDK session is active inside the `torch_profiler()` context. After exit,
 `step()` and entering a session phase raise `RuntimeError`, including after a workload exception.
 The PyTorch profiler SDK validates its environment before creating the output directory or
@@ -314,14 +333,18 @@ without shell parsing, but its startup is included in each command measurement; 
 capture provenance remains authoritative for the requested argv.
 
 Memray frame extraction applies record, frame, and aggregate bounds to the requested high-watermark
-or retained-end population. Allocation history contributes scalar byte/operation totals without
-producing unrelated frame rows; temporary-allocation projections are not computed. Summary totals
-remain independent of which supported frame population was requested.
+or retained-end population. Allocation history counts bytes and operations for native allocations.
+Releases, including sized unmaps, contribute to neither total. Pre-aggregated captures and
+unknown allocator kinds leave the history totals unavailable. The reader streams the totals
+independently of the selected frame population. Temporary-allocation projections are not computed.
 
 OTLP encoding comes from native content rather than the artifact filename, including after
-preservation relocates JSON into an extensionless payload. Ambiguous protobuf prefixes are
-validated as protobuf when JSON decoding fails. The reader accepts native hexadecimal trace, span,
-parent, and link IDs as well as base64 IDs from generic Protobuf JSON writers. A supplied all-zero
+preservation relocates JSON into an extensionless payload. A nonempty JSON trace request
+identifies its `resourceSpans` collection. Unknown fields in that envelope and its nested
+messages are ignored. Known fields retain protobuf validation, including enum values. Ambiguous
+protobuf prefixes are validated as protobuf when JSON decoding fails. The reader accepts native hexadecimal trace, span,
+parent, and link IDs as well as base64 IDs from generic Protobuf JSON writers. Known bytes fields accept standard
+or URL-safe base64 with optional padding. Invalid encodings fail decoding. A supplied all-zero
 identifier carries the invalid-ID prefix and a field-specific limitation. An omitted parent ID
 identifies a root span. Within one span,
 lifecycle transitions at the same timestamp place the start first, followed by events in native
@@ -339,6 +362,7 @@ attributes use the same projection; native integer attributes retain exact value
 SARIF counts and candidate selection are independent of whether a run lists its tool driver before or after its results.
 SARIF candidate coordinates index the native result within each run. Signed invocation exit
 codes are preserved when all reported codes agree. An explicitly unsuccessful invocation or
-invalid `executionSuccessful` flag marks candidate coverage incomplete. Findings already
-present in the export remain available. Compute Sanitizer marks
+invalid `executionSuccessful` flag marks candidate coverage incomplete. A malformed invocation
+collection, entry, or exit code also marks coverage incomplete and withholds the aggregate exit status. Findings already
+present in the export remain available. Compute Sanitizer counts direct `record` children of `ComputeSanitizerOutput` and reports misplaced nested records as a limitation. It marks
 coverage incomplete when host-stack frames are omitted, separately from omitted record counts.

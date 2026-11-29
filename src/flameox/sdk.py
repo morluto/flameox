@@ -18,6 +18,7 @@ from flameox.benchmark_samples import (
     BenchmarkSeries,
     BenchmarkSeriesLabel,
 )
+from flameox.canonical import unique_json_object
 from flameox.observations import (
     MAX_OBSERVATION_EVENT_BYTES,
     bounded_observation_value,
@@ -182,8 +183,10 @@ def _torch_benchmark_config() -> TorchBenchmarkRuntimeArguments:
     if raw is None:
         raise RuntimeError("torch_benchmark() requires Flameox benchmark capture configuration")
     try:
-        return TorchBenchmarkRuntimeArguments.model_validate(json.loads(raw), strict=True)
-    except ValueError as exc:
+        return TorchBenchmarkRuntimeArguments.model_validate(
+            json.loads(raw, object_pairs_hook=unique_json_object), strict=True
+        )
+    except (ValueError, RecursionError) as exc:
         raise RuntimeError("Flameox torch.benchmark configuration is invalid") from exc
 
 
@@ -387,14 +390,24 @@ def torch_profiler() -> Iterator[TorchProfilerSession]:
         with_flops=config.with_flops,
         with_modules=config.with_modules,
     )
-    with profile:
+    with ExitStack() as cleanup:
+        cleanup.enter_context(profile)
         session = TorchProfilerSession(profile, torch)
         try:
-            yield session
-        finally:
-            session._close()
-        # PyTorch can also export an unfinished recording when the context closes.
-        completed_cycles = cycle
+            try:
+                yield session
+                # PyTorch can also export an unfinished recording when the context closes.
+                completed_cycles = cycle
+            finally:
+                session._close()
+        except BaseException as error:
+            try:
+                cleanup.__exit__(type(error), error, error.__traceback__)
+            except BaseException as close_error:
+                error.add_note(
+                    f"Flameox profiler cleanup also failed ({type(close_error).__name__})."
+                )
+            raise
     if completed_cycles != cycle_count:
         raise RuntimeError(
             f"torch.profiler completed {completed_cycles} of {cycle_count} requested trace cycles. "

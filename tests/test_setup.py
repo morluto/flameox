@@ -115,6 +115,31 @@ def test_setup_and_update_preserve_unrelated_json_tokens(
         assert updated.version == "9.9.9"
 
 
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize(
+    "client", [client for client in SetupClient if client != SetupClient.CODEX]
+)
+def test_nonfinite_literals_follow_the_client_configuration_grammar(
+    tmp_path: Path, client: SetupClient, token: str
+) -> None:
+    (initial,) = plan_client_setup([client], [], home=tmp_path)
+    neighbor = f'"settings": [{{"value": {token}, "label": "{token}"}}]'
+    source = initial.content.replace("{", "{" + neighbor + ",", 1)
+    initial.path.parent.mkdir(parents=True, exist_ok=True)
+    initial.path.write_text(source)
+    if client is SetupClient.OPENCODE:
+        (plan,) = plan_client_setup([client], [], home=tmp_path)
+        assert plan.action == "already_current"
+        (installed,) = read_client_installations([client], home=tmp_path)
+        assert neighbor in installed.plan_update("9.9.9").setup.content
+    else:
+        with pytest.raises(SetupFailure, match="Could not read"):
+            plan_client_setup([client], [], home=tmp_path)
+        with pytest.raises(SetupFailure, match="Could not read"):
+            read_client_installations([client], home=tmp_path)
+    assert initial.path.read_text() == source
+
+
 @pytest.mark.parametrize("prefix", ["", "\ufeff"])
 def test_opencode_setup_edits_active_jsonc_without_losing_comments(
     tmp_path: Path, prefix: str
@@ -382,6 +407,7 @@ def test_preparation_rejects_provider_drift_before_verifying_or_writing(
     assert not plans[0].path.exists()
 
 
+@pytest.mark.parametrize("native", [False, True])
 @settings(max_examples=25, deadline=None)
 @given(
     st.lists(
@@ -389,20 +415,25 @@ def test_preparation_rejects_provider_drift_before_verifying_or_writing(
     )
 )
 @example(["\ufeff"])
-def test_opencode_changing_provider_only_edits_the_pin(parts: list[str]) -> None:
+def test_opencode_changing_provider_only_edits_the_pin(native: bool, parts: list[str]) -> None:
     trivia = "".join(parts)
     client = SetupClient.OPENCODE
     with TemporaryDirectory() as directory:
         home = Path(directory)
         (plan,) = plan_client_setup([client], [], home=home)
+        original = plan.content
+        if native:
+            launcher = json.loads(original)["mcp"]["flameox"]
+            del launcher["enabled"]
+            original = json.dumps({"mcp": {"servers": {"flameox": launcher}}})
         source = (
-            plan.content.replace('"mcp":', f'"mcp"{trivia}:{trivia}')
+            original.replace('"mcp":', f'"mcp"{trivia}:{trivia}')
             .replace('"command":', f"command{trivia}:")
             .replace('"uvx"', trivia + "'uvx'")
             .replace('"--from"', "'--from'" + trivia)
             .replace("true", "true" + trivia)
         )
-        assert json5.loads(source) == json5.loads(plan.content)
+        assert json5.loads(source) == json5.loads(original)
         plan.path.parent.mkdir(parents=True)
         plan.path.write_bytes(source.encode())
         apply_client_setup(plan_client_setup([client], ["memray"], home=home))
@@ -489,6 +520,57 @@ def test_missing_case_variant_registrations_follow_the_host_filesystem(
         apply_client_setup(plan_client_setup(clients, [], home=tmp_path))
         assert set(json.loads(shared.read_bytes())) == {"mcpServers"}
         assert set(json.loads(other.read_bytes())) == {"mcp"}
+
+
+@pytest.mark.parametrize("activation", ["", ", disabled: false", ", disabled: true"])
+def test_opencode_native_registration_is_updated_in_place(tmp_path: Path, activation: str) -> None:
+    client = SetupClient.OPENCODE
+    initial = plan_client_setup([client], [], home=tmp_path)[0]
+    argv = json.loads(initial.content)["mcp"]["flameox"]["command"]
+    source = (
+        "{mcp:{servers:{ /* edits belong inside this table */ flameox:{type:'local',command:"
+        + json.dumps(argv)
+        + activation
+        + "}, other:{type:'local',command:['other']}}}}"
+    )
+    initial.path.parent.mkdir(parents=True)
+    initial.path.write_text(source)
+    (installed,) = read_client_installations([client], home=tmp_path)
+    assert installed.plan_update("9.8.7").setup.content == source.replace(
+        f"flameox=={__version__}", "flameox==9.8.7"
+    )
+    (setup,) = plan_client_setup([client], [], home=tmp_path)
+    assert setup.content == source.replace("disabled: true", "disabled: false")
+    assert setup.release_environment[0].name == "flameox"
+
+
+@pytest.mark.parametrize("namespace", ["servers: {}", "servers: {type:'local',command:['peer']}"])
+def test_opencode_setup_adds_server_in_the_selected_namespace(
+    tmp_path: Path, namespace: str
+) -> None:
+    client = SetupClient.OPENCODE
+    path = client.config_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text("{mcp:{" + namespace + "}}")
+    (setup,) = plan_client_setup([client], [], home=tmp_path)
+    section = json5.loads(setup.content)["mcp"]
+    if namespace == "servers: {}":
+        assert set(section) == {"servers"}
+        assert section["servers"]["flameox"]["type"] == "local"
+    else:
+        assert section["flameox"]["type"] == "local"
+        assert section["servers"]["command"] == ["peer"]
+
+
+def test_setup_and_update_reject_conflicting_opencode_namespaces(tmp_path: Path) -> None:
+    client = SetupClient.OPENCODE
+    path = client.config_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text("{mcp:{flameox:{},servers:{flameox:{}}}}")
+    with pytest.raises(SetupFailure, match="both"):
+        plan_client_setup([client], [], home=tmp_path)
+    with pytest.raises(SetupFailure, match="both"):
+        read_client_installations([client], home=tmp_path)
 
 
 @pytest.mark.parametrize(

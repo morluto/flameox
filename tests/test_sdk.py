@@ -5,7 +5,7 @@ import multiprocessing
 import os
 import subprocess
 import sys
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from multiprocessing.synchronize import Event
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -113,6 +113,14 @@ def test_capture_analyzes_real_sdk_observations(tmp_path: Path) -> None:
     assert json.loads(rejected.stderr)["code"] == "DECODE_FAILURE"
 
 
+def _read_observation_values(path: Path) -> list[object]:
+    with closing(AnalysisRuntime(evidence_directory=path.parent / "evidence")) as runtime:
+        result = runtime.analyze(
+            "summarize_failures", [PathSource(path=str(path), format="observations")], {}
+        )
+        return [row["values"] for row in result["blocks"][1]["rows"]]
+
+
 # Envelope accepted by the workload SDK before the provider and SDK shared a model.
 _LEGACY_PROFILER_CONFIG = (
     '{"mode":"sdk","activities":["cpu"],'
@@ -163,6 +171,28 @@ def test_invalid_profiler_settings_fail_before_creating_output_or_entering_workl
             torch_profiler(),
         ):
             pytest.fail("invalid profiler configuration entered the workload")
+        assert not output.exists()
+
+
+@settings(max_examples=8)
+@given(raw=st.integers(1, 256).map(lambda threads: f'{{"num_threads":1,"num_threads":{threads}}}'))
+@example(raw='{"max_samples":2,"max_samples":2}')
+@example(raw='{"cuda_event_timing":true,"cuda_event_timing":false}')
+@example(raw="[" * 2000 + "]" * 2000)
+def test_invalid_benchmark_configuration_fails_before_the_workload(raw: str) -> None:
+    from flameox.sdk import torch_benchmark
+
+    with TemporaryDirectory() as directory:
+        output = Path(directory) / "samples.json"
+        with (
+            patch.dict(
+                os.environ, FLAMEOX_TORCH_BENCHMARK_CONFIG=raw, FLAMEOX_BENCHMARK_OUTPUT=str(output)
+            ),
+            pytest.raises(RuntimeError, match="configuration is invalid"),
+        ):
+            torch_benchmark(
+                "work", lambda: pytest.fail("invalid configuration entered the workload")
+            )
         assert not output.exists()
 
 
@@ -229,15 +259,51 @@ def test_imported_observations_enforce_the_sdk_bounds(
     event = {"name": "event", "phase": None, "monotonic_ns": 1, "values": {}, **invalid_field}
     artifact = tmp_path / "invalid.jsonl"
     artifact.write_text(json.dumps(event) + "\n")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "evidence")
-    try:
+    with pytest.raises(RuntimeFailure) as rejected:
+        _read_observation_values(artifact)
+    assert rejected.value.code == "DECODE_FAILURE"
+
+
+@pytest.mark.parametrize("shape", ["array", "object", "nesting"])
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_observation_writer_and_reader_enforce_collection_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str, offset: int
+) -> None:
+    value: object
+    if shape == "array":
+        value = list(range(256 + offset))
+    elif shape == "object":
+        value = {str(i): i for i in range(256 + offset)}
+    else:
+        # The outer values object is at depth zero; its child is at depth one.
+        value = "leaf"
+        for _ in range(7 + offset):
+            value = [value]
+    values = {"sample": value}
+    event = {"name": "sample", "phase": None, "monotonic_ns": 1, "values": values}
+    native_bytes = (json.dumps(event) + "\n").encode()
+    imported = tmp_path / "imported.jsonl"
+    imported.write_bytes(native_bytes)
+    written = tmp_path / "sdk.jsonl"
+    monkeypatch.setenv("FLAMEOX_OBSERVATIONS_PATH", str(written))
+    observe("before")
+    before = written.read_bytes()
+
+    if offset > 0:
+        with pytest.raises(ValueError):
+            observe("sample", **values)
+        assert written.read_bytes() == before
         with pytest.raises(RuntimeFailure) as rejected:
-            runtime.analyze(
-                "summarize_failures", [PathSource(path=str(artifact), format="observations")], {}
-            )
+            _read_observation_values(imported)
         assert rejected.value.code == "DECODE_FAILURE"
-    finally:
-        runtime.close()
+    else:
+        observe("sample", **values)
+        assert [json.loads(line)["values"] for line in written.read_bytes().splitlines()] == [
+            {},
+            values,
+        ]
+        assert _read_observation_values(imported) == [values]
+    assert imported.read_bytes() == native_bytes
 
 
 @given(
@@ -364,8 +430,9 @@ def test_profiler_handle_expires_on_context_exit(
 @pytest.mark.optional
 @pytest.mark.requires_torch
 @pytest.mark.serial
-def test_workload_exception_preserves_its_partial_cpu_trace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("export_collision", [False, True])
+def test_workload_exception_during_partial_cpu_trace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, export_collision: bool
 ) -> None:
     torch = pytest.importorskip("torch")
     monkeypatch.setenv("FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT", str(tmp_path))
@@ -384,6 +451,9 @@ def test_workload_exception_preserves_its_partial_cpu_trace(
             }
         ),
     )
+    output = tmp_path / "torch-trace-cycle-0000.json"
+    if export_collision:
+        output.write_bytes(b"prior trace")
     failure = LookupError("workload stopped during recording")
     with pytest.raises(LookupError) as caught, torch_profiler() as session:
         session.step()
@@ -392,5 +462,9 @@ def test_workload_exception_preserves_its_partial_cpu_trace(
             raise failure
 
     assert caught.value is failure
-    trace = json.loads((tmp_path / "torch-trace-cycle-0000.json").read_bytes())
+    if export_collision:
+        assert output.read_bytes() == b"prior trace"
+        assert any("profiler" in note and "RuntimeError" in note for note in caught.value.__notes__)
+        return
+    trace = json.loads(output.read_bytes())
     assert any(event.get("name") == "flameox.phase:interrupted" for event in trace["traceEvents"])
