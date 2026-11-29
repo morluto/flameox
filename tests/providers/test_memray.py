@@ -250,10 +250,18 @@ def test_memray_accounts_for_selected_records_without_python_stacks(
                     )
                     missing = [r.size for r in native if not r.stack_trace()]
                 assert sum(missing) >= sum(sizes)
-                result = runtime.analyze(
-                    operation, [PathSource(path=str(path), format="memray")], {}
-                )
+                source = [PathSource(path=str(path), format="memray")]
+                limits = RequestLimits(max_rows=1)
+                result = runtime.analyze(operation, source, {}, limits=limits)
+                for offset in range(1, result["coverage"]["rows_observed"]):
+                    assert not result["coverage"]["complete"]
+                    assert result["truncation"] == {"reason": "row_limit", "next_offset": offset}
+                    assert result["continuation"]
+                    result = runtime.analyze(
+                        operation, source, {}, limits=limits, continuation=result["continuation"]
+                    )
                 assert result["coverage"]["complete"] is False
+                assert result["continuation"] is None
                 assert result["truncation"] is None
                 metrics = result["blocks"][0]["values"]
                 assert metrics["selected_bytes_without_python_stack"] == sum(missing)

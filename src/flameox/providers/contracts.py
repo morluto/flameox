@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 _MAX_CANONICAL_INTEGER = 2**53 - 1
@@ -41,13 +41,11 @@ def canonical_provider_projection(analysis: ProviderAnalysis | None) -> Provider
     """Project native provider values into Flameox's lossless canonical JSON domain."""
     if analysis is None:
         return None
-    return ProviderAnalysis(
+    return replace(
+        analysis,
         provider_id=_canonical_text(analysis.provider_id),
         provider_version=_canonical_text(analysis.provider_version),
         blocks=canonical_result_value(analysis.blocks),
-        rows_observed=analysis.rows_observed,
-        complete=analysis.complete,
-        source_complete=analysis.source_complete,
         limitations=[_canonical_text(item) for item in analysis.limitations],
     )
 

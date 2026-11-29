@@ -17,7 +17,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -263,22 +263,13 @@ class AnalysisRuntime:
         if cached is None:
             return None
         projections.move_to_end(key)
-        return self._copy_provider_analysis(cached[0])
+        return deepcopy(cached[0])
 
     def _cache_projection(self, key: str, analysis: ProviderAnalysis) -> None:
         projections = self.projections
-        copied = self._copy_provider_analysis(analysis)
+        copied = deepcopy(analysis)
         size = len(
-            canonical_bytes(
-                {
-                    "provider_id": copied.provider_id,
-                    "provider_version": copied.provider_version,
-                    "blocks": copied.blocks,
-                    "rows_observed": copied.rows_observed,
-                    "complete": copied.complete,
-                    "limitations": copied.limitations,
-                }
-            )
+            canonical_bytes({field.name: getattr(copied, field.name) for field in fields(copied)})
         )
         if size > MAX_SESSION_PROJECTION_BYTES:
             return
@@ -289,17 +280,6 @@ class AnalysisRuntime:
             or sum(item[1] for item in projections.values()) > MAX_SESSION_PROJECTION_BYTES
         ):
             projections.popitem(last=False)
-
-    @staticmethod
-    def _copy_provider_analysis(analysis: ProviderAnalysis) -> ProviderAnalysis:
-        return ProviderAnalysis(
-            provider_id=analysis.provider_id,
-            provider_version=analysis.provider_version,
-            blocks=deepcopy(analysis.blocks),
-            rows_observed=analysis.rows_observed,
-            complete=analysis.complete,
-            limitations=list(analysis.limitations),
-        )
 
     def _evict_oldest_analysis(self, *, protected_roots: Sequence[Path] = ()) -> bool:
         selected = next(
