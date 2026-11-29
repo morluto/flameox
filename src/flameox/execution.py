@@ -548,6 +548,11 @@ class SubprocessBroker:
                 initial_staging,
             )
         )
+
+        async def finish_sampling() -> None:
+            stop_observation.set()
+            await asyncio.shield(self._collect_resource(resource_task))
+
         stdin_task: asyncio.Task[None] | None = None
         if request.stdin_bytes is not None:
             assert process.stdin is not None
@@ -575,8 +580,9 @@ class SubprocessBroker:
 
                 async def wait_for_exit() -> int:
                     await self._wait_root_exit(process)
-                    stop_observation.set()
-                    if not await self._terminate(process, request, tracked_descendants):
+                    if not await self._terminate(
+                        process, request, tracked_descendants, finish_sampling=finish_sampling
+                    ):
                         raise _ProcessCleanupIncomplete
                     assert process.returncode is not None
                     return process.returncode
@@ -597,7 +603,11 @@ class SubprocessBroker:
             with anyio.CancelScope(shield=True):
                 try:
                     cleanup_complete = await self._terminate_with_observation(
-                        process, request, process_observations, tracked_descendants
+                        process,
+                        request,
+                        process_observations,
+                        tracked_descendants,
+                        finish_sampling=finish_sampling,
                     )
                 finally:
                     stop_observation.set()
@@ -725,6 +735,8 @@ class SubprocessBroker:
         request: ExecutionRequest,
         observations: list[ProcessObservation],
         tracked_descendants: dict[int, float | None],
+        *,
+        finish_sampling: Callable[[], Awaitable[None]],
     ) -> bool:
         observations.extend(
             self._snapshot_processes(
@@ -737,7 +749,7 @@ class SubprocessBroker:
         )
         identities = self._observation_identities(observations)
         cleanup_complete = await asyncio.shield(
-            self._terminate(process, request, tracked_descendants)
+            self._terminate(process, request, tracked_descendants, finish_sampling=finish_sampling)
         )
         observations.extend(
             self._snapshot_known_processes(
@@ -1177,6 +1189,8 @@ class SubprocessBroker:
         process: asyncio.subprocess.Process,
         request: ExecutionRequest,
         tracked_descendants: dict[int, float | None],
+        *,
+        finish_sampling: Callable[[], Awaitable[None]],
     ) -> bool:
         descendants = tuple(
             self._tracked_processes(
@@ -1204,7 +1218,15 @@ class SubprocessBroker:
             with suppress(ProcessLookupError):
                 process.kill()
         await self._wait_root_exit(process)
-        descendants_stopped = await self._finish_descendant_cleanup(descendants)
+        # A sample can discover an escaping child while termination starts.
+        # Collect its identity before issuing a complete cleanup receipt.
+        await finish_sampling()
+        final_population = self._tracked_processes(
+            descendants, tracked_descendants, root_pid=process.pid
+        )
+        descendants_stopped = await self._finish_descendant_cleanup(
+            tuple(final_population.members.values())
+        )
         group_stopped = not group_may_exist or await self._confirm_group_exit(process.pid)
         return descendants_stopped and group_stopped
 

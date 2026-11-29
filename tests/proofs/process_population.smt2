@@ -39,8 +39,28 @@
 (pop)
 
 ; An earlier PID alone, or a mismatched birth time, admits no process.
+(push)
 (assert retained-pid)
 (assert (not (or tree-member group-member)))
 (assert (not (and observed-birth-time birth-time-matches)))
 (assert counted)
+(check-sat)
+(pop)
+
+(declare-const known-at-shutdown Bool)
+(declare-const observed-by-pending-sample Bool)
+(define-fun selected-for-cleanup ((joins-sample Bool)) Bool
+  (or tree-member group-member known-at-shutdown
+      (and joins-sample observed-by-pending-sample retained-member)))
+
+; A child can reparent and leave the group after its identity is sampled.
+(assert (not (or tree-member group-member known-at-shutdown)))
+(assert (and observed-by-pending-sample retained-member))
+(push)
+(assert (not (selected-for-cleanup false)))
+(check-sat)
+(pop)
+
+; Join before final selection so the matching identity is settled.
+(assert (not (selected-for-cleanup true)))
 (check-sat)
