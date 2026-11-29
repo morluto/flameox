@@ -1,17 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import signal
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from uuid import uuid4
 
 import anyio
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from flameox.command_binding import ExecutableResolver
 from flameox.execution import (
@@ -120,26 +124,27 @@ async def test_cancellation_preserves_raw_output_without_waiting_for_inherited_p
             os.kill(child_pid, signal.SIGKILL)
 
 
-@pytest.mark.anyio
-async def test_shell_metacharacters_remain_literal_arguments(tmp_path: Path) -> None:
-    marker = tmp_path / "should-not-exist"
-    literal = f"$(touch {marker})"
-
-    outcome = await SubprocessBroker().run(
-        request(
-            tmp_path,
-            "-c",
-            "import sys; print(sys.argv[1])",
-            literal,
-            timeout_seconds=None,
+@settings(max_examples=20, deadline=None)
+@given(st.lists(st.text(alphabet="abc 09-_'\"\\\t\n雪🌵", max_size=12), max_size=8))
+def test_broker_preserves_literal_argument_vectors(arguments: list[str]) -> None:
+    with TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        marker = root / "should-not-exist"
+        vector = [*arguments, f"$(touch {marker})"]
+        outcome = SubprocessBroker().run_sync(
+            request(
+                root,
+                "-c",
+                "import json, sys; print(json.dumps(sys.argv[1:]))",
+                *vector,
+                max_output_bytes=4096,
+            )
         )
-    )
-
-    assert outcome.stdout.decode().strip() == literal
-    assert not marker.exists()
-    assert outcome.process.termination == ExitedProcessTermination(exit_code=0)
-    assert any(item.snapshot_phase == "running" for item in outcome.process_observations)
-    assert any(item.snapshot_phase == "post_root_exit" for item in outcome.process_observations)
+        assert json.loads(outcome.stdout) == vector
+        assert not marker.exists()
+        assert outcome.process.termination == ExitedProcessTermination(exit_code=0)
+        assert any(item.snapshot_phase == "running" for item in outcome.process_observations)
+        assert any(item.snapshot_phase == "post_root_exit" for item in outcome.process_observations)
 
 
 @pytest.mark.anyio
@@ -560,3 +565,43 @@ async def test_writable_growth_observation_tolerates_disappearing_temporary_file
     assert isinstance(result.process.termination, ExitedProcessTermination)
     assert result.process.termination.exit_code == 0
     assert not temporary.exists()
+
+
+@pytest.mark.parametrize("layout", ["nested", "disjoint", "same"])
+def test_budget_counts_only_owned_regular_files(tmp_path: Path, layout: str) -> None:
+    staging = tmp_path / "stage"
+    staging.mkdir()
+    output = {"nested": staging / "output", "disjoint": tmp_path / "output", "same": staging}[
+        layout
+    ]
+    output.mkdir(exist_ok=True)
+    unrelated = tmp_path / "unrelated"
+    unrelated.write_bytes(b"x" * 200)
+    code = (
+        "from pathlib import Path; import sys; stage, output, unrelated = map(Path, sys.argv[1:]); "
+        "(stage / 'work').write_bytes(b's' * 41); (output / 'log').write_bytes(b'o' * 27); "
+        "(output / 'link').symlink_to(unrelated)"
+    )
+    expected = 68 if layout == "same" else 27
+    receipt = SubprocessBroker().run_sync(
+        request(
+            tmp_path,
+            "-c",
+            code,
+            str(staging),
+            str(output),
+            str(unrelated),
+            resource_policy=ResourcePolicy(
+                filesystem_path=tmp_path,
+                writable_roots=(output,),
+                staging_root=staging,
+                minimum_free_bytes=0,
+                maximum_writable_growth_bytes=expected,
+                sampling_interval_ms=25,
+            ),
+        )
+    )
+    summary = receipt.process.resources
+    assert summary is not None
+    assert summary.writable_root_growth_bytes == {str(output): expected}
+    assert summary.staging_growth_bytes == (0 if layout == "same" else 41)

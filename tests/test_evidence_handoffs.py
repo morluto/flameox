@@ -8,6 +8,8 @@ from pathlib import Path
 
 import anyio
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from mcp import Client
 
 from flameox.canonical import canonical_bytes
@@ -455,5 +457,155 @@ def test_preview_json_empty_object_and_malformed_boundaries(tmp_path: Path, cont
             result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
             assert len(result["blocks"][1]["rows"]) == (1 if "key" in content else 0)
             assert result["coverage"]["complete"]
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_rescue_store_survives_session_cleanup(tmp_path: Path, alias: bool) -> None:
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    source = tmp_path / "rows.txt"
+    source.write_text("one\ntwo\n")
+    safe = tmp_path / "durable"
+    try:
+        handle = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})[
+            "analysis_id"
+        ]
+        parent = runtime.scratch
+        if alias:
+            parent = tmp_path / "scratch-link"
+            parent.symlink_to(runtime.scratch, target_is_directory=True)
+        ephemeral = str(parent / "rescue")
+        for operation in (
+            lambda: runtime.preflight_rescue_destination(ephemeral),
+            lambda: runtime.rescue_evidence(handle, ephemeral),
+        ):
+            with pytest.raises(RuntimeFailure) as failure:
+                operation()
+            assert failure.value.code == "INVALID_INPUT"
+        receipt = runtime.rescue_evidence(handle, str(safe))
+        safe.rename(tmp_path / "moved")
+        assert runtime.rescue_evidence(handle, str(safe)) == receipt
+    finally:
+        runtime.close()
+    reopened = AnalysisRuntime(evidence_directory=safe)
+    try:
+        assert reopened.read_evidence(receipt["evidence_id"])["body"]["artifacts"][0]["sha256"] == (
+            hashlib.sha256(source.read_bytes()).hexdigest()
+        )
+    finally:
+        reopened.close()
+
+
+@given(
+    numbers=st.lists(st.integers(-(2**192), 2**192), min_size=2, max_size=10),
+    page_size=st.integers(1, 4),
+    format_name=st.sampled_from(("json", "jsonl")),
+)
+@settings(max_examples=30, deadline=None)
+def test_preserved_pages_reconstruct_exact_native_numbers(
+    numbers: list[int], page_size: int, format_name: str
+) -> None:
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / f"rows.{format_name}"
+        rows = [{"nested": [value]} for value in numbers]
+        artifact.write_text(
+            json.dumps(rows) if format_name == "json" else "\n".join(map(json.dumps, rows))
+        )
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            page, _ = runtime.analyze_page(
+                "preview_artifact",
+                [PathSource(path=str(artifact))],
+                {},
+                limits=RequestLimits(max_rows=page_size),
+            )
+            handle = page["analysis_id"]
+            _, handoff = runtime.preserve_evidence_page(handle)
+            values = [row["nested"][0] for row in page["blocks"][1]["rows"]]
+        finally:
+            runtime.close()
+        artifact.unlink()
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            while handoff is not None:
+                assert len(values) < len(numbers)
+                page, handoff = runtime.analyze_page(
+                    handoff["operation"],
+                    [EvidenceSource.model_validate(item) for item in handoff["sources"]],
+                    handoff["options"],
+                    limits=RequestLimits.model_validate(handoff["limits"]),
+                    continuation=handoff["continuation"],
+                )
+                batch = page["blocks"][1]["rows"]
+                assert 0 < len(batch) <= page_size
+                values.extend(row["nested"][0] for row in batch)
+        finally:
+            runtime.close()
+        assert values == [str(value) if abs(value) >= 2**53 else value for value in numbers]
+
+
+@pytest.mark.parametrize("evidence_first", [False, True])
+def test_path_and_evidence_selectors_keep_independent_handoffs(
+    tmp_path: Path, evidence_first: bool
+) -> None:
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        path = tmp_path / "native.txt"
+        path.write_text("one\ntwo\nthree\n")
+        first = runtime.analyze("preview_artifact", [PathSource(path=str(path))], {})
+        ref = runtime.preserve_evidence(first["analysis_id"])
+        projection = runtime.read_evidence_agent_projection(ref["evidence_id"])
+        saved = EvidenceSource.model_validate(projection["analysis_sources"][0])
+        # Select the same stored file through its explicit path as an independent caller could.
+        native = runtime.repository.select_source(
+            ref["evidence_id"], selector=saved.artifact_selector
+        ).members[0][1]
+        by_path = PathSource(path=str(native.path), format=native.format, producer=native.producer)
+        handoffs = []
+        selectors: list[PathSource | EvidenceSource] = (
+            [saved, by_path] if evidence_first else [by_path, saved]
+        )
+        for source in selectors:
+            result = runtime.analyze(
+                "preview_artifact", [source], {}, limits=RequestLimits(max_rows=1)
+            )
+            handoffs.append((result, source.kind))
+        for result, kind in handoffs:
+            handoff = runtime.next_analysis_request(result)
+            assert handoff and handoff["sources"][0]["kind"] == kind
+    finally:
+        runtime.close()
+
+
+def test_rescue_retry_requires_the_original_publication_episode(tmp_path: Path) -> None:
+    from flameox.runtime import MAX_SESSION_ANALYSES
+
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        path = tmp_path / "input.txt"
+        path.write_text("original")
+        source = PathSource(path=str(path))
+        handle = runtime.analyze("preview_artifact", [source], {})["analysis_id"]
+        destination = tmp_path / "rescue"
+        original = runtime.rescue_evidence(handle, str(destination))
+        destination.rename(tmp_path / "previous")
+        for index in range(MAX_SESSION_ANALYSES):
+            path.write_text(str(index))
+            runtime.analyze("preview_artifact", [source], {})
+        path.write_text("original")
+        new_handle = runtime.analyze("preview_artifact", [source], {})["analysis_id"]
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.rescue_evidence(handle, str(destination))
+        assert failure.value.code == "EXPIRED_SESSION_ANALYSIS"
+        assert not destination.exists()
+        assert (
+            runtime.rescue_evidence(new_handle, str(tmp_path / "new"))["evidence_id"]
+            != original["evidence_id"]
+        )
     finally:
         runtime.close()

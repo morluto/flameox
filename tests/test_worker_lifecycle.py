@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import signal
+import sys
 from pathlib import Path
 from typing import Annotated
 
@@ -13,7 +14,16 @@ from pydantic import Field, TypeAdapter
 from flameox.execution import ProcessCancelledError
 from flameox.runtime import AnalysisRuntime
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
-from flameox.workers.protocol import WorkerDefinition, WorkerOperationId
+from flameox.workers.protocol import (
+    TYPED_WORKER_RESPONSE,
+    WorkerApplication,
+    WorkerDefinition,
+    WorkerFailureKind,
+    WorkerOperationId,
+    WorkerRequestEnvelope,
+    WorkerSucceeded,
+    run_typed_worker,
+)
 
 
 def worker_definition() -> WorkerDefinition[int, int]:
@@ -92,3 +102,36 @@ def test_worker_session_settles_child_before_releasing_staging(
             runtime.close()
 
     anyio.run(exercise)
+
+
+@pytest.mark.parametrize("excess", [-1, 0, 1])
+def test_worker_accepts_request_up_to_byte_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, excess: int
+) -> None:
+    definition = worker_definition()
+    envelope = WorkerRequestEnvelope(
+        request_id="a" * 32,
+        operation=definition.operation,
+        implementation=definition.implementation,
+        payload=1,
+    )
+    request = tmp_path / "request"
+    response = tmp_path / "response"
+    request.write_bytes(envelope.model_dump_json().encode().ljust(4 * 1024 * 1024 + excess))
+    monkeypatch.setattr(
+        sys, "argv", ["worker", "--request", str(request), "--response", str(response)]
+    )
+    application = WorkerApplication(
+        definition=definition,
+        handler=lambda value, _: value,
+        invalid_failure=WorkerFailureKind.INVALID_REQUEST,
+        invalid_message="Invalid integer",
+        caught=(),
+    )
+    code = run_typed_worker(application)
+    if excess > 0:
+        assert code == 2 and not response.exists()
+    else:
+        assert code == 0
+        result = TYPED_WORKER_RESPONSE.validate_json(response.read_bytes())
+        assert isinstance(result, WorkerSucceeded) and result.payload == 1

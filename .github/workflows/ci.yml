@@ -140,6 +140,14 @@ jobs:
           python-version: "3.12"
           enable-cache: true
       - run: uv sync --extra dev
+      - name: Check integer accounting proofs
+        run: |
+          if ! command -v z3 >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends z3
+          fi
+          z3 -version
+          uv run pytest -o addopts='' -q tests/proofs
       - run: uv run lint-imports
       - run: uv run vulture src/flameox --min-confidence 80
       - run: >-

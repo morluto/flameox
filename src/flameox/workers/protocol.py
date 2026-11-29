@@ -8,9 +8,11 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Literal, cast
 
-from pydantic import Field, JsonValue, TypeAdapter, ValidationError, model_validator
+from pydantic import AfterValidator, Field, JsonValue, TypeAdapter, ValidationError
 
+from flameox.filesystem import read_regular_bytes
 from flameox.models import ContractModel
+from flameox.paths import normalized_relative_path
 from flameox.runtime_errors import DomainError, ErrorCode
 
 _MAX_REQUEST_BYTES = 4 * 1024 * 1024
@@ -93,7 +95,7 @@ TYPED_WORKER_RESPONSE: TypeAdapter[TypedWorkerResponse] = TypeAdapter(TypedWorke
 
 class WorkerOutputFile(ContractModel):
     role: str = Field(min_length=1, max_length=100, pattern=r"^[a-z][a-z0-9._-]*$")
-    relative_path: str = Field(
+    relative_path: Annotated[str, AfterValidator(normalized_relative_path)] = Field(
         min_length=1,
         max_length=255,
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._/-]*$",
@@ -101,13 +103,6 @@ class WorkerOutputFile(ContractModel):
     media_type: str = Field(min_length=1, max_length=200)
     byte_length: int = Field(ge=0)
     sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
-
-    @model_validator(mode="after")
-    def path_is_safe_relative(self) -> WorkerOutputFile:
-        path = Path(self.relative_path)
-        if path.is_absolute() or ".." in path.parts or "." in path.parts:
-            raise ValueError("worker output path must be a normalized relative path")
-        return self
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,9 +138,7 @@ def run_typed_worker[RequestT, ResponseT](
     parser.add_argument("--response", type=Path, required=True)
     arguments = parser.parse_args()
     try:
-        raw = arguments.request.read_bytes()
-        if len(raw) > _MAX_REQUEST_BYTES:
-            return 2
+        raw = read_regular_bytes(arguments.request, max_bytes=_MAX_REQUEST_BYTES)
         envelope = WorkerRequestEnvelope.model_validate_json(raw)
     except (OSError, ValidationError, ValueError):
         return 2

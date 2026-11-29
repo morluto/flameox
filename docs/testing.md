@@ -46,6 +46,11 @@ and performance jobs run on schedules and manual dispatch. Style, type, dependen
 and npm checks are defined there; contributor commands are in
 [CONTRIBUTING.md](../CONTRIBUTING.md#development).
 
+Hypothesis reports minimized counterexamples. Replay a generated run with
+`uv run pytest --hypothesis-seed=<seed>` and the same test selection. With Z3 on `PATH`,
+`uv run pytest -o addopts='' -q tests/proofs` checks stream accounting, paired differences
+and request-limit recovery. The architecture CI job also runs those proofs.
+
 ## Evidence and limits
 
 The maintained workflows cover these boundaries:

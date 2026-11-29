@@ -4,25 +4,37 @@ import asyncio
 import os
 import shutil
 import signal
-import stat
 import threading
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from concurrent.futures import CancelledError as FutureCancelledError
-from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import IO, Any, Literal, cast
+from typing import Any, cast
 
 import anyio
 import psutil
 from pydantic import Field, field_validator, model_validator
 
 from flameox.command_binding import ExecutableResolver
+from flameox.console_output import (
+    AsyncOutputSink,
+    DiagnosticStreams,
+    OutputBudget,
+    OutputLimitExceeded,
+    OutputSinkFailure,
+    read_bounded,
+)
+from flameox.console_output import (
+    DiagnosticOutput as DiagnosticOutput,
+)
+from flameox.console_output import (
+    OutputSink as OutputSink,
+)
 from flameox.environment_policy import is_dangerous_environment_name, is_safe_control_override
 from flameox.executable_models import ResolvedExecutable
 from flameox.models import ContractModel
@@ -34,6 +46,7 @@ from flameox.process_models import (
     process_termination_from_returncode,
 )
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.scratch_usage import bounded_tree_size
 
 INSTALLER_ENVIRONMENT_ALLOWLIST = (
     "PATH",
@@ -56,7 +69,6 @@ INSTALLER_ENVIRONMENT_ALLOWLIST = (
     "PIP_INDEX_URL",
     "PIP_EXTRA_INDEX_URL",
 )
-_SINK_PREVIEW_BYTES = 64 * 1024
 
 
 class ProcessContainment(StrEnum):
@@ -188,64 +200,6 @@ class ExecutionOutcome:
     diagnostic_output: DiagnosticOutput | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class DiagnosticOutput:
-    """Bounded in-memory console diagnostic accounting, without output content."""
-
-    stdout_observed_bytes: int
-    stderr_observed_bytes: int
-    stdout_retained_bytes: int
-    stderr_retained_bytes: int
-    stdout_omitted_bytes: int
-    stderr_omitted_bytes: int
-    stdout_complete: bool
-    stderr_complete: bool
-
-    def as_details(self) -> dict[str, object]:
-        return {
-            "stdout_observed_bytes": self.stdout_observed_bytes,
-            "stderr_observed_bytes": self.stderr_observed_bytes,
-            "stdout_retained_bytes": self.stdout_retained_bytes,
-            "stderr_retained_bytes": self.stderr_retained_bytes,
-            "stdout_omitted_bytes": self.stdout_omitted_bytes,
-            "stderr_omitted_bytes": self.stderr_omitted_bytes,
-            "stdout_complete": self.stdout_complete,
-            "stderr_complete": self.stderr_complete,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class OutputSink:
-    """Exact stream prefixes on disk plus the smaller in-memory response previews."""
-
-    directory: Path
-    stdout_path: Path
-    stderr_path: Path
-    stdout_bytes: int
-    stderr_bytes: int
-    stdout_preview_bytes: int
-    stderr_preview_bytes: int
-    io_error: bool
-    stdout_complete: bool
-    stderr_complete: bool
-
-    @property
-    def complete(self) -> bool:
-        return self.stdout_complete and self.stderr_complete
-
-    def as_details(self) -> dict[str, object]:
-        return {
-            "stdout_bytes": self.stdout_bytes,
-            "stderr_bytes": self.stderr_bytes,
-            "stdout_preview_bytes": self.stdout_preview_bytes,
-            "stderr_preview_bytes": self.stderr_preview_bytes,
-            "stdout_complete": self.stdout_complete,
-            "stderr_complete": self.stderr_complete,
-            "complete": self.complete,
-            "io_error": self.io_error,
-        }
-
-
 class ProcessObservation(ContractModel):
     """Privacy-bounded process evidence captured around broker cleanup."""
 
@@ -332,14 +286,6 @@ class ProcessCancelledError(asyncio.CancelledError):
         self.diagnostic_output = diagnostic_output
 
 
-class _OutputLimitExceeded(Exception):
-    pass
-
-
-class _OutputSinkFailure(Exception):
-    pass
-
-
 class _ResourcePolicyExceeded(Exception):
     def __init__(
         self,
@@ -348,146 +294,6 @@ class _ResourcePolicyExceeded(Exception):
     ) -> None:
         self.summary = summary
         self.cause = cause
-
-
-@dataclass(slots=True)
-class _OutputBudget:
-    remaining: int
-
-    def consume(self, byte_count: int) -> None:
-        self.remaining -= byte_count
-        if self.remaining < 0:
-            raise _OutputLimitExceeded
-
-
-@dataclass(slots=True)
-class _DiagnosticOutputState:
-    limit: int
-    observed: dict[str, int]
-    retained: dict[str, int]
-    complete: dict[str, bool]
-
-    def __init__(self, limit: int) -> None:
-        self.limit = limit
-        self.observed = {"stdout": 0, "stderr": 0}
-        self.retained = {"stdout": 0, "stderr": 0}
-        self.complete = {"stdout": False, "stderr": False}
-
-    def record(self, stream: Literal["stdout", "stderr"], size: int, retained: int) -> None:
-        self.observed[stream] += size
-        self.retained[stream] += retained
-
-    def finish(self, stream: Literal["stdout", "stderr"], complete: bool) -> None:
-        self.complete[stream] = self.complete[stream] or complete
-
-    def mark_incomplete(self, *streams: Literal["stdout", "stderr"]) -> None:
-        for stream in streams:
-            self.complete[stream] = False
-
-    def snapshot(self) -> DiagnosticOutput:
-        return DiagnosticOutput(
-            stdout_observed_bytes=self.observed["stdout"],
-            stderr_observed_bytes=self.observed["stderr"],
-            stdout_retained_bytes=self.retained["stdout"],
-            stderr_retained_bytes=self.retained["stderr"],
-            stdout_omitted_bytes=self.observed["stdout"] - self.retained["stdout"],
-            stderr_omitted_bytes=self.observed["stderr"] - self.retained["stderr"],
-            stdout_complete=self.complete["stdout"],
-            stderr_complete=self.complete["stderr"],
-        )
-
-
-class _AsyncOutputSink:
-    def __init__(self, directory: Path) -> None:
-        self.directory = directory
-        directory.mkdir(parents=True, exist_ok=True)
-        if directory.is_symlink():
-            raise ValueError("output sink directory cannot be a symlink")
-        self.stdout_path = directory / "stdout"
-        self.stderr_path = directory / "stderr"
-        self._streams: dict[str, IO[bytes]] = {}
-        try:
-            for name, path in (("stdout", self.stdout_path), ("stderr", self.stderr_path)):
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                if hasattr(os, "O_NOFOLLOW"):
-                    flags |= os.O_NOFOLLOW
-                descriptor = os.open(path, flags, 0o600)
-                self._streams[name] = os.fdopen(descriptor, "wb", buffering=0)
-        except BaseException:
-            for stream in self._streams.values():
-                with suppress(OSError):
-                    stream.close()
-            raise
-        self._bytes = {"stdout": 0, "stderr": 0}
-        self._preview_bytes = {"stdout": 0, "stderr": 0}
-        self._complete = {"stdout": False, "stderr": False}
-        self._io_error = False
-
-    def write(self, stream: Literal["stdout", "stderr"], content: bytes) -> None:
-        remaining = memoryview(content)
-        while remaining:
-            written = self._streams[stream].write(remaining)
-            if written is None or written <= 0:
-                raise OSError("Output sink write made no progress")
-            self._bytes[stream] += written
-            remaining = remaining[written:]
-
-    @staticmethod
-    async def _run_owned_io[T](operation: Callable[[], T]) -> T:
-        # A raw asyncio cancellation must join the thread, not merely abandon
-        # its future. The child task's AnyIO thread wait is joined by the group.
-        result: Future[T] = Future()
-
-        async def execute() -> None:
-            try:
-                result.set_result(await anyio.to_thread.run_sync(operation))
-            except BaseException as error:
-                result.set_exception(error)
-
-        async with anyio.create_task_group() as group:
-            group.start_soon(execute)
-        return result.result()
-
-    async def write_async(self, stream: Literal["stdout", "stderr"], content: bytes) -> None:
-        try:
-            await self._run_owned_io(lambda: self.write(stream, content))
-        except OSError as exc:
-            self._io_error = True
-            raise _OutputSinkFailure from exc
-
-    def finish(
-        self, stream: Literal["stdout", "stderr"], complete: bool, preview_bytes: int
-    ) -> None:
-        self._complete[stream] = complete
-        self._preview_bytes[stream] = preview_bytes
-
-    def mark_incomplete(self) -> None:
-        for stream in self._complete:
-            self._complete[stream] = False
-
-    def _close(self) -> OutputSink:
-        for stream in self._streams.values():
-            try:
-                stream.close()
-            except OSError:
-                self._io_error = True
-        return OutputSink(
-            directory=self.directory,
-            stdout_path=self.stdout_path,
-            stderr_path=self.stderr_path,
-            stdout_bytes=self._bytes["stdout"],
-            stderr_bytes=self._bytes["stderr"],
-            stdout_preview_bytes=self._preview_bytes["stdout"],
-            stderr_preview_bytes=self._preview_bytes["stderr"],
-            io_error=self._io_error,
-            stdout_complete=self._complete["stdout"] and not self._io_error,
-            stderr_complete=self._complete["stderr"] and not self._io_error,
-        )
-
-    async def close(self) -> OutputSink:
-        with anyio.CancelScope(shield=True):
-            result = await self._run_owned_io(self._close)
-        return result
 
 
 class SubprocessBroker:
@@ -582,24 +388,28 @@ class SubprocessBroker:
         policy = request.resource_policy
         initial_sizes = (
             {
-                str(root): self._bounded_tree_size(root, max_files=policy.max_observed_files)
+                str(root): bounded_tree_size(root, max_files=policy.max_observed_files)
                 for root in policy.writable_roots
             }
             if policy is not None
             else {}
         )
         initial_staging = (
-            self._bounded_tree_size(policy.staging_root, max_files=policy.max_observed_files)
+            bounded_tree_size(
+                policy.staging_root,
+                max_files=policy.max_observed_files,
+                exclude=policy.writable_roots,
+            )
             if policy is not None and policy.staging_root is not None
             else None
         )
         output_sink = (
-            _AsyncOutputSink(request.output_directory)
+            AsyncOutputSink(request.output_directory)
             if request.output_directory is not None
             else None
         )
         diagnostic_state = (
-            _DiagnosticOutputState(request.diagnostic_bytes)
+            DiagnosticStreams(request.diagnostic_bytes)
             if request.diagnostic_bytes is not None
             else None
         )
@@ -673,30 +483,26 @@ class SubprocessBroker:
         assert process.stdout is not None
         assert process.stderr is not None
 
-        output_budget = _OutputBudget(request.max_output_bytes)
+        output_budget = OutputBudget(request.max_output_bytes)
         stdout_buffer = bytearray()
         stderr_buffer = bytearray()
         tracked_descendants: dict[int, float | None] = {}
         stdout_task = asyncio.create_task(
-            self._read_bounded(
+            read_bounded(
                 process.stdout,
                 output_budget,
                 output=stdout_buffer,
-                sink=output_sink,
+                retention=diagnostic_state or output_sink,
                 stream_name="stdout",
-                diagnostic_limit=request.diagnostic_bytes,
-                diagnostic_state=diagnostic_state,
             )
         )
         stderr_task = asyncio.create_task(
-            self._read_bounded(
+            read_bounded(
                 process.stderr,
                 output_budget,
                 output=stderr_buffer,
-                sink=output_sink,
+                retention=diagnostic_state or output_sink,
                 stream_name="stderr",
-                diagnostic_limit=request.diagnostic_bytes,
-                diagnostic_state=diagnostic_state,
             )
         )
         stop_observation = asyncio.Event()
@@ -782,7 +588,7 @@ class SubprocessBroker:
                 code = ErrorCode.EXECUTION_TIMEOUT
                 message = f"Process exceeded {request.timeout_seconds} seconds."
                 retryable = True
-            elif isinstance(exc, _OutputLimitExceeded):
+            elif isinstance(exc, OutputLimitExceeded):
                 cause = ProcessCancellationCause.OUTPUT_LIMIT
                 code = ErrorCode.LIMIT_EXCEEDED
                 message = f"Process output exceeded {request.max_output_bytes} bytes."
@@ -799,7 +605,7 @@ class SubprocessBroker:
                     }
                     else "Process tree exceeded the configured memory budget."
                 )
-            elif isinstance(exc, _OutputSinkFailure):
+            elif isinstance(exc, OutputSinkFailure):
                 cause = ProcessCancellationCause.IO_FAILURE
                 code = ErrorCode.EXECUTION_FAILURE
                 message = "Process output could not be written to the request-owned sink."
@@ -1278,9 +1084,11 @@ class SubprocessBroker:
         initial_sizes: dict[str, int | None],
     ) -> int | None:
         growth = 0
-        for root in policy.writable_roots:
+        for root in set(policy.writable_roots):
+            if any(parent in policy.writable_roots for parent in root.parents):
+                continue
             initial = initial_sizes[str(root)]
-            current = self._bounded_tree_size(root, max_files=policy.max_observed_files)
+            current = bounded_tree_size(root, max_files=policy.max_observed_files)
             if initial is None or current is None:
                 return None
             growth += max(0, current - initial)
@@ -1300,22 +1108,22 @@ class SubprocessBroker:
         growth: dict[str, int] = {}
         for root in policy.writable_roots:
             initial = initial_sizes[str(root)]
-            final = self._bounded_tree_size(root, max_files=policy.max_observed_files)
+            final = bounded_tree_size(root, max_files=policy.max_observed_files)
             if initial is None or final is None:
                 unavailable.add(f"writable_root_growth:{root}")
             else:
                 growth[str(root)] = max(0, final - initial)
         staging_growth: int | None = None
         if policy.staging_root is not None:
-            final_staging = self._bounded_tree_size(
+            final_staging = bounded_tree_size(
                 policy.staging_root,
                 max_files=policy.max_observed_files,
+                exclude=policy.writable_roots,
             )
             if initial_staging is None or final_staging is None:
                 unavailable.add("staging_growth_bytes")
             else:
-                nested_growth = sum(growth.values())
-                staging_growth = max(0, final_staging - initial_staging - nested_growth)
+                staging_growth = max(0, final_staging - initial_staging)
         return RuntimeResourceSummary(
             sampling_interval_ms=policy.sampling_interval_ms,
             minimum_free_bytes=minimum_free,
@@ -1326,74 +1134,6 @@ class SubprocessBroker:
             unavailable_metrics=tuple(sorted(unavailable)),
             policy_termination=termination,
         )
-
-    def _bounded_tree_size(self, root: Path, *, max_files: int) -> int | None:
-        total = 0
-        observed = 0
-        try:
-            for path in root.rglob("*"):
-                try:
-                    metadata = path.stat()
-                except FileNotFoundError:
-                    continue
-                if not stat.S_ISREG(metadata.st_mode):
-                    continue
-                observed += 1
-                if observed > max_files:
-                    return None
-                total += metadata.st_size
-        except OSError:
-            return None
-        return total
-
-    async def _read_bounded(
-        self,
-        reader: asyncio.StreamReader,
-        budget: _OutputBudget,
-        *,
-        diagnostic_limit: int | None = None,
-        diagnostic_state: _DiagnosticOutputState | None = None,
-        output: bytearray | None = None,
-        sink: _AsyncOutputSink | None = None,
-        stream_name: Literal["stdout", "stderr"] | None = None,
-    ) -> bytes:
-        output = output if output is not None else bytearray()
-        name = stream_name
-        complete = False
-        try:
-            while chunk := await reader.read(64 * 1024):
-                if diagnostic_limit is not None:
-                    retained = min(
-                        len(chunk),
-                        max(diagnostic_limit - len(output), 0),
-                    )
-                    if diagnostic_state is not None and name is not None:
-                        diagnostic_state.record(name, len(chunk), retained)
-                    output.extend(chunk[:retained])
-                    continue
-                retained = min(len(chunk), max(budget.remaining, 0))
-                exceeded = False
-                try:
-                    budget.consume(len(chunk))
-                except _OutputLimitExceeded:
-                    exceeded = True
-                if sink is not None and name is not None:
-                    await sink.write_async(name, chunk[:retained])
-                preview = (
-                    retained
-                    if sink is None
-                    else min(retained, max(_SINK_PREVIEW_BYTES - len(output), 0))
-                )
-                output.extend(chunk[:preview])
-                if exceeded:
-                    raise _OutputLimitExceeded
-            complete = True
-        finally:
-            if diagnostic_state is not None and name is not None:
-                diagnostic_state.finish(name, complete)
-            if sink is not None and name is not None:
-                sink.finish(name, complete, len(output))
-        return bytes(output)
 
     async def _terminate(
         self,

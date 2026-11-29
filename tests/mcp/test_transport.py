@@ -157,10 +157,9 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
             assert removed.is_error is True
             assert removed.structured_content["code"] == "UNKNOWN_TOOL"
             assert not {"inspect_operations", "analyze", "capture_and_analyze"} & set(by_name)
-            assert all(tool.output_schema for tool in listed.tools)
             for tool in listed.tools:
                 Draft202012Validator.check_schema(tool.input_schema)
-                assert tool.output_schema is not None
+                assert tool.output_schema
                 Draft202012Validator.check_schema(tool.output_schema)
                 input_validator = Draft202012Validator(tool.input_schema)
                 for example in tool.input_schema.get("examples", []):
@@ -185,14 +184,17 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
             assert isinstance(inline, TextContent)
             assert json.loads(inline.text) == queried.structured_content
             assert queried.is_error is False
-            timestamp_query = {"created_after": 0}
-            assert not query_schema.is_valid(timestamp_query)
-            invalid_timestamp = await session.call_tool("query_evidence", timestamp_query)
-            await session.validate_tool_result("query_evidence", invalid_timestamp)
-            assert invalid_timestamp.is_error is True
-            assert invalid_timestamp.structured_content["code"] == "INVALID_REQUEST"
-            assert invalid_timestamp.structured_content["field_path"] == ["created_after"]
-            assert invalid_timestamp.structured_content["next_action"]["kind"] == "adjust_request"
+            for bound in (0, "0", "1234567", "2026-01-01 00:00:00"):
+                timestamp_query = {"created_after": bound}
+                assert not query_schema.is_valid(timestamp_query)
+                invalid_timestamp = await session.call_tool("query_evidence", timestamp_query)
+                await session.validate_tool_result("query_evidence", invalid_timestamp)
+                assert invalid_timestamp.is_error is True
+                assert invalid_timestamp.structured_content["code"] == "INVALID_REQUEST"
+                assert invalid_timestamp.structured_content["field_path"] == ["created_after"]
+                assert (
+                    invalid_timestamp.structured_content["next_action"]["kind"] == "adjust_request"
+                )
             reversed_query = {
                 "created_after": "2026-01-01T00:00:00Z",
                 "created_before": "2025-01-01T00:00:00Z",
