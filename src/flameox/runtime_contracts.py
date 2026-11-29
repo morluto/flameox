@@ -654,7 +654,7 @@ def _default_torch_activities() -> list[Literal["cpu", "cuda", "cuda_if_availabl
 class TorchProfilerCaptureArguments(StrictModel):
     activities: list[Literal["cpu", "cuda", "cuda_if_available"]] = Field(
         default_factory=_default_torch_activities,
-        description="Profiler activities to record; cuda_if_available falls back without error.",
+        description="Profiler activities. cuda_if_available uses CPU when CUDA is unavailable.",
         min_length=1,
         max_length=2,
     )

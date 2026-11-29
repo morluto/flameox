@@ -591,7 +591,10 @@ def test_node_fork_capture_and_saved_reanalysis_never_rerun_workload(
 
 @pytest.mark.optional
 @pytest.mark.requires_torch
-def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(tmp_path: Path) -> None:
+@pytest.mark.parametrize("finish_schedule", [True, False], ids=["completed", "early_exit"])
+def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(
+    tmp_path: Path, finish_schedule: bool
+) -> None:
     binary = (
         os.environ.get("FLAMEOX_TRACE_PROCESSOR")
         or shutil.which("trace_processor_shell")
@@ -603,6 +606,7 @@ def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(tmp_p
     marker = tmp_path / "workload-runs"
     workload = tmp_path / "torch_workload.py"
     workload.write_text(
+        "import os\nos.environ['CUDA_VISIBLE_DEVICES'] = '-1'\n"
         "import torch\n"
         "from pathlib import Path\n"
         "from flameox.sdk import torch_profiler\n"
@@ -630,7 +634,8 @@ def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(tmp_p
                     "target": {"argv": [sys.executable, str(workload)], "cwd": str(tmp_path)},
                     "provider": {
                         "kind": "torch-profiler",
-                        "activities": ["cpu"],
+                        "activities": ["cuda_if_available"] if finish_schedule else ["cpu"],
+                        "active": 1 if finish_schedule else 2,
                         "record_shapes": True,
                     },
                     "preserve": True,
@@ -640,7 +645,10 @@ def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(tmp_p
             assert not captured.is_error
             assert captured.structured_content is not None
             payload = captured.structured_content
-            assert payload["status"] == "complete"
+            assert payload["status"] == ("complete" if finish_schedule else "partial")
+            assert payload["capture"]["workload_status"] == (
+                "succeeded" if finish_schedule else "failed"
+            )
             assert any(row["name"] == "aten::mm" for row in payload["blocks"][1]["rows"])
             inspected = await session.call_tool(
                 "inspect_evidence", {"evidence_id": payload["preserved"]["evidence_id"]}
