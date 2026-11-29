@@ -174,15 +174,20 @@ def test_json_launcher_lifecycle_preserves_neighbors_and_current_bytes(
 
 
 @settings(max_examples=20, deadline=None)
-@given(st.integers(1, 999999), st.integers(-600, 600))
-@example(1, 400)
-def test_setup_and_update_preserve_unrelated_json_tokens(mantissa: int, exponent: int) -> None:
+@given(st.integers(1, 999999), st.integers(-600, 600), st.sampled_from(["\u2028", "\u2029"]))
+@example(1, 400, "\u2028")
+def test_setup_and_update_preserve_unrelated_json_tokens(
+    mantissa: int, exponent: int, separator: str
+) -> None:
     with TemporaryDirectory() as directory:
         home = Path(directory)
         path = SetupClient.CURSOR.active_config_path(home)
         path.parent.mkdir(parents=True)
-        neighbor = f'"scale" : {mantissa}.0000000000000000001e{exponent}'
-        path.write_text("{" + neighbor + ',"mcpServers":{}}')
+        neighbor = f'"work{separator}scale" : {mantissa}.0000000000000000001e{exponent}'
+        previous = json.dumps(
+            {"flameox": {"command": f"old{separator}launcher"}}, ensure_ascii=False
+        )
+        path.write_text("{" + neighbor + ',"mcpServers":' + previous + "}")
         apply_client_setup(plan_client_setup([SetupClient.CURSOR], [], home=home))
         assert neighbor in path.read_text()
         (installation,) = read_client_installations([SetupClient.CURSOR], home=home)

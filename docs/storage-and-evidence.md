@@ -75,7 +75,9 @@ Reading and replaying preserved inputs does not require that directory to exist 
 Artifact identity is the lowercase SHA-256 of native bytes. An artifact bundle
 contains the exact payload and metadata needed to validate its digest and size.
 Multi-file native inputs remain separate content-addressed artifacts whose
-manifest layout binds their relative paths. An `EvidenceSource` rebuilds such a
+manifest layout binds their relative paths. New bundle digests sort POSIX path components
+case-sensitively on every host. Readers also recognize format-4 digests produced with the
+former Windows ordering when checking an existing source identity. An `EvidenceSource` rebuilds such a
 bundle only in session scratch, so NVBench and similar directory formats remain
 reanalyzable without introducing a mutable repository checkout. If the scratch volume cannot
 represent the member names distinctly, replay returns `IO_FAILURE`. The preserved evidence
@@ -181,7 +183,7 @@ Native payload bytes remain local; their digest and source selector are visible 
 Evidence references contain IDs rather than resource URIs.
 
 Agent projections expose an opaque `source` accepted unchanged by analysis tools for each artifact,
-plus `logical_sources` for directory bundles and ordered `analysis_sources` for the original
+plus `logical_sources` for explicit selection and ordered `analysis_sources` for the bounded original
 analysis. Selectors address immutable manifest positions, not hashes of private roles that could
 be checked against guessed filenames. File selectors always select exact members, even when a
 filename contains the directory-role delimiter. Manifests include `source_layout`: each source
@@ -192,6 +194,9 @@ payload, and re-preserving a selected member retains its file identity. Readers 
 digests, sizes, and analysis mappings. Layouts and relative paths are required; readers never infer
 membership from role strings. Omitting the selector chooses the sole recorded analysis input.
 Records with zero or several analysis inputs require an explicit selector from `inspect_evidence`.
+
+Directory previews and Triton cache bundle analyses order members by relative POSIX path components
+on every host. Restart older pages from the beginning because their offsets used the host’s path order.
 
 Member paths are normalized relative POSIX paths that must be encodable as UTF-8. They cannot have
 a drive, root, backslash, or parent traversal. Analysis rejects a native directory containing an unsupported member path with
