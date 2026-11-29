@@ -8,7 +8,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from flameox.adapters.json_preview import iter_json_rows
+from flameox.adapters.json_preview import iter_json_rows, project_json_decimal
+from flameox.canonical import unique_json_object
 from flameox.filesystem import open_text
 from flameox.source_files import directory_files
 
@@ -24,20 +25,20 @@ def iter_preview_rows(path: Path, format_name: str) -> Iterator[dict[str, Any]]:
             yield from parquet_rows(parquet, batch_size=256)
     elif format_name == "csv":
         with open_text(path, newline="", encoding="utf-8") as stream:
-            reader = csv.DictReader(stream, strict=True)
-            headers = reader.fieldnames or []
+            reader = csv.reader(stream, strict=True)
+            headers = next(reader, [])
             if len(headers) != len(set(headers)):
                 raise ValueError("CSV headers must be distinct")
             for row in reader:
-                if None in row or any(value is None for value in row.values()):
-                    raise ValueError("CSV row does not match its headers")
-                yield dict(row)
+                yield dict(zip(headers, row, strict=True))
     elif format_name in {"jsonl", "pytest", "observations"}:
         with open_text(path, encoding="utf-8") as stream:
             for line in stream:
                 if format_name != "jsonl" and not line.strip():
                     continue
-                value = json.loads(line)
+                value = json.loads(
+                    line, parse_float=project_json_decimal, object_pairs_hook=unique_json_object
+                )
                 yield value if isinstance(value, dict) else {"value": value}
     elif format_name in {
         "json",

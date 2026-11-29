@@ -148,6 +148,50 @@ def test_opencode_setup_rejects_explicit_null_mcp_sections_consistently(
     assert config.read_text() == original
 
 
+@settings(max_examples=24, deadline=None)
+@given(letter=st.characters(min_codepoint=0x10000, max_codepoint=0x10FFFF))
+@example(letter="😀")
+def test_escaped_environment_matches_the_literal_launcher_environment(letter: str) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        for client in (SetupClient.CURSOR, SetupClient.OPENCODE):
+            (initial,) = plan_client_setup([client], [], home=root)
+            document = json.loads(initial.content)
+            environment = {"LOCAL_" + letter: "cache/" + letter}
+            field = "environment" if client is SetupClient.OPENCODE else "env"
+            document[client.server_section]["flameox"][field] = environment
+            initial.path.parent.mkdir(parents=True, exist_ok=True)
+            for escaped in (True, False):
+                content = json.dumps(document, ensure_ascii=escaped)
+                initial.path.write_text(content)
+                (planned,) = plan_client_setup([client], [], home=root)
+                (installed,) = read_client_installations([client], home=root)
+                assert planned.release_environment[1] == installed.environment == environment
+                assert initial.path.read_text() == content
+
+
+@pytest.mark.parametrize("client", [SetupClient.CURSOR, SetupClient.OPENCODE])
+@pytest.mark.parametrize(
+    "members",
+    [r'"BAD": "\ud800"', r'"\udfff": "value"', r'"LOCAL_😀":"a","LOCAL_\ud83d\ude00":"b"'],
+)
+def test_unlaunchable_or_duplicate_environment_is_rejected_during_planning(
+    tmp_path: Path, client: SetupClient, members: str
+) -> None:
+    (plan,) = plan_client_setup([client], [], home=tmp_path)
+    document = json.loads(plan.content)
+    field = "environment" if client is SetupClient.OPENCODE else "env"
+    document[client.server_section]["flameox"][field] = "PLACEHOLDER"
+    source = json.dumps(document).replace('"PLACEHOLDER"', "{" + members + "}")
+    plan.path.parent.mkdir(parents=True, exist_ok=True)
+    plan.path.write_text(source)
+    with pytest.raises(SetupFailure):
+        plan_client_setup([client], [], home=tmp_path)
+    with pytest.raises(SetupFailure):
+        read_client_installations([client], home=tmp_path)
+    assert plan.path.read_text() == source
+
+
 def test_codex_toml_setup_preserves_comments_and_unrelated_settings(tmp_path: Path) -> None:
     config = tmp_path / ".codex" / "config.toml"
     config.parent.mkdir(parents=True)
@@ -209,7 +253,7 @@ def test_setup_and_update_admit_only_launchable_client_environment_entries(
 
 @pytest.mark.process
 @pytest.mark.skipif(os.name != "posix", reason="Version probe shim requires POSIX")
-@pytest.mark.parametrize("mode", ["different", "matching", "output", "timeout"])
+@pytest.mark.parametrize("mode", ["different", "matching", "malformed", "output", "timeout"])
 def test_path_cli_advisory_is_bounded_nonfatal_and_settles_children(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
@@ -233,7 +277,8 @@ def test_path_cli_advisory_is_bounded_nonfatal_and_settles_children(
         "        os._exit(0)\n"
         "    time.sleep(30)\n"
         "elif mode == 'output':\n    print('x' * 8192)\n"
-        f"else:\n    print({__version__!r} if mode == 'matching' else '0.0.1')\n"
+        "elif mode == 'malformed':\n    print('build unknown')\n"
+        f"else:\n    print('v{__version__}' if mode == 'matching' else '0.0.1')\n"
     )
     executable.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path))
@@ -338,3 +383,84 @@ def test_opencode_changing_provider_only_edits_the_pin(parts: list[str]) -> None
         apply_client_setup(plan_client_setup([client], ["memray"], home=home))
         expected = source.replace(f"flameox=={__version__}", f"flameox[memory]=={__version__}")
         assert plan.path.read_bytes() == expected.encode()
+
+
+@pytest.mark.parametrize("current_first", [True, False])
+def test_shared_configuration_can_keep_one_registration_and_add_another(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current_first: bool
+) -> None:
+    shared = tmp_path / ".claude.json"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(shared))
+    apply_client_setup(plan_client_setup([SetupClient.CLAUDE], [], home=tmp_path))
+    clients = [SetupClient.CLAUDE, SetupClient.OPENCODE]
+    if not current_first:
+        clients.reverse()
+    result = apply_client_setup(plan_client_setup(clients, [], home=tmp_path))
+    assert {item.client: item.action for item in result} == {
+        SetupClient.CLAUDE: "already_current",
+        SetupClient.OPENCODE: "created",
+    }
+    published = shared.read_bytes()
+    assert all(
+        plan.action == "already_current" for plan in plan_client_setup(clients, [], home=tmp_path)
+    )
+    assert shared.read_bytes() == published
+
+
+def test_identical_setup_requests_publish_one_registration_for_both(tmp_path: Path) -> None:
+    clients = [SetupClient.CURSOR, SetupClient.CURSOR]
+    plans = plan_client_setup(clients, [], home=tmp_path)
+    assert [plan.action for plan in plans] == ["create", "create"]
+
+    results = apply_client_setup(plans)
+
+    assert [(item.client, item.action) for item in results] == [(SetupClient.CURSOR, "created")] * 2
+    (current,) = plan_client_setup([SetupClient.CURSOR], [], home=tmp_path)
+    assert current.action == "already_current"
+
+
+def test_hard_linked_configurations_publish_each_clients_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(tmp_path))
+    clients = [SetupClient.CURSOR, SetupClient.OPENCODE]
+    cursor, opencode = (client.config_path(tmp_path) for client in clients)
+    cursor.parent.mkdir()
+    cursor.write_text('{"theme":"dark"}\n')
+    opencode.hardlink_to(cursor)
+
+    results = apply_client_setup(plan_client_setup(clients, [], home=tmp_path))
+
+    assert [item.action for item in results] == ["created", "created"]
+    for path, section in ((cursor, "mcpServers"), (opencode, "mcp")):
+        document = json.loads(path.read_bytes())
+        assert set(document) == {"theme", section}
+        assert document["theme"] == "dark"
+        assert "flameox" in document[section]
+    assert not cursor.samefile(opencode)
+
+
+def test_missing_case_variant_registrations_follow_the_host_filesystem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared = tmp_path / ".claude.json"
+    other = tmp_path / ".CLAUDE.JSON"
+    shared.touch()
+    aliases = other.exists()
+    shared.unlink()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(other))
+    clients = [SetupClient.CLAUDE, SetupClient.OPENCODE]
+    if aliases and sys.platform != "darwin":
+        pytest.skip("Filesystem has no supported read-only case-sensitivity query")
+    if aliases:
+        with pytest.raises(SetupFailure, match="distinct configuration files"):
+            plan_client_setup(clients, [], home=tmp_path)
+        assert not shared.exists()
+    else:
+        apply_client_setup(plan_client_setup(clients, [], home=tmp_path))
+        assert set(json.loads(shared.read_bytes())) == {"mcpServers"}
+        assert set(json.loads(other.read_bytes())) == {"mcp"}

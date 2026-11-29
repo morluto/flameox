@@ -14,6 +14,7 @@ from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
+    MAX_ROWS,
     PathSource,
     RequestLimits,
     RuntimeFailure,
@@ -99,6 +100,58 @@ def test_vllm_summary_and_comparison_are_prompt_free(tmp_path: Path) -> None:
         "workload.num_prompts",
         "workload.request_rate",
     ]
+
+
+@settings(max_examples=12, deadline=None)
+@given(
+    family=st.sampled_from(
+        (
+            ("ttft", "time_to_first_token"),
+            ("tpot", "time_per_output_token"),
+            ("itl", "inter_token_latency"),
+            ("e2el", "end_to_end_latency"),
+        )
+    ),
+    rank=st.integers(0, 100),
+    latency=st.integers(1, 1_000),
+    conflict=st.booleans(),
+)
+@example(family=("ttft", "time_to_first_token"), rank=95, latency=3, conflict=False)
+@example(family=("itl", "inter_token_latency"), rank=95, latency=3, conflict=True)
+def test_vllm_percentile_rank_identifies_one_aggregate(
+    family: tuple[str, str], rank: int, latency: int, conflict: bool
+) -> None:
+    field, metric_name = family
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = []
+        for index in range(2):
+            payload = _vllm_payload()
+            metrics = payload["metrics"]
+            assert isinstance(metrics, dict)
+            other = "itl" if field == "ttft" else "ttft"
+            metrics[f"percentiles_{other}_ms"] = [[rank, latency + 10]]
+            entries: list[list[int | float]] = [[rank, latency]]
+            metrics[f"percentiles_{field}_ms"] = entries
+            if index == 1:
+                entries.append([float(rank), latency + int(conflict)])
+            path = root / f"{index}.json"
+            path.write_text(json.dumps(payload))
+            sources.append(PathSource(path=str(path), format="vllm-benchmark"))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            metric = {"metric": f"vllm.{metric_name}.p{rank}_ms"}
+            if conflict:
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("compare_inference", sources, metric)
+                assert failure.value.code == "DECODE_FAILURE"
+            else:
+                result = runtime.analyze("compare_inference", sources, metric)
+                row = result["blocks"][1]["rows"][0]
+                assert row["baseline_samples"] == row["candidate_samples"] == 1
+                assert row["baseline_mean"] == row["candidate_mean"] == latency
+        finally:
+            runtime.close()
 
 
 @settings(max_examples=24, deadline=None)
@@ -295,6 +348,63 @@ def test_inference_metric_must_identify_a_measurement(
         runtime.close()
 
 
+@given(baseline=st.integers(1, 16), candidate=st.integers(1, 16), change_cap=st.booleans())
+@example(baseline=4, candidate=8, change_cap=False)
+@example(baseline=4, candidate=4, change_cap=True)
+@settings(max_examples=12, deadline=None)
+def test_sglang_comparison_separates_measured_concurrency_from_the_configured_cap(
+    baseline: int, candidate: int, change_cap: bool
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = []
+        for name, measured, cap in (
+            ("baseline", baseline, 4),
+            ("candidate", candidate, 5 if change_cap else 4),
+        ):
+            path = root / f"{name}.jsonl"
+            path.write_text(
+                json.dumps(
+                    {
+                        "duration": 1,
+                        "num_prompts": 8,
+                        "completed": 8,
+                        "total_input_tokens": 16,
+                        "total_output_tokens": 24,
+                        "model": "m",
+                        "tokenizer": "t",
+                        "backend": "b",
+                        "dataset_name": "d",
+                        "request_rate": 8,
+                        "max_concurrency": cap,
+                        "concurrency": measured / 4,
+                    }
+                )
+                + "\n"
+            )
+            sources.append(PathSource(path=str(path), format="sglang-benchmark"))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            if change_cap:
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("compare_inference", sources, {"metric": "sglang.concurrency"})
+                assert failure.value.code == "INVALID_INPUT"
+                assert failure.value.details == {"differing_fields": ["workload.max_concurrency"]}
+            else:
+                result = runtime.analyze(
+                    "compare_inference", sources, {"metric": "sglang.concurrency"}
+                )
+                (row,) = result["blocks"][1]["rows"]
+                assert row["compatibility"] == "compatible"
+                assert (row["baseline_mean"], row["candidate_mean"], row["ratio"]) == (
+                    baseline / 4,
+                    candidate / 4,
+                    candidate / baseline,
+                )
+        finally:
+            runtime.close()
+
+
 def test_sglang_rejects_detailed_output_and_projects_scalars(tmp_path: Path) -> None:
     aggregate = tmp_path / "aggregate.jsonl"
     aggregate.write_text(
@@ -436,6 +546,62 @@ def test_mooncake_summary_counts_all_requests_and_bounds_timestamp_diagnostics(
 
 @pytest.mark.optional
 @pytest.mark.process
+@settings(max_examples=3, deadline=None)
+@given(last_tokens=st.integers(min_value=2, max_value=10_000))
+@example(last_tokens=2)
+def test_aiperf_workload_identity_requires_the_full_request_population(last_tokens: int) -> None:
+    pytest.importorskip("aiperf")
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        export = root / "profile_export.jsonl"
+        record: dict[str, Any] = {
+            "metadata": {
+                "session_num": 1,
+                "request_start_ns": 1,
+                "request_end_ns": 2,
+                "worker_id": "0",
+                "record_processor_id": "0",
+                "benchmark_phase": "profiling",
+            },
+            "metrics": {
+                "input_sequence_length": {"value": 1, "unit": "tokens"},
+                "output_sequence_length": {"value": 1, "unit": "tokens"},
+            },
+        }
+        native = json.dumps(record) + "\n"
+        record["metrics"]["input_sequence_length"]["value"] = last_tokens
+        suffix = json.dumps(record) + "\n"
+        population = MAX_ROWS + 2
+        export.write_text(native * (population - 1) + suffix)
+        source = PathSource(path=str(export), format="aiperf")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            clipped = runtime.analyze(
+                "summarize_inference", [source], {}, limits=RequestLimits(max_rows=1)
+            )
+            metrics = clipped["blocks"][0]["values"]
+            projected = metrics["request_count"]
+            assert 0 < projected < population
+            assert metrics["comparison_identity"] == {}
+            assert "workload" in metrics["comparison_identity_unavailable"]
+            assert metrics["request_metrics_scope"] == "projected_requests"
+            assert metrics["input_tokens"] == projected
+            export.write_text(native + suffix)
+            page = runtime.analyze(
+                "summarize_inference", [source], {}, limits=RequestLimits(max_rows=1)
+            )
+            metrics = page["blocks"][0]["values"]
+            assert page["continuation"] is not None
+            assert metrics["request_metrics_scope"] == "all_requests"
+            assert metrics["input_tokens"] == 1 + last_tokens
+            assert "workload" in metrics["comparison_identity"]
+            assert "workload" not in metrics["comparison_identity_unavailable"]
+        finally:
+            runtime.close()
+
+
+@pytest.mark.optional
+@pytest.mark.process
 @pytest.mark.parametrize("cancelled", [False, True])
 @pytest.mark.parametrize("mixed", [False, True])
 def test_aiperf_retains_empty_metric_failures_without_inventing_counts(
@@ -572,6 +738,50 @@ def test_aiperf_runtime_comparison_uses_prompt_free_request_metrics(tmp_path: Pa
     ]
     assert "must never leave the isolated reader" not in json.dumps(result)
     assert not (tmp_path / ".flameox").exists()
+
+
+def test_aiperf_rejects_records_with_duplicate_members(tmp_path: Path) -> None:
+    pytest.importorskip("aiperf")
+    record = {
+        "metadata": {
+            "session_num": 1,
+            "x_request_id": "request-0",
+            "conversation_id": "conversation-0",
+            "turn_index": 0,
+            "request_start_ns": 1_000,
+            "request_end_ns": 11_000_000,
+            "worker_id": "worker-0",
+            "record_processor_id": "processor-0",
+            "benchmark_phase": "profiling",
+            "was_cancelled": False,
+        },
+        "metrics": {
+            "input_sequence_length": {"value": 20, "unit": "tokens"},
+            "output_sequence_length": {"value": 3, "unit": "tokens"},
+            "time_to_first_token": {"value": 2, "unit": "ms"},
+            "request_latency": {"value": 10, "unit": "ms"},
+        },
+        "error": None,
+    }
+    text = json.dumps(record).replace(
+        '"request_latency": {"value": 10, "unit": "ms"}',
+        '"request_latency": {"value": 10, "unit": "ms"}, '
+        '"request_latency": {"value": 99, "unit": "ms"}',
+    )
+    assert text.count("request_latency") == 2
+    export = tmp_path / "duplicate.aiperf.jsonl"
+    export.write_text(text + "\n")
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze(
+                "summarize_inference",
+                [PathSource(path=str(export), format="aiperf", producer="aiperf")],
+                {},
+            )
+    finally:
+        runtime.close()
+    assert failure.value.code == "DECODE_FAILURE"
 
 
 @pytest.mark.process

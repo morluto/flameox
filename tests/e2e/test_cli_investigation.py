@@ -19,6 +19,8 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import stdio_client
 from mcp_types import TextContent
 
+from flameox.repository import EvidenceRepository
+
 pytestmark = [pytest.mark.e2e, pytest.mark.process]
 
 
@@ -327,10 +329,36 @@ def test_capture_preserve_restart_and_replay_native_evidence(tmp_path: Path) -> 
     digest = hashlib.sha256(native).hexdigest()
     assert (store / "artifacts" / "sha256" / digest[:2] / digest / "payload").read_bytes() == native
 
-    inventory = run_cli(store, "evidence", "query", "--operation", "preview_artifact")
-    assert [item["evidence_id"] for item in inventory["evidence"]] == [evidence_id]
-    replay = run_cli(store, "analyze", "preview_artifact", "--evidence", evidence_id)
-    assert [row["text"] for row in replay["blocks"][1]["rows"]] == ["first", "second"]
+    episode_ids = [evidence_id]
+    for _ in range(2):
+        replay = run_cli(
+            store, "analyze", "preview_artifact", "--evidence", evidence_id, "--preserve"
+        )
+        assert [row["text"] for row in replay["blocks"][1]["rows"]] == ["first", "second"]
+        episode_ids.append(replay["preserved"]["evidence_id"])
+
+    argv = [
+        "evidence",
+        "query",
+        "--operation",
+        "preview_artifact",
+        "--provider",
+        captured["provider"]["id"],
+        "--input-sha256",
+        digest,
+        "--limit",
+        "1",
+    ]
+    for index, expected_id in enumerate(sorted(episode_ids), 1):
+        page = run_cli(store, *argv)
+        assert [item["evidence_id"] for item in page["evidence"]] == [expected_id]
+        if index < len(episode_ids):
+            handoff = page["next_page"]
+            assert handoff["command"] == "flameox"
+            argv = handoff["argv"]
+        else:
+            assert page["continuation"] is None
+            assert page.get("next_page") is None
 
 
 def test_failed_capture_preserves_native_output_across_restart(tmp_path: Path) -> None:
@@ -654,6 +682,13 @@ def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(
                 "inspect_evidence", {"evidence_id": payload["preserved"]["evidence_id"]}
             )
             assert inspected.structured_content is not None
+            source = inspected.structured_content["analysis_sources"][0]
+            native = EvidenceRepository(store, "reader").select_source(
+                source["evidence_id"], selector=source["artifact_selector"]
+            )
+            trace = json.loads(native.members[0][1].path.read_bytes())
+            mm = next(event for event in trace["traceEvents"] if event["name"] == "aten::mm")
+            assert mm["args"]["Input Dims"] == [[64, 64], [64, 64]]
             for tool in (
                 "summarize_trace",
                 "inspect_trace_call_graph",
@@ -670,6 +705,13 @@ def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(
                 assert replayed.structured_content["blocks"][1]["rows"]
                 if tool == "summarize_pytorch_trace":
                     assert replayed.structured_content["blocks"] == payload["blocks"]
+                    multiply = next(
+                        row
+                        for row in replayed.structured_content["blocks"][1]["rows"]
+                        if row["name"] == "aten::mm"
+                    )
+                    assert multiply["input_shapes"] is None
+                    assert multiply["input_shapes_status"] == "indexed_only"
                 assert marker.read_text() == "run\n"
 
     anyio.run(exercise)

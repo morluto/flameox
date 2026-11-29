@@ -55,8 +55,9 @@ def parquet_rows(reader: pq.ParquetFile, *, batch_size: int) -> Iterator[dict[st
     projected = pa.schema([field.with_type(_projection_type(field.type)) for field in schema])
     try:
         for batch in reader.iter_batches(batch_size=batch_size):
+            # Python time conversion wraps out-of-range clock ticks into the day.
+            batch.validate(full=True)
             if projected != schema:
-                batch.validate(full=True)
                 batch = batch.cast(projected)
             yield from batch.to_pylist()
     except (pa.ArrowException, OverflowError, ValueError, KeyError) as error:

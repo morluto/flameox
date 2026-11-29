@@ -31,7 +31,9 @@ selects `full`. CLI capture exposes the same choice as `--console-output`.
 Diagnostics retain at most 4,096 bytes per stream, lowered further to fit the
 request's provenance budget. Text uses UTF-8 replacement decoding; byte counts
 describe the original stream, not the encoded size of the decoded excerpt.
-Full streams have `output_streams` metadata; excerpts have `console_diagnostics`.
+Full streams have `output_streams` metadata. Each recorded byte count must match its retained
+stdout or stderr file, including oracle logs and partial prefixes. For excerpts,
+`console_diagnostics` counts must agree with the retained text under UTF-8 replacement decoding.
 `inspect_evidence` exposes counts and completeness, not excerpt text.
 Failed captures with no native artifacts can still preserve their diagnostics,
 execution outcome, and analysis failure without creating placeholder log files.
@@ -101,7 +103,9 @@ analysis inputs. Failed capture analyses inventory every retained source, includ
 that were outside the requested analysis.
 
 Published capture executions carry terminal verdicts. Capture and oracle verdicts must agree
-with their process outcomes, required artifacts and retained failure reasons.
+with their process outcomes, required artifacts and retained failure reasons. Each workload argv
+must match the case override or the target default. An oracle receipt must identify the declared
+oracle command, and every successful execution with a declared oracle must have its receipt.
 
 Format 4 requires one reference to `data/analysis.json` with media type
 `application/vnd.flameox.evidence+json;version=4`. Declared data paths are unique, and each
@@ -136,6 +140,11 @@ is provably dead.
 
 ## Queries and inspection
 
+Before first publication, queries leave a missing root or an incomplete set of valid empty layout
+directories untouched. A file or symlink in place of a required directory, unexpected content in
+the artifact or evidence namespaces, or published bundles without repository metadata indicate
+repository corruption. Concurrent publishers may already have work in their staging directories.
+
 `query_evidence` sorts the manifest inventory deterministically and computes an
 inventory digest before filtering. A continuation is bound to that inventory;
 mutation makes it stale rather than silently changing the page. Filters cover
@@ -163,8 +172,8 @@ with an ordered mapping for
 the original analysis inputs. Empty directories retain their metadata without inventing a native
 payload, and re-preserving a selected member retains its file identity. Readers validate membership,
 digests, sizes, and analysis mappings. Layouts and relative paths are required; readers never infer
-membership from role strings. Missing or ambiguous selectors identify the evidence ID for enumeration
-through `inspect_evidence`.
+membership from role strings. Omitting the selector chooses the sole recorded analysis input.
+Records with zero or several analysis inputs require an explicit selector from `inspect_evidence`.
 
 Member paths are normalized relative POSIX paths, with no drive, root, backslash, or parent
 traversal. Analysis rejects a native directory containing an unsupported member path with
@@ -187,8 +196,9 @@ restart/reconnect. Before restarting a live process that still owns needed sessi
 validated, atomic evidence publication without changing the active configured repository. A live
 session can also rescue an already-preserved bundle whose store metadata becomes unusable: its
 recorded evidence ID pins the independently verified manifest, derived data, and native artifacts.
-Corrupt bundle contents still fail closed. Repeated rescues validate the destination without
-requiring the original store. Switching
+An existing rescue destination is verified against the session’s recorded evidence ID, even if
+the original store is offline. Publishing a new destination releases directory copies acquired
+for the rescue on success and failure. Live analyses keep their scratch inputs. Switching
 stores does not recover evidence that was not preserved or rescued. Do not delete existing data or
 synthesize replacement metadata.
 
