@@ -292,6 +292,9 @@ class CaptureRequest(EvidenceModel):
                 for block in range(1, self.experiment.blocks + 1)
             }
         )
+        blocks = [execution.block for execution in self.executions]
+        if blocks != sorted(blocks):
+            raise ValueError("capture executions must follow the declared block order")
         scheduled = {(execution.case, execution.block) for execution in self.executions}
         if scheduled != expected or len(self.executions) != len(expected):
             raise ValueError("capture must record each scheduled case and block exactly once")
