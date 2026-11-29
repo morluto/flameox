@@ -395,7 +395,10 @@ the selected user configuration; they do not establish whether project or admini
 overrides that registration in a running client.
 OpenCode JSON/JSONC files retain their comments and unrelated settings while setup creates or
 updates the `mcp.flameox` entry. Ambiguous duplicate JSON or JSONC keys and configuration nesting beyond
-parser limits are rejected before provider preparation or writes.
+parser limits are rejected before provider preparation or writes. Setup and update also validate
+the saved Flameox environment during planning, including dry runs. Names must be nonempty strings
+without `=` or NUL and values must be strings without NUL. This validation reports the configuration
+path and omits the environment values.
 `--timeout-seconds` accepts 1 through 3,600 and defaults to 1,800. Resolver,
 download, and compatibility failures retain bounded local uvx stderr. Setup verifies the base
 release even without optional providers. The release probe must return the planned version and

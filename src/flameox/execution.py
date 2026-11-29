@@ -35,7 +35,11 @@ from flameox.console_output import (
 from flameox.console_output import (
     OutputSink as OutputSink,
 )
-from flameox.environment_policy import is_dangerous_environment_name, is_safe_control_override
+from flameox.environment_policy import (
+    is_dangerous_environment_name,
+    is_safe_control_override,
+    is_valid_environment_entry,
+)
 from flameox.executable_models import ResolvedExecutable
 from flameox.models import ContractModel
 from flameox.process_models import (
@@ -1367,7 +1371,7 @@ class SubprocessBroker:
                     ErrorCode.INVALID_INPUT,
                     f"Environment override {name!r} is blocked by policy.",
                 )
-            if "\x00" in name or "\x00" in value or "=" in name:
+            if not is_valid_environment_entry(name, value):
                 raise DomainError(
                     ErrorCode.INVALID_INPUT,
                     "Environment overrides contain invalid data.",
