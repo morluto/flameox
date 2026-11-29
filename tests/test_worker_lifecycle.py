@@ -355,3 +355,65 @@ def test_worker_failure_identifies_the_rejected_stage(
     assert isinstance(result, WorkerFailed)
     assert result.request_id == envelope.request_id
     assert result.failure.kind == expected
+
+
+def _numeric_worker_definition() -> WorkerDefinition[int, dict[str, list[float]]]:
+    return WorkerDefinition(
+        operation=WorkerOperationId.PSTATS_PARSE,
+        module="lifecycle_worker",
+        request=TypeAdapter(int),
+        response=TypeAdapter(dict[str, list[float]]),
+        name="lifecycle",
+        implementation="test",
+    )
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("token", ["-2.5", "NaN", "Infinity", "-Infinity", "1e9999"])
+def test_harness_requires_finite_numbers_in_nested_worker_results(
+    tmp_path: Path, token: str
+) -> None:
+    (tmp_path / "lifecycle_worker.py").write_text(
+        "import json, pathlib, sys\n"
+        "response = json.loads(pathlib.Path(sys.argv[2]).read_text())\n"
+        "del response['payload']\n"
+        "response['kind'] = 'success'\n"
+        f"payload = {(',"payload":{"series":[' + token + ']}}')!r}\n"
+        "pathlib.Path(sys.argv[4]).write_text(json.dumps(response)[:-1] + payload)\n"
+    )
+    harness = IsolatedWorkerHarness(WorkerRuntimeConfig(tmp_path, tmp_path, tmp_path))
+    if token == "-2.5":
+        assert harness.run_typed_sync(_numeric_worker_definition(), 1) == {"series": [-2.5]}
+    else:
+        with pytest.raises(DomainError) as failure:
+            harness.run_typed_sync(_numeric_worker_definition(), 1)
+        assert failure.value.code is ErrorCode.DECODE_FAILURE
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_worker_cannot_serialize_nonfinite_handler_results_as_null(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: float
+) -> None:
+    definition = _numeric_worker_definition()
+    request, response = tmp_path / "request", tmp_path / "response"
+    envelope = WorkerRequestEnvelope(
+        request_id="b" * 32,
+        operation=definition.operation,
+        implementation=definition.implementation,
+        payload=1,
+    )
+    request.write_text(envelope.model_dump_json())
+    monkeypatch.setattr(
+        sys, "argv", ["worker", "--request", str(request), "--response", str(response)]
+    )
+    application = WorkerApplication(
+        definition=definition,
+        handler=lambda _value, _root: {"series": [value]},
+        invalid_failure=WorkerFailureKind.INPUT_MALFORMED,
+        invalid_message="Invalid test input",
+        caught=(),
+    )
+    assert run_typed_worker(application) == 1
+    emitted = TYPED_WORKER_RESPONSE.validate_json(response.read_bytes())
+    assert isinstance(emitted, WorkerFailed)
+    assert emitted.failure.kind is WorkerFailureKind.OUTPUT_INVALID
