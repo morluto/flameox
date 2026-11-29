@@ -414,7 +414,8 @@ Setup, detection, and update follow nonempty `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, 
 overrides. OpenCode follows `OPENCODE_CONFIG_DIR`, then `OPENCODE_CONFIG`, then the global directory
 under `XDG_CONFIG_HOME` (default `~/.config`). Within a selected directory, an existing
 `opencode.jsonc` wins over `opencode.json`; the global directory also admits `config.json`.
-Relative override paths are relative to the setup/update working directory. These commands edit
+Relative override paths are relative to the setup/update working directory. Parent traversal follows
+the native filesystem when choosing the configuration. These commands edit
 the selected user configuration; they do not establish whether project or administrator policy
 overrides that registration in a running client.
 Claude Code, Codex, and Gemini CLI setup and update check the transport of the existing

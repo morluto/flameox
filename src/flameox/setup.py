@@ -27,7 +27,7 @@ from flameox.environment_policy import is_valid_environment_entry
 from flameox.execution import ExecutionRequest, SubprocessBroker
 from flameox.filesystem import BoundedFileSystem
 from flameox.installation import verify_releases
-from flameox.paths import absolute_environment_directory
+from flameox.paths import absolute_environment_directory, resolve_parent_traversal
 from flameox.providers.availability import MANAGED_PROVIDER_EXTRAS
 from flameox.providers.environment import (
     DEFAULT_PREPARATION_TIMEOUT_SECONDS,
@@ -116,19 +116,24 @@ class SetupClient(StrEnum):
 
     def active_config_path(self, home: Path) -> Path:
         try:
-            path = self.config_path(home).absolute()
+            if (
+                self is SetupClient.OPENCODE
+                and not os.environ.get("OPENCODE_CONFIG_DIR")
+                and os.environ.get("OPENCODE_CONFIG")
+            ):
+                return resolve_parent_traversal(Path(os.environ["OPENCODE_CONFIG"]).absolute())
+            path = resolve_parent_traversal(self.config_path(home).absolute())
             if self is not SetupClient.OPENCODE:
                 return path
-            if not os.environ.get("OPENCODE_CONFIG_DIR") and os.environ.get("OPENCODE_CONFIG"):
-                return Path(os.environ["OPENCODE_CONFIG"]).absolute()
             names: tuple[str, ...] = ("opencode.jsonc", "opencode.json")
             if not os.environ.get("OPENCODE_CONFIG_DIR"):
                 names += ("config.json",)
             candidates = [path.with_name(name) for name in names]
             return next((item for item in candidates if item.exists() or item.is_symlink()), path)
-        except OSError as error:
+        except (OSError, ValueError, RuntimeError) as error:
+            path = getattr(error, "filename", None) or home
             raise SetupFailure(
-                f"Could not inspect {self.display_name} configuration: {error.filename or home}"
+                f"Could not inspect {self.display_name} configuration: {path}"
             ) from error
 
 
