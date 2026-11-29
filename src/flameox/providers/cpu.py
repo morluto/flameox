@@ -14,6 +14,7 @@ from flameox.canonical import unique_json_object
 from flameox.filesystem import read_regular_bytes
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.providers.perf import rank_collapsed_stacks
+from flameox.sample_sum import SampleSum
 
 _MAX_PROFILE_BYTES = 64 * 1024 * 1024
 _MAX_FRAMES = 100_000
@@ -54,8 +55,8 @@ class CpuProfileProvider:
             if operation == "inspect_cpu_callers"
             else None
         )
-        self_weights: defaultdict[int, int | Fraction] = defaultdict(int)
-        inclusive_weights: defaultdict[int, int | Fraction] = defaultdict(int)
+        self_weights: defaultdict[int, SampleSum] = defaultdict(SampleSum)
+        inclusive_weights: defaultdict[int, SampleSum] = defaultdict(SampleSum)
         sample_count = 0
         unresolved_sample_count = 0
         weight_units: set[str] = set()
@@ -93,9 +94,9 @@ class CpuProfileProvider:
                     unresolved_sample_count += 1
                     continue
                 stack = [_frame_index(value, len(normalized_frames)) for value in stack_value]
-                self_weights[stack[-1]] += weight
+                self_weights[stack[-1]].add(weight)
                 for frame_index in set(stack):
-                    inclusive_weights[frame_index] += weight
+                    inclusive_weights[frame_index].add(weight)
                 if callers is not None:
                     callers.add(profile_index, stack, weight)
         if not inclusive_weights:
@@ -103,16 +104,17 @@ class CpuProfileProvider:
                 "DECODE_FAILURE", "Speedscope profile contains no resolved samples"
             )
         unit = next(iter(weight_units))
+        exact_self = {index: self_weights[index].total() for index in inclusive_weights}
         rows = [
             {
                 **normalized_frames[index],
-                "self_weight": _project_weight(self_weights[index], unit),
-                "inclusive_weight": _project_weight(inclusive_weights[index], unit),
+                "self_weight": _project_weight(exact_self[index], unit),
+                "inclusive_weight": _project_weight(inclusive_weights[index].total(), unit),
                 "unit": unit,
             }
             for index in sorted(
                 inclusive_weights,
-                key=lambda i: (-self_weights[i], normalized_frames[i]["function"]),
+                key=lambda i: (-exact_self[i], normalized_frames[i]["function"]),
             )
         ]
         limitations = [
@@ -167,10 +169,10 @@ class _SampledCallers:
             or function.casefold()
             in f"{frame['file']}:{frame['line']}:{frame['function']}".casefold()
         }
-        self.weights: defaultdict[tuple[int, int, int], int | Fraction] = defaultdict(int)
+        self.weights: defaultdict[tuple[int, int, int], SampleSum] = defaultdict(SampleSum)
         self.samples: defaultdict[tuple[int, int, int], int] = defaultdict(int)
 
-    def add(self, profile: int, stack: list[int], weight: int | Fraction) -> None:
+    def add(self, profile: int, stack: list[int], weight: int | float | Fraction) -> None:
         for caller, callee in set(pairwise(stack)):
             if self.direction == "callers":
                 matches = callee in self.matches
@@ -185,7 +187,7 @@ class _SampledCallers:
                 raise ProviderFailure(
                     "LIMIT_EXCEEDED", "Speedscope caller edge count exceeds the limit"
                 )
-            self.weights[key] += weight
+            self.weights[key].add(weight)
             self.samples[key] += 1
 
     def rows(self, unit: str) -> list[dict[str, Any]]:
@@ -205,7 +207,8 @@ class _SampledCallers:
                 "unit": unit,
             }
             for (profile, caller, callee), weight in sorted(
-                self.weights.items(), key=lambda item: (-item[1], item[0])
+                ((key, total.total()) for key, total in self.weights.items()),
+                key=lambda item: (-item[1], item[0]),
             )
         ]
 
