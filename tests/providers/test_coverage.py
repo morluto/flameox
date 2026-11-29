@@ -110,6 +110,7 @@ def test_rejected_coverage_preserves_native_bytes_across_retries(prefix_length: 
         finally:
             runtime.close()
 
+
 @pytest.mark.process
 @pytest.mark.parametrize("ceiling", ["bytes", "files"])
 @pytest.mark.parametrize("margin", [-1, 0, 1], ids=["below", "exact", "above"])
