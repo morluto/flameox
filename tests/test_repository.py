@@ -391,6 +391,31 @@ def test_concurrent_cleanup_retains_live_staging_and_reclaims_it_after_exit(tmp_
             assert len(list(owner.iterdir())) == 32
             child.communicate(timeout=10)
 
+        # Stop the cleaner at the filesystem deletion boundary. Its real rename
+        # must leave a recoverable claim, even if the cleaner never returns.
+        crash = """
+import os, shutil, sys
+from pathlib import Path
+from flameox.runtime import AnalysisRuntime
+root = Path(sys.argv[1])
+remove = shutil.rmtree
+def stop_before_delete(claim):
+    shutil.rmtree = remove
+    peer = AnalysisRuntime(evidence_directory=root)
+    peer.repository.cleanup_abandoned_staging()
+    assert (claim / "0").read_bytes() == b"native"
+    os._exit(19)
+shutil.rmtree = stop_before_delete
+AnalysisRuntime(evidence_directory=root).repository.cleanup_abandoned_staging()
+"""
+        interrupted = subprocess.run(
+            [sys.executable, "-c", crash, str(runtime.repository.root)], timeout=15, check=False
+        )
+        assert interrupted.returncode == 19
+        assert not owner.exists()
+        (abandoned_claim,) = set(staging.iterdir()) - existing
+        assert len(list(abandoned_claim.iterdir())) == 32
+
         together = Barrier(4)
 
         def sweep() -> None:
