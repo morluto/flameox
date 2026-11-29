@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
+import sys
+from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+import psutil
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
@@ -508,3 +513,199 @@ def test_slice_native_identifiers_are_independent_across_pages(
         for row in page["blocks"][1]["rows"]
     ]
     assert observed == [identity for _, identity in observations]
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Uses a local Trace Processor wrapper")
+@pytest.mark.parametrize("change", ["configured-reader", "symlink-target", "forwarded-path"])
+@settings(max_examples=3, deadline=None)
+@given(tag=st.integers(1, 1_024))
+def test_perfetto_binds_reader_before_projection(change: str, tag: int) -> None:
+    pytest.importorskip("perfetto")
+    binary = _trace_processor()
+    if binary is None:
+        pytest.skip("A native Trace Processor executable is required")
+    trace_processor = Path(binary).resolve(strict=True)
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as ambient:
+        root = Path(directory).resolve()
+        launches = root / "launches"
+        admitted = root / f"admitted-{tag}"
+        later = root / f"later-{tag}"
+        selected = root / "processor"
+        retarget_on_launch = root / "retarget-on-launch"
+        for wrapper in (admitted, later):
+            wrapper.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s %s\\n' {wrapper.name} \"$PATH\" >> {shlex.quote(str(launches))}\n"
+                f"if [ -f {shlex.quote(str(retarget_on_launch))} ]; then "
+                f"/bin/ln -sfn {shlex.quote(str(later))} {shlex.quote(str(selected))}; fi\n"
+                f'exec {shlex.quote(str(trace_processor))} "$@"\n'
+            )
+            wrapper.chmod(0o755)
+        selected.symlink_to(admitted)
+        first_path = str(root / "first-path")
+        second_path = str(root / "second-path")
+        ambient.setenv("FLAMEOX_TRACE_PROCESSOR", str(selected))
+        ambient.setenv("PATH", first_path)
+        source = root / "trace.json"
+        source.write_text(
+            json.dumps(
+                {
+                    "traceEvents": [
+                        {"name": name, "ph": "X", "pid": 1, "tid": 1, "ts": ts, "dur": 1}
+                        for ts, name in enumerate(("first", "second"), 1)
+                    ]
+                }
+            )
+        )
+        inputs = [PathSource(path=str(source), format="chrome-trace")]
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+
+        def analyze(rows: int = 1, continuation: str | None = None) -> dict[str, Any]:
+            return runtime.analyze(
+                "summarize_trace",
+                inputs,
+                {},
+                limits=RequestLimits(max_rows=rows),
+                continuation=continuation,
+            )
+
+        def select_later(environment: pytest.MonkeyPatch) -> None:
+            if change == "configured-reader":
+                environment.setenv("FLAMEOX_TRACE_PROCESSOR", str(later))
+            elif change == "forwarded-path":
+                environment.setenv("PATH", second_path)
+            else:
+                selected.unlink()
+                selected.symlink_to(later)
+
+        def identity(result: dict[str, Any]) -> str:
+            evidence = runtime.preserve_evidence(result["analysis_id"])["evidence_id"]
+            request = runtime.read_evidence(evidence)["body"]["analysis_request"]
+            return str(request["projection_implementation"]["perfetto"])
+
+        try:
+            first = analyze()
+            assert first["blocks"][1]["rows"][0]["name"] == "first"
+            first_identity = identity(first)
+            assert launches.read_text().splitlines() == [f"{admitted.name} {first_path}"]
+            launches.unlink()
+            assert analyze() == first
+            assert not launches.exists()
+            dispatch = runtime._provider_analysis
+
+            def select_after_admission(*args: Any, **kwargs: Any) -> Any:
+                with pytest.MonkeyPatch.context() as switched:
+                    select_later(switched)
+                    try:
+                        return dispatch(*args, **kwargs)
+                    finally:
+                        if change == "symlink-target":
+                            selected.unlink()
+                            selected.symlink_to(admitted)
+
+            with pytest.MonkeyPatch.context() as fault:
+                fault.setattr(runtime, "_provider_analysis", select_after_admission)
+                if change == "symlink-target":
+                    with pytest.raises(RuntimeFailure) as failure:
+                        analyze(rows=2)
+                    assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+                    assert not launches.exists()
+                else:
+                    pinned = analyze(rows=2)
+                    assert [row["name"] for row in pinned["blocks"][1]["rows"]] == [
+                        "first",
+                        "second",
+                    ]
+                    assert launches.read_text().splitlines() == [f"{admitted.name} {first_path}"]
+                    assert identity(pinned) == first_identity
+                    launches.unlink()
+
+            if change == "symlink-target":
+                retarget_on_launch.touch()
+                with pytest.raises(RuntimeFailure) as failure:
+                    analyze(rows=2)
+                assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+                assert launches.read_text().splitlines() == [f"{admitted.name} {first_path}"]
+                retarget_on_launch.unlink()
+                launches.unlink()
+
+            select_later(ambient)
+            with pytest.raises(RuntimeFailure) as failure:
+                analyze(continuation=first["continuation"])
+            assert failure.value.code == "INVALID_INPUT"
+            assert not launches.exists()
+            refreshed = analyze()
+            assert identity(refreshed) != first_identity
+            new_wrapper, new_path = (
+                (admitted, second_path) if change == "forwarded-path" else (later, first_path)
+            )
+            assert launches.read_text().splitlines() == [f"{new_wrapper.name} {new_path}"]
+            ambient.setenv("FLAMEOX_TRACE_PROCESSOR", str(root / "missing"))
+            with pytest.raises(RuntimeFailure) as failure:
+                analyze()
+            assert failure.value.code == "UNAVAILABLE_CAPABILITY"
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Exercises POSIX process sessions")
+@pytest.mark.parametrize("failure_mode", ["worker-crash", "request-timeout"])
+@settings(max_examples=3, deadline=None)
+@given(delay_ms=st.integers(0, 30))
+def test_trace_processor_is_settled_when_its_request_fails(
+    failure_mode: str, delay_ms: int
+) -> None:
+    pytest.importorskip("perfetto")
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        pid_path = root / "processor.pid"
+        executable = root / "trace_processor"
+        executable.write_text(
+            f"#!{sys.executable}\n"
+            "import os, time\n"
+            "from pathlib import Path\n"
+            "import psutil\n"
+            "parent = psutil.Process(os.getppid())\n"
+            "assert 'flameox.workers.perfetto' in parent.cmdline()\n"
+            f"Path({str(pid_path)!r}).write_text(str(os.getpid()))\n"
+            f"time.sleep({delay_ms} / 1000)\n"
+            + ("parent.kill()\n" if failure_mode == "worker-crash" else "")
+            + "time.sleep(30)\n"
+        )
+        executable.chmod(0o755)
+        patch.setenv("FLAMEOX_TRACE_PROCESSOR", str(executable))
+        artifact = root / "trace.json"
+        artifact.write_text('{"traceEvents":[]}')
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        # Keep the entire startup and failure between periodic process scans.
+        runtime.workers.runtime = replace(
+            runtime.workers.runtime, resource_sampling_interval_ms=10_000
+        )
+        timed_out = failure_mode == "request-timeout"
+
+        def surviving_processor() -> psutil.Process | None:
+            try:
+                process = psutil.Process(int(pid_path.read_text()))
+                return process if str(executable) in process.cmdline() else None
+            except (FileNotFoundError, psutil.NoSuchProcess):
+                return None
+
+        try:
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze(
+                    "summarize_trace",
+                    [PathSource(path=str(artifact), format="chrome-trace")],
+                    {},
+                    limits=RequestLimits(timeout_seconds=4 if timed_out else 15),
+                )
+            assert failure.value.code == ("EXECUTION_FAILURE" if timed_out else "DECODE_FAILURE")
+            assert pid_path.exists()
+            assert surviving_processor() is None
+        finally:
+            if process := surviving_processor():
+                with suppress(psutil.NoSuchProcess):
+                    process.kill()
+            runtime.close()

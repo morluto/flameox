@@ -892,17 +892,14 @@ def test_live_scratch_file_churn_does_not_interrupt_other_analysis(tmp_path: Pat
         runtime.close()
 
 
-@pytest.mark.parametrize("provider", ["perfetto", "nsight-compute"])
 @pytest.mark.parametrize("symlink", [False, True])
-def test_projection_cache_and_continuations_bind_external_reader_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, symlink: bool
+def test_projection_cache_and_continuations_bind_nsight_reader_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, symlink: bool
 ) -> None:
 
     from flameox.providers.contracts import ProviderAnalysis
-    from flameox.providers.nsight_compute import NsightComputeProvider
-    from flameox.providers.perfetto import PerfettoProvider
 
-    reader = tmp_path / ("trace_processor_shell" if provider == "perfetto" else "ncu_report.py")
+    reader = tmp_path / "ncu_report.py"
     reader.write_text("#!/bin/sh\n# first reader\nexit 0\n")
     reader.chmod(0o755)
     if symlink:
@@ -914,18 +911,12 @@ def test_projection_cache_and_continuations_bind_external_reader_identity(
             pytest.skip("Creating a symlink requires platform privileges")
     monkeypatch.setenv("PATH", str(tmp_path))
     runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    selected: PerfettoProvider | NsightComputeProvider
-    if provider == "perfetto":
-        monkeypatch.setenv("FLAMEOX_TRACE_PROCESSOR", str(reader))
-        selected = runtime.perfetto
-        operation, format_name = "summarize_trace", "chrome-trace"
-    else:
-        runtime.nsight_compute.interface_path = reader
-        selected = runtime.nsight_compute
-        operation, format_name = "inspect_gpu_kernel_metrics", "nsight-compute"
+    selected = runtime.nsight_compute
+    selected.interface_path = reader
+    operation = "inspect_gpu_kernel_metrics"
     artifact = tmp_path / "input.json"
     artifact.write_text('{"traceEvents":[]}')
-    sources = [PathSource(path=str(artifact), format=format_name)]
+    sources = [PathSource(path=str(artifact), format="nsight-compute")]
     calls = 0
 
     def project(*_args: Any, **_kwargs: Any) -> ProviderAnalysis:
@@ -933,7 +924,7 @@ def test_projection_cache_and_continuations_bind_external_reader_identity(
         calls += 1
         identity = selected.projection_identity()
         return ProviderAnalysis(
-            provider_id=provider,
+            provider_id="nsight-compute",
             provider_version=identity,
             blocks=[
                 {
