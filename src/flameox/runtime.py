@@ -239,7 +239,7 @@ class AnalysisRuntime:
         self._capture_reservations: dict[Path, tuple[int, int]] = {}
         self._request_lock = anyio.Lock()
         self.dependencies = ProviderDependencies(
-            self.broker, self.scratch, state_lock=self._request_lock
+            self.broker, self.scratch, limits=self.limits, state_lock=self._request_lock
         )
 
     @property

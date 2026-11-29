@@ -83,7 +83,10 @@ profile flushing on forced termination or profiling arbitrary descendants. PyTor
 needs PyTorch and a local Perfetto reader. Simulated vendor-exporter failures establish
 cleanup and retry behavior, not installed xctrace or Nsight compatibility. Setup/update workflows
 do not establish project or administrator policy precedence, Windows behavior, or private-index
-resolution. Real uvx preparation and native-client loading require separate matching host checks.
+resolution. The managed-provider stdio test follows both required and conditional reconnect
+actions through a launcher shim into a fresh server, checks activation against prepared distribution
+metadata, and compares the effective limits and returned page before and after reconnection.
+Real uvx preparation and native-client loading require separate matching host checks.
 
 On POSIX asyncio, broker tests cancel the request before launch and during pipe connection after
 a real workload has spawned a child. They check the reported termination and verify that both
@@ -92,6 +95,6 @@ processes have stopped. Windows subprocess transport acquisition requires a matc
 The V8 worker tests exercise exact and one-over node and sample limits in CPU and heap profiles
 whose nodes aggregate to a single frame. They use lowered worker budgets.
 
-Other proof gaps include resource-baseline races and unavailable metrics, and a managed dependency
-reconnect branch. Vendor hardware, permissions, and other platforms require matching host
-workflows. A skipped provider test is not provider verification.
+Other proof gaps include resource-baseline races and unavailable metrics. Vendor hardware,
+permissions, and other platforms require matching host workflows. A skipped provider test is
+not provider verification.
