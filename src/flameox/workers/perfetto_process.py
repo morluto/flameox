@@ -105,6 +105,22 @@ def _await_endpoint(processor: subprocess.Popen[bytes], stderr: _BoundedStderr) 
     raise _startup_failure("Trace Processor did not open its loopback endpoint.", stderr.snapshot())
 
 
+def _terminate_process_tree(processor: subprocess.Popen[bytes]) -> None:
+    try:
+        process = psutil.Process(processor.pid)
+    except psutil.NoSuchProcess:
+        return
+    members = [process]
+    with suppress(psutil.Error):
+        members.extend(process.children(recursive=True))
+    for member in reversed(members):
+        with suppress(psutil.Error):
+            member.kill()
+    if processor.poll() is None:
+        with suppress(ProcessLookupError):
+            processor.kill()
+
+
 @contextmanager
 def trace_processor_endpoint(executable: Path) -> Iterator[str]:
     # Let the OS allocate the port. A bind-and-release reservation could connect
@@ -127,6 +143,7 @@ def trace_processor_endpoint(executable: Path) -> Iterator[str]:
         try:
             yield _await_endpoint(processor, stderr)
         finally:
-            if processor.poll() is None:
-                processor.kill()
+            _terminate_process_tree(processor)
+            with suppress(subprocess.TimeoutExpired):
+                processor.wait(timeout=2)
             stderr.close()
