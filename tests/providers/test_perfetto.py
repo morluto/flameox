@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -404,3 +405,138 @@ def test_slice_native_identifiers_are_independent_across_pages(
         for row in page["blocks"][1]["rows"]
     ]
     assert observed == [identity for _, identity in observations]
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Uses a local Trace Processor wrapper")
+@pytest.mark.parametrize("change", ["configured-reader", "symlink-target", "forwarded-path"])
+@settings(max_examples=3, deadline=None)
+@given(tag=st.integers(1, 1_024))
+def test_perfetto_binds_reader_before_projection(change: str, tag: int) -> None:
+    pytest.importorskip("perfetto")
+    binary = _trace_processor()
+    if binary is None:
+        pytest.skip("A native Trace Processor executable is required")
+    trace_processor = Path(binary).resolve(strict=True)
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as ambient:
+        root = Path(directory).resolve()
+        launches = root / "launches"
+        admitted = root / f"admitted-{tag}"
+        later = root / f"later-{tag}"
+        selected = root / "processor"
+        retarget_on_launch = root / "retarget-on-launch"
+        for wrapper in (admitted, later):
+            wrapper.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s %s\\n' {wrapper.name} \"$PATH\" >> {shlex.quote(str(launches))}\n"
+                f"if [ -f {shlex.quote(str(retarget_on_launch))} ]; then "
+                f"/bin/ln -sfn {shlex.quote(str(later))} {shlex.quote(str(selected))}; fi\n"
+                f'exec {shlex.quote(str(trace_processor))} "$@"\n'
+            )
+            wrapper.chmod(0o755)
+        selected.symlink_to(admitted)
+        first_path = str(root / "first-path")
+        second_path = str(root / "second-path")
+        ambient.setenv("FLAMEOX_TRACE_PROCESSOR", str(selected))
+        ambient.setenv("PATH", first_path)
+        source = root / "trace.json"
+        source.write_text(
+            json.dumps(
+                {
+                    "traceEvents": [
+                        {"name": name, "ph": "X", "pid": 1, "tid": 1, "ts": ts, "dur": 1}
+                        for ts, name in enumerate(("first", "second"), 1)
+                    ]
+                }
+            )
+        )
+        inputs = [PathSource(path=str(source), format="chrome-trace")]
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+
+        def analyze(rows: int = 1, continuation: str | None = None) -> dict[str, Any]:
+            return runtime.analyze(
+                "summarize_trace",
+                inputs,
+                {},
+                limits=RequestLimits(max_rows=rows),
+                continuation=continuation,
+            )
+
+        def select_later(environment: pytest.MonkeyPatch) -> None:
+            if change == "configured-reader":
+                environment.setenv("FLAMEOX_TRACE_PROCESSOR", str(later))
+            elif change == "forwarded-path":
+                environment.setenv("PATH", second_path)
+            else:
+                selected.unlink()
+                selected.symlink_to(later)
+
+        def identity(result: dict[str, Any]) -> str:
+            evidence = runtime.preserve_evidence(result["analysis_id"])["evidence_id"]
+            request = runtime.read_evidence(evidence)["body"]["analysis_request"]
+            return str(request["projection_implementation"]["perfetto"])
+
+        try:
+            first = analyze()
+            assert first["blocks"][1]["rows"][0]["name"] == "first"
+            first_identity = identity(first)
+            assert launches.read_text().splitlines() == [f"{admitted.name} {first_path}"]
+            launches.unlink()
+            assert analyze() == first
+            assert not launches.exists()
+            dispatch = runtime._provider_analysis
+
+            def select_after_admission(*args: Any, **kwargs: Any) -> Any:
+                with pytest.MonkeyPatch.context() as switched:
+                    select_later(switched)
+                    try:
+                        return dispatch(*args, **kwargs)
+                    finally:
+                        if change == "symlink-target":
+                            selected.unlink()
+                            selected.symlink_to(admitted)
+
+            with pytest.MonkeyPatch.context() as fault:
+                fault.setattr(runtime, "_provider_analysis", select_after_admission)
+                if change == "symlink-target":
+                    with pytest.raises(RuntimeFailure) as failure:
+                        analyze(rows=2)
+                    assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+                    assert not launches.exists()
+                else:
+                    pinned = analyze(rows=2)
+                    assert [row["name"] for row in pinned["blocks"][1]["rows"]] == [
+                        "first",
+                        "second",
+                    ]
+                    assert launches.read_text().splitlines() == [f"{admitted.name} {first_path}"]
+                    assert identity(pinned) == first_identity
+                    launches.unlink()
+
+            if change == "symlink-target":
+                retarget_on_launch.touch()
+                with pytest.raises(RuntimeFailure) as failure:
+                    analyze(rows=2)
+                assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+                assert launches.read_text().splitlines() == [f"{admitted.name} {first_path}"]
+                retarget_on_launch.unlink()
+                launches.unlink()
+
+            select_later(ambient)
+            with pytest.raises(RuntimeFailure) as failure:
+                analyze(continuation=first["continuation"])
+            assert failure.value.code == "INVALID_INPUT"
+            assert not launches.exists()
+            refreshed = analyze()
+            assert identity(refreshed) != first_identity
+            new_wrapper, new_path = (
+                (admitted, second_path) if change == "forwarded-path" else (later, first_path)
+            )
+            assert launches.read_text().splitlines() == [f"{new_wrapper.name} {new_path}"]
+            ambient.setenv("FLAMEOX_TRACE_PROCESSOR", str(root / "missing"))
+            with pytest.raises(RuntimeFailure) as failure:
+                analyze()
+            assert failure.value.code == "UNAVAILABLE_CAPABILITY"
+        finally:
+            runtime.close()

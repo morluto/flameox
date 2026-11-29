@@ -283,18 +283,18 @@ import os, sys
 from pathlib import Path
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import PathSource, RuntimeFailure
-from flameox.providers.perfetto import PerfettoProvider
 root = Path(sys.argv[1])
 path = root / "native"
 path.write_text('{"row":1}')
 runtime = AnalysisRuntime(evidence_directory=root / "store")
 if sys.argv[2] == "decoder":
-    path.unlink()
-    os.mkfifo(path)
+    reader = root / "trace_processor"
+    os.mkfifo(reader)
+    os.environ["FLAMEOX_TRACE_PROCESSOR"] = str(reader)
     try:
-        PerfettoProvider._identity(path)
-    except OSError:
-        pass
+        runtime.analyze("summarize_trace", [PathSource(path=str(path), format="chrome-trace")], {})
+    except RuntimeFailure as error:
+        assert error.code == "UNAVAILABLE_CAPABILITY", error.code
     else:
         raise AssertionError("special decoder accepted")
 else:
