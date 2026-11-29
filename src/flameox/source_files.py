@@ -137,7 +137,7 @@ def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
         raise RuntimeFailure(
             "INVALID_INPUT", "Could not enumerate the complete source directory"
         ) from error
-    return sorted(files)
+    return sorted(files, key=lambda member: PurePosixPath(member.relative_to(path).as_posix()))
 
 
 def hash_path(
