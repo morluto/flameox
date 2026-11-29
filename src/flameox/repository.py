@@ -158,7 +158,13 @@ class EvidenceRepository:
 
     @property
     def exists(self) -> bool:
-        return (self.root / "repository.json").is_file()
+        with _verify_repository_component("Repository metadata path is invalid."):
+            try:
+                return stat.S_ISREG((self.root / "repository.json").stat().st_mode)
+            except OSError as error:
+                if error.errno not in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+                    raise
+        return False
 
     def _metadata_missing_is_corruption(self) -> bool:
         if self.root.is_symlink():
@@ -927,38 +933,41 @@ class EvidenceRepository:
         return manifest
 
     def _validate_repository_layout(self) -> None:
-        for relative in _INITIAL_DIRECTORIES:
-            path = self.root / relative
-            self._assert_no_symlink_path(path)
-            if not path.is_dir():
-                raise RepositoryError(
-                    "REPOSITORY_CORRUPTION", "Evidence repository layout is incomplete."
-                )
+        with _verify_repository_component("Evidence repository layout is incomplete."):
+            for relative in _INITIAL_DIRECTORIES:
+                path = self.root / relative
+                self._assert_no_symlink_path(path)
+                if not stat.S_ISDIR(path.stat().st_mode):
+                    raise RepositoryError(
+                        "REPOSITORY_CORRUPTION", "Evidence repository layout is incomplete."
+                    )
 
     def _validate_inventory_layout(self, evidence_root: Path) -> list[Path]:
         manifests: list[Path] = []
-        for prefix in evidence_root.iterdir():
-            self._assert_no_symlink_path(prefix)
-            if (
-                not prefix.is_dir()
-                or len(prefix.name) != 2
-                or any(character not in "0123456789abcdef" for character in prefix.name)
-            ):
-                raise RepositoryError(
-                    "REPOSITORY_CORRUPTION", "Evidence inventory prefix is invalid."
-                )
-            for bundle in prefix.iterdir():
-                self._assert_no_symlink_path(bundle)
+        with _verify_repository_component("Evidence inventory is incomplete."):
+            for prefix in evidence_root.iterdir():
+                self._assert_no_symlink_path(prefix)
                 if (
-                    not bundle.is_dir()
-                    or not _is_digest(bundle.name)
-                    or bundle.name[:2] != prefix.name
-                    or not (bundle / "manifest.json").is_file()
+                    not stat.S_ISDIR(prefix.stat().st_mode)
+                    or len(prefix.name) != 2
+                    or any(character not in "0123456789abcdef" for character in prefix.name)
                 ):
                     raise RepositoryError(
-                        "REPOSITORY_CORRUPTION", "Evidence inventory bundle is invalid."
+                        "REPOSITORY_CORRUPTION", "Evidence inventory prefix is invalid."
                     )
-                manifests.append(bundle / "manifest.json")
+                for bundle in prefix.iterdir():
+                    self._assert_no_symlink_path(bundle)
+                    manifest = bundle / "manifest.json"
+                    if (
+                        not stat.S_ISDIR(bundle.stat().st_mode)
+                        or not _is_digest(bundle.name)
+                        or bundle.name[:2] != prefix.name
+                        or not stat.S_ISREG(manifest.stat().st_mode)
+                    ):
+                        raise RepositoryError(
+                            "REPOSITORY_CORRUPTION", "Evidence inventory bundle is invalid."
+                        )
+                    manifests.append(manifest)
         return manifests
 
     def _assert_no_symlink_path(self, path: Path) -> None:

@@ -128,9 +128,9 @@ read, and verify that later writes leave the consumer's byte snapshot unchanged.
 accounting checks that all retained bytes fit the admitted bundle total.
 
 The [repository read model](../tests/proofs/repository_read.smt2) distinguishes unavailable
-filesystem reads, missing evidence, and invalid saved contents. Generated inspection and replay
-calls inject read failures at the inventory, metadata, payload, and derived-data boundaries,
-then reopen the same saved evidence.
+filesystem reads, missing evidence, and invalid saved contents. Generated inspection, query,
+and replay calls inject file status and read failures at the inventory, metadata, payload,
+and derived-data boundaries, then reopen the same saved evidence.
 
 ## Evidence and limits
 
