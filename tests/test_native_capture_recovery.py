@@ -4,9 +4,12 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import anyio
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from mcp import Client
 from mcp_types import TextContent
 
@@ -75,12 +78,56 @@ def test_coverage_support_bytes_must_fit_before_launch(
                 assert not (tmp_path / "workload-runs.txt").exists()
                 assert not list(runtime.scratch.glob("capture-*"))
             else:
-                assert (await capture)["capture"]["outcome"]["status"] == "succeeded"
+                result = await capture
+                assert result["capture"]["outcome"]["status"] == "succeeded"
+                assert "analysis_failure" not in result
+                assert result["blocks"][0]["values"]["line_count"] == 5
                 assert (tmp_path / "workload-runs.txt").read_text() == "run\n"
         finally:
             runtime.close()
 
     anyio.run(exercise)
+
+
+@pytest.mark.process
+@settings(max_examples=6, deadline=None)
+@given(
+    included=st.sets(st.integers(0, 2), min_size=1),
+    omitted=st.sets(st.integers(0, 2)),
+)
+@example(included={0, 1, 2}, omitted={1})
+def test_coverage_hits_equal_included_files_minus_omissions(
+    included: set[int], omitted: set[int]
+) -> None:
+    async def capture(root: Path) -> None:
+        files = [root / name for name in ("one,$HOME.py", "two,$HOME.py", "three.py")]
+        for path in files:
+            path.write_text("measured = True\n")
+        driver = root / "driver.py"
+        driver.write_text(
+            "import runpy\n" + "".join(f"runpy.run_path({str(p)!r})\n" for p in files)
+        )
+        runtime = AnalysisRuntime(evidence_directory=root / "evidence")
+        try:
+            result = await runtime.capture_and_analyze(
+                CaptureTarget(
+                    provider_id="coverage",
+                    cwd=str(root),
+                    argv=[sys.executable, str(driver)],
+                    capture_arguments={
+                        "include": [str(files[i]) for i in sorted(included)],
+                        "omit": [str(files[i]) for i in sorted(omitted)],
+                    },
+                ),
+                "summarize_coverage",
+            )
+        finally:
+            runtime.close()
+        hits = {(row["file"], row["line_from"]) for row in result["blocks"][1]["rows"]}
+        assert hits == {(str(files[i]), 1) for i in included - omitted}
+
+    with TemporaryDirectory() as directory:
+        anyio.run(capture, Path(directory).resolve())
 
 
 @pytest.mark.process
