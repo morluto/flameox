@@ -89,6 +89,12 @@ class Coverage(EvidenceModel):
     rows_observed: Count
     complete: bool
 
+    @model_validator(mode="after")
+    def returned_rows_were_observed(self) -> Coverage:
+        if self.rows_returned > self.rows_observed:
+            raise ValueError("Returned rows exceed observed rows")
+        return self
+
 
 class DataReference(EvidenceModel):
     path: Annotated[Nonempty, AfterValidator(normalized_relative_path)]
@@ -299,7 +305,7 @@ class SourceLayout(EvidenceModel):
 
 
 class ManifestBody(EvidenceModel):
-    evidence_kind: Nonempty
+    evidence_kind: Literal["analysis", "capture"]
     operation: Nonempty
     provider: ProviderIdentity
     inputs: list[InputIdentity]
@@ -314,12 +320,6 @@ class ManifestBody(EvidenceModel):
 
     @model_validator(mode="after")
     def membership(self) -> ManifestBody:
-        if not self.inputs and (
-            self.evidence_kind != "capture"
-            or self.capture_request is None
-            or self.analysis_request.failure is None
-        ):
-            raise ValueError("Only failed capture analysis may have no native inputs")
         if len({item.role for item in self.artifacts}) != len(self.artifacts):
             raise ValueError("Evidence artifact roles must be unique")
         layout = self.source_layout
@@ -354,6 +354,38 @@ class ManifestBody(EvidenceModel):
                 item.producer,
             ):
                 raise ValueError("Invalid analysis source identity")
+        return self
+
+    @model_validator(mode="after")
+    def inventory(self) -> ManifestBody:
+        request = self.analysis_request
+        if self.operation != request.operation:
+            raise ValueError("Inventory operation differs from the analysis request")
+        if (self.evidence_kind == "capture") != (self.capture_request is not None):
+            raise ValueError("Evidence kind differs from the recorded request")
+
+        layout = self.source_layout
+        if request.failure is None:
+            if not request.inputs:
+                raise ValueError("Successful analysis requires native inputs")
+            sources = [layout.sources[index] for index in layout.analysis_sources]
+            roles = [item.role for item in request.inputs]
+        else:
+            if self.capture_request is None:
+                raise ValueError("Only capture evidence may record a failed analysis")
+            # Failed analysis inventories every retained capture source, including consoles.
+            sources = layout.sources
+            roles = [source.role for source in sources]
+        if len(self.inputs) != len(sources):
+            raise ValueError("Inventory input count differs from its source layout")
+        for item, source, role in zip(self.inputs, sources, roles, strict=True):
+            if (item.sha256, item.size_bytes, item.format, item.role) != (
+                source.sha256,
+                source.size_bytes,
+                source.format,
+                role,
+            ):
+                raise ValueError("Inventory input differs from its recorded source")
         return self
 
 

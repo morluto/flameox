@@ -19,6 +19,7 @@ from tomlkit.items import InlineTable
 
 from flameox import __version__
 from flameox.atomic import atomic_write_text
+from flameox.canonical import unique_json_object
 from flameox.command_binding import ExecutableResolver
 from flameox.execution import ExecutionRequest, SubprocessBroker
 from flameox.filesystem import BoundedFileSystem
@@ -280,15 +281,6 @@ def _json_entry(client: SetupClient, command: str, args: list[str]) -> dict[str,
     return {"command": command, "args": args}
 
 
-def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate JSON object key")
-        result[key] = value
-    return result
-
-
 def _read_configuration(path: Path) -> str:
     with (
         BoundedFileSystem((path.parent,)).open_regular(path) as descriptor,
@@ -320,7 +312,7 @@ def _parse_client_configuration(
             if client is SetupClient.CODEX
             else json5.loads(source, allow_duplicate_keys=False)
             if client is SetupClient.OPENCODE
-            else json.loads(source, object_pairs_hook=_unique_json_object)
+            else json.loads(source, object_pairs_hook=unique_json_object)
         )
     except (ValueError, RecursionError, TOMLKitError) as error:
         raise SetupFailure(f"Could not read {client.display_name} configuration: {path}") from error

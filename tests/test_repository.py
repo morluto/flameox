@@ -188,7 +188,10 @@ def test_corrupt_manifest_and_missing_data_are_not_returned(tmp_path: Path) -> N
 
 
 @pytest.mark.parametrize("filename", ["repository.json", "manifest.json", "artifact.json"])
-def test_repository_rejects_recursively_nested_metadata(tmp_path: Path, filename: str) -> None:
+@pytest.mark.parametrize("encoding", ["excessive_depth", "duplicate_member"])
+def test_repository_rejects_invalid_json_metadata(
+    tmp_path: Path, filename: str, encoding: str
+) -> None:
     artifact = tmp_path / "samples.json"
     artifact.write_text("[]")
     store = tmp_path / "store"
@@ -197,7 +200,11 @@ def test_repository_rejects_recursively_nested_metadata(tmp_path: Path, filename
         result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
         preserved = runtime.preserve_evidence(result["analysis_id"])
         metadata = next(store.rglob(filename))
-        native = b"[" * 10_000 + b"0" + b"]" * 10_000
+        native = (
+            b"[" * 10_000 + b"0" + b"]" * 10_000
+            if encoding == "excessive_depth"
+            else b'{"format_version":"untrusted",' + metadata.read_bytes().lstrip()[1:]
+        )
         metadata.write_bytes(native)
         with pytest.raises(RuntimeFailure) as failure:
             runtime.read_evidence(preserved["evidence_id"])
@@ -304,32 +311,71 @@ def test_cleanup_retains_staging_with_unverifiable_process_identity(
         runtime.close()
 
 
-def test_repository_rejects_self_consistent_manifest_with_invalid_body_shape(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "field, replacement",
+    [
+        ("inputs", ["not-an-input"]),
+        ("input_order", None),
+        ("drop_input", None),
+        ("sha256", "0" * 64),
+        ("size_bytes", None),
+        ("role", "different-role"),
+        ("format", "text"),
+        ("operation", "different-operation"),
+        ("analysis_failure", {"code": "DECODE_FAILURE", "message": "invalid", "details": {}}),
+        ("evidence_kind", "capture"),
+        ("evidence_kind", "unknown"),
+        ("rows_returned", None),
+    ],
+)
+@given(payloads=st.lists(st.integers(), min_size=2, max_size=4, unique=True))
+@settings(max_examples=4, deadline=None)
+def test_inventory_rejects_rehashed_manifests_with_inconsistent_fields(
+    field: str, replacement: object, payloads: list[int]
 ) -> None:
-    artifact = tmp_path / "samples.json"
-    artifact.write_text("[]")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-        preserved = runtime.preserve_evidence(result["analysis_id"])
-        evidence_id = preserved["evidence_id"]
-        bundle = tmp_path / ".flameox" / "evidence" / "sha256" / evidence_id[:2] / evidence_id
-        manifest = json.loads((bundle / "manifest.json").read_text())
-        manifest["body"]["inputs"] = ["not-an-input"]
-        malformed_id = hashlib.sha256(canonical_bytes(manifest["body"])).hexdigest()
-        manifest["evidence_id"] = malformed_id
-        malformed_bundle = bundle.parent.parent / malformed_id[:2] / malformed_id
-        malformed_bundle.parent.mkdir(exist_ok=True)
-        bundle.rename(malformed_bundle)
-        (malformed_bundle / "manifest.json").write_bytes(canonical_bytes(manifest))
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        store = root / "store"
+        sources = []
+        for index, payload in enumerate(payloads):
+            path = root / f"{index}.json"
+            path.write_text(json.dumps([str(payload)]))
+            sources.append(PathSource(path=str(path)))
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            result = runtime.analyze("preview_artifact", sources, {})
+            preserved = runtime.preserve_evidence(result["analysis_id"])
+            evidence_id = preserved["evidence_id"]
+            bundle = store / "evidence" / "sha256" / evidence_id[:2] / evidence_id
+            manifest = json.loads((bundle / "manifest.json").read_text())
+            body = manifest["body"]
+            if field in body:
+                body[field] = replacement
+            elif field == "analysis_failure":
+                body["analysis_request"]["failure"] = replacement
+            elif field == "input_order":
+                body["inputs"].reverse()
+            elif field == "drop_input":
+                body["inputs"].pop()
+            elif field == "rows_returned":
+                body["coverage"][field] = body["coverage"]["rows_observed"] + 1
+            elif field == "size_bytes":
+                body["inputs"][0][field] += 1
+            else:
+                body["inputs"][0][field] = replacement
+            malformed_id = hashlib.sha256(canonical_bytes(manifest["body"])).hexdigest()
+            manifest["evidence_id"] = malformed_id
+            malformed_bundle = bundle.parent.parent / malformed_id[:2] / malformed_id
+            malformed_bundle.parent.mkdir(exist_ok=True)
+            bundle.rename(malformed_bundle)
+            (malformed_bundle / "manifest.json").write_bytes(canonical_bytes(manifest))
 
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.query_evidence()
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.query_evidence()
 
-        assert failure.value.code == "REPOSITORY_CORRUPTION"
-    finally:
-        runtime.close()
+            assert failure.value.code == "REPOSITORY_CORRUPTION"
+        finally:
+            runtime.close()
 
 
 def test_repeated_preservation_revalidates_bundle_and_returns_defensive_reference(
