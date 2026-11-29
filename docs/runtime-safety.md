@@ -73,7 +73,8 @@ file reports the configured file-count ceiling. A byte-limit termination retains
 growth sample. Read failures prevent admission when session scratch usage cannot be established.
 After launch, storage polling and the final tree sample run off the broker event loop.
 Process cleanup can signal the child during a pending sample and joins the sample before
-returning the receipt.
+returning the receipt. A sample started during execution can trigger a limit, and successful
+enforcement requires a sample begun after the monitor observes exit or receives its stop signal.
 Enforcement is sampled, not an atomic filesystem snapshot or strict disk
 quota. When a process exits before its RSS can be read, the broker keeps the other readings
 from that sample. A permission failure during enumeration or measurement marks `peak_rss_bytes`

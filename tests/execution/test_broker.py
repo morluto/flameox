@@ -693,6 +693,98 @@ async def test_broker_storage_samples_allow_other_loop_work(final_staging: bool,
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("file_ceiling", [False, True], ids=["bytes", "files"])
+@settings(max_examples=4, deadline=None)
+@given(limit=st.integers(1, 8))
+async def test_writable_poll_rechecks_persistent_output_after_exit(
+    file_ceiling: bool, limit: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        output = root / "output"
+        output.mkdir()
+        release = root / "release"
+        child_readied = asyncio.Event()
+        child_exited = threading.Event()
+        child: asyncio.subprocess.Process | None = None
+        create_process = asyncio.create_subprocess_exec
+        scans = 0
+
+        async def observe_process(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+            nonlocal child
+            child = await create_process(*args, **kwargs)
+            child_readied.set()
+            return child
+
+        async def acknowledge_exit() -> None:
+            await child_readied.wait()
+            assert child is not None
+            await child.wait()
+            child_exited.set()
+
+        def sample(
+            path: Path, *, max_files: int, exclude: tuple[Path, ...] = ()
+        ) -> int | TreeScanFailure:
+            nonlocal scans
+            measured = bounded_tree_size(path, max_files=max_files, exclude=exclude)
+            if path == output:
+                scans += 1
+                if scans == 2:
+                    release.touch()
+                    if not child_exited.wait(5):
+                        raise TimeoutError("test child did not exit during the sample")
+            return measured
+
+        patch.setattr(asyncio, "create_subprocess_exec", observe_process)
+        patch.setattr("flameox.execution.bounded_tree_size", sample)
+        job = request(
+            root,
+            "-c",
+            """
+import sys
+import time
+from pathlib import Path
+
+while not Path('release').exists():
+    time.sleep(.005)
+for index, size in enumerate(sys.argv[1:]):
+    (Path('output') / str(index)).write_bytes(b'x' * int(size))
+""",
+            *map(str, [0] * (limit + 1) if file_ceiling else [limit + 1]),
+            resource_policy=ResourcePolicy(
+                filesystem_path=root,
+                writable_roots=(output,),
+                max_observed_files=limit,
+                maximum_writable_growth_bytes=limit,
+                minimum_free_bytes=0,
+            ),
+        )
+
+        async def expect_failure() -> None:
+            with pytest.raises(ProcessExecutionError) as error:
+                await SubprocessBroker().run(job)
+            failure = error.value
+            assert failure.code is ErrorCode.LIMIT_EXCEEDED
+            assert failure.process.termination == ExitedProcessTermination(exit_code=0)
+            assert failure.process.cleanup_complete
+            resources = failure.process.resources
+            assert resources is not None
+            if file_ceiling:
+                assert resources.policy_termination is (
+                    ProcessCancellationCause.WRITABLE_FILE_LIMIT_EXCEEDED
+                )
+                assert resources.observed_file_limit == limit
+            else:
+                assert (
+                    resources.policy_termination is ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED
+                )
+                assert resources.triggering_writable_growth_bytes == limit + 1
+
+        with anyio.fail_after(7):
+            await asyncio.gather(expect_failure(), acknowledge_exit())
+
+
+@pytest.mark.anyio
 @pytest.mark.skipif(os.name != "posix", reason="Requires observable POSIX signal handling")
 async def test_cancel_signals_the_child_and_joins_pending_storage_sample(tmp_path: Path) -> None:
     root = tmp_path.resolve()

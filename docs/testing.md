@@ -95,6 +95,10 @@ and writable roots nested inside a capture reservation.
 Broker process tests hold a live or final storage sample open while an unrelated loop task
 runs. The POSIX cancellation case holds the sample until the child receives its termination
 signal and checks that the caller's receipt waits for both to settle.
+The [writable settlement model](../tests/proofs/writable_settlement.smt2) assumes quiescent
+output during its final sample. It finds the missed limit when settlement is checked after a
+live sample. Generated broker cases write files beyond either ceiling and exit before the
+in-flight sample returns.
 
 ## Evidence and limits
 

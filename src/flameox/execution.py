@@ -1060,9 +1060,12 @@ class SubprocessBroker:
         minimum_free: int | None = None
         peak_rss: int | None = None
         unavailable: set[str] = set()
-        # Check persistent output even if the child exits before the first sample,
-        # and once more when the stop notification arrives between samples.
-        while True:
+        final_sample = False
+        while not final_sample:
+            # A sample started while the process was live can miss files it
+            # writes before exiting. Only a sample begun at settlement can
+            # complete enforcement.
+            final_sample = process.returncode is not None or stop.is_set()
             try:
                 free = (await asyncio.to_thread(shutil.disk_usage, policy.filesystem_path)).free
             except OSError:
@@ -1112,10 +1115,9 @@ class SubprocessBroker:
                     triggering_growth=triggering_growth,
                 )
                 raise _ResourcePolicyExceeded(summary, cause)
-            if process.returncode is not None or stop.is_set():
-                break
-            with suppress(TimeoutError):
-                await asyncio.wait_for(stop.wait(), timeout=interval)
+            if not final_sample and process.returncode is None and not stop.is_set():
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(stop.wait(), timeout=interval)
         return await asyncio.to_thread(
             self._resource_summary,
             baseline,

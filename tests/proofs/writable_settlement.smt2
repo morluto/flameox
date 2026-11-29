@@ -1,0 +1,32 @@
+(set-logic QF_LIA)
+(declare-const settled-at-start Bool)
+(declare-const settled-at-end Bool)
+(declare-const sampled Int)
+(declare-const persistent Int)
+(declare-const limit Int)
+(assert (and (>= sampled 0) (>= persistent 0) (> limit 0)))
+(assert (=> settled-at-start settled-at-end))
+; Model persistent output quiescent once settlement is observed.
+(assert (=> settled-at-start (= sampled persistent)))
+
+(define-fun accepts-old () Bool (and settled-at-end (<= sampled limit)))
+(define-fun accepts-new () Bool (and settled-at-start (<= sampled limit)))
+
+(push)
+(assert accepts-old)
+(assert (> persistent limit))
+(check-sat)
+(pop)
+
+(push)
+(assert accepts-new)
+(assert (> persistent limit))
+(check-sat)
+(pop)
+
+(push)
+(assert settled-at-start)
+(assert (<= persistent limit))
+(assert (not accepts-new))
+(check-sat)
+(pop)
