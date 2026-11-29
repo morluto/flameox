@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import errno
 import os
+import shutil
 import sys
+import tempfile
+from contextlib import AbstractContextManager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -12,7 +16,9 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from flameox import source_files
 from flameox.execution import ProcessExecutionError
+from flameox.filesystem import BoundedFileSystem
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import EvidenceSource, PathSource, RequestLimits, RuntimeFailure
 
@@ -102,6 +108,97 @@ def test_native_export_failure_discards_partial_files_and_retry_reuses_success(
         assert calls.read_text().splitlines() == ["run"] * 5
     finally:
         runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Uses a local converter executable")
+@pytest.mark.parametrize("stage", ["free-space", "directory", "verify-file", "verify-tree"])
+@settings(max_examples=3, deadline=None)
+@given(
+    payload=st.binary(min_size=1, max_size=32), reason=st.sampled_from([errno.EIO, errno.EACCES])
+)
+def test_native_converter_staging_io_failure_preserves_input_and_allows_retry(
+    stage: str, payload: bytes, reason: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as settings:
+        root = Path(directory).resolve()
+        uses_tree = stage == "verify-tree"
+        tool = root / ("xcrun" if uses_tree else "perf")
+        source = root / ("native.trace" if uses_tree else "perf.data")
+        if uses_tree:
+            source.mkdir()
+        native = source / "member" if uses_tree else source
+        native.write_bytes(payload)
+        ran = root / "ran"
+        tool.write_text(f"""#!{sys.executable}
+from pathlib import Path
+import sys
+
+Path({str(ran)!r}).touch()
+if {uses_tree!r}:
+    out = Path(sys.argv[sys.argv.index('--output') + 1])
+    out.write_text('<trace><run name="unit"/></trace>')
+else:
+    print(' 1 unit+0x0')
+""")
+        tool.chmod(0o755)
+        settings.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        fault = OSError(reason, "test native staging storage failure")
+        operation = "summarize_trace" if uses_tree else "rank_cpu_hotspots"
+        sources = [PathSource(path=str(source), format="xctrace" if uses_tree else "perf-data")]
+        disk_usage, mkdtemp = shutil.disk_usage, tempfile.mkdtemp
+        open_regular = BoundedFileSystem.open_regular
+        directory_files = source_files.directory_files
+
+        def probe(path: str | Path) -> Any:
+            if stage == "free-space" and Path(path).resolve() == runtime.scratch.resolve():
+                raise fault
+            return disk_usage(path)
+
+        def make_directory(
+            suffix: str | None = None, prefix: str | None = None, dir: str | Path | None = None
+        ) -> str:
+            if stage == "directory" and prefix == "native-input-":
+                raise fault
+            return mkdtemp(suffix, prefix, dir)
+
+        def is_staged(path: Path) -> bool:
+            return any(parent.name.startswith("native-input-") for parent in path.parents)
+
+        def open_file(
+            fs: BoundedFileSystem, path: Path, **kwargs: Any
+        ) -> AbstractContextManager[int]:
+            if stage == "verify-file" and is_staged(path):
+                raise fault
+            return open_regular(fs, path, **kwargs)
+
+        def unreadable_directory(_path: Path) -> Any:
+            raise fault
+
+        def enumerate_files(path: Path, *, max_files: int | None = None) -> list[Path]:
+            with pytest.MonkeyPatch.context() as scan:
+                if stage == "verify-tree" and is_staged(path):
+                    scan.setattr(os, "scandir", unreadable_directory)
+                return directory_files(path, max_files=max_files)
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(shutil, "disk_usage", probe)
+                patch.setattr(tempfile, "mkdtemp", make_directory)
+                patch.setattr(BoundedFileSystem, "open_regular", open_file)
+                patch.setattr(source_files, "directory_files", enumerate_files)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, sources, {})
+                assert failure.value.code == "IO_FAILURE"
+            assert ran.exists() == stage.startswith("verify-")
+            assert native.read_bytes() == payload
+            assert not list(runtime.scratch.glob("native-input-*"))
+            assert not list((runtime.scratch / "conversions").iterdir())
+            result = runtime.analyze(operation, sources, {})
+            assert result["coverage"]["rows_returned"] > 0
+        finally:
+            runtime.close()
 
 
 @pytest.mark.process
