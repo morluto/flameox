@@ -7,22 +7,7 @@ import statistics
 from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
-from flameox.runtime_contracts import ExperimentCase, ExperimentDesign
-
-
-def capture_sequence(
-    cases: Sequence[ExperimentCase],
-    blocks: int,
-    experiment: ExperimentDesign | None,
-) -> list[tuple[int, int, ExperimentCase]]:
-    sequence: list[tuple[int, int, ExperimentCase]] = []
-    for block in range(1, blocks + 1):
-        block_cases = list(cases)
-        if experiment is not None:
-            random.Random(experiment.seed + block - 1).shuffle(block_cases)
-        for case in block_cases:
-            sequence.append((len(sequence) + 1, block, case))
-    return sequence
+from flameox.runtime_contracts import ExperimentDesign
 
 
 def experiment_blocks(

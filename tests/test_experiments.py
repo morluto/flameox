@@ -6,7 +6,8 @@ from typing import Literal
 from hypothesis import given
 from hypothesis import strategies as st
 
-from flameox.experiments import capture_sequence, experiment_blocks
+from flameox.capture_plan import capture_sequence
+from flameox.experiments import experiment_blocks
 from flameox.runtime_contracts import ExperimentCase, ExperimentDesign
 
 
@@ -35,7 +36,7 @@ def test_paired_wall_time_is_independent_of_clock_origin_and_run_order(
         estimand=estimand,
         practical_threshold=threshold,
     )
-    sequence = capture_sequence(cases, blocks, design)
+    sequence = capture_sequence(design)
     assert [(i, b) for i, b, _ in sequence] == list(
         enumerate(sorted([*range(1, blocks + 1)] * 2), 1)
     )

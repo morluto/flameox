@@ -58,6 +58,8 @@ durable SHA-256 identity derived from the canonical manifest body.
 
 - `runtime_contracts.py` owns public models and the operation/capture-provider registries.
 - `runtime.py` owns bounded analysis, capture orchestration, scratch, and the session cache.
+- `capture_plan.py` validates capture arguments, selects the request limits, and derives the
+  execution schedule from the declared experiment.
 - `providers/capture.py` owns provider-specific command construction and expected native outputs;
   `providers/availability.py` owns installation and workload requirements.
 - `repository.py` owns lazy repository creation, validation, publication,
