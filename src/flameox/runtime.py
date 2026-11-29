@@ -697,15 +697,15 @@ class AnalysisRuntime:
             }
             limitations = provider_analysis.limitations
         for source in resolved:
-            current_digest, current_size, _ = hash_path(
+            current_identity = hash_path(
                 source.path,
                 max_bytes=selected_limits.max_input_bytes,
                 max_files=selected_limits.max_input_files,
             )
-            if (current_digest, current_size, source.path.is_dir()) != (
+            if current_identity != (
                 source.sha256,
                 source.size_bytes,
-                source.is_directory,
+                source.directory_file_count,
             ):
                 raise RuntimeFailure(
                     "MISSING_OR_CHANGED_INPUT", f"Input changed during analysis: {source.path}"
@@ -1146,14 +1146,7 @@ class AnalysisRuntime:
                     )
                 else:
                     for native in resolved_artifacts:
-                        captured_native = NativeSource(
-                            native.path,
-                            native.sha256,
-                            native.size_bytes,
-                            native.format,
-                            native.producer,
-                            role_prefix + native.role,
-                        )
+                        captured_native = replace(native, role=role_prefix + native.role)
                         captured.append(captured_native)
                         analysis_sources.append(captured_native)
                 returncode = process_returncode(process.termination) if process else None
@@ -2269,13 +2262,13 @@ class AnalysisRuntime:
                     raise RuntimeFailure(
                         "MISSING_OR_CHANGED_INPUT", f"Source could not be resolved: {source.path}"
                     ) from exc
-                digest, size, file_count = hash_path(
+                digest, size, directory_count = hash_path(
                     path,
                     max_bytes=limits.max_input_bytes - total_size,
                     max_files=limits.max_input_files - total_files,
                 )
                 total_size += size
-                total_files += file_count
+                total_files += 1 if directory_count is None else directory_count
                 if source.expected_sha256 and digest != source.expected_sha256:
                     raise RuntimeFailure(
                         "MISSING_OR_CHANGED_INPUT", f"SHA-256 mismatch: {source.path}"
@@ -2288,6 +2281,7 @@ class AnalysisRuntime:
                         source.format or self._sniff(path),
                         source.producer,
                         "input" if len(sources) == 1 else f"input-{source_index + 1:04d}",
+                        directory_file_count=directory_count,
                     )
                 )
         # Admit the entire request before allocating any bundle. Pin every source so
@@ -2389,6 +2383,7 @@ class AnalysisRuntime:
             source.format,
             source.producer,
             source.role,
+            directory_file_count=len(selection.members),
         )
 
     def _stage_evidence_bundle(self, selection: EvidenceSelection, destination: Path) -> None:
