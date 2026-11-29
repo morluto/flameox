@@ -1213,9 +1213,11 @@ class AnalysisRuntime:
                     )
                 else:
                     for native in resolved_artifacts:
-                        native.role = f"capture-{sequence_number:04d}/{native.role}"
-                        captured.append(native)
-                        analysis_sources.append(native)
+                        captured_native = replace(
+                            native, role=f"capture-{sequence_number:04d}/{native.role}"
+                        )
+                        captured.append(captured_native)
+                        analysis_sources.append(captured_native)
                 returncode = process_returncode(process.termination) if process else None
                 verdict = assess_capture(
                     returncode,

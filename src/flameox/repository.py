@@ -13,7 +13,7 @@ import stat
 import tempfile
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -331,14 +331,15 @@ class EvidenceRepository:
         artifacts: list[NativeSource] = []
         logical: list[LogicalSource] = []
         for index, (source, members) in enumerate(zip(sources, groups, strict=True)):
-            role = f"source-{index + 1:04d}/{source.role}" if namespace else source.role
+            prefix = f"source-{index + 1:04d}/" if namespace else ""
             indices = list(range(len(artifacts), len(artifacts) + len(members)))
-            for relative, member in members:
-                member.role = role if relative is None else f"{role}:{relative}"
-                artifacts.append(member)
+            artifacts.extend(
+                replace(member, role=prefix + member.role) if namespace else member
+                for _, member in members
+            )
             logical.append(
                 LogicalSource(
-                    role=role,
+                    role=prefix + source.role,
                     sha256=source.sha256,
                     size_bytes=source.size_bytes,
                     format=source.format,

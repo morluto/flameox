@@ -15,7 +15,7 @@ from flameox.runtime_contracts import RuntimeFailure
 from flameox.runtime_errors import DomainError, ErrorCode
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class NativeSource:
     path: Path
     sha256: str
