@@ -14,17 +14,29 @@ from flameox.runtime_contracts import PathSource, RuntimeFailure
 
 
 @pytest.mark.parametrize("operation", ["preview_artifact", "inspect_gpu_launches"])
-@given(fractions=st.lists(st.integers(0, 999_999_999), min_size=1, max_size=8))
-@example(fractions=[1, 2, 123_456_789])
+@given(
+    samples=st.lists(
+        st.tuples(st.integers(0, 999_999_999), st.none() | st.integers(-(2**63), 2**63 - 1)),
+        min_size=1,
+        max_size=8,
+    )
+)
+@example(samples=[(1, -(2**63)), (2, 2**63 - 1), (123_456_789, -1), (0, None), (0, 1_000)])
 @settings(max_examples=12, deadline=None)
 def test_parquet_preserves_nanosecond_times_in_nested_rows(
-    operation: str, fractions: list[int]
+    operation: str, samples: list[tuple[int, int | None]]
 ) -> None:
     with TemporaryDirectory() as directory:
         bundle = Path(directory)
         path = bundle / "CUDA_GPU_KERN_SUM.parquet"
-        fields = pa.struct([("clock", pa.time64("ns")), ("instant", pa.timestamp("ns", "UTC"))])
-        values = [None, *[{"clock": n, "instant": n} for n in fractions]]
+        fields = pa.struct(
+            [
+                ("clock", pa.time64("ns")),
+                ("instant", pa.timestamp("ns", "UTC")),
+                ("elapsed", pa.duration("ns")),
+            ]
+        )
+        values = [None, *[{"clock": n, "instant": n, "elapsed": t} for n, t in samples]]
         pq.write_table(pa.table({"samples": pa.array([values], type=pa.list_(fields))}), path)
         source = (
             PathSource(path=str(path), format="parquet")
@@ -39,8 +51,12 @@ def test_parquet_preserves_nanosecond_times_in_nested_rows(
     assert page["blocks"][1]["rows"][0]["samples"] == [
         None,
         *[
-            {"clock": f"00:00:00.{n:09d}", "instant": f"1970-01-01 00:00:00.{n:09d}Z"}
-            for n in fractions
+            {
+                "clock": f"00:00:00.{n:09d}",
+                "instant": f"1970-01-01 00:00:00.{n:09d}Z",
+                "elapsed": str(t) if t is not None else None,
+            }
+            for n, t in samples
         ],
     ]
 

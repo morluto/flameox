@@ -32,9 +32,8 @@ def open_parquet(path: Path) -> Iterator[pq.ParquetFile]:
 
 
 def _projection_type(dtype: pa.DataType) -> pa.DataType:
-    # Python time and datetime stop at microseconds. Format finer values in
-    # Arrow, including those nested in Parquet records and collections.
-    if isinstance(dtype, pa.Time64Type | pa.TimestampType) and dtype.unit == "ns":
+    # Format nanoseconds before Python's temporal types lose precision.
+    if isinstance(dtype, pa.Time64Type | pa.TimestampType | pa.DurationType) and dtype.unit == "ns":
         return pa.string()
     if isinstance(dtype, pa.StructType):
         return pa.struct([field.with_type(_projection_type(field.type)) for field in dtype])
