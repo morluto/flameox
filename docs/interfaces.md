@@ -413,6 +413,8 @@ under `XDG_CONFIG_HOME` (default `~/.config`). Within a selected directory, an e
 Relative override paths are relative to the setup/update working directory. These commands edit
 the selected user configuration; they do not establish whether project or administrator policy
 overrides that registration in a running client.
+Setup and update use the client's document grammar when editing individual keys and values.
+Strict JSON clients accept literal Unicode line and paragraph separators inside strings.
 OpenCode JSON/JSONC files retain their comments and unrelated settings while setup creates or
 updates the `mcp.flameox` entry. OpenCode JSONC accepts JSON5 whitespace, including U+FEFF between
 tokens. Ambiguous duplicate JSON or JSONC keys and configuration nesting beyond

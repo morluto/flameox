@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
-
-import json5
+from typing import Any
 
 from flameox.providers.environment import SetupFailure
 
@@ -97,7 +97,9 @@ def _jsonc_value_end(source: str, index: int) -> int:
     return index
 
 
-def _jsonc_object_properties(source: str, object_start: int) -> tuple[list[_JsoncProperty], int]:
+def _jsonc_object_properties(
+    source: str, object_start: int, decode: Callable[[str], Any]
+) -> tuple[list[_JsoncProperty], int]:
     if object_start == len(source) or source[object_start] != "{":
         raise SetupFailure("Client configuration must contain a JSON object.")
     properties: list[_JsoncProperty] = []
@@ -106,7 +108,7 @@ def _jsonc_object_properties(source: str, object_start: int) -> tuple[list[_Json
         key_start = index
         if source[index] in "\"'":
             key_end = _jsonc_string_end(source, index)
-            key = json5.loads(source[index:key_end])
+            key = decode(source[index:key_end])
             if not isinstance(key, str):
                 raise SetupFailure("Client configuration contains an invalid property name.")
         else:
@@ -119,7 +121,7 @@ def _jsonc_object_properties(source: str, object_start: int) -> tuple[list[_Json
                 key_end += 1
             # The full document already passed JSON5 validation. Decode identifiers
             # with the same grammar, including escapes and Unicode combining marks.
-            key = next(iter(json5.loads("{" + source[index:key_end] + ":null}")))
+            key = next(iter(decode("{" + source[index:key_end] + ":null}")))
         index = _jsonc_skip_trivia(source, key_end)
         if index == len(source) or source[index] != ":":
             raise SetupFailure("Client configuration is missing a property separator.")
@@ -186,8 +188,10 @@ def _updated_value(source: str, original: object, value: object) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _update_fields(source: str, start: int, fields: dict[str, object], indent: str) -> str:
-    properties, end = _jsonc_object_properties(source, start)
+def _update_fields(
+    source: str, start: int, fields: dict[str, object], indent: str, decode: Callable[[str], Any]
+) -> str:
+    properties, end = _jsonc_object_properties(source, start, decode)
     by_name = {item.key: item for item in properties}
     missing = [key for key in fields if key not in by_name]
     if missing:
@@ -198,14 +202,16 @@ def _update_fields(source: str, start: int, fields: dict[str, object], indent: s
     for prop in reversed(properties):
         if prop.key in fields:
             token = source[prop.value_start : prop.value_end]
-            updated = _updated_value(token, json5.loads(token), fields[prop.key])
+            updated = _updated_value(token, decode(token), fields[prop.key])
             source = source[: prop.value_start] + updated + source[prop.value_end :]
     return source
 
 
-def update_mcp_entry(source: str, section_name: str, entry: dict[str, object]) -> str:
+def update_mcp_entry(
+    source: str, section_name: str, entry: dict[str, object], decode: Callable[[str], Any]
+) -> str:
     root_start = _jsonc_skip_trivia(source, 0)
-    root_properties, root_end = _jsonc_object_properties(source, root_start)
+    root_properties, root_end = _jsonc_object_properties(source, root_start, decode)
     root_indent = (
         _jsonc_line_indent(source, root_properties[0].key_start, "  ") if root_properties else "  "
     )
@@ -224,7 +230,7 @@ def update_mcp_entry(source: str, section_name: str, entry: dict[str, object]) -
         )
 
     section_start = _jsonc_skip_trivia(source, section.value_start)
-    section_properties, section_end = _jsonc_object_properties(source, section_start)
+    section_properties, section_end = _jsonc_object_properties(source, section_start, decode)
     entry_indent = (
         _jsonc_line_indent(source, section_properties[0].key_start, f"{root_indent}  ")
         if section_properties
@@ -233,7 +239,7 @@ def update_mcp_entry(source: str, section_name: str, entry: dict[str, object]) -
     existing = next((item for item in section_properties if item.key == "flameox"), None)
     if existing is not None:
         if source[existing.value_start] == "{":
-            return _update_fields(source, existing.value_start, entry, entry_indent)
+            return _update_fields(source, existing.value_start, entry, entry_indent, decode)
         rendered_entry = json.dumps(entry, ensure_ascii=False, indent=2)
         rendered_entry = rendered_entry.replace(chr(10), chr(10) + entry_indent)
         return f"{source[: existing.value_start]}{rendered_entry}{source[existing.value_end :]}"

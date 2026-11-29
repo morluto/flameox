@@ -53,6 +53,13 @@ class SetupClient(StrEnum):
     GEMINI = "gemini"
     ANTIGRAVITY = "antigravity"
 
+    def decode_configuration(self, source: str) -> Any:
+        if self is SetupClient.CODEX:
+            return tomlkit.parse(source)
+        if self is SetupClient.OPENCODE:
+            return json5.loads(source, allow_duplicate_keys=False)
+        return json.loads(source, object_pairs_hook=unique_json_object)
+
     @property
     def server_section(self) -> str:
         if self is SetupClient.CODEX:
@@ -210,7 +217,9 @@ class ClientInstallation:
                 if self.client is SetupClient.OPENCODE
                 else {"args": updated[1:]}
             )
-            content = update_mcp_entry(self.original, self.client.server_section, fields)
+            content = update_mcp_entry(
+                self.original, self.client.server_section, fields, self.client.decode_configuration
+            )
         return ClientUpdatePlan(
             ClientSetupPlan(self.client, self.path, action, True, self.original, content),
             self.version,
@@ -313,13 +322,7 @@ def _parse_client_configuration(
     client: SetupClient, path: Path, source: str
 ) -> MutableMapping[str, Any]:
     try:
-        document = (
-            tomlkit.parse(source)
-            if client is SetupClient.CODEX
-            else json5.loads(source, allow_duplicate_keys=False)
-            if client is SetupClient.OPENCODE
-            else json.loads(source, object_pairs_hook=unique_json_object)
-        )
+        document = client.decode_configuration(source)
     except (ValueError, RecursionError, TOMLKitError) as error:
         raise SetupFailure(f"Could not read {client.display_name} configuration: {path}") from error
     if not isinstance(document, MutableMapping):
@@ -380,7 +383,7 @@ def _json_plan(
     if source is None:
         content = json.dumps({section_name: {"flameox": entry}}, indent=2, sort_keys=True) + "\n"
     else:
-        content = update_mcp_entry(source, section_name, entry)
+        content = update_mcp_entry(source, section_name, entry, client.decode_configuration)
     return source, content, action
 
 
