@@ -1956,8 +1956,10 @@ class AnalysisRuntime:
         if preserved_sources is not None:
             sources = preserved_sources
         elif isinstance(preserved, Mapping):
-            projection = self.read_evidence_agent_projection(str(preserved["evidence_id"]))
-            sources = projection["analysis_sources"]
+            sources = [
+                source.model_dump(mode="json")
+                for source in self.evidence_replay_sources(str(preserved["evidence_id"]))
+            ]
         else:
             sources = cached.replay_sources
         return self._page_request(cached.manifest_body, sources, continuation)
@@ -2319,6 +2321,14 @@ class AnalysisRuntime:
             raise RuntimeFailure(
                 "REPOSITORY_IO_FAILURE", "The requested evidence projection could not be read."
             ) from exc
+
+    def evidence_replay_sources(self, evidence_id: str) -> list[EvidenceSource]:
+        """Resolve a complete ordered handoff from the manifest before verifying payloads."""
+        self._require_active_session()
+        try:
+            return self.repository.replay_sources(evidence_id)
+        except RepositoryError as error:
+            raise self._repository_failure(error) from error
 
     def _repository_failure(
         self,

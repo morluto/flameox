@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -217,16 +218,121 @@ def test_client_configuration_decode_errors_have_a_cli_diagnostic(
     assert configuration.read_bytes() == b'{"bad":"\xff"}'
 
 
-def test_cli_analyze_without_a_complete_handoff_names_subset_replay(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from flameox.runtime import AnalysisRuntime
+@pytest.mark.process
+@settings(max_examples=4, deadline=None)
+@given(label=st.text(alphabet="ab01é中", min_size=1, max_size=12), seed=st.integers(0, 255))
+def test_cli_replay_verifies_only_selected_native_inputs(label: str, seed: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        store = root / "store"
+        env = {"FLAMEOX_DATA_DIR": str(store)}
+        runner = CliRunner()
+        workload = [sys.executable, "-c", "import sys; print(sys.argv[1])"]
+        lines = {"baseline": f"first-{label}", "candidate": f"second-{label}"}
+        oracle_line = f"oracle-{label}"
+        design = {
+            "cases": [
+                {"name": "baseline"},
+                {"name": "candidate", "argv": [*workload, lines["candidate"]]},
+            ],
+            "seed": seed,
+            "blocks": 1,
+            "metric": "wall_time_ns",
+            "estimand": "mean_difference",
+            "practical_threshold": 0,
+            "semantic_oracle": [*workload, oracle_line],
+        }
+        captured = runner.invoke(
+            app,
+            [
+                "capture",
+                "--provider",
+                "direct",
+                "--cwd",
+                str(root),
+                "--console-output",
+                "full",
+                "--experiment",
+                json.dumps(design),
+                "--preserve",
+                "--",
+                *workload,
+                lines["baseline"],
+            ],
+            env=env,
+        )
+        assert captured.exit_code == 0, captured.output
+        capture = json.loads(captured.stdout)
+        expected = [lines[item["case"]] for item in capture["capture"]["executions"]]
+        evidence_id = capture["preserved"]["evidence_id"]
+        bundle = store / "evidence" / "sha256" / evidence_id[:2] / evidence_id
 
-    def empty_handoff(self: AnalysisRuntime, evidence_id: str) -> dict[str, object]:
-        return {"analysis_sources": []}
+        def payload(line: str) -> Path:
+            digest = hashlib.sha256(f"{line}\n".encode()).hexdigest()
+            return store / "artifacts" / "sha256" / digest[:2] / digest / "payload"
 
-    monkeypatch.setattr(AnalysisRuntime, "read_evidence_agent_projection", empty_handoff)
-    result = CliRunner().invoke(app, ["analyze", "preview_artifact", "--evidence", "ev-test"])
+        replay = [
+            "analyze",
+            "preview_artifact",
+            "--evidence",
+            evidence_id,
+            "--limits",
+            '{"max_rows":1}',
+        ]
+        for damaged in (bundle / "data" / "analysis.json", payload(oracle_line)):
+            original = damaged.read_bytes()
+            try:
+                damaged.write_bytes(b"damaged")
+                inspected = runner.invoke(app, ["evidence", "show", evidence_id], env=env)
+                assert inspected.exit_code == 1
+                assert json.loads(inspected.stderr)["code"] == "REPOSITORY_CORRUPTION"
+
+                page = runner.invoke(app, replay, env=env)
+                assert page.exit_code == 0, page.output
+                first = json.loads(page.stdout)
+                resumed = runner.invoke(app, first["next_page"]["argv"], env=env)
+                assert resumed.exit_code == 0, resumed.output
+                second = json.loads(resumed.stdout)
+                assert [
+                    item["blocks"][1]["rows"][0]["text"] for item in (first, second)
+                ] == expected
+                assert "next_page" not in second
+            finally:
+                damaged.write_bytes(original)
+
+        payload(expected[0]).write_bytes(b"damaged")
+        rejected = runner.invoke(app, replay, env=env)
+        assert rejected.exit_code == 1
+        assert json.loads(rejected.stderr)["code"] == "REPOSITORY_CORRUPTION"
+
+
+@pytest.mark.process
+def test_cli_analyze_without_a_complete_handoff_names_subset_replay(tmp_path: Path) -> None:
+    runner = CliRunner()
+    captured = runner.invoke(
+        app,
+        [
+            "capture",
+            "--provider",
+            "observations",
+            "--operation",
+            "summarize_failures",
+            "--cwd",
+            str(tmp_path),
+            "--console-output",
+            "full",
+            "--preserve",
+            "--",
+            sys.executable,
+            "-c",
+            "print('diagnostic only')",
+        ],
+    )
+    assert captured.exit_code == 1
+    capture = json.loads(captured.stdout)
+    assert capture["analysis_failure"]["details"]["analysis_source_count"] == 0
+    evidence_id = capture["preserved"]["evidence_id"]
+    result = runner.invoke(app, ["analyze", "preview_artifact", "--evidence", evidence_id])
     assert result.exit_code == 1
     payload = json.loads(result.stderr)
     assert payload["code"] == "INVALID_INPUT"

@@ -204,10 +204,10 @@ a drive, root, backslash, or parent traversal. Analysis rejects a native directo
 A bundle cannot contain both a file `a` and another file `a/b`. Readers reject impossible
 layouts as repository corruption before materialization.
 
-Analysis first selects manifest metadata and admits the aggregate input and scratch budgets.
-Only then does it verify the selected payloads and materialize directory members. Unselected
-payloads and derived analysis data are not read by source selection; full evidence/inspection reads
-still verify the complete bundle. Materialization uses bounded copies into session-owned staging
+CLI replay and preserved continuations select the recorded inputs from manifest metadata.
+Analysis admits the aggregate input and scratch budgets before verifying the selected payloads
+and materializing directory members. Full evidence inspection verifies the complete bundle,
+including other payloads and derived analysis data. Materialization uses bounded copies into session-owned staging
 and never writes more native bytes than admitted.
 
 Corruption remains fail-closed. Runtime errors include the selected configuration source, a

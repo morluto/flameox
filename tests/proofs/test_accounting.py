@@ -16,6 +16,7 @@ import pytest
         ("recursive_attribution", ["unsat"] * 2),
         ("request_limits", ["unsat"]),
         ("query_pagination", ["unsat"] * 2),
+        ("replay_admission", ["sat", "unsat", "unsat", "unsat"]),
         ("scratch_files", ["unsat"]),
         ("native_input", ["unsat"] * 4),
         ("converter_inventory_bound", ["sat", "unsat", "unsat"]),
