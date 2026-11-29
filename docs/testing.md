@@ -92,6 +92,10 @@ the full sample. The argument applies independently to bytes and files. Generate
 directory layouts cover overlapping request activity, an already settled subtree,
 and writable roots nested inside a capture reservation.
 
+Broker process tests hold a live or final storage sample open while an unrelated loop task
+runs. The POSIX cancellation case holds the sample until the child receives its termination
+signal and checks that the caller's receipt waits for both to settle.
+
 ## Evidence and limits
 
 Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with

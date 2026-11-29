@@ -37,6 +37,7 @@ from flameox.process_models import (
     UnreportedProcessTermination,
 )
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.scratch_usage import TreeScanFailure, bounded_tree_size
 from tests.support.processes import process_is_alive, wait_for_pid_file
 
 pytestmark = [pytest.mark.integration, pytest.mark.process, pytest.mark.serial]
@@ -636,6 +637,134 @@ async def test_writable_baseline_controls_process_admission(
         assert resources.observed_file_limit == (file_limit if file_ceiling else None)
         assert resources.writable_root_growth_bytes == {}
         assert f"writable_root_growth:{root}" in resources.unavailable_metrics
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("final_staging", [False, True], ids=["live-growth", "final-staging"])
+@settings(max_examples=3, deadline=None)
+@given(size=st.integers(1, 32))
+async def test_broker_storage_samples_allow_other_loop_work(final_staging: bool, size: int) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        staging = root / "staging"
+        writable = staging / "writable"
+        writable.mkdir(parents=True)
+        (writable / "existing").write_bytes(b"a" * size)
+        selected = staging if final_staging else writable
+        loop = asyncio.get_running_loop()
+        sample_started = asyncio.Event()
+        other_request_ran = threading.Event()
+        progress: list[bool] = []
+        scans = 0
+
+        def sample(
+            path: Path, *, max_files: int, exclude: tuple[Path, ...] = ()
+        ) -> int | TreeScanFailure:
+            nonlocal scans
+            if path == selected:
+                scans += 1
+                if scans == 2:
+                    loop.call_soon_threadsafe(sample_started.set)
+                    progress.append(other_request_ran.wait(1.0))
+            return bounded_tree_size(path, max_files=max_files, exclude=exclude)
+
+        async def unrelated_request() -> None:
+            await sample_started.wait()
+            other_request_ran.set()
+
+        patch.setattr("flameox.execution.bounded_tree_size", sample)
+        job = request(
+            root,
+            "-c",
+            "pass",
+            resource_policy=ResourcePolicy(
+                filesystem_path=root,
+                staging_root=staging,
+                writable_roots=(writable,),
+                maximum_writable_growth_bytes=1024,
+                minimum_free_bytes=0,
+            ),
+        )
+        with anyio.fail_after(4):
+            outcome, _ = await asyncio.gather(SubprocessBroker().run(job), unrelated_request())
+        assert isinstance(outcome.process.termination, ExitedProcessTermination)
+        assert outcome.process.termination.exit_code == 0
+        assert progress == [True]
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="Requires observable POSIX signal handling")
+async def test_cancel_signals_the_child_and_joins_pending_storage_sample(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    writable = root / "writable"
+    writable.mkdir()
+    loop = asyncio.get_running_loop()
+    sample_started = asyncio.Event()
+    release_sample = threading.Event()
+    scans = 0
+    receipts: list[ProcessCancelledError] = []
+    scope = anyio.CancelScope()
+
+    def sample(
+        path: Path, *, max_files: int, exclude: tuple[Path, ...] = ()
+    ) -> int | TreeScanFailure:
+        nonlocal scans
+        if path == writable:
+            scans += 1
+            if scans == 2:
+                loop.call_soon_threadsafe(sample_started.set)
+                if not release_sample.wait(8):
+                    raise TimeoutError("test did not release the writable sample")
+        return bounded_tree_size(path, max_files=max_files, exclude=exclude)
+
+    job = request(
+        root,
+        "-c",
+        """
+import os
+import signal
+import time
+from pathlib import Path
+
+def terminate(*_):
+    Path('signalled').write_text(str(os.getpid()))
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, terminate)
+Path('ready').write_text(str(os.getpid()))
+time.sleep(30)
+""",
+        timeout_seconds=None,
+        resource_policy=ResourcePolicy(
+            filesystem_path=root,
+            writable_roots=(writable,),
+            maximum_writable_growth_bytes=1024,
+            minimum_free_bytes=0,
+        ),
+    )
+
+    async def execute() -> None:
+        with scope, pytest.raises(ProcessCancelledError) as cancelled:
+            await SubprocessBroker().run(job)
+        receipts.append(cancelled.value)
+
+    with pytest.MonkeyPatch.context() as patch, anyio.fail_after(6):
+        patch.setattr("flameox.execution.bounded_tree_size", sample)
+        async with anyio.create_task_group() as group:
+            group.start_soon(execute)
+            try:
+                await sample_started.wait()
+                pid = await wait_for_pid_file(root / "ready")
+                scope.cancel()
+                assert await wait_for_pid_file(root / "signalled") == pid
+                assert not receipts
+            finally:
+                release_sample.set()
+
+    assert len(receipts) == 1
+    assert receipts[0].process.cleanup_complete
+    assert receipts[0].process.cancellation_cause is ProcessCancellationCause.CALLER_CANCELLED
+    assert not process_is_alive(pid)
 
 
 @pytest.mark.anyio

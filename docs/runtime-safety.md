@@ -71,6 +71,9 @@ its descriptor use independent of tree depth. Staging growth excludes writable s
 Read failures make the broker measurement unavailable. A scan that encounters an extra regular
 file reports the configured file-count ceiling. A byte-limit termination retains the triggering
 growth sample. Read failures prevent admission when session scratch usage cannot be established.
+After launch, storage polling and the final tree sample run off the broker event loop.
+Process cleanup can signal the child during a pending sample and joins the sample before
+returning the receipt.
 Enforcement is sampled, not an atomic filesystem snapshot or strict disk
 quota. When a process exits before its RSS can be read, the broker keeps the other readings
 from that sample. A permission failure during enumeration or measurement marks `peak_rss_bytes`

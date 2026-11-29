@@ -1064,7 +1064,7 @@ class SubprocessBroker:
         # and once more when the stop notification arrives between samples.
         while True:
             try:
-                free = shutil.disk_usage(policy.filesystem_path).free
+                free = (await asyncio.to_thread(shutil.disk_usage, policy.filesystem_path)).free
             except OSError:
                 unavailable.add("minimum_free_bytes")
                 free = None
@@ -1094,7 +1094,7 @@ class SubprocessBroker:
             ):
                 cause = ProcessCancellationCause.MEMORY_LIMIT_EXCEEDED
             elif policy.maximum_writable_growth_bytes is not None:
-                growth = self._writable_growth(baseline)
+                growth = await asyncio.to_thread(self._writable_growth, baseline)
                 if isinstance(growth, TreeScanFailure):
                     unavailable.add("writable_root_growth_bytes")
                     cause = _WRITABLE_SCAN_FAILURE_CAUSES[growth]
@@ -1102,7 +1102,8 @@ class SubprocessBroker:
                     cause = ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED
                     triggering_growth = growth
             if cause is not None:
-                summary = self._resource_summary(
+                summary = await asyncio.to_thread(
+                    self._resource_summary,
                     baseline,
                     minimum_free=minimum_free,
                     peak_rss=peak_rss,
@@ -1115,7 +1116,8 @@ class SubprocessBroker:
                 break
             with suppress(TimeoutError):
                 await asyncio.wait_for(stop.wait(), timeout=interval)
-        return self._resource_summary(
+        return await asyncio.to_thread(
+            self._resource_summary,
             baseline,
             minimum_free=minimum_free,
             peak_rss=peak_rss,
