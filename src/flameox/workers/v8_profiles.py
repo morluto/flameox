@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any, NoReturn, cast
@@ -352,7 +352,6 @@ class _Frame:
     line: int
     column: int
     script_id: str | None
-    symbolization: str = field(compare=False)
 
     @property
     def location(self) -> tuple[str, str, int, int]:
@@ -375,7 +374,7 @@ def _frame(call_frame: dict[str, Any]) -> _Frame:
     if min(line, column) < -1:
         _malformed("V8 profile coordinates must be zero-based or -1 when unavailable.")
     return _Frame(
-        function=function if isinstance(function, str) and function else "(anonymous)",
+        function=function if isinstance(function, str) else "",
         file=url if isinstance(url, str) else "",
         line=line,
         column=column,
@@ -383,16 +382,6 @@ def _frame(call_frame: dict[str, Any]) -> _Frame:
             str(script_id)
             if isinstance(script_id, (str, int)) and not isinstance(script_id, bool)
             else None
-        ),
-        symbolization=(
-            "complete"
-            if isinstance(function, str)
-            and function
-            and isinstance(url, str)
-            and url
-            and url != "internal"
-            and not url.startswith("node:")
-            else "partial"
         ),
     )
 
@@ -413,6 +402,7 @@ def _frame_row(frame: _Frame, artifact_id: str, *, ambiguous: bool) -> dict[str,
         identity.update(artifact_id=artifact_id, disambiguator=module)
     return {
         **location,
+        "function": frame.function or "(anonymous)",
         "frame_id": digest_model(identity),
         "module": module,
         "address": None,
@@ -422,7 +412,14 @@ def _frame_row(frame: _Frame, artifact_id: str, *, ambiguous: bool) -> dict[str,
         "source_state_id": None,
         "artifact_id": artifact_id,
         "inlined": False,
-        "symbolization": frame.symbolization,
+        "symbolization": (
+            "complete"
+            if frame.function
+            and frame.file
+            and frame.file != "internal"
+            and not frame.file.startswith("node:")
+            else "partial"
+        ),
     }
 
 
