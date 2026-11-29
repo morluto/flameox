@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -48,7 +49,8 @@ def parse_otlp(
     request = ExportTraceServiceRequest()
     if payload.lstrip().startswith(b"{"):
         try:
-            json_format.Parse(payload.decode("utf-8"), request, ignore_unknown_fields=False)
+            document = json.loads(payload.decode("utf-8"), object_pairs_hook=_otlp_json_object)
+            json_format.ParseDict(document, request, ignore_unknown_fields=False)
         except Exception:
             # Protobuf tag/length bytes can resemble whitespace followed by a JSON object.
             request.Clear()
@@ -61,6 +63,18 @@ def parse_otlp(
             ErrorCode.DECODE_FAILURE, "Malformed OTLP protobuf or protobuf JSON."
         ) from error
     return _normalize(request, row_limit=row_limit, start_ns=start_ns, end_ns=end_ns)
+
+
+def _otlp_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate OTLP JSON field")
+    # OTLP uses hex for identifiers. ProtoJSON expects base64 for every bytes field.
+    for key, width in (("traceId", 32), ("spanId", 16), ("parentSpanId", 16)):
+        value = fields.get(key)
+        if isinstance(value, str) and len(value) == width and re.fullmatch(r"[0-9a-fA-F]+", value):
+            fields[key] = base64.b64encode(bytes.fromhex(value)).decode("ascii")
+    return fields
 
 
 def _normalize(
