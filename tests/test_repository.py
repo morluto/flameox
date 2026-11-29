@@ -6,7 +6,8 @@ import hashlib
 import json
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -255,17 +256,35 @@ def test_repository_rejects_symlinked_evidence_data(tmp_path: Path, member: str)
         runtime.close()
 
 
-@pytest.mark.parametrize("nested", [False, True])
-def test_first_preservation_creates_missing_data_directory_ancestors(
-    tmp_path: Path, nested: bool
+@pytest.mark.parametrize(
+    "existing",
+    [
+        (),
+        *product(
+            (".", "artifacts", "artifacts/sha256"),
+            (".", "evidence", "evidence/sha256"),
+            (".", ".staging", ".staging/owner"),
+        ),
+    ],
+)
+def test_valid_first_use_layout_stays_unmodified_until_preservation(
+    tmp_path: Path, existing: tuple[str, ...]
 ) -> None:
-    store = tmp_path / "missing" / "parent" / "store" if nested else tmp_path / "store"
+    store = tmp_path / "missing" / "parent" / "store"
+    for relative in existing:
+        (store / relative).mkdir(parents=True, exist_ok=True)
     artifact = tmp_path / "native.txt"
     artifact.write_text("native evidence")
     runtime = AnalysisRuntime(evidence_directory=store)
     try:
+        before = sorted(tmp_path.rglob("*"))
+        assert runtime.query_evidence()["inventory_status"] == "absent"
+        with pytest.raises(RuntimeFailure) as missing:
+            runtime.read_evidence("0" * 64)
+        assert missing.value.code == "MISSING_EVIDENCE"
         result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-        assert not store.exists()
+        assert sorted(tmp_path.rglob("*")) == before
+
         preserved = runtime.preserve_evidence(result["analysis_id"])
         assert (
             runtime.read_evidence(preserved["evidence_id"])["body"]["evidence_kind"] == "analysis"
@@ -275,27 +294,49 @@ def test_first_preservation_creates_missing_data_directory_ancestors(
 
 
 @pytest.mark.parametrize(
-    "relative", ["artifacts", "artifacts/sha256", "evidence", "evidence/sha256", ".staging"]
+    "relative",
+    [
+        ".",
+        "artifacts",
+        "artifacts/sha256",
+        "evidence",
+        "evidence/sha256",
+        ".staging",
+        "artifacts/unrelated",
+    ],
 )
-def test_initialization_rejects_symlinked_layout_before_writing(
-    tmp_path: Path, relative: str
+@pytest.mark.parametrize("kind", ["file", "symlink", "dangling"])
+def test_metadata_less_malformed_layout_is_corrupt_for_reads_and_publication(
+    tmp_path: Path, relative: str, kind: str
 ) -> None:
     store = tmp_path / "store"
-    outside = tmp_path / "outside"
-    outside.mkdir()
     selected = store / relative
     selected.parent.mkdir(parents=True, exist_ok=True)
-    selected.symlink_to(outside, target_is_directory=True)
+    if kind == "file":
+        selected.write_bytes(b"existing contents")
+    else:
+        outside = tmp_path / "outside"
+        if kind == "symlink":
+            outside.mkdir()
+        selected.symlink_to(outside, target_is_directory=True)
     artifact = tmp_path / "native.txt"
     artifact.write_text("native")
     runtime = AnalysisRuntime(evidence_directory=store)
     try:
         result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.preserve_evidence(result["analysis_id"])
-        assert failure.value.code == "REPOSITORY_CORRUPTION"
-        assert list(outside.iterdir()) == []
-        assert not (store / "repository.json").exists()
+        before = sorted(tmp_path.rglob("*"))
+        actions: tuple[Callable[[], object], ...] = (
+            runtime.query_evidence,
+            lambda: runtime.read_evidence("0" * 64),
+            lambda: runtime.preserve_evidence(result["analysis_id"]),
+        )
+        for action in actions:
+            with pytest.raises(RuntimeFailure) as failure:
+                action()
+            assert failure.value.code == "REPOSITORY_CORRUPTION"
+        assert sorted(tmp_path.rglob("*")) == before
+        if kind == "file":
+            assert selected.read_bytes() == b"existing contents"
     finally:
         runtime.close()
 
