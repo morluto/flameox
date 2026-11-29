@@ -144,6 +144,16 @@ def analysis_arguments(spec: Operation) -> type[AnalysisArguments]:
                 description=f"Ordered artifacts in these formats: {', '.join(spec.formats)}.",
                 min_length=spec.minimum_sources,
                 max_length=spec.maximum_sources,
+                json_schema_extra={
+                    "if": {"minItems": 2},
+                    "then": {
+                        "items": {
+                            "properties": {"format": {"enum": [spec.multiple_source_format, None]}}
+                        }
+                    },
+                }
+                if spec.multiple_source_format is not None
+                else None,
             ),
         ),
     )
