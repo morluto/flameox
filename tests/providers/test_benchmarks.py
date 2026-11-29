@@ -816,12 +816,13 @@ def test_pyperf_capture_binds_native_output_before_analysis(tmp_path: Path) -> N
                         "warmups": 0,
                         "loops": 1,
                         "min_time": 0.001,
-                        "name": "startup",
+                        "name": "startup - warm",
                     },
                 ),
                 "summarize_benchmarks",
             )
             assert result["provider"]["id"] == "pyperf"
+            assert result["blocks"][1]["rows"][0]["benchmark"] == "startup - warm"
             assert result["blocks"][0]["values"]["measurement_count"] == 1
             assert result["inputs"][0]["format"] == "pyperf"
             assert result["capture"]["executions"][0]["argv"] == [
