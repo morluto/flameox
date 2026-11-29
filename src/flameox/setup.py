@@ -326,23 +326,34 @@ def _parse_client_configuration(
         raise SetupFailure(
             f"{client.display_name} configuration must contain a JSON object: {path}"
         )
+    section = document.get(client.server_section)
+    if isinstance(section, MutableMapping):
+        entry = section.get("flameox")
+        if isinstance(entry, MutableMapping) and _uses_remote_transport(client, entry):
+            raise SetupFailure(
+                f"The {client.display_name} Flameox registration contains HTTP transport settings "
+                f"in {path}. "
+                "Move or remove that registration before configuring the local stdio launcher."
+            )
+    return document
+
+
+def _uses_remote_transport(client: SetupClient, entry: MutableMapping[str, Any]) -> bool:
     if client is SetupClient.CODEX:
-        servers = document.get("mcp_servers")
-        entry = servers.get("flameox") if isinstance(servers, MutableMapping) else None
-        http_fields = {
+        return not {
             "url",
             "http_headers",
             "env_http_headers",
             "bearer_token",
             "bearer_token_env_var",
             "oauth_resource",
-        }
-        if isinstance(entry, MutableMapping) and http_fields.intersection(entry):
-            raise SetupFailure(
-                f"The Codex Flameox registration contains HTTP transport settings in {path}. "
-                "Move or remove that registration before configuring the local stdio launcher."
-            )
-    return document
+        }.isdisjoint(entry)
+    if client is SetupClient.GEMINI and ("url" in entry or "httpUrl" in entry):
+        return True
+    return client in (SetupClient.CLAUDE, SetupClient.GEMINI) and entry.get("type") in (
+        "http",
+        "sse",
+    )
 
 
 def _environment_text(value: str) -> str:

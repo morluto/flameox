@@ -493,3 +493,42 @@ def test_codex_remote_settings_never_become_a_mixed_stdio_registration(
             read_client_installations([client], home=tmp_path)
         assert "private-value" not in str(setup.value) + str(update.value)
         assert plan.path.read_text() == source
+
+
+@pytest.mark.parametrize(
+    ("client", "remote"),
+    [
+        (SetupClient.CLAUDE, {"type": "http", "url": "https://private.invalid/"}),
+        (SetupClient.CLAUDE, {"type": "sse", "url": "https://private.invalid/"}),
+        (SetupClient.GEMINI, {"url": "https://private.invalid/"}),
+        (SetupClient.GEMINI, {"httpUrl": "https://private.invalid/"}),
+        (SetupClient.GEMINI, {"type": "http", "url": "https://private.invalid/"}),
+        (SetupClient.GEMINI, {"type": "sse", "url": "https://private.invalid/"}),
+    ],
+)
+def test_native_remote_selection_is_checked_even_with_a_matching_local_pin(
+    tmp_path: Path, client: SetupClient, remote: dict[str, str]
+) -> None:
+    (plan,) = plan_client_setup([client], [], home=tmp_path)
+    local = json.loads(plan.content)[client.server_section]["flameox"]
+    plan.path.parent.mkdir(exist_ok=True, parents=True)
+    for registration in (remote, local | remote):
+        source = json.dumps({client.server_section: {"flameox": registration}})
+        plan.path.write_text(source)
+        with pytest.raises(SetupFailure, match="transport") as setup:
+            plan_client_setup([client], [], home=tmp_path)
+        with pytest.raises(SetupFailure, match="transport") as update:
+            read_client_installations([client], home=tmp_path)
+        assert "private.invalid" not in str(setup.value) + str(update.value)
+        assert plan.path.read_text() == source
+
+
+def test_claude_stdio_registration_can_keep_unrelated_url_metadata(tmp_path: Path) -> None:
+    client = SetupClient.CLAUDE
+    (plan,) = plan_client_setup([client], [], home=tmp_path)
+    document = json.loads(plan.content)
+    document["mcpServers"]["flameox"].update(type="stdio", url="https://example.invalid/")
+    document["mcpServers"]["elsewhere"] = {"type": "sse", "url": "https://remote.invalid/"}
+    plan.path.write_text(json.dumps(document))
+    assert plan_client_setup([client], [], home=tmp_path)[0].action == "already_current"
+    assert len(read_client_installations([client], home=tmp_path)) == 1
