@@ -339,6 +339,7 @@ attributes use the same projection; native integer attributes retain exact value
 SARIF counts and candidate selection are independent of whether a run lists its tool driver before or after its results.
 SARIF candidate coordinates index the native result within each run. Signed invocation exit
 codes are preserved when all reported codes agree. An explicitly unsuccessful invocation or
-invalid `executionSuccessful` flag marks candidate coverage incomplete. Findings already
+invalid `executionSuccessful` flag marks candidate coverage incomplete. A malformed invocation
+collection, entry, or exit code also marks coverage incomplete and withholds the aggregate exit status. Findings already
 present in the export remain available. Compute Sanitizer marks
 coverage incomplete when host-stack frames are omitted, separately from omitted record counts.
