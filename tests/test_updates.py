@@ -33,6 +33,35 @@ def plan_client_update(
     return [item.plan_update(version) for item in read_client_installations(clients, home=home)]
 
 
+@pytest.mark.parametrize("section", [{}, {"flameox": None}], ids=["absent", "explicit-null"])
+def test_update_distinguishes_absent_and_invalid_registrations_across_clients(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, section: dict[str, None]
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (valid,) = apply_client_setup(plan_client_setup([SetupClient.CURSOR], []))
+    other = tmp_path / "opencode.json"
+    other.write_text(json.dumps({"mcp": section}))
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(other))
+    originals = {path: path.read_bytes() for path in (valid.path, other)}
+
+    def latest() -> str:
+        assert "flameox" not in section, "invalid registration reached release discovery"
+        return "1.2.3"
+
+    monkeypatch.setattr("flameox.cli.latest_release_version", latest)
+    result = CliRunner().invoke(
+        app, ["update", "--client", "cursor", "--client", "opencode", "--check", "--json"]
+    )
+    if "flameox" in section:
+        assert result.exit_code == 2, result.exception
+        assert "Unrecognized Flameox launcher" in result.output
+    else:
+        assert result.exit_code == 0, result.output
+        assert [item["id"] for item in json.loads(result.stdout)["clients"]] == ["cursor"]
+    assert {path: path.read_bytes() for path in originals} == originals
+
+
 @pytest.mark.parametrize("client", SETUP_CLIENTS)
 def test_update_preserves_providers_client_settings_and_disabled_state(
     tmp_path: Path, client: SetupClient
@@ -262,21 +291,19 @@ def test_update_rejects_unrecognized_registration_before_release_lookup(
 
 
 @pytest.mark.parametrize(
-    "metadata",
+    "payload",
     [
-        {"info": {"name": "other", "version": "1.2.3"}},
-        {"info": {"name": "flameox", "version": "1.2.3rc1"}},
-        {"info": {"name": "flameox", "version": None}},
-        [],
+        b'{"info":{"name":"other","version":"1.2.3"}}',
+        b'{"info":{"name":"flameox","version":"1.2.3rc1"}}',
+        b'{"info":{"name":"flameox","version":null}}',
+        b"[]",
+        b'{"info":{"name":"flameox","version":"0","version":"1.2.3"}}',
     ],
 )
 def test_release_check_rejects_invalid_pypi_metadata(
-    monkeypatch: pytest.MonkeyPatch, metadata: object
+    monkeypatch: pytest.MonkeyPatch, payload: bytes
 ) -> None:
-    monkeypatch.setattr(
-        "flameox.updates.urlopen",
-        lambda *_args, **_kwargs: io.BytesIO(json.dumps(metadata).encode()),
-    )
+    monkeypatch.setattr("flameox.updates.urlopen", lambda *_args, **_kwargs: io.BytesIO(payload))
     with pytest.raises(SetupFailure):
         latest_release_version()
 

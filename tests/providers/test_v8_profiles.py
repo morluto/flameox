@@ -227,21 +227,30 @@ def test_cpu_profile_uses_explicit_isolated_worker_without_repository(tmp_path: 
 
 @pytest.mark.process
 @pytest.mark.parametrize("profile_kind", ["cpu", "heap"])
-@pytest.mark.parametrize(
-    ("coordinates", "expected"),
-    [
-        pytest.param({}, (-1, -1), id="both-omitted"),
-        pytest.param({"lineNumber": 0}, (0, -1), id="column-omitted"),
-        pytest.param({"columnNumber": 0}, (-1, 0), id="line-omitted"),
-        pytest.param({"lineNumber": 0, "columnNumber": 0}, (0, 0), id="explicit-zero"),
-        pytest.param({"lineNumber": -1, "columnNumber": -1}, (-1, -1), id="explicit-unknown"),
-    ],
+@given(
+    coordinates=st.dictionaries(
+        st.sampled_from(("lineNumber", "columnNumber")),
+        st.one_of(st.integers(-1000, 1000), st.sampled_from([False, True, None, "1", 1.5, {}, []])),
+        max_size=2,
+    )
 )
-def test_v8_hotspots_distinguish_omitted_coordinates_from_explicit_zero(
-    tmp_path: Path,
-    profile_kind: str,
-    coordinates: dict[str, int],
-    expected: tuple[int, int],
+@example(coordinates={})
+@example(coordinates={"lineNumber": 0})
+@example(coordinates={"columnNumber": 0})
+@example(coordinates={"lineNumber": -1, "columnNumber": -1})
+@example(coordinates={"lineNumber": -2})
+@example(coordinates={"columnNumber": -2})
+@example(coordinates={"lineNumber": 0, "columnNumber": 0})
+@example(coordinates={"lineNumber": True})
+@example(coordinates={"columnNumber": False})
+@example(coordinates={"lineNumber": {}})
+@example(coordinates={"columnNumber": []})
+@example(coordinates={"lineNumber": None})
+@example(coordinates={"columnNumber": "1"})
+@example(coordinates={"lineNumber": 1.5})
+@settings(max_examples=14, deadline=None)
+def test_v8_hotspots_preserve_native_coordinates_and_reject_invalid_positions(
+    profile_kind: str, coordinates: dict[str, object]
 ) -> None:
     frame = {"functionName": "work", "url": "app.js", **coordinates}
     if profile_kind == "cpu":
@@ -256,15 +265,25 @@ def test_v8_hotspots_distinguish_omitted_coordinates_from_explicit_zero(
             "samples": [{"size": 64, "nodeId": 1}],
         }
         operation, format_name = "rank_allocation_hotspots", "heapprofile"
-    profile = tmp_path / f"profile.{format_name}"
-    profile.write_text(json.dumps(payload))
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        result = runtime.analyze(operation, [PathSource(path=str(profile), format=format_name)], {})
-    finally:
-        runtime.close()
+    with TemporaryDirectory() as directory:
+        profile = Path(directory) / f"profile.{format_name}"
+        profile.write_text(json.dumps(payload))
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            source = PathSource(path=str(profile), format=format_name)
+            if any(type(value) is not int or value < -1 for value in coordinates.values()):
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, [source], {})
+                assert failure.value.code == "DECODE_FAILURE"
+                return
+            result = runtime.analyze(operation, [source], {})
+        finally:
+            runtime.close()
     row = result["blocks"][1]["rows"][0]
-    assert (row["line"], row["column"]) == expected
+    assert (row["line"], row["column"]) == (
+        coordinates.get("lineNumber", -1),
+        coordinates.get("columnNumber", -1),
+    )
     assert row["function"] == "work"
     assert row["file"] == "app.js"
 
@@ -420,6 +439,52 @@ def test_v8_assigns_repeated_locations_to_their_native_scripts(
             if row["artifact_id"] == artifact
         } == expected
     assert all((row["line"], row["column"]) == (3, 2) for row in work)
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("kind", ["cpu", "heap"])
+@given(weight=st.integers(1, 8))
+@settings(max_examples=3, deadline=None)
+def test_v8_anonymous_display_label_preserves_native_attribution(kind: str, weight: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        children = [
+            {
+                "id": node,
+                "children": [],
+                "selfSize": size,
+                "callFrame": {"functionName": name, "url": "work.js", "scriptId": "1"},
+            }
+            for node, name, size in ((2, "", weight), (3, "(anonymous)", weight + 1))
+        ]
+        parent = {"id": 1, "selfSize": 0, "callFrame": {"functionName": "root", "url": "work.js"}}
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        identities = []
+        try:
+            for order in (children, children[::-1]):
+                if kind == "cpu":
+                    path = root / "work.cpuprofile"
+                    operation = "rank_cpu_hotspots"
+                    profile = {
+                        "nodes": [{**parent, "children": [item["id"] for item in order]}, *order],
+                        "samples": [2] * weight + [3] * (weight + 1),
+                    }
+                else:
+                    path = root / "work.heapprofile"
+                    operation = "rank_allocation_hotspots"
+                    profile = {"head": {**parent, "children": order}, "samples": []}
+                path.write_text(json.dumps(profile))
+                result = runtime.analyze(operation, [PathSource(path=str(path))], {})
+                rows = [r for r in result["blocks"][1]["rows"] if r["function"] == "(anonymous)"]
+                assert {r["symbolization"]: r["self_value"] for r in rows} == {
+                    "partial": weight,
+                    "complete": weight + 1,
+                }
+                assert len({r["frame_id"] for r in rows}) == 2
+                identities.append({r["symbolization"]: r["frame_id"] for r in rows})
+        finally:
+            runtime.close()
+        assert identities[0] == identities[1]
 
 
 @pytest.mark.process
@@ -641,32 +706,6 @@ def test_v8_validates_literal_native_object_fields(
             with pytest.raises(RuntimeFailure) as failure:
                 runtime.analyze(operation, [PathSource(path=str(artifact))], {})
             assert failure.value.code == "DECODE_FAILURE"
-    finally:
-        runtime.close()
-
-
-@pytest.mark.process
-@pytest.mark.parametrize("coordinate", [False, True, {}, [], None, "1", 1.5])
-def test_v8_heap_rejects_supplied_invalid_coordinates(tmp_path: Path, coordinate: object) -> None:
-    profile = tmp_path / "memory.heapprofile"
-    profile.write_text(
-        json.dumps(
-            {
-                "head": {
-                    "id": 1,
-                    "selfSize": 1,
-                    "callFrame": {"functionName": "work", "lineNumber": coordinate},
-                    "children": [],
-                },
-                "samples": [],
-            }
-        )
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze("rank_allocation_hotspots", [PathSource(path=str(profile))], {})
-        assert failure.value.code == "DECODE_FAILURE"
     finally:
         runtime.close()
 
