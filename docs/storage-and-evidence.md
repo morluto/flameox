@@ -68,7 +68,9 @@ contains the exact payload and metadata needed to validate its digest and size.
 Multi-file native inputs remain separate content-addressed artifacts whose
 manifest layout binds their relative paths. An `EvidenceSource` rebuilds such a
 bundle only in session scratch, so NVBench and similar directory formats remain
-reanalyzable without introducing a mutable repository checkout.
+reanalyzable without introducing a mutable repository checkout. If the scratch volume cannot
+represent the member names distinctly, replay returns `IO_FAILURE`. The preserved evidence
+can be replayed on a volume that supports the layout.
 
 Derived identity keys retain wide native integers using typed decimal tags,
 without rounding them or conflating them with strings. Native JSON objects that

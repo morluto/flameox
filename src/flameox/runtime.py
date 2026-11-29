@@ -2328,6 +2328,7 @@ class AnalysisRuntime:
     def _materialize_evidence_bundle(self, selection: EvidenceSelection) -> NativeSource:
         destination = self._evidence_destination(selection)
         key = (selection.evidence_id, f"evidence:{selection.source.role}")
+        source = selection.source
         if not destination.exists():
             destination.parent.mkdir(parents=True, exist_ok=True)
             stage = Path(
@@ -2344,23 +2345,25 @@ class AnalysisRuntime:
                         raise self._repository_failure(
                             RepositoryError("REPOSITORY_CORRUPTION", error.message)
                         ) from error
+                # A volume can silently coalesce distinct directory names.
+                if not self._matches_bundle(stage, selection):
+                    raise RuntimeFailure(
+                        "IO_FAILURE", "Scratch cannot represent the preserved directory layout."
+                    )
                 stage.rename(destination)
+            except (FileExistsError, NotADirectoryError, IsADirectoryError) as error:
+                raise RuntimeFailure(
+                    "IO_FAILURE", "Scratch cannot represent the preserved directory layout."
+                ) from error
             finally:
                 if stage.exists():
                     shutil.rmtree(stage)
-        self.scratch_artifacts[key] = destination
-        self.scratch_artifacts.move_to_end(key)
-        source = selection.source
-        try:
-            digest, size, _ = hash_path(
-                destination, max_bytes=source.size_bytes, max_files=len(selection.members)
-            )
-            if (digest, size) != (source.sha256, source.size_bytes):
-                raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", "Evidence materialization changed")
-        except (OSError, RuntimeFailure) as error:
+        elif not self._matches_bundle(destination, selection):
             raise self._repository_failure(
                 RepositoryError("REPOSITORY_CORRUPTION", "Evidence materialization is invalid.")
-            ) from error
+            )
+        self.scratch_artifacts[key] = destination
+        self.scratch_artifacts.move_to_end(key)
         return NativeSource(
             destination,
             source.sha256,
@@ -2369,6 +2372,18 @@ class AnalysisRuntime:
             source.producer,
             source.role,
         )
+
+    def _matches_bundle(self, path: Path, selection: EvidenceSelection) -> bool:
+        source = selection.source
+        try:
+            digest, size, _ = hash_path(
+                path, max_bytes=source.size_bytes, max_files=len(selection.members)
+            )
+        except (OSError, RuntimeFailure) as error:
+            raise self._repository_failure(
+                RepositoryError("REPOSITORY_CORRUPTION", "Evidence materialization is invalid.")
+            ) from error
+        return (digest, size) == (source.sha256, source.size_bytes)
 
     def _read_rows(
         self,

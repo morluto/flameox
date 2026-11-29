@@ -238,6 +238,9 @@ def test_rescue_rejects_configured_or_nonempty_destination_without_losing_handle
     "paths,valid",
     [
         (["a", "b"], True),
+        (["A", "a"], True),
+        (["A", "a/b"], True),
+        (["A/x", "a/y"], True),
         (["a", "a/b"], False),
         (["a/b", "a"], False),
         ([r"\foo", "b"], False),
@@ -275,13 +278,22 @@ def test_manifest_layout_is_contained_and_materializable(
     try:
         if valid:
             selected = runtime.read_evidence_agent_projection(changed_id)
-            result = runtime.analyze(
-                "preview_artifact",
-                [EvidenceSource.model_validate(selected["analysis_sources"][0])],
-                {},
-            )
-            root = Path(result["inputs"][0]["path"])
-            assert sorted(path.name for path in root.iterdir()) == paths
+            sources = [EvidenceSource.model_validate(selected["analysis_sources"][0])]
+            probe = runtime.scratch / "CaseProbe"
+            probe.touch()
+            if paths[0].startswith("A") and (runtime.scratch / "caseprobe").exists():
+                for _ in range(2):
+                    with pytest.raises(RuntimeFailure) as replay:
+                        runtime.analyze("preview_artifact", sources, {})
+                    assert replay.value.code == "IO_FAILURE"
+                    assert str(runtime.scratch) not in replay.value.message
+                    assert not any((runtime.scratch / "evidence-sources").iterdir())
+            else:
+                result = runtime.analyze("preview_artifact", sources, {})
+                root = Path(result["inputs"][0]["path"])
+                assert sorted(
+                    path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()
+                ) == sorted(paths)
         else:
             with pytest.raises(RuntimeFailure) as failure:
                 runtime.read_evidence_agent_projection(changed_id)
