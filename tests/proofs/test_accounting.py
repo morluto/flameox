@@ -37,6 +37,7 @@ import pytest
         ("client_config_selection", ["sat", "unsat", "unsat"]),
         ("cooperating_publication", ["sat", "unsat", "sat"]),
         ("publication_directory", ["sat", "unsat", "unsat", "sat", "unsat"]),
+        ("perfetto_process_group", ["sat", "unsat", "unsat"]),
     ],
 )
 def test_model_verdicts_match(problem: str, verdicts: list[str]) -> None:
