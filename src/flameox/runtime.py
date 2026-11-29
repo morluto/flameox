@@ -663,9 +663,7 @@ class AnalysisRuntime:
                     return cached
                 try:
                     return canonical_provider_projection(
-                        self._nsight_compute_projection(
-                            resolved[0], nsight_reader, selected_limits
-                        )
+                        self._nsight_compute_projection(resolved[0], nsight_reader, selected_limits)
                     )
                 except ProviderFailure as error:
                     raise RuntimeFailure(
@@ -1387,7 +1385,9 @@ class AnalysisRuntime:
                             capture_request=self._capture_request_body(
                                 target, mode, experiment, executions
                             ),
-                            capture_reader=admitted.executions[0].ncu_reader if admitted.executions else None,
+                            capture_reader=(
+                                admitted.executions[0].ncu_reader if admitted.executions else None
+                            ),
                         )
                 except RuntimeFailure as error:
                     cached = self._failed_capture_analysis(
