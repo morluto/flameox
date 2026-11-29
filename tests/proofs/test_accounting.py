@@ -21,6 +21,7 @@ import pytest
         ("trace_window", 2),
         ("int96_range", 1),
         ("allocation_aliases", 2),
+        ("perfetto_duration", 2),
         ("sanitizer_population", 2),
     ],
 )

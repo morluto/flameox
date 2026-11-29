@@ -418,9 +418,9 @@ under `XDG_CONFIG_HOME` (default `~/.config`). Within a selected directory, an e
 Relative override paths are relative to the setup/update working directory. These commands edit
 the selected user configuration; they do not establish whether project or administrator policy
 overrides that registration in a running client.
-Claude Code, Codex, and Gemini CLI setup and update check the transport of the existing
-Flameox registration. Move or remove a remote registration before configuring a local
-launcher under the same name. Gemini also recognizes the legacy URL fields.
+Setup and update check the transport of the active Flameox registration for all supported
+clients. Move or remove a remote registration before configuring a local launcher under the same
+name. The check recognizes the client-specific transport fields and both OpenCode layouts.
 OpenCode JSON/JSONC files retain their comments and unrelated settings while setup creates or
 updates the active registration. Setup and update recognize both `mcp.flameox` (V1) and
 `mcp.servers.flameox` (V2). Fresh profiles use the V1-compatible form. A profile with both
