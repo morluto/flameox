@@ -205,6 +205,9 @@ empty arrays, so full argument shapes and scalar positions require the native tr
 With `unavailable`, Perfetto exposes no shape values. This includes both absent arguments
 and arrays made up entirely of empty arrays.
 
+Perfetto call graphs rank edges by the exact sum of child-slice nanoseconds before paging.
+Totals above JSON's safe-integer range use decimal strings.
+
 Perfetto slice rows preserve native `correlation_id` and `external_id` independently as text.
 Kineto can export a CUDA correlation ID and the ID of a linked CPU activity on the same slice.
 An absent ID or disagreement between spellings of the same ID yields null for that field.

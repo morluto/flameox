@@ -18,6 +18,7 @@ import pytest
         ("scratch_files", 1),
         ("trace_window", 2),
         ("allocation_aliases", 2),
+        ("perfetto_duration", 2),
         ("sanitizer_population", 2),
     ],
 )

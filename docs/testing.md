@@ -52,6 +52,7 @@ Hypothesis reports minimized counterexamples. Replay a generated run with
 and request-limit recovery. The Compute Sanitizer proof checks the prefix length and per-class
 counts after every record, assuming each parsed record has exactly one class. Generated XML
 tests connect that model to the worker and runtime. The architecture CI job also runs those proofs.
+The Perfetto duration model proves integer carry bounds and ordering for the three-part sums.
 
 The Perfetto allocation proof checks the empty aggregate and each additional slice argument.
 Given SQL integer extrema that ignore nulls, the projection reports a byte count exactly when
