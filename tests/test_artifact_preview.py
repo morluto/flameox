@@ -76,6 +76,50 @@ def test_preview_preserves_native_section_field(tmp_path: Path) -> None:
         runtime.close()
 
 
+@given(
+    high=st.integers(0xD800, 0xDBFF),
+    low=st.integers(0xDC00, 0xDFFF),
+    split=st.integers(0, 12),
+    as_key=st.booleans(),
+)
+@example(high=0xD800, low=0xDC00, split=1, as_key=False)
+@settings(max_examples=15, deadline=None)
+def test_streaming_json_preserves_unicode_scalars_across_read_boundaries(
+    high: int, low: int, split: int, as_key: bool
+) -> None:
+    hi, lo = f"\\u{high:04x}", f"\\u{low:04X}"
+    scalar = chr(0x10000 + ((high - 0xD800) << 10) + low - 0xDC00)
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / "native.json"
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            for escaped, expected in (
+                (hi + lo, scalar),
+                ("\\" + hi, hi),
+                (hi, None),
+                (lo, None),
+                (hi + hi, None),
+                (hi + "\\u0041", None),
+            ):
+                prefix = '[{"' if as_key else '[{"value":"'
+                text = prefix + escaped + ('":1}]' if as_key else '"}]')
+                source.write_text(" " * (65536 - len(prefix) - split) + text)
+                if expected is None:
+                    with pytest.raises(RuntimeFailure) as failure:
+                        runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+                    assert failure.value.code == "DECODE_FAILURE"
+                else:
+                    result = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+                    (row,) = result["blocks"][1]["rows"]
+                    if as_key:
+                        assert row[expected] == 1
+                    else:
+                        assert row["value"] == expected
+        finally:
+            runtime.close()
+
+
 @pytest.mark.parametrize(
     "format_name,native,expected",
     [

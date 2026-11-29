@@ -159,7 +159,8 @@ The metrics report both the number of these records and their bytes for the requ
 
 The Speedscope, NVBench, kernel, inference-export and reliability readers reject duplicate JSON
 members. Streaming previews, SARIF and V8 CPU profiles check each object as its member names
-arrive. Across open objects, the streaming reader
+arrive. These readers reject unpaired UTF-16 surrogate escapes in JSON keys and values.
+Across open objects, the streaming reader
 retains up to 65,536 names and object scopes and 1,048,576 characters of member names. Closing an
 object releases its names. A document that exceeds either bound returns `LIMIT_EXCEEDED`.
 
