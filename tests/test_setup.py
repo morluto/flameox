@@ -308,16 +308,29 @@ def test_preparation_rejects_provider_drift_before_verifying_or_writing(
     assert not plans[0].path.exists()
 
 
-@pytest.mark.parametrize("trivia", ["/* launcher */ ", "// installed provider\r\n", "\t"])
-def test_opencode_changing_provider_only_edits_the_pin(tmp_path: Path, trivia: str) -> None:
+@settings(max_examples=25, deadline=None)
+@given(
+    st.lists(
+        st.sampled_from(["\ufeff", "\t", " ", "/* launcher */", "// provider\r\n"]), max_size=5
+    )
+)
+@example(["\ufeff"])
+def test_opencode_changing_provider_only_edits_the_pin(parts: list[str]) -> None:
+    trivia = "".join(parts)
     client = SetupClient.OPENCODE
-    plan = plan_client_setup([client], [], home=tmp_path)[0]
-    source = plan.content.replace('"uvx"', trivia + "'uvx'").replace(
-        '"--from"', "'--from'" + trivia
-    )
-    plan.path.parent.mkdir(parents=True, exist_ok=True)
-    plan.path.write_bytes(source.encode())
-    changed = plan_client_setup([client], ["memray"], home=tmp_path)[0]
-    assert changed.content == source.replace(
-        f"flameox=={__version__}", f"flameox[memory]=={__version__}"
-    )
+    with TemporaryDirectory() as directory:
+        home = Path(directory)
+        (plan,) = plan_client_setup([client], [], home=home)
+        source = (
+            plan.content.replace('"mcp":', f'"mcp"{trivia}:{trivia}')
+            .replace('"command":', f"command{trivia}:")
+            .replace('"uvx"', trivia + "'uvx'")
+            .replace('"--from"', "'--from'" + trivia)
+            .replace("true", "true" + trivia)
+        )
+        assert json5.loads(source) == json5.loads(plan.content)
+        plan.path.parent.mkdir(parents=True)
+        plan.path.write_bytes(source.encode())
+        apply_client_setup(plan_client_setup([client], ["memray"], home=home))
+        expected = source.replace(f"flameox=={__version__}", f"flameox[memory]=={__version__}")
+        assert plan.path.read_bytes() == expected.encode()

@@ -23,11 +23,14 @@ class _JsoncProperty:
 _LINE_END = re.compile(r"[\n\r\u2028\u2029]")
 
 
+def _is_jsonc_whitespace(character: str) -> bool:
+    # JSON5 accepts U+FEFF between tokens as well as at the start of the document.
+    return character.isspace() or character == "\ufeff"
+
+
 def _jsonc_skip_trivia(source: str, index: int) -> int:
-    if index == 0 and source.startswith("\ufeff"):
-        index += 1
     while True:
-        while index < len(source) and source[index].isspace():
+        while index < len(source) and _is_jsonc_whitespace(source[index]):
             index += 1
         if source.startswith("//", index):
             newline = _LINE_END.search(source, index + 2)
@@ -63,7 +66,11 @@ def _jsonc_value_end(source: str, index: int) -> int:
     if source[index] in "\"'":
         return _jsonc_string_end(source, index)
     if source[index] not in "[{":
-        while index < len(source) and source[index] not in ",}]" and not source[index].isspace():
+        while (
+            index < len(source)
+            and source[index] not in ",}]"
+            and not _is_jsonc_whitespace(source[index])
+        ):
             if source.startswith(("//", "/*"), index):
                 break
             index += 1
@@ -107,7 +114,7 @@ def _jsonc_object_properties(source: str, object_start: int) -> tuple[list[_Json
             while (
                 key_end < len(source)
                 and source[key_end] not in ":/"
-                and not source[key_end].isspace()
+                and not _is_jsonc_whitespace(source[key_end])
             ):
                 key_end += 1
             # The full document already passed JSON5 validation. Decode identifiers
