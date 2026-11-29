@@ -317,3 +317,103 @@ def test_native_otlp_window_returns_exactly_overlapping_spans(
         sorted(int(row["start_time_unix_nano"]) for row in rows if row["table"] == "spans")
         == expected
     )
+
+
+@pytest.mark.process
+@given(trace_id=st.binary(min_size=16, max_size=16), span_ids=st.binary(min_size=16, max_size=16))
+@settings(max_examples=10, deadline=None)
+def test_native_json_and_protobuf_preserve_the_same_otlp_identities(
+    trace_id: bytes, span_ids: bytes
+) -> None:
+    import json
+    from tempfile import TemporaryDirectory
+
+    from google.protobuf.json_format import MessageToDict, MessageToJson
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+
+    request = ExportTraceServiceRequest()
+    span = request.resource_spans.add().scope_spans.add().spans.add()
+    span.trace_id = trace_id
+    span.span_id, span.parent_span_id = span_ids[:8], span_ids[8:]
+    link = span.links.add(trace_id=trace_id[::-1], span_id=span.parent_span_id)
+    span.attributes.add(key="traceId").value.bytes_value = trace_id
+    document = MessageToDict(request)
+    json_span = document["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+    json_span.update(
+        traceId=trace_id.hex().upper(),
+        spanId=span.span_id.hex(),
+        parentSpanId=span.parent_span_id.hex().upper(),
+        links=[{"traceId": link.trace_id.hex(), "spanId": link.span_id.hex().upper()}],
+    )
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "trace"
+        source = PathSource(path=str(path), format="otlp")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            path.write_bytes(request.SerializeToString())
+            expected = runtime.analyze("summarize_trace", [source], {})
+            for payload in (json.dumps(document), MessageToJson(request)):
+                path.write_text(payload)
+                observed = runtime.analyze("summarize_trace", [source], {})
+                assert observed["blocks"] == expected["blocks"]
+                assert observed["limitations"] == expected["limitations"]
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
+@given(
+    start=st.integers(1, 2**63),
+    duration=st.integers(0, 3),
+    event_at_end=st.lists(st.booleans(), min_size=1, max_size=5),
+)
+@settings(max_examples=10, deadline=None)
+def test_otlp_lifecycle_orders_boundary_events_in_native_order(
+    start: int, duration: int, event_at_end: list[bool]
+) -> None:
+    from tempfile import TemporaryDirectory
+
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+
+    request = ExportTraceServiceRequest()
+    scope = request.resource_spans.add().scope_spans.add()
+    for trace_number in (2, 1):
+        span = scope.spans.add(
+            trace_id=trace_number.to_bytes(16),
+            span_id=b"i" * 8,
+            name=f"span-{trace_number}",
+            start_time_unix_nano=start,
+            end_time_unix_nano=start + duration,
+        )
+        for ordinal, at_end in enumerate(event_at_end):
+            span.events.add(name=f"event-{ordinal}", time_unix_nano=start + duration * at_end)
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "trace"
+        path.write_bytes(request.SerializeToString())
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "summarize_trace_lifecycle", [PathSource(path=str(path), format="otlp")], {}
+            )
+        finally:
+            runtime.close()
+    rows = result["blocks"][1]["rows"]
+    timeline = [(int(row["time_unix_nano"]), row["trace_id"]) for row in rows]
+    assert timeline == sorted(timeline)
+    for span in scope.spans:
+        transitions = [
+            (row["transition"], row["operation"])
+            for row in rows
+            if row["trace_id"] == span.trace_id.hex()
+        ]
+        assert transitions == [
+            ("span_started", span.name),
+            *(
+                ("span_event", event.name)
+                for event in sorted(span.events, key=lambda e: e.time_unix_nano)
+            ),
+            ("span_ended", span.name),
+        ]

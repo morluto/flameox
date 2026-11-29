@@ -262,8 +262,13 @@ remain independent of which supported frame population was requested.
 
 OTLP encoding comes from native content rather than the artifact filename, including after
 preservation relocates JSON into an extensionless payload. Ambiguous protobuf prefixes are
-validated as protobuf when JSON decoding fails. SARIF's implicit source root is resolved into
-effective analysis arguments, so preserved replay and continuation retain the same path scope.
+validated as protobuf when JSON decoding fails. The reader accepts native hexadecimal trace, span,
+parent, and link IDs as well as base64 IDs from generic Protobuf JSON writers. Within one span,
+lifecycle transitions at the same timestamp place the start first, followed by events in native
+order, then the end. See the [OTLP JSON encoding](https://opentelemetry.io/docs/specs/otlp/#json-protobuf-encoding).
+
+SARIF's implicit source root is resolved into effective analysis arguments, so preserved replay
+and continuation retain the same path scope.
 Nsight Systems rows preserve colliding native `table` columns under `value`; the outer `table`
 continues to identify the actual source table.
 
