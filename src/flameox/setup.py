@@ -326,6 +326,22 @@ def _parse_client_configuration(
         raise SetupFailure(
             f"{client.display_name} configuration must contain a JSON object: {path}"
         )
+    if client is SetupClient.CODEX:
+        servers = document.get("mcp_servers")
+        entry = servers.get("flameox") if isinstance(servers, MutableMapping) else None
+        http_fields = {
+            "url",
+            "http_headers",
+            "env_http_headers",
+            "bearer_token",
+            "bearer_token_env_var",
+            "oauth_resource",
+        }
+        if isinstance(entry, MutableMapping) and http_fields.intersection(entry):
+            raise SetupFailure(
+                f"The Codex Flameox registration contains HTTP transport settings in {path}. "
+                "Move or remove that registration before configuring the local stdio launcher."
+            )
     return document
 
 

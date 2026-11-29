@@ -464,3 +464,32 @@ def test_missing_case_variant_registrations_follow_the_host_filesystem(
         apply_client_setup(plan_client_setup(clients, [], home=tmp_path))
         assert set(json.loads(shared.read_bytes())) == {"mcpServers"}
         assert set(json.loads(other.read_bytes())) == {"mcp"}
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("url", '"https://example.invalid/service"'),
+        ("http_headers", '{Authorization="private-value"}'),
+        ("env_http_headers", '{Authorization="AUTH_TOKEN"}'),
+        ("bearer_token_env_var", '"AUTH_TOKEN"'),
+        ("bearer_token", '"private-value"'),
+        ("oauth_resource", '"https://example.invalid/resource"'),
+    ],
+)
+def test_codex_remote_settings_never_become_a_mixed_stdio_registration(
+    tmp_path: Path, field: str, value: str
+) -> None:
+    client = SetupClient.CODEX
+    (plan,) = plan_client_setup([client], [], home=tmp_path)
+    plan.path.parent.mkdir(parents=True)
+    # An existing stdio command matching the desired pin must not bypass this check.
+    for config in ("[mcp_servers.flameox]\n", plan.content):
+        source = config + f"{field} = {value}\n"
+        plan.path.write_text(source)
+        with pytest.raises(SetupFailure, match="HTTP") as setup:
+            plan_client_setup([client], [], home=tmp_path)
+        with pytest.raises(SetupFailure, match="HTTP") as update:
+            read_client_installations([client], home=tmp_path)
+        assert "private-value" not in str(setup.value) + str(update.value)
+        assert plan.path.read_text() == source
