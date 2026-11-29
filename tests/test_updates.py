@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import json5
 import pytest
 import tomlkit
+from click import unstyle
 from hypothesis import given
 from hypothesis import strategies as st
 from typer.testing import CliRunner
@@ -286,8 +287,9 @@ def test_update_reports_interrupted_release_lookup_before_changing_configuration
         request.result(timeout=3)
 
     assert result.exit_code == 2, result.exception
-    assert "Could not check the latest Flameox release" in result.output
-    assert "--version" in result.output
+    message = unstyle(result.output)
+    assert "Could not check the latest Flameox release" in message
+    assert "--version" in message
     assert config.path.read_bytes() == original
 
 
