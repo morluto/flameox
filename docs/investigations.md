@@ -125,6 +125,8 @@ differing axis. vLLM and SGLang comparisons select a named metric. Within each v
 entries for the same percentile rank count once. Conflicting values for one rank invalidate the
 export. Mooncake comparisons select a
 request measurement (timestamp, input length, output length, or prefix hash count).
+SGLang reports mean observed concurrency as the `sglang.concurrency` metric. Its configured
+`max_concurrency` is a workload identity field when present in the export.
 Mooncake summaries count every timestamp regression across the trace and report the zero-based
 line index of the first one, including when it falls beyond the requested page.
 Missing identity axes produce `partial`, not a

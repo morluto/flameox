@@ -394,38 +394,16 @@ class InferenceExportProvider:
                 "max_concurrency",
             ),
         )
-        system: dict[str, Any] = {
-            name: observed[name] for name in ("model", "tokenizer", "backend") if name in observed
-        }
-        workload: dict[str, Any] = {
-            name: selected[name]
-            for name in (
-                "completed",
-                "num_prompts",
-                "total_input_tokens",
-                "total_output_tokens",
-                "concurrency",
-            )
-            if name in selected
-        }
-        workload.update(
-            {
-                name: observed[name]
-                for name in ("dataset_name", "request_rate", "max_concurrency")
-                if name in observed
-            }
-        )
         comparison_identity, unavailable = field_identities(
             {
-                "system": (system, ("model", "tokenizer", "backend")),
+                "system": (observed, ("model", "tokenizer", "backend")),
                 "workload": (
-                    workload,
+                    {**observed, **selected},
                     (
                         "completed",
                         "num_prompts",
                         "total_input_tokens",
                         "total_output_tokens",
-                        "concurrency",
                         "dataset_name",
                         "request_rate",
                         "max_concurrency",
@@ -435,7 +413,7 @@ class InferenceExportProvider:
         )
         return ProviderAnalysis(
             provider_id="sglang-benchmark",
-            provider_version="aggregate-v1",
+            provider_version="aggregate-v2",
             blocks=[
                 {
                     "type": "metrics",
