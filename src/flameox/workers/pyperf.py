@@ -39,7 +39,7 @@ def _handle(request: PyperfWorkerRequest, _job_root: Path) -> PyperfWorkerResult
         text = inputs.enter_context(io.TextIOWrapper(stream, encoding="utf-8"))
         suite = pyperf.BenchmarkSuite.load(text)
     rows: list[dict[str, Any]] = []
-    series_rows: dict[tuple[str, str, int], dict[str, Any]] = {}
+    series_rows: dict[tuple[str, str, int, str | None], dict[str, Any]] = {}
     series_truncated = False
     measurement_count = 0
     warmup_count = 0
@@ -64,6 +64,11 @@ def _handle(request: PyperfWorkerRequest, _job_root: Path) -> PyperfWorkerResult
                         }
                     )
             loops = run.get_loops()
+            axis = None
+            if request.input_dimension is not None:
+                coordinate = run.get_metadata().get(request.input_dimension)
+                if isinstance(coordinate, (str, float, int)) and not isinstance(coordinate, bool):
+                    axis = str(coordinate)
             for value_index, value in enumerate(run.values):
                 measurement_count += 1
                 value_int, value_float, normalized_unit = _normalized_value(value, unit)
@@ -71,7 +76,7 @@ def _handle(request: PyperfWorkerRequest, _job_root: Path) -> PyperfWorkerResult
                 assert normalized_value is not None
                 if request.projection == "series":
                     if request.metric in {None, benchmark_name}:
-                        key = (benchmark_name, normalized_unit, loops)
+                        key = (benchmark_name, normalized_unit, loops, axis)
                         aggregate = series_rows.get(key)
                         if aggregate is None:
                             if len(series_rows) >= request.max_rows:
@@ -90,6 +95,8 @@ def _handle(request: PyperfWorkerRequest, _job_root: Path) -> PyperfWorkerResult
                                 "positive_sample_sum": 0,
                                 "positive_sample_count": 0,
                             }
+                            if request.input_dimension is not None and axis is not None:
+                                aggregate["dimensions"] = {request.input_dimension: axis}
                             series_rows[key] = aggregate
                         aggregate["sample_sum"] += normalized_value
                         total = aggregate["sample_sum"]
