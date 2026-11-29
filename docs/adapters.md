@@ -204,6 +204,7 @@ even when their decoded numeric dimensions match.
 Numeric aggregation requires compatible semantic units. Providers normalize convertible units to
 one declared output unit before pooling and reject incompatible dimensions; for example, seconds
 and nanoseconds may become seconds, while bytes and elapsed time cannot share a CPU-hotspot total.
+Speedscope sample counts written with integral decimal or exponent notation retain their integer precision during aggregation.
 Rows and metrics expose the normalized unit so consumers never have to infer it from the format.
 
 Native selectors such as table families, event categories, and field names require a representative

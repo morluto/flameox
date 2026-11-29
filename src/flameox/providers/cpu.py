@@ -4,6 +4,7 @@ import json
 import math
 from collections import defaultdict
 from collections.abc import Mapping
+from decimal import Decimal, InvalidOperation
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, cast
@@ -84,16 +85,9 @@ class CpuProfileProvider:
             for sample_index, stack_value in enumerate(samples):
                 if not isinstance(stack_value, list):
                     raise ProviderFailure("DECODE_FAILURE", "Speedscope stack is invalid")
-                try:
-                    weight = (
-                        1 if weights is None else _number(weights[sample_index], "sample weight")
-                    ) * weight_scale
-                except OverflowError as error:
-                    raise ProviderFailure(
-                        "DECODE_FAILURE", "Speedscope weight is invalid"
-                    ) from error
-                if isinstance(weight, float) and not math.isfinite(weight):
-                    raise ProviderFailure("DECODE_FAILURE", "Speedscope weight is invalid")
+                weight = _sample_weight(
+                    1 if weights is None else weights[sample_index], weight_scale
+                )
                 if not stack_value:
                     unresolved_sample_count += 1
                     continue
@@ -220,9 +214,10 @@ def _read_speedscope(path: Path) -> tuple[list[dict[str, Any]], list[Any]]:
     try:
         document = json.loads(
             read_regular_bytes(path, max_bytes=_MAX_PROFILE_BYTES),
+            parse_float=Decimal,
             object_pairs_hook=unique_json_object,
         )
-    except (OSError, ValueError, RecursionError) as error:
+    except (InvalidOperation, OSError, ValueError, RecursionError) as error:
         raise ProviderFailure("DECODE_FAILURE", "py-spy Speedscope profile is invalid") from error
     root = _object(document, "Speedscope profile")
     shared = _object(root.get("shared"), "Speedscope shared data")
@@ -241,14 +236,14 @@ def _object(value: object, subject: str) -> dict[str, Any]:
     return cast(dict[str, Any], value)
 
 
-def _speedscope_weight_unit(value: object) -> tuple[str, int | float]:
+def _speedscope_weight_unit(value: object) -> tuple[str, float | None]:
     if value == "bytes":
         raise ProviderFailure(
             "UNSUPPORTED_FORMAT",
             "Byte-weighted Speedscope profiles are not CPU hotspot evidence",
         )
     if value == "none":
-        return "samples", 1
+        return "samples", None
     if isinstance(value, str) and value in _SPEEDSCOPE_TIME_SCALES:
         return "seconds", _SPEEDSCOPE_TIME_SCALES[value]
     raise ProviderFailure("DECODE_FAILURE", "Speedscope weight unit is invalid")
@@ -274,20 +269,37 @@ def _frame_index(value: object, frame_count: int) -> int:
     return value
 
 
-def _number(value: object, subject: str) -> int | float:
-    if (
-        not isinstance(value, int | float)
-        or isinstance(value, bool)
-        or value < 0
-        or (isinstance(value, float) and not math.isfinite(value))
-    ):
-        raise ProviderFailure("DECODE_FAILURE", f"{subject} is invalid")
-    return value
+class _DecimalCount(int):
+    """An integral decimal literal whose aggregates must still fit in a finite float."""
+
+
+def _sample_weight(value: object, seconds_per_unit: float | None) -> int | float:
+    if isinstance(value, bool) or not isinstance(value, int | Decimal) or value < 0:
+        raise ProviderFailure("DECODE_FAILURE", "Speedscope sample weight is invalid")
+    if seconds_per_unit is None and isinstance(value, int):
+        return value
+    try:
+        number = float(value)
+        if seconds_per_unit is not None:
+            number *= seconds_per_unit
+    except OverflowError as error:
+        raise ProviderFailure("DECODE_FAILURE", "Speedscope weight is invalid") from error
+    if not math.isfinite(number):
+        raise ProviderFailure("DECODE_FAILURE", "Speedscope weight is invalid")
+    if seconds_per_unit is not None:
+        return number
+    assert isinstance(value, Decimal)
+    return _DecimalCount(value) if value == value.to_integral_value() else number
 
 
 def _sum_weights(left: int | float, right: int | float) -> int | float:
     try:
         result = left + right
+        if isinstance(result, int) and (
+            isinstance(left, _DecimalCount) or isinstance(right, _DecimalCount)
+        ):
+            float(result)  # Retain the overflow boundary of decimal-origin weights.
+            return _DecimalCount(result)
     except OverflowError as error:
         raise ProviderFailure("LIMIT_EXCEEDED", "Speedscope weight total is too large") from error
     if isinstance(result, float) and not math.isfinite(result):

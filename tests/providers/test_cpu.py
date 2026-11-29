@@ -830,6 +830,7 @@ def test_cpu_analysis_rejects_input_changes_and_retries_from_the_admitted_bytes(
         st.tuples(st.lists(st.integers(0, 3), max_size=6), st.integers(0, 2**55)), max_size=16
     ),
 )
+@example(unit="none", samples=[([0, 1], 2**53 + 1), ([0, 1], 1)])
 def test_sampled_stack_weights_and_edges_conserve_attribution(
     unit: str,
     samples: list[tuple[list[int], int]],
@@ -846,21 +847,22 @@ def test_sampled_stack_weights_and_edges_conserve_attribution(
     samples = [([0], 1), *samples]
     with TemporaryDirectory() as directory:
         path = Path(directory) / "profile.json"
-        path.write_text(
-            json.dumps(
-                {
-                    "shared": {"frames": [{"name": str(i)} for i in range(4)]},
-                    "profiles": [
-                        {
-                            "type": "sampled",
-                            "unit": unit,
-                            "samples": [stack for stack, _ in samples],
-                            "weights": [weight for _, weight in samples],
-                        }
-                    ],
-                }
-            )
+        document = json.dumps(
+            {
+                "shared": {"frames": [{"name": str(i)} for i in range(4)]},
+                "profiles": [
+                    {
+                        "type": "sampled",
+                        "unit": unit,
+                        "samples": [stack for stack, _ in samples],
+                        "weights": ["WEIGHTS"],
+                    }
+                ],
+            }
         )
+        # Integral weights can be encoded in any JSON number notation.
+        weights = [str(value) + ("", ".0", "e0")[i % 3] for i, (_, value) in enumerate(samples)]
+        path.write_text(document.replace('"WEIGHTS"', ",".join(weights)))
         cpu = CpuProfileProvider()
         ranks = cpu.analyze("rank_cpu_hotspots", path, "py-spy", {}, max_rows=4)
         edges = cpu.analyze("inspect_cpu_callers", path, "py-spy", {}, max_rows=16)
