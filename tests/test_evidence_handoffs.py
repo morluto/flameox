@@ -246,49 +246,67 @@ def test_preview_offset_is_a_logical_row(tmp_path: Path) -> None:
 
 
 @pytest.mark.integration
+@settings(max_examples=12, deadline=None)
+@given(page_size=st.integers(1, 4), offset=st.integers(0, 3), edit_after_publication=st.booleans())
+@example(page_size=1, offset=0, edit_after_publication=True)
 def test_mutating_page_handoffs_cannot_change_replay_or_preserved_provenance(
-    tmp_path: Path,
+    page_size: int, offset: int, edit_after_publication: bool
 ) -> None:
-    artifact = tmp_path / "lines.txt"
-    artifact.write_text("one\ntwo\nthree\n")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        first, handoff = runtime.analyze_page(
-            "preview_artifact",
-            [PathSource(path=str(artifact))],
-            {},
-            limits=RequestLimits(max_rows=1),
-        )
-        assert handoff is not None
-        handoff["limits"]["max_rows"] = 999
-        handoff["options"]["offset"] = 2
-        handoff["sources"][0]["path"] = str(tmp_path / "absent")
-        replay = runtime.next_analysis_request(first)
-        assert replay is not None
-        assert replay["limits"]["max_rows"] == 1
-        assert replay["options"]["offset"] == 0
-        second = runtime.analyze(
-            replay["operation"],
-            [PathSource.model_validate(item) for item in replay["sources"]],
-            replay["options"],
-            limits=RequestLimits.model_validate(replay["limits"]),
-            continuation=replay["continuation"],
-        )
-        assert [row["text"] for row in second["blocks"][1]["rows"]] == ["two"]
-        preserved, refreshed = runtime.preserve_evidence_page(first["analysis_id"])
-        assert refreshed is not None
-        refreshed["limits"]["max_rows"] = 500
-        refreshed["options"]["offset"] = 1
-        manifest = runtime.read_evidence(preserved["evidence_id"])
-        request = manifest["body"]["analysis_request"]
-        assert request["limits"]["max_rows"] == 1
-        assert request["arguments"]["offset"] == 0
-        again = runtime.next_analysis_request(first)
-        assert again is not None
-        assert again["limits"]["max_rows"] == 1
-        assert again["options"]["offset"] == 0
-    finally:
-        runtime.close()
+    lines = [f"line-{index}" for index in range(12)]
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "lines.txt"
+        artifact.write_text("\n".join(lines) + "\n")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            first, handoff = runtime.analyze_page(
+                "preview_artifact",
+                [PathSource(path=str(artifact))],
+                {"offset": offset},
+                limits=RequestLimits(max_rows=page_size),
+            )
+            assert handoff is not None
+            handoff["limits"]["max_rows"] = page_size + 10
+            handoff["options"]["offset"] = offset + 1
+            handoff["sources"][0]["path"] = str(root / "absent")
+            replay = runtime.next_analysis_request(first)
+            assert replay is not None
+            assert replay["limits"]["max_rows"] == page_size
+            assert replay["options"]["offset"] == offset
+
+            def read_page(
+                request: dict[str, Any], source: type[PathSource] | type[EvidenceSource]
+            ) -> list[str]:
+                second = runtime.analyze(
+                    request["operation"],
+                    [source.model_validate(item) for item in request["sources"]],
+                    request["options"],
+                    limits=RequestLimits.model_validate(request["limits"]),
+                    continuation=request["continuation"],
+                )
+                return [row["text"] for row in second["blocks"][1]["rows"]]
+
+            expected = lines[offset + page_size : offset + 2 * page_size]
+            assert read_page(replay, PathSource) == expected
+            preserved, refreshed = runtime.preserve_evidence_page(first["analysis_id"])
+            assert refreshed is not None
+            if edit_after_publication:
+                refreshed["limits"]["max_rows"] = page_size + 20
+                refreshed["options"]["offset"] = offset + 2
+                refreshed["sources"][0]["evidence_id"] = "0" * 64
+                refreshed["continuation"] = "invalid"
+            artifact.unlink()
+            manifest = runtime.read_evidence(preserved["evidence_id"])
+            request = manifest["body"]["analysis_request"]
+            assert request["limits"]["max_rows"] == page_size
+            assert request["arguments"]["offset"] == offset
+            again = runtime.next_analysis_request(first)
+            assert again is not None
+            assert again["limits"]["max_rows"] == page_size
+            assert again["options"]["offset"] == offset
+            assert read_page(again, EvidenceSource) == expected
+        finally:
+            runtime.close()
 
 
 @pytest.mark.process
