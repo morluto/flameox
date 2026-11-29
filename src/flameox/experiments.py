@@ -3,26 +3,11 @@
 from __future__ import annotations
 
 import random
-import statistics
 from collections.abc import Mapping, Sequence
-from typing import Any, cast
+from fractions import Fraction
+from typing import Any
 
-from flameox.runtime_contracts import ExperimentCase, ExperimentDesign
-
-
-def capture_sequence(
-    cases: Sequence[ExperimentCase],
-    blocks: int,
-    experiment: ExperimentDesign | None,
-) -> list[tuple[int, int, ExperimentCase]]:
-    sequence: list[tuple[int, int, ExperimentCase]] = []
-    for block in range(1, blocks + 1):
-        block_cases = list(cases)
-        if experiment is not None:
-            random.Random(experiment.seed + block - 1).shuffle(block_cases)
-        for case in block_cases:
-            sequence.append((len(sequence) + 1, block, case))
-    return sequence
+from flameox.runtime_contracts import ExperimentDesign
 
 
 def experiment_blocks(
@@ -56,7 +41,7 @@ def experiment_blocks(
             differences.append(
                 candidate_execution[experiment.metric] - baseline_execution[experiment.metric]
             )
-        estimate = _experiment_estimate(differences, experiment.estimand)
+        estimate = _experiment_estimate(differences, experiment.estimand) if differences else None
         confidence_low, confidence_high, method = _experiment_interval(
             differences,
             experiment.estimand,
@@ -87,7 +72,7 @@ def experiment_blocks(
                 "metric": experiment.metric,
                 "unit": "ns",
                 "estimand": experiment.estimand,
-                "estimate": estimate,
+                "estimate": _project_estimate(estimate) if estimate is not None else None,
                 "confidence_low": confidence_low,
                 "confidence_high": confidence_high,
                 "confidence_level": 0.95 if confidence_low is not None else None,
@@ -120,33 +105,32 @@ def experiment_blocks(
     )
 
 
-def _experiment_estimate(values: Sequence[int], estimand: str) -> float | None:
-    if not values:
-        return None
+def _experiment_estimate(values: Sequence[int], estimand: str) -> Fraction:
     if estimand == "median_difference":
-        return float(statistics.median(values))
-    return sum(values) / len(values)
+        ordered = sorted(values)
+        middle = len(ordered) // 2
+        return Fraction(ordered[middle] + ordered[(len(ordered) - 1) // 2], 2)
+    return Fraction(sum(values), len(values))
+
+
+def _project_estimate(value: Fraction) -> int | float:
+    return value.numerator if value.denominator == 1 else float(value)
 
 
 def _experiment_interval(
     values: Sequence[int], estimand: str, *, seed: int
-) -> tuple[float | None, float | None, str]:
+) -> tuple[int | float | None, int | float | None, str]:
     if len(values) < 3:
         return None, None, f"descriptive.{estimand}.v1"
     if all(value == values[0] for value in values):
-        return float(values[0]), float(values[0]), f"analytic.constant.{estimand}.v1"
+        return values[0], values[0], f"analytic.constant.{estimand}.v1"
     generator = random.Random(seed)
     estimates = sorted(
-        cast(
-            float,
-            _experiment_estimate(
-                [values[generator.randrange(len(values))] for _ in values], estimand
-            ),
-        )
+        _experiment_estimate([values[generator.randrange(len(values))] for _ in values], estimand)
         for _ in range(1_999)
     )
     return (
-        estimates[round((len(estimates) - 1) * 0.025)],
-        estimates[round((len(estimates) - 1) * 0.975)],
+        _project_estimate(estimates[round((len(estimates) - 1) * 0.025)]),
+        _project_estimate(estimates[round((len(estimates) - 1) * 0.975)]),
         f"bootstrap.percentile.paired.{estimand}.v1",
     )

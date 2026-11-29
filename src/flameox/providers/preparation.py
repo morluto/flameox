@@ -9,7 +9,6 @@ from pathlib import Path
 
 import anyio
 
-from flameox import __version__
 from flameox.command_binding import ExecutableResolver
 from flameox.executable_models import ResolvedExecutable
 from flameox.execution import (
@@ -25,6 +24,7 @@ from flameox.providers.environment import (
     MAX_PREPARATION_TIMEOUT_SECONDS,
     ProviderActivation,
     ProviderPreparation,
+    ReleaseMatch,
     SetupFailure,
     active_provider_status,
     external_provider_requirements,
@@ -191,7 +191,10 @@ class ProviderDependencies:
             # it neither changes active imports nor discards unrelated collector bindings.
             command = [launcher_command, *launcher_args, "--version"]
             output = await self._run(command, timeout_seconds)
-            if output.stdout.strip() != __version__.encode():
+            if (
+                ReleaseMatch.for_running_release(output.stdout.decode(errors="replace"))
+                is not ReleaseMatch.SAME
+            ):
                 raise SetupFailure("Prepared Flameox release does not match the running release.")
         server_args = [*launcher_args, "mcp", "serve"]
         if ceilings := self._limits.model_dump(exclude_defaults=True):

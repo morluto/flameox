@@ -64,6 +64,8 @@ cancel the work and close again. A failed filesystem cleanup can also be retried
 
 - `runtime_contracts.py` owns public models and the operation/capture-provider registries.
 - `runtime.py` owns bounded analysis, capture orchestration, scratch, and the session cache.
+- `capture_plan.py` validates capture arguments, selects the request limits, and derives the
+  execution schedule from the declared experiment.
 - `providers/capture.py` owns provider-specific command construction and expected native outputs;
   `providers/availability.py` owns installation and workload requirements.
 - `providers/trace_export.py` owns native trace export selection, arguments, and accepted output layouts.
