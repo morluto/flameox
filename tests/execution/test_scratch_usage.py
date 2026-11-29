@@ -5,8 +5,6 @@ import os
 import stat
 import subprocess
 import sys
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -157,15 +155,32 @@ def test_only_permission_errors_in_admitted_directories_affect_the_sample(
             def is_symlink(self) -> bool:
                 return stat.S_ISLNK(self.entry.stat(follow_symlinks=False).st_mode)
 
-        @contextmanager
-        def scan(path: Any) -> Iterator[Iterator[os.DirEntry[str] | EntryWithoutType]]:
-            with scandir(path) as entries:
-                if isinstance(path, int) and os.path.samestat(os.fstat(path), identity):
-                    yield (EntryWithoutType(entry) for entry in entries)
-                else:
-                    yield entries
+        class ScanWithoutType:
+            def __init__(self, path: int) -> None:
+                self.entries = scandir(path)
 
-        patch.setattr(os, "scandir", scan)
+            def __enter__(self) -> ScanWithoutType:
+                return self
+
+            def __exit__(self, *details: object) -> None:
+                self.close()
+
+            def __iter__(self) -> ScanWithoutType:
+                return self
+
+            def __next__(self) -> EntryWithoutType:
+                return EntryWithoutType(next(self.entries))
+
+            def close(self) -> None:
+                self.entries.close()
+
+        def scan(path: Any = ".") -> Any:
+            if isinstance(path, int) and os.path.samestat(os.fstat(path), identity):
+                return ScanWithoutType(path)
+            return scandir(path)
+
+        if not through_symlink:
+            patch.setattr(os, "scandir", scan)
         restricted.chmod(0o111 if through_symlink else 0o444)
         try:
             expected = size if through_symlink else TreeScanFailure.UNAVAILABLE
