@@ -8,6 +8,7 @@ import itertools
 import json
 import os
 import time
+from bisect import bisect_right
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,8 @@ pytest = importlib.import_module("pytest")
 
 _MAX_TEXT = 4096
 _MAX_EVENT_BYTES = 64 * 1024
+# A fixture event contains four identity strings, including the worker in the invocation ID.
+_MAX_IDENTITY_JSON_BYTES = 12 * 1024
 _FIXTURE_INVOCATIONS = itertools.count(1)
 _output_path: Path | None = None
 _current_worker_id = "main"
@@ -51,10 +54,23 @@ def _text(value: object) -> str:
 
 def _identity(value: object) -> str:
     text = str(value)
-    if len(text) <= _MAX_TEXT:
+    if len(text) <= _MAX_IDENTITY_JSON_BYTES // 12:
         return text
-    suffix = f"...[sha256:{hashlib.sha256(text.encode()).hexdigest()}]"
-    return text[: _MAX_TEXT - len(suffix)] + suffix
+    prefix = text[:_MAX_TEXT]
+    if len(text) <= _MAX_TEXT and len(json.dumps(prefix)) - 2 <= _MAX_IDENTITY_JSON_BYTES:
+        return text
+    suffix = f"...[sha256:{hashlib.sha256(text.encode(errors='surrogatepass')).hexdigest()}]"
+    prefix = prefix[: _MAX_TEXT - len(suffix)]
+    budget = _MAX_IDENTITY_JSON_BYTES - len(suffix)
+    if len(json.dumps(prefix)) - 2 > budget:
+        length = (
+            bisect_right(
+                range(len(prefix) + 1), budget, key=lambda n: len(json.dumps(prefix[:n])) - 2
+            )
+            - 1
+        )
+        prefix = prefix[:length]
+    return prefix + suffix
 
 
 def _worker_id(config: Any) -> str:
@@ -99,49 +115,43 @@ def pytest_fixture_setup(fixturedef: Any, request: Any) -> Any:
 
     request.addfinalizer(finish_teardown)
     started_ns = time.perf_counter_ns()
+    outcome = "passed"
     try:
-        result = yield
-    except BaseException:
-        _write(
-            {
-                "event": "fixture_phase",
-                "fixture": fixture,
-                "scope": scope,
-                "phase": "setup",
-                "outcome": "failed",
-                "duration_ns": max(0, time.perf_counter_ns() - started_ns),
-                "worker_id": worker_id,
-                "invocation_id": invocation_id,
-                "nodeid": nodeid,
-            }
-        )
+        return (yield)
+    except pytest.skip.Exception:
+        outcome = "skipped"
         raise
-    else:
-        _write(
-            {
-                "event": "fixture_phase",
-                "fixture": fixture,
-                "scope": scope,
-                "phase": "setup",
-                "outcome": "passed",
-                "duration_ns": max(0, time.perf_counter_ns() - started_ns),
-                "worker_id": worker_id,
-                "invocation_id": invocation_id,
-                "nodeid": nodeid,
-            }
-        )
-        return result
+    except pytest.xfail.Exception:
+        outcome = "xfailed"
+        raise
+    except BaseException:
+        outcome = "failed"
+        raise
     finally:
         request.addfinalizer(begin_teardown)
+        _write(
+            {
+                "event": "fixture_phase",
+                "fixture": fixture,
+                "scope": scope,
+                "phase": "setup",
+                "outcome": outcome,
+                "duration_ns": max(0, time.perf_counter_ns() - started_ns),
+                "worker_id": worker_id,
+                "invocation_id": invocation_id,
+                "nodeid": nodeid,
+            }
+        )
 
 
 def pytest_sessionstart(session: object) -> None:
     del session
-    _write({"event": "run_started", "run_started_at_ns": time.time_ns()})
+    if _current_worker_id == "main":
+        _write({"event": "run_started", "run_started_at_ns": time.time_ns()})
 
 
-def pytest_collection_modifyitems(items: list[Any]) -> None:
-    for item in items:
+def pytest_collection_finish(session: Any) -> None:
+    for item in session.items:
         _write(
             {
                 "event": "test_collected",
@@ -151,8 +161,11 @@ def pytest_collection_modifyitems(items: list[Any]) -> None:
         )
 
 
+@pytest.hookimpl(tryfirst=True)  # type: ignore[untyped-decorator]
 def pytest_collectreport(report: Any) -> None:
-    if report.failed:
+    if report.failed and not getattr(report, "_flameox_collection_recorded", False):
+        # xdist serializes worker report attributes and replays the report on the controller.
+        report._flameox_collection_recorded = True
         _write(
             {
                 "event": "collection_error",
@@ -193,4 +206,5 @@ def pytest_internalerror(
 
 def pytest_sessionfinish(session: object, exitstatus: int) -> None:
     del session
-    _write({"event": "run_finished", "exitstatus": int(exitstatus)})
+    if _current_worker_id == "main":
+        _write({"event": "run_finished", "exitstatus": int(exitstatus)})

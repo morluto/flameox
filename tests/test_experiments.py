@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import sys
+from fractions import Fraction
 from itertools import product
 from pathlib import Path
+from statistics import median
 from typing import Literal
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.capture_plan import capture_sequence
@@ -132,6 +134,58 @@ def test_paired_wall_time_is_independent_of_clock_origin_and_run_order(
     assert (row["confidence_low"], row["confidence_high"]) == expected_interval
 
 
+@given(
+    low=st.integers(-1_000, 1_000),
+    spread=st.integers(1, 100),
+    seed=st.integers(-100, 100),
+    estimand=st.sampled_from(("median_difference", "mean_difference")),
+    failed_case=st.sampled_from(("before", "after")),
+)
+def test_paired_interval_retains_variation_and_excludes_failed_blocks(
+    low: int,
+    spread: int,
+    seed: int,
+    estimand: Literal["median_difference", "mean_difference"],
+    failed_case: str,
+) -> None:
+    high = low + 10 * spread
+    design = ExperimentDesign(
+        cases=[ExperimentCase(name=name) for name in ("before", "after")],
+        blocks=11,
+        seed=seed,
+        metric="wall_time_ns",
+        estimand=estimand,
+        practical_threshold=0,
+    )
+    executions = []
+    for block, delta in enumerate([low, high] * 5 + [1_000_000], 1):
+        baseline = 2**54 + block * 100_000
+        for name, elapsed in (("after", baseline + delta), ("before", baseline)):
+            executions.append(
+                {
+                    "case": name,
+                    "block": block,
+                    "wall_time_ns": elapsed,
+                    "status": "failed" if block == 11 and name == failed_case else "succeeded",
+                }
+            )
+    report, _ = experiment_blocks(design, list(reversed(executions)))
+    (row,) = report[1]["rows"]
+    middle = (low + high) / 2
+    assert row["paired_blocks"] == 10
+    assert row["estimate"] == middle
+    assert row["confidence_level"] == 0.95
+    lower, upper = row["confidence_low"], row["confidence_high"]
+    if estimand == "mean_difference":
+        # Five low and five high differences. An extreme resampled mean requires
+        # ten identical draws (probability 1/1024 at each end).
+        assert low < lower < middle < upper < high
+    else:
+        # A strict majority determines the median. Each population value is
+        # the median in more than 2.5% of the possible resamples.
+        assert (lower, upper) == (low, high)
+
+
 @given(magnitude=st.integers(2**53, 2**62), residual=st.integers(1, 128))
 def test_paired_mean_retains_residual_after_large_opposing_differences(
     magnitude: int, residual: int
@@ -152,3 +206,64 @@ def test_paired_mean_retains_residual_after_large_opposing_differences(
     ]
     report, _ = experiment_blocks(design, executions)
     assert report[1]["rows"][0]["estimate"] == residual / 2
+
+
+@settings(max_examples=20, deadline=None)
+@given(
+    st.lists(st.integers(-(2**56), 2**56), min_size=1, max_size=5),
+    st.sampled_from(("mean_difference", "median_difference")),
+)
+@example([0, 0, 1], "mean_difference")
+@example([2**53 + 1], "median_difference")
+def test_paired_classification_uses_exact_estimate_at_a_rounded_threshold(
+    deltas: list[int], estimand: Literal["median_difference", "mean_difference"]
+) -> None:
+    exact = (
+        Fraction(sum(deltas), len(deltas))
+        if estimand == "mean_difference"
+        else Fraction(median(list(map(Fraction, deltas))))
+    )
+    threshold = abs(float(exact))
+    design = ExperimentDesign(
+        cases=[ExperimentCase(name=n) for n in ("base", "candidate")],
+        blocks=len(deltas),
+        seed=0,
+        metric="wall_time_ns",
+        estimand=estimand,
+        practical_threshold=threshold,
+    )
+    executions = [
+        {"case": n, "block": i, "wall_time_ns": v, "status": "succeeded"}
+        for i, delta in enumerate(deltas, 1)
+        for n, v in (("base", max(-delta, 0)), ("candidate", max(delta, 0)))
+    ]
+    report, _ = experiment_blocks(design, executions)
+    row = report[1]["rows"][0]
+    assert row["point_estimate_classification"] == (
+        "within_threshold"
+        if abs(exact) <= threshold
+        else "practically_improved"
+        if exact < 0
+        else "practically_regressed"
+    )
+    if exact.denominator == 1:
+        assert row["estimate"] == exact.numerator
+
+
+@given(st.integers(2**53, 10**400))
+@example(10**400)
+def test_wide_integer_threshold_round_trips_through_canonical_capture_metadata(
+    threshold: int,
+) -> None:
+    from flameox.canonical import canonical_bytes
+
+    design = ExperimentDesign(
+        cases=[ExperimentCase(name=n) for n in ("a", "b")],
+        blocks=1,
+        seed=0,
+        metric="wall_time_ns",
+        estimand="mean_difference",
+        practical_threshold=threshold,
+    )
+    payload = canonical_bytes(design.model_dump(mode="json"))
+    assert ExperimentDesign.model_validate_json(payload).practical_threshold == threshold

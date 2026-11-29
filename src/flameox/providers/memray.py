@@ -81,18 +81,20 @@ class MemrayProvider:
             raise
 
         coverage = result.coverage.metric
-        complete = (
-            coverage.complete
+        within_limits = (
+            coverage.within_limits
             and result.coverage.aggregate_rows_dropped == 0
             and result.coverage.frame_contributions_dropped == 0
             and observed <= len(rows)
         )
-        limitations = [
-            "Normalized callers are bounded; complete stacks remain in the native Memray profile."
-        ]
+        limitations = ["Caller rankings are bounded to the recorded Python stacks."]
         if not result.has_native_traces:
             limitations.append("The capture does not contain native stack traces.")
-        if not complete:
+        if coverage.stackless_records:
+            limitations.append(
+                "Some selected allocation records have no Python stack for attribution."
+            )
+        if not within_limits:
             limitations.append(
                 "Memray normalization or the requested result reached a declared bound."
             )
@@ -106,6 +108,8 @@ class MemrayProvider:
                         "peak_memory_bytes": result.peak_memory_bytes,
                         "retained_end_bytes": result.retained_end_bytes,
                         "capture_records": result.capture_records,
+                        "selected_records_without_python_stack": coverage.stackless_records,
+                        "selected_bytes_without_python_stack": coverage.stackless_bytes,
                         "allocation_operations": result.allocation_operations,
                         "total_allocated_bytes": result.total_allocated_bytes,
                     },
@@ -113,7 +117,8 @@ class MemrayProvider:
                 {"type": "table", "rows": rows},
             ],
             rows_observed=observed,
-            complete=complete,
+            complete=within_limits,
+            source_complete=coverage.stackless_records == 0,
             limitations=limitations,
         )
 

@@ -53,7 +53,10 @@ def test_native_export_failure_discards_partial_files_and_retry_reuses_success(
     try:
         with pytest.raises(RuntimeFailure) as failure:
             runtime.analyze(
-                "summarize_trace", [source], {}, limits=RequestLimits(timeout_seconds=1)
+                "summarize_trace",
+                [source],
+                {},
+                limits=RequestLimits(timeout_seconds=2 if failure_mode == "timeout" else 20),
             )
         assert failure.value.code == (
             "DECODE_FAILURE" if failure_mode == "nonzero" else "EXECUTION_FAILURE"

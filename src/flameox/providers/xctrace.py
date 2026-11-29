@@ -9,7 +9,10 @@ from defusedxml.ElementTree import ParseError, iterparse  # type: ignore[import-
 from flameox.filesystem import open_binary
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 
-_MAX_ATTRIBUTE_LENGTH = 2_000
+_MAX_TEXT_LENGTH = 2_000
+_MAX_TAG_LENGTH = 500
+_MAX_KEY_LENGTH = 200
+_MAX_ATTRIBUTES = 32
 
 
 class XctraceProvider:
@@ -20,6 +23,7 @@ class XctraceProvider:
         rows: list[dict[str, Any]] = []
         parents: list[Element] = []
         observed = 0
+        fields_omitted = False
         try:
             with open_binary(path) as stream:
                 for event, element in iterparse(stream, events=("start", "end")):
@@ -28,27 +32,48 @@ class XctraceProvider:
                         continue
                     observed += 1
                     if len(rows) < max_rows:
-                        rows.append(
-                            {
-                                "element": str(element.tag)[:500],
-                                "attributes": {
-                                    str(key)[:200]: str(value)[:_MAX_ATTRIBUTE_LENGTH]
-                                    for key, value in sorted(element.attrib.items())[:32]
-                                },
-                                "text": (element.text or "").strip()[:_MAX_ATTRIBUTE_LENGTH]
-                                or None,
+                        if len(element.tag) > _MAX_TAG_LENGTH:
+                            fields_omitted = True
+                        else:
+                            attributes = {
+                                key: value[:_MAX_TEXT_LENGTH]
+                                for key, value in sorted(element.attrib.items())[:_MAX_ATTRIBUTES]
+                                if len(key) <= _MAX_KEY_LENGTH
                             }
-                        )
+                            text = (element.text or "").strip()
+                            fields_omitted |= (
+                                len(attributes) != len(element.attrib)
+                                or any(
+                                    len(element.attrib[k]) > _MAX_TEXT_LENGTH for k in attributes
+                                )
+                                or len(text) > _MAX_TEXT_LENGTH
+                            )
+                            rows.append(
+                                {
+                                    "element": element.tag,
+                                    "attributes": attributes,
+                                    "text": text[:_MAX_TEXT_LENGTH] or None,
+                                }
+                            )
                     element.clear()
                     parents.pop()
                     if parents:
                         parents[-1].remove(element)
-        except (OSError, ParseError, ValueError) as error:
+        except (LookupError, OSError, ParseError, ValueError) as error:
             raise ProviderFailure(
                 "DECODE_FAILURE", "xctrace table-of-contents XML is invalid"
             ) from error
         if observed == 0:
             raise ProviderFailure("DECODE_FAILURE", "xctrace table of contents is empty")
+        limitations = [
+            "The table of contents describes the native trace bundle; it does not expose "
+            "all recorded samples or establish causal dependence."
+        ]
+        if fields_omitted:
+            limitations.append(
+                "The XML projection omitted oversized names or excess attributes, "
+                "or shortened attribute values or element text."
+            )
         return ProviderAnalysis(
             provider_id="xctrace",
             provider_version=provider_version,
@@ -57,9 +82,6 @@ class XctraceProvider:
                 {"type": "table", "rows": rows},
             ],
             rows_observed=observed,
-            complete=observed <= max_rows,
-            limitations=[
-                "The table of contents describes the native trace bundle; it does not expose "
-                "all recorded samples or establish causal dependence."
-            ],
+            complete=observed == len(rows) and not fields_omitted,
+            limitations=limitations,
         )

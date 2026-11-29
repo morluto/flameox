@@ -35,5 +35,5 @@ NSIGHT_COMPUTE_WORKER = WorkerDefinition(
     request=TypeAdapter(NsightComputeWorkerRequest),
     response=TypeAdapter(NsightComputeWorkerResult),
     name="Nsight Compute",
-    implementation="flameox.workers.nsight_compute/v1",
+    implementation="flameox.workers.nsight_compute/v2",
 )

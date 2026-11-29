@@ -10,7 +10,15 @@ import pytest
 @pytest.mark.optional
 @pytest.mark.process
 @pytest.mark.parametrize(
-    ("problem", "obligations"), [("accounting", 3), ("request_limits", 1), ("query_pagination", 2)]
+    ("problem", "obligations"),
+    [
+        ("accounting", 5),
+        ("request_limits", 1),
+        ("query_pagination", 2),
+        ("trace_window", 2),
+        ("allocation_aliases", 2),
+        ("sanitizer_population", 2),
+    ],
 )
 def test_accounting_has_no_counterexample(problem: str, obligations: int) -> None:
     solver = shutil.which("z3")

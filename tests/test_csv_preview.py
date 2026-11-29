@@ -18,6 +18,7 @@ _cell = st.text(alphabet='abλ\n\r," ', max_size=12)
 
 @settings(max_examples=35, deadline=None)
 @given(st.lists(st.tuples(_cell, _cell), min_size=1, max_size=7), st.integers(1, 4), st.booleans())
+@example([("", ""), ("a\r\n\r\nb", "")], 1, False)
 @example([("one, two", "a\r\nb"), ('"quoted"', "")], 1, True)
 def test_csv_logical_records_and_original_cells_survive_pagination(
     cells: list[tuple[str, str]], size: int, reserved: bool
@@ -59,14 +60,20 @@ def test_csv_logical_records_and_original_cells_survive_pagination(
 
 
 @settings(max_examples=30, deadline=None)
-@given(_cell, st.sampled_from(["duplicate_header", "missing", "extra", "unterminated", "utf8"]))
+@given(
+    _cell,
+    st.sampled_from(
+        ["duplicate_header", "empty_record", "missing", "extra", "unterminated", "utf8"]
+    ),
+)
 @example("x", "unterminated")
 @example("x", "utf8")
+@example("x", "empty_record")
 def test_csv_rejects_records_that_cannot_be_decoded_without_loss(cell: str, fault: str) -> None:
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
     writer.writerow(["a", "a" if fault == "duplicate_header" else "b"])
-    width = {"missing": 1, "extra": 3}.get(fault, 2)
+    width = {"empty_record": 0, "missing": 1, "extra": 3}.get(fault, 2)
     writer.writerow([cell] * width)
     native = stream.getvalue().encode()
     if fault == "unterminated":
@@ -83,3 +90,15 @@ def test_csv_rejects_records_that_cannot_be_decoded_without_loss(cell: str, faul
             assert failure.value.code == "DECODE_FAILURE"
         finally:
             runtime.close()
+
+
+def test_preview_rejects_an_oversized_csv_field(tmp_path: Path) -> None:
+    artifact = tmp_path / "invalid.csv"
+    artifact.write_text("a\n" + "x" * 200_000)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
+        assert failure.value.code == "DECODE_FAILURE"
+    finally:
+        runtime.close()

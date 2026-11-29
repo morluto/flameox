@@ -107,6 +107,74 @@ def test_kernel_validation_summary_and_comparison_use_typed_rows(tmp_path: Path,
     assert not (tmp_path / ".flameox").exists()
 
 
+@given(
+    field=st.sampled_from(["seed", "device", "dimensions"]),
+    token=st.one_of(
+        st.sampled_from(["NaN", "Infinity", "-Infinity"]),
+        st.integers(309, 999).map(lambda n: f"1e{n}"),
+    ),
+)
+@settings(max_examples=10, deadline=None)
+def test_nonfinite_kernel_metadata_is_rejected_before_projection(field: str, token: str) -> None:
+    document: Any = _kernel_document(0)
+    document["cases"][0][field] = {"nested": ["TOKEN"]}
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "kernel.json"
+        path.write_text(json.dumps(document).replace('"TOKEN"', token))
+        source = PathSource(path=str(path), format="kernel-validation")
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            for operation, sources in (
+                ("inspect_kernel_validation", [source]),
+                ("compare_kernel_validation", [source, source]),
+            ):
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, sources, {})
+                assert failure.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
+
+
+@pytest.mark.parametrize(
+    ("field", "maximum"),
+    [
+        ("cases", 100_000),
+        ("outputs", 128),
+        ("metrics", 32),
+        ("representative_failures", 32),
+        ("limitations", 100),
+    ],
+)
+def test_kernel_collection_shape_and_cardinality_have_distinct_errors(
+    tmp_path: Path, field: str, maximum: int
+) -> None:
+    document: Any = _kernel_document(0)
+    case = document["cases"][0]
+    owner = (
+        document
+        if field in {"cases", "limitations"}
+        else case
+        if field == "outputs"
+        else case["outputs"][0]
+    )
+    path = tmp_path / "kernel.json"
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        source = PathSource(path=str(path), format="kernel-validation")
+        for value, code in ((None, "DECODE_FAILURE"), ([None] * (maximum + 1), "LIMIT_EXCEEDED")):
+            owner[field] = value
+            path.write_text(json.dumps(document))
+            for operation, sources in (
+                ("inspect_kernel_validation", [source]),
+                ("compare_kernel_validation", [source, source]),
+            ):
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, sources, {})
+                assert failure.value.code == code
+    finally:
+        runtime.close()
+
+
 @settings(max_examples=30, deadline=None)
 @given(st.integers(-(2**100), 2**100), st.sampled_from([-1, 0, 1]), st.sampled_from(["<=", ">="]))
 @example(2**53, 1, "<=")
@@ -283,10 +351,6 @@ def test_kernel_validation_rejects_coerced_coverage_and_duplicate_metrics(
     invalid_comparator = _kernel_document(0.0)
     invalid_comparator["cases"][0]["outputs"][0]["metrics"][0]["comparator"] = []  # type: ignore[index]
     overflow = _kernel_document(10**400)
-    null_outputs = _kernel_document(0.0)
-    null_outputs["cases"][0]["outputs"] = None  # type: ignore[index]
-    null_metrics = _kernel_document(0.0)
-    null_metrics["cases"][0]["outputs"][0]["metrics"] = None  # type: ignore[index]
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
         for name, document, code in (
@@ -296,8 +360,6 @@ def test_kernel_validation_rejects_coerced_coverage_and_duplicate_metrics(
             ("case", invalid_case, "DECODE_FAILURE"),
             ("comparator", invalid_comparator, "DECODE_FAILURE"),
             ("overflow", overflow, "DECODE_FAILURE"),
-            ("null_outputs", null_outputs, "LIMIT_EXCEEDED"),
-            ("null_metrics", null_metrics, "LIMIT_EXCEEDED"),
         ):
             artifact = tmp_path / f"{name}.json"
             artifact.write_text(json.dumps(document))
@@ -433,23 +495,95 @@ def test_triton_autotune_stream_reports_provider_selection(tmp_path: Path, block
     assert winner["config"] == event["winner"]
 
 
-@pytest.mark.parametrize("timing", [1e308, 1.7976931348623157e308])
-def test_triton_listener_means_remain_finite_when_timing_sums_overflow(
-    tmp_path: Path, timing: float
+def _inspect_listener(*records: str) -> dict[str, Any]:
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "triton.jsonl"
+        path.write_text("\n".join(records))
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            return runtime.analyze(
+                "inspect_triton_autotune", [PathSource(path=str(path), format="triton")], {}
+            )
+        finally:
+            runtime.close()
+
+
+@settings(max_examples=20, deadline=None)
+@given(timing=st.one_of(st.integers(0, 2**63), st.floats(0, 1.7976931348623157e308)))
+@example(timing=2**53 + 1)
+@example(timing=1.7976931348623157e308)
+def test_repeated_triton_listener_timings_preserve_the_measurement_and_mean(
+    timing: int | float,
 ) -> None:
-    artifact = tmp_path / "triton.jsonl"
     event = _triton_event()
     event["candidates"][0]["timings_ms"] = [timing, timing]  # type: ignore[index]
-    artifact.write_text(json.dumps(event) + "\n")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        result = runtime.analyze(
-            "inspect_triton_autotune", [PathSource(path=str(artifact), format="triton")], {}
-        )
-    finally:
-        runtime.close()
-    assert result["blocks"][1]["rows"][0]["candidates"][0]["mean_ms"] == timing
+    result = _inspect_listener(json.dumps(event))
+    candidate = result["blocks"][1]["rows"][0]["candidates"][0]
+    expected = str(timing) if isinstance(timing, int) and timing >= 2**53 else timing
+    assert candidate["timings_ms"] == [expected, expected]
+    assert candidate["mean_ms"] == expected
     assert result["coverage"]["complete"]
+
+
+@settings(max_examples=24, deadline=None)
+@given(
+    fault=st.sampled_from(["timing", "duration", "digest", "duplicate", "count", "flag"]),
+    number=st.integers(1, 2**63),
+    index=st.integers(0, 63),
+    bad_digit=st.sampled_from(["g", "F", " ", "\u0660"]),
+)
+@example(fault="timing", number=1, index=0, bad_digit="g")
+@example(fault="duration", number=1, index=0, bad_digit="g")
+@example(fault="digest", number=1, index=0, bad_digit="g")
+def test_triton_listener_excludes_invalid_measurements_and_key_identities(
+    fault: str,
+    number: int,
+    index: int,
+    bad_digit: str,
+) -> None:
+    valid = _triton_event()
+    invalid = _triton_event()
+    invalid["function_name"] = "invalid.kernel"
+    if fault == "timing":
+        invalid["candidates"][0]["timings_ms"] = [-number]  # type: ignore[index]
+    elif fault == "duration":
+        invalid["duration_ms"] = -number
+    elif fault == "duplicate":
+        invalid["candidates"].append(invalid["candidates"][0])  # type: ignore[attr-defined,index]
+    elif fault == "count":
+        invalid.update(candidate_count=1, candidates_truncated=False)
+    elif fault == "flag":
+        invalid["timings_truncated"] = "false"
+    else:
+        invalid["key_digest"] = "sha256:" + "0" * index + bad_digit + "0" * (63 - index)
+    result = _inspect_listener(json.dumps(invalid), json.dumps(valid))
+    assert [row["function_name"] for row in result["blocks"][1]["rows"]] == ["workload.kernel"]
+    assert result["coverage"] == {"rows_returned": 1, "rows_observed": 1, "complete": False}
+
+
+@settings(max_examples=12, deadline=None)
+@given(extra=st.integers(0, 100), truncated=st.booleans(), missing_time=st.booleans())
+@example(extra=3, truncated=False, missing_time=False)
+@example(extra=0, truncated=True, missing_time=False)
+@example(extra=0, truncated=False, missing_time=True)
+def test_listener_retains_declared_candidate_population_and_partial_timings(
+    extra: int, truncated: bool, missing_time: bool
+) -> None:
+    event = _triton_event()
+    event.update(
+        candidate_count=2 + extra, candidates_truncated=bool(extra), timings_truncated=truncated
+    )
+    native_timings = [1, None if missing_time else 3]
+    event["candidates"][0]["timings_ms"] = native_timings  # type: ignore[index]
+    result = _inspect_listener(json.dumps(event))
+    row = result["blocks"][1]["rows"][0]
+    assert row["candidate_count"] == 2 + extra
+    assert row["candidates_truncated"] is bool(extra)
+    assert row["timings_truncated"] is truncated
+    assert len(row["candidates"]) == 2
+    assert row["candidates"][0]["timings_ms"] == native_timings
+    assert row["candidates"][0]["mean_ms"] == (None if truncated or missing_time else 2)
+    assert result["coverage"]["complete"] is (not (extra or truncated or missing_time))
 
 
 def test_triton_listener_counts_cover_events_beyond_the_returned_population(tmp_path: Path) -> None:
@@ -486,17 +620,9 @@ def test_triton_listener_counts_cover_events_beyond_the_returned_population(tmp_
     ["{bad json}", json.dumps({"listener_unavailable": "Listener was unavailable"})],
 )
 def test_triton_listener_retains_valid_selections_without_claiming_complete_coverage(
-    tmp_path: Path, unusable_record: str
+    unusable_record: str,
 ) -> None:
-    artifact = tmp_path / "triton.jsonl"
-    artifact.write_text(json.dumps(_triton_event()) + "\n" + unusable_record + "\n")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        result = runtime.analyze(
-            "inspect_triton_autotune", [PathSource(path=str(artifact), format="triton")], {}
-        )
-    finally:
-        runtime.close()
+    result = _inspect_listener(json.dumps(_triton_event()), unusable_record)
     assert result["blocks"][0]["values"] == {"selection_count": 1, "cache_hit_count": 0}
     assert result["blocks"][1]["rows"][0]["function_name"] == "workload.kernel"
     assert result["coverage"] == {"rows_returned": 1, "rows_observed": 1, "complete": False}

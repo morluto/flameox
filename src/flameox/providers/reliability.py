@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import json
-import math
 from collections import defaultdict
 from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
 from typing import Any
 
+from flameox.canonical import finite_json_float, unique_json_object
 from flameox.filesystem import open_binary
 from flameox.observations import (
     MAX_OBSERVATION_EVENT_BYTES,
@@ -16,15 +16,10 @@ from flameox.observations import (
 )
 from flameox.providers import pytest_session
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
+from flameox.providers.pytest_attempts import TestAttempts
+from flameox.providers.pytest_fixtures import FixtureInvocation, Setup, observe_fixture_phase
 
 _MAX_LINE_BYTES = 64 * 1024
-
-
-def _finite_float(value: str) -> float:
-    number = float(value)
-    if not math.isfinite(number):
-        raise ValueError("event contains a non-finite number")
-    return number
 
 
 class ReliabilityProvider:
@@ -44,92 +39,66 @@ class ReliabilityProvider:
         )
 
     def _pytest_fixtures(self, path: Path, *, max_rows: int) -> ProviderAnalysis:
-        invocations: dict[str, dict[str, Any]] = {}
+        invocations: dict[str, FixtureInvocation] = {}
         state: pytest_session.SessionState = pytest_session.Running.ACTIVE
         teardown_failures: set[tuple[str, str]] = set()
-        for index, event in self._events(path):
+        for index, event in self._pytest_events(path):
             state = pytest_session.observe(state, event)
-            event_name = event.get("event")
+            event_name = event["event"]
             if (
                 event_name == "test_phase"
                 and event.get("phase") == "teardown"
                 and event.get("outcome") == "failed"
-                and isinstance(event.get("nodeid"), str)
-                and isinstance(event.get("worker_id"), str)
+                and event.get("worker_id") is not None
             ):
-                teardown_failures.add((str(event["worker_id"]), str(event["nodeid"])))
+                teardown_failures.add((event["worker_id"], event["nodeid"]))
                 continue
             if event_name != "fixture_phase":
                 continue
-            required = ("fixture", "scope", "phase", "outcome", "worker_id", "invocation_id")
-            if not all(isinstance(event.get(field), str) for field in required):
-                raise ProviderFailure("DECODE_FAILURE", "Fixture event fields are invalid")
-            duration = event.get("duration_ns")
-            if duration is not None and (
-                not isinstance(duration, int) or isinstance(duration, bool) or duration < 0
-            ):
-                raise ProviderFailure("DECODE_FAILURE", "Fixture duration is invalid")
-            invocation_id = str(event["invocation_id"])
-            invocation = invocations.setdefault(
-                invocation_id,
-                {
-                    "index": index,
-                    "fixture": str(event["fixture"]),
-                    "scope": str(event["scope"]),
-                    "worker_id": str(event["worker_id"]),
-                    "nodeid": str(event.get("nodeid") or ""),
-                    "setup_duration_ns": None,
-                    "teardown_duration_ns": None,
-                    "setup_outcome": None,
-                    "teardown_outcome": None,
-                },
-            )
-            if any(
-                invocation[field] != str(event.get(field) or "")
-                for field in ("fixture", "scope", "worker_id", "nodeid")
-            ):
-                raise ProviderFailure("DECODE_FAILURE", "Fixture invocation identity changed")
-            phase = str(event["phase"])
-            if phase not in {"setup", "teardown"} or invocation[f"{phase}_outcome"] is not None:
-                raise ProviderFailure("DECODE_FAILURE", "Fixture phase is invalid or repeated")
-            invocation[f"{phase}_duration_ns"] = duration
-            invocation[f"{phase}_outcome"] = str(event["outcome"])
+            observe_fixture_phase(index, event, invocations)
 
         failed_teardown_workers = {worker for worker, _nodeid in teardown_failures}
         aggregate_values: dict[tuple[str, str], dict[str, Any]] = {}
         worker_work: dict[str, int] = defaultdict(int)
         invocation_rows: list[dict[str, Any]] = []
         for invocation_id, invocation in invocations.items():
-            setup_duration = invocation["setup_duration_ns"]
-            teardown_duration = invocation["teardown_duration_ns"]
-            known_work = sum(
-                value for value in (setup_duration, teardown_duration) if isinstance(value, int)
-            )
-            worker_work[str(invocation["worker_id"])] += known_work
-            may_include_failed_teardown = bool(teardown_failures) and (
-                (str(invocation["worker_id"]), str(invocation["nodeid"])) in teardown_failures
-                or (
-                    str(invocation["scope"]) != "function"
-                    and str(invocation["worker_id"]) in failed_teardown_workers
-                )
+            identity = invocation.identity
+            setup: Setup | None
+            if isinstance(invocation.phases, Setup):
+                setup, teardown = invocation.phases, None
+            else:
+                setup, teardown = invocation.phases.setup, invocation.phases
+            setup_duration = setup.duration_ns if setup else None
+            teardown_duration = teardown.duration_ns if teardown else None
+            known_work = (setup_duration or 0) + (teardown_duration or 0)
+            worker_work[identity.worker_id] += known_work
+            may_include_failed_teardown = (
+                identity.worker_id,
+                identity.nodeid,
+            ) in teardown_failures or (
+                identity.scope != "function" and identity.worker_id in failed_teardown_workers
             )
             complete = (
-                isinstance(setup_duration, int)
-                and isinstance(teardown_duration, int)
-                and invocation["teardown_outcome"] == "observed"
+                setup_duration is not None
+                and teardown_duration is not None
                 and not may_include_failed_teardown
             )
             invocation_rows.append(
                 {
                     "row_kind": "fixture_invocation",
                     "invocation_id": invocation_id,
-                    **invocation,
+                    "index": invocation.index,
+                    **identity._asdict(),
+                    "setup_outcome": setup.outcome if setup else None,
+                    "teardown_outcome": teardown.outcome if teardown else None,
+                    "setup_duration_ns": setup_duration,
+                    "teardown_duration_ns": teardown_duration,
                     "known_work_ns": known_work,
                     "teardown_failure_reported": may_include_failed_teardown,
                     "complete": complete,
                 }
             )
-            key = (str(invocation["fixture"]), str(invocation["scope"]))
+            key = (identity.fixture, identity.scope)
             aggregate = aggregate_values.setdefault(
                 key,
                 {
@@ -141,11 +110,9 @@ class ReliabilityProvider:
                 },
             )
             aggregate["invocation_count"] += 1
-            aggregate["workers"].add(str(invocation["worker_id"]))
-            aggregate["setup_work_ns"] += setup_duration if isinstance(setup_duration, int) else 0
-            aggregate["teardown_work_ns"] += (
-                teardown_duration if isinstance(teardown_duration, int) else 0
-            )
+            aggregate["workers"].add(identity.worker_id)
+            aggregate["setup_work_ns"] += setup_duration or 0
+            aggregate["teardown_work_ns"] += teardown_duration or 0
             aggregate["incomplete_invocation_count"] += int(not complete)
         aggregate_rows = [
             {
@@ -203,34 +170,34 @@ class ReliabilityProvider:
 
     def _pytest(self, path: Path, *, max_rows: int) -> ProviderAnalysis:
         collected: set[str] = set()
-        phase_events: dict[tuple[str | None, str], dict[str, list[dict[str, Any]]]] = defaultdict(
-            dict
-        )
+        executions: dict[tuple[str | None, str], TestAttempts] = {}
         collection_errors: list[dict[str, Any]] = []
         global_failures: list[dict[str, Any]] = []
         state: pytest_session.SessionState = pytest_session.Running.ACTIVE
-        for index, event in self._events(path):
+        for index, event in self._pytest_events(path):
             state = pytest_session.observe(state, event)
-            event_name = event.get("event")
-            if event_name == "test_collected" and isinstance(event.get("nodeid"), str):
+            event_name = event["event"]
+            if event_name == "test_collected":
                 collected.add(event["nodeid"])
             elif event_name == "test_phase":
-                nodeid = event.get("nodeid")
-                phase = event.get("phase")
-                outcome = event.get("outcome")
-                if all(isinstance(item, str) for item in (nodeid, phase, outcome)):
-                    worker = event.get("worker_id")
-                    reports = phase_events[
-                        (worker if isinstance(worker, str) else None, str(nodeid))
-                    ]
-                    reports.setdefault(str(phase), []).append(self._pytest_row(index, event))
-            elif event_name == "collection_error" and isinstance(event.get("nodeid"), str):
+                identity = (event.get("worker_id"), event["nodeid"])
+                phase, outcome = event["phase"], event["outcome"]
+                if identity in executions:
+                    executions[identity].observe(phase, outcome)
+                else:
+                    executions[identity] = TestAttempts(index, phase, outcome)
+            elif event_name == "collection_error":
                 collection_errors.append(
                     {
                         "index": index,
-                        "nodeid": str(event["nodeid"]),
+                        "nodeid": event["nodeid"],
                         "classification": "errored",
                         "failing_phase": "collection",
+                        **(
+                            {"worker_id": event["worker_id"]}
+                            if event.get("worker_id") is not None
+                            else {}
+                        ),
                         "phase_outcomes": {"collection": str(event.get("outcome", "failed"))},
                     }
                 )
@@ -238,32 +205,22 @@ class ReliabilityProvider:
                 global_failures.append(
                     {"index": index, "classification": str(event_name), "nodeid": None}
                 )
-        phases = {
-            nodeid: {phase: str(events[-1]["outcome"]) for phase, events in reports.items()}
-            for nodeid, reports in phase_events.items()
-        }
-        unexecuted = collected.difference(nodeid for _, nodeid in phases)
-        outcomes = {"passed": 0, "failed": 0, "skipped": 0, "errored": 0}
-        for final_reports in phases.values():
-            outcomes[self._pytest_classification(final_reports)] += 1
-        outcomes["errored"] += len(collection_errors)
-        retried = sum(
-            max(0, len(events) - 1)
-            for reports in phase_events.values()
-            for events in reports.values()
-        )
-        outcome_rows = [
-            self._pytest_outcome_row(nodeid, reports)
-            | ({"worker_id": worker} if worker is not None else {})
-            for (worker, nodeid), reports in phase_events.items()
-        ]
-        flaky = sum(row["classification"] == "flaky" for row in outcome_rows)
+        unexecuted = collected.difference(nodeid for _, nodeid in executions)
+        outcomes = {"passed": 0, "failed": 0, "skipped": 0, "errored": len(collection_errors)}
+        diagnostic_rows: list[dict[str, Any]] = []
+        retried = flaky = 0
+        for (worker, nodeid), execution in executions.items():
+            row = execution.outcome_row(nodeid)
+            classification = row["classification"]
+            outcomes["passed" if classification == "flaky" else classification] += 1
+            retried += execution.retry_count
+            flaky += int(classification == "flaky")
+            if classification in {"failed", "errored", "flaky"}:
+                if worker is not None:
+                    row["worker_id"] = worker
+                diagnostic_rows.append(row)
         if retried:
-            outcomes["retried"] = retried
-            outcomes["flaky"] = flaky
-        diagnostic_rows = [
-            row for row in outcome_rows if row["classification"] in {"failed", "errored", "flaky"}
-        ]
+            outcomes.update(retried=retried, flaky=flaky)
         diagnostic_rows.extend(global_failures)
         diagnostic_rows.extend(collection_errors)
         diagnostic_rows.extend(
@@ -294,7 +251,7 @@ class ReliabilityProvider:
         metrics: dict[str, Any] = {
             **pytest_session.completion_metrics(state),
             "collected": len(collected),
-            "executed": len(phases),
+            "executed": len(executions),
             "unexecuted": len(unexecuted),
             **outcomes,
         }
@@ -318,54 +275,6 @@ class ReliabilityProvider:
                 "Unexecuted IDs were not observed on any worker; replica coverage is unknown.",
             ],
         )
-
-    @staticmethod
-    def _pytest_classification(reports: dict[str, str]) -> str:
-        if reports.get("setup") in {"failed", "rerun"} or reports.get("teardown") in {
-            "failed",
-            "rerun",
-        }:
-            return "errored"
-        if reports.get("call") in {"failed", "rerun"}:
-            return "failed"
-        if "skipped" in reports.values():
-            return "skipped"
-        if reports.get("call") == "passed":
-            return "passed"
-        return "errored"
-
-    @classmethod
-    def _pytest_outcome_row(
-        cls, nodeid: str, reports: dict[str, list[dict[str, Any]]]
-    ) -> dict[str, Any]:
-        attempts = {
-            phase: [str(event["outcome"]) for event in events] for phase, events in reports.items()
-        }
-        outcomes = {phase: values[-1] for phase, values in attempts.items()}
-        classification = cls._pytest_classification(outcomes)
-        failed_attempts = {"failed", "rerun"}
-        if classification == "passed" and any(
-            failed_attempts.intersection(values) for values in attempts.values()
-        ):
-            classification = "flaky"
-        failing_phase = next(
-            (
-                phase
-                for phase in ("setup", "call", "teardown")
-                if failed_attempts.intersection(attempts.get(phase, []))
-            ),
-            None,
-        )
-        row = {
-            "index": min(int(event["index"]) for events in reports.values() for event in events),
-            "nodeid": nodeid,
-            "classification": classification,
-            "failing_phase": failing_phase,
-            "phase_outcomes": outcomes,
-        }
-        if any(len(values) > 1 for values in attempts.values()):
-            row["phase_attempts"] = attempts
-        return row
 
     def _observations(self, path: Path, *, max_rows: int) -> ProviderAnalysis:
         rows: list[dict[str, Any]] = []
@@ -415,6 +324,24 @@ class ReliabilityProvider:
             limitations=["Observation values are caller-authored semantic evidence."],
         )
 
+    def _pytest_events(self, path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
+        for index, event in self._events(path):
+            kind = event.get("event")
+            if not isinstance(kind, str):
+                raise ProviderFailure("DECODE_FAILURE", "Pytest event name must be text")
+            if kind in ("test_collected", "collection_error", "test_phase"):
+                worker = event.get("worker_id")
+                if not isinstance(event.get("nodeid"), str) or (
+                    worker is not None and not isinstance(worker, str)
+                ):
+                    raise ProviderFailure("DECODE_FAILURE", "Pytest report identity is invalid")
+            if kind == "test_phase" and (
+                event.get("phase") not in TestAttempts.phase_order
+                or event.get("outcome") not in ("passed", "failed", "skipped", "rerun")
+            ):
+                raise ProviderFailure("DECODE_FAILURE", "Pytest phase or outcome is invalid")
+            yield index, event
+
     @staticmethod
     def _events(
         path: Path, *, max_line_bytes: int = _MAX_LINE_BYTES
@@ -429,25 +356,12 @@ class ReliabilityProvider:
                         continue
                     event = json.loads(
                         raw,
-                        parse_float=_finite_float,
-                        parse_constant=_finite_float,
+                        object_pairs_hook=unique_json_object,
+                        parse_float=finite_json_float,
+                        parse_constant=finite_json_float,
                     )
                     if not isinstance(event, dict):
                         raise ValueError("event must be an object")
                     yield index, event
         except (OSError, ValueError, RecursionError) as error:
             raise ProviderFailure("DECODE_FAILURE", "Event stream is invalid") from error
-
-    @staticmethod
-    def _pytest_row(index: int, event: dict[str, Any]) -> dict[str, Any]:
-        allowed = (
-            "event",
-            "nodeid",
-            "phase",
-            "outcome",
-            "duration_ns",
-            "worker_id",
-            "fixture",
-            "scope",
-        )
-        return {"index": index, **{key: event[key] for key in allowed if key in event}}

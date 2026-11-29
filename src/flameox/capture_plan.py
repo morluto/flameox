@@ -81,9 +81,10 @@ def plan_capture(
             },
         )
     capture_arguments = cast(
-        CaptureArguments, contract.argument_model.model_validate(target.capture_arguments)
+        CaptureArguments,
+        contract.argument_model.model_validate(target.capture_arguments, strict=True),
     )
-    analysis_arguments = spec.model.model_validate(target.analysis_arguments)
+    analysis_arguments = spec.model.model_validate(target.analysis_arguments, strict=True)
     output_formats = {artifact.format for artifact in contract.artifacts}
     compatible_provider_ids = [contract.id for contract in compatible_capture_providers(spec)]
     if target.provider_id not in compatible_provider_ids:

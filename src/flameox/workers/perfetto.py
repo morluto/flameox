@@ -5,10 +5,12 @@ from typing import Any
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.workers.perfetto_contract import (
     PERFETTO_WORKER,
+    PerfettoCallGraphResult,
     PerfettoCallGraphRow,
     PerfettoExtractRequest,
-    PerfettoExtractResult,
+    PerfettoPytorchResult,
     PerfettoSliceRow,
+    PerfettoSlicesResult,
     PerfettoWindowRequest,
     PerfettoWindowResult,
     PerfettoWindowRow,
@@ -24,6 +26,7 @@ from flameox.workers.protocol import (
 _SLICE_QUERY = """
     SELECT
         s.id,
+        s.depth,
         s.parent_id,
         coalesce(nullif(s.name, ''), '<unnamed>') AS name,
         s.ts,
@@ -48,8 +51,12 @@ _SLICE_QUERY = """
         max(CASE WHEN a.key = 'args.line' THEN a.int_value END) AS line,
         max(CASE WHEN a.key IN ('args.Input Dims', 'args.Input Shapes')
             THEN a.string_value END) AS input_shapes,
-        sum(CASE WHEN a.key IN ('args.Bytes', 'args.Allocation Bytes')
-            THEN a.int_value END) AS allocation_bytes,
+        max(CASE WHEN a.flat_key IN ('args.Input Dims', 'args.Input Shapes')
+            AND a.key != a.flat_key THEN 1 ELSE 0 END) AS has_indexed_shapes,
+        min(CASE WHEN a.key IN ('args.Bytes', 'args.Allocation Bytes')
+            THEN a.int_value END) AS min_bytes,
+        max(CASE WHEN a.key IN ('args.Bytes', 'args.Allocation Bytes')
+            THEN a.int_value END) AS max_bytes,
         max(CASE WHEN a.key IN ('args.phase', 'args.Phase')
             THEN a.string_value END) AS phase,
         max(CASE WHEN a.key IN (
@@ -70,7 +77,6 @@ _SLICE_QUERY = """
     WHERE s.dur > 0
     GROUP BY s.id, s.parent_id, s.name, s.ts, s.dur, s.track_id, s.category,
         t.name, tt.name, t.tid, p.name, p.pid, pp.name, pp.pid, pt.name
-    ORDER BY s.ts, s.depth, s.id
 """
 
 _CALL_GRAPH_QUERY = f"""
@@ -88,17 +94,27 @@ _CALL_GRAPH_QUERY = f"""
     LIMIT {{limit:d}}
 """
 
-_PYTORCH_QUERY = f"""
-    SELECT * FROM ({_SLICE_QUERY}) AS bounded_slices
-    WHERE lower(coalesce(category, '')) LIKE '%pytorch%'
-       OR lower(coalesce(category, '')) LIKE '%torch%'
-       OR name LIKE 'aten::%'
-       OR name LIKE 'autograd::%'
-       OR name LIKE 'torch::%'
-       OR name LIKE 'ProfilerStep#%'
-       OR input_shapes IS NOT NULL
-       OR allocation_bytes IS NOT NULL
+_SLICE_PAGE = f"""
+    SELECT *, count(*) OVER () AS total,
+        CASE WHEN min_bytes = max_bytes THEN min_bytes END AS allocation_bytes,
+        CASE WHEN input_shapes IS NOT NULL THEN 'text'
+             WHEN has_indexed_shapes THEN 'indexed_only'
+             ELSE 'unavailable' END AS input_shapes_status
+    FROM ({_SLICE_QUERY})
+    {{selection}}
+    ORDER BY ts, depth, id
     LIMIT {{limit:d}}
+"""
+
+_PYTORCH_SELECTION = """
+    WHERE lower(coalesce(category, '')) LIKE '%torch%'
+       OR name GLOB 'aten::*'
+       OR name GLOB 'autograd::*'
+       OR name GLOB 'torch::*'
+       OR name GLOB 'ProfilerStep#*'
+       OR input_shapes IS NOT NULL
+       OR has_indexed_shapes
+       OR min_bytes IS NOT NULL
 """
 
 
@@ -133,76 +149,55 @@ def _query(request: PerfettoWorkerRequest) -> PerfettoWorkerResult:
         if isinstance(request, PerfettoExtractRequest):
             max_rows = request.max_rows
             if request.projection == "call_graph":
-                rows = list(processor.query(_CALL_GRAPH_QUERY.format(limit=max_rows + 1)))
+                rows = list(processor.query(_CALL_GRAPH_QUERY.format(limit=max_rows)))
                 total = int(rows[0].total) if rows else 0
-                return PerfettoExtractResult(
-                    truncated=total > max_rows,
-                    rows=(),
-                    call_graph_rows=tuple(
+                return PerfettoCallGraphResult(
+                    total=total,
+                    rows=tuple(
                         PerfettoCallGraphRow.model_validate(
                             _row(
                                 row,
                                 ("parent", "child", "sample_count", "inclusive_duration_ns"),
                             )
                         )
-                        for row in rows[:max_rows]
+                        for row in rows
                     ),
-                    projected_total=total,
                 )
-            query = (
-                _PYTORCH_QUERY.format(limit=max_rows + 1)
-                if request.projection == "pytorch"
-                else f"SELECT * FROM ({_SLICE_QUERY}) AS bounded_slices LIMIT {max_rows + 1:d}"
+            pytorch = request.projection == "pytorch"
+            query = _SLICE_PAGE.format(
+                selection=_PYTORCH_SELECTION if pytorch else "", limit=max_rows
             )
             rows = list(processor.query(query))
-            return PerfettoExtractResult(
-                truncated=len(rows) > max_rows,
-                rows=tuple(
-                    PerfettoSliceRow.model_validate(
-                        _row(
-                            row,
-                            (
-                                "id",
-                                "parent_id",
-                                "name",
-                                "ts",
-                                "dur",
-                                "track_id",
-                                "category",
-                                "thread_name",
-                                "process_name",
-                                "filename",
-                                "line",
-                                "input_shapes",
-                                "allocation_bytes",
-                                "phase",
-                                "correlation_id",
-                                "device",
-                                "stream",
-                            ),
-                        )
-                    )
-                    for row in rows[:max_rows]
-                ),
+            total = int(rows[0].total) if rows else 0
+            slices = tuple(
+                PerfettoSliceRow.model_validate(_row(row, tuple(PerfettoSliceRow.model_fields)))
+                for row in rows
             )
+            if pytorch:
+                source_count = next(
+                    iter(processor.query("SELECT count(*) AS total FROM slice WHERE dur > 0"))
+                )
+                return PerfettoPytorchResult(
+                    rows=slices, total=total, source_slice_count=source_count.total
+                )
+            return PerfettoSlicesResult(rows=slices, total=total)
         if isinstance(request, PerfettoWindowRequest):
             start_ns = request.start_ns
             end_ns = request.end_ns
             limit = request.limit
-            predicate = f"ts < {end_ns:d} AND ts + dur > {start_ns:d} AND dur >= 0"
-            count_rows = list(
-                processor.query(f"SELECT count(*) AS total FROM slice WHERE {predicate}")
+            predicate = (
+                f"ts < {end_ns:d} AND (ts >= {start_ns:d} OR ts + dur > {start_ns:d}) AND dur >= 0"
             )
             rows = list(
                 processor.query(
-                    "SELECT id, parent_id, "
+                    "SELECT count(*) OVER () AS total, id, parent_id, "
                     "coalesce(nullif(name, ''), '<unnamed>') AS name, "
                     "category, ts, dur, track_id FROM slice WHERE "
-                    f"{predicate} ORDER BY ts, id LIMIT {limit + 1:d}"
+                    f"{predicate} ORDER BY ts, id LIMIT {limit:d}"
                 )
             )
             return PerfettoWindowResult(
-                total=int(count_rows[0].total) if count_rows else 0,
+                total=int(rows[0].total) if rows else 0,
                 rows=tuple(
                     PerfettoWindowRow.model_validate(
                         _row(
