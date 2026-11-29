@@ -29,7 +29,15 @@ def test_windows_sharing_violation_is_a_busy_publication_lock() -> None:
 def test_windows_publication_lock_opens_the_directory_file_exclusively(tmp_path: Path) -> None:
     calls: dict[str, object] = {}
 
-    def create_file(path, access, share, security, disposition, flags, template):
+    def create_file(
+        path: str,
+        access: int,
+        share: int,
+        security: object,
+        disposition: int,
+        flags: int,
+        template: object,
+    ) -> int:
         calls["args"] = {
             "path": path,
             "access": access,
