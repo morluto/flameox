@@ -484,10 +484,16 @@ def client_configuration_writes(plans: list[ClientSetupPlan]) -> list[ClientSetu
             continue
         try:
             key = _client_write_destination(plan.path)
-            for parent in plan.path.resolve().parents:
+            for parent in plan.path.parents:
                 if parent.is_dir():
                     break
+                if parent.exists() or parent.is_symlink():
+                    raise SetupFailure(
+                        f"Client configuration {plan.path} needs a directory at {parent}."
+                    )
                 required_directories[_client_write_destination(parent)] = plan.path
+        except SetupFailure:
+            raise
         except (OSError, RuntimeError) as error:
             raise SetupFailure(f"Could not resolve client configuration: {plan.path}") from error
         previous = writes.setdefault(key, plan)
