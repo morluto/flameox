@@ -285,8 +285,9 @@ In-process collectors, including coverage.py, PyTorch, and
 Memray, must be installed in the declared workload interpreter; capture probes
 that interpreter before execution and never substitutes Flameox's interpreter.
 
-Coverage capture passes each source, include and omit selector as a separate native configuration
-value. Commas and dollar signs in those paths are literal.
+Coverage capture preserves literal commas, dollar signs and surrounding single quotes in
+source, include and omit selectors. Selectors that require native TOML arrays use the standard
+TOML reader on Python 3.11+ or the workload interpreter's `coverage[toml]` extra on Python 3.10.
 
 With the PyTorch profiler SDK, call `session.step()` after each scheduled workload step.
 Closing the context early can flush a partial native trace. Flameox retains that trace for

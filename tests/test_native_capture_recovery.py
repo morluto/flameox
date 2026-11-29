@@ -47,6 +47,8 @@ def test_coverage_support_bytes_must_fit_before_launch(
 ) -> None:
     output_budget = 1024**2
     target = _coverage_target(tmp_path)
+    if extra_bytes <= 0:
+        target.capture_arguments["source"] = [str(tmp_path), "source,with,commas"]
     invocation = build_capture_invocation(
         provider_id="coverage",
         target_argv=target.argv,
