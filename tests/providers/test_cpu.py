@@ -899,3 +899,66 @@ def test_sampled_stack_weights_and_edges_conserve_attribution(
         )
         for edge in expected_edges
     }
+
+
+def test_sampled_fractional_and_millisecond_weights_conserve_frame_and_edge_totals() -> None:
+    from itertools import pairwise
+    from tempfile import TemporaryDirectory
+
+    from flameox.providers.cpu import CpuProfileProvider
+
+    stacks = [[0, 1], [1]]
+    samples_by_unit = (
+        ("none", "0.5,0.25", "samples", (0.5, 0.25)),
+        ("milliseconds", "0.5,0.25", "seconds", (0.5 * 1e-3, 0.25 * 1e-3)),
+    )
+    for unit, weight_text, expected_unit, weights in samples_by_unit:
+        samples = list(zip(stacks, weights, strict=True))
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "profile.json"
+            document = json.dumps(
+                {
+                    "shared": {"frames": [{"name": str(i)} for i in range(4)]},
+                    "profiles": [
+                        {
+                            "type": "sampled",
+                            "unit": unit,
+                            "samples": stacks,
+                            "weights": ["WEIGHTS"],
+                        }
+                    ],
+                }
+            )
+            path.write_text(document.replace('"WEIGHTS"', weight_text))
+            cpu = CpuProfileProvider()
+            ranks = cpu.analyze("rank_cpu_hotspots", path, "py-spy", {}, max_rows=4)
+            edges = cpu.analyze("inspect_cpu_callers", path, "py-spy", {}, max_rows=16)
+        assert ranks is not None and edges is not None
+        metrics = ranks.blocks[0]["values"]
+        assert metrics["weight_unit"] == expected_unit
+        assert metrics["sample_count"] == len(samples)
+        assert {
+            row["frame_index"]: (row["self_weight"], row["inclusive_weight"])
+            for row in ranks.blocks[1]["rows"]
+        } == {
+            i: (
+                sum(weight for stack, weight in samples if stack and stack[-1] == i),
+                sum(weight for stack, weight in samples if i in stack),
+            )
+            for i in range(4)
+            if any(i in stack for stack, _ in samples)
+        }
+        expected_edges = {edge for stack, _ in samples for edge in pairwise(stack)}
+        assert {
+            (row["caller_frame_index"], row["callee_frame_index"]): (
+                row["sample_count"],
+                row["weight"],
+            )
+            for row in edges.blocks[1]["rows"]
+        } == {
+            edge: (
+                sum(edge in pairwise(stack) for stack, _ in samples),
+                sum(weight for stack, weight in samples if edge in pairwise(stack)),
+            )
+            for edge in expected_edges
+        }
