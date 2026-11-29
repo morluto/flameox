@@ -27,7 +27,8 @@ format beside that destination, publishes it with a filesystem rename, and retur
 `FLAMEOX_DATA_DIR` restart/reconnect handoff. It does not repair or modify the configured repository,
 change the active runtime store, release the session handle, or make the alternate store available to
 the active server. Repeating the same rescue request during the live session validates the published
-evidence and returns the original handoff. If the directory has moved, retrying can republish
+evidence and returns the original handoff, including its next page while the rescue receipt is
+retained, even after eviction of the original analysis. If the directory has moved, retrying can republish
 the same immutable episode while its inputs and analysis are still available. Publication follows ordinary
 local filesystem path semantics; Flameox does not impose a workspace or repository-root policy on
 the selected parent.
@@ -190,7 +191,8 @@ reports a missing or malformed version, readiness remains unknown unless another
 dependency is known to be missing or incompatible.
 `activation_status` is `ready`, `restart_required`, `unknown`, or `not_applicable`. `next_action` is
 null for ready or host-only requests. Otherwise `reconnect_mcp` explicitly says whether reconnection
-is required or conditional and tells the caller to preserve needed session analyses first. An
+is required or conditional and tells the caller to preserve needed session analyses first. The launcher
+retains the current server’s startup ceilings when changing its provider environment. An
 unknown identity does not establish a required restart. A prepared server environment is verified
 with its version command; preparation does not replace active imports.
 
@@ -246,7 +248,7 @@ so a key containing a dot is not confused with a nested path. Pagination can sto
 of the document; only a complete preview has validated JSON through end-of-file.
 Native row fields named `input_sha256`, or `section` in JSON section rows, remain under
 `value` when they collide with preview metadata. CSV requires UTF-8, distinct headers, matching record widths and complete quoted fields.
-Newlines and escaped quotes inside a quoted field belong to that field. Preview rows use the same canonical
+Blank data records have zero fields. Newlines and escaped quotes inside a quoted field belong to that field. Preview rows use the same canonical
 value projection as typed providers: integers outside the interoperable JSON range and nonfinite
 native numeric values become strings before inline output or preservation. Native JSON parser
 limits still apply; YAJL can replace unpaired escaped surrogates during JSON decoding, while
@@ -274,8 +276,9 @@ cyclic paths and malformed preview artifacts produce typed failures. `--format` 
 path inputs; combining it with `--evidence` is rejected because preserved sources retain their format.
 
 Requests may lower analysis row limits, decoder timeout and RSS limits, process-output limits, and
-durable-provenance limits. Durable provenance includes captured argv and execution metadata.
-Requests cannot raise server limits.
+durable-provenance limits. Before starting a workload, capture budgets for the terminal receipt
+of each scheduled execution, including its command, console metadata, and any semantic oracle.
+Diagnostic text uses the remaining space. Requests cannot raise server limits.
 
 `query_evidence` returns 1-200 manifests per page. Its cursor is bound to both the immutable
 inventory snapshot and the original filters; callers resume by repeating those filters unchanged.
@@ -320,7 +323,8 @@ never converted into empty successful evidence.
 
 An `experiment` runs 2–16 cases across 1–100 blocks. Flameox evaluates
 `wall_time_ns` with a paired `median_difference` or `mean_difference`. The result's estimate and
-classification are descriptive; experiment limits and interpretation are defined in
+classification are descriptive. Eligible process timings remain available when artifact analysis
+fails. Experiment limits and interpretation are defined in
 [investigations and evidence quality](investigations.md). Work remains owned by this request and
 supports progress and cancellation.
 
@@ -411,6 +415,9 @@ under `XDG_CONFIG_HOME` (default `~/.config`). Within a selected directory, an e
 Relative override paths are relative to the setup/update working directory. These commands edit
 the selected user configuration; they do not establish whether project or administrator policy
 overrides that registration in a running client.
+Claude Code, Codex, and Gemini CLI setup and update check the transport of the existing
+Flameox registration. Move or remove a remote registration before configuring a local
+launcher under the same name. Gemini also recognizes the legacy URL fields.
 OpenCode JSON/JSONC files retain their comments and unrelated settings while setup creates or
 updates the `mcp.flameox` entry. OpenCode JSONC accepts JSON5 whitespace, including U+FEFF between
 tokens. Ambiguous duplicate JSON or JSONC keys and configuration nesting beyond
@@ -423,7 +430,8 @@ path and omits the environment values.
 `--timeout-seconds` accepts 1 through 3,600 and defaults to 1,800. Resolver,
 download, and compatibility failures retain bounded local uvx stderr. Setup verifies the base
 release even without optional providers. The release probe must return the planned version and
-a list of extra names. The catalog must contain at least one tool, and every entry must have a
+a list of extra names. Release discovery, collector receipts, and tool catalogs require unique
+JSON object members. The catalog must contain at least one tool, and every entry must have a
 nonempty name. Setup checks the original configuration bytes again before writing. Setup and update share the broker execution boundary, including
 output limits and descendant cleanup. System and
 vendor providers receive external installation guidance. Setup does not create a persistent global
@@ -433,9 +441,10 @@ When another `flameox` executable on `PATH` reports a different version, setup e
 advisory in human and JSON output. It never upgrades or removes that independently managed CLI.
 
 `update` changes existing setup-owned MCP registrations. Without `--client`, it targets every
-configured Flameox client; it does not add registrations for merely detected clients. It reads
-the selected configurations before checking PyPI for the latest stable release. `--version`
-selects an exact published version, including prereleases and intentional rollback. Automatic
+configured Flameox client. Update skips clients without a `flameox` entry. A present entry must
+be a launcher object. Update checks every selected configuration before looking up the latest
+stable release on PyPI. `--version` selects an exact published version, including prereleases
+and intentional rollback. Automatic
 selection never downgrades a newer configured release. `--check` and `--dry-run` report paths,
 old versions, and planned requirements without preparing environments or writing configuration.
 No startup or MCP request performs a background update check.
@@ -451,10 +460,13 @@ Named-index uv password/token environment variables cannot pass the broker's cre
 update rejects them explicitly with manual update guidance before changing pins.
 
 Setup and updated launchers disable implicit uv configuration and source overrides, so project
-`uv.toml` files cannot change their package resolution. Custom launcher commands are rejected with
-manual setup guidance. Provider extras, client environment, disabled state, server limits, unrelated settings, and TOML/JSONC
+`uv.toml` files cannot change their package resolution. Update recognizes the setup launcher ending
+in `flameox mcp serve` with one optional `--limits JSON` or `--limits=JSON`. Before release lookup
+or preparation it validates the startup limits, including unique fields, and rejects custom arguments.
+Provider extras, client environment, disabled state, server limits, unrelated settings, and TOML/JSONC
 comments are retained. Preparation failure leaves all client configurations unchanged; publication
-checks for intervening configuration edits and replaces each file atomically. Multiple client
+checks for intervening configuration edits and replaces each file atomically. If selected clients
+need different changes to the same file, select one at a time or use distinct configuration files. Multiple client
 files are not one transaction: a later write failure can leave earlier clients updated.
 Changed clients must restart or reconnect; running sessions continue on their current release.
 

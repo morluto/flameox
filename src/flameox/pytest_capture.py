@@ -8,6 +8,7 @@ import itertools
 import json
 import os
 import time
+from bisect import bisect_right
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,8 @@ pytest = importlib.import_module("pytest")
 
 _MAX_TEXT = 4096
 _MAX_EVENT_BYTES = 64 * 1024
+# A fixture event contains four identity strings, including the worker in the invocation ID.
+_MAX_IDENTITY_JSON_BYTES = 12 * 1024
 _FIXTURE_INVOCATIONS = itertools.count(1)
 _output_path: Path | None = None
 _current_worker_id = "main"
@@ -51,10 +54,23 @@ def _text(value: object) -> str:
 
 def _identity(value: object) -> str:
     text = str(value)
-    if len(text) <= _MAX_TEXT:
+    if len(text) <= _MAX_IDENTITY_JSON_BYTES // 12:
         return text
-    suffix = f"...[sha256:{hashlib.sha256(text.encode()).hexdigest()}]"
-    return text[: _MAX_TEXT - len(suffix)] + suffix
+    prefix = text[:_MAX_TEXT]
+    if len(text) <= _MAX_TEXT and len(json.dumps(prefix)) - 2 <= _MAX_IDENTITY_JSON_BYTES:
+        return text
+    suffix = f"...[sha256:{hashlib.sha256(text.encode(errors='surrogatepass')).hexdigest()}]"
+    prefix = prefix[: _MAX_TEXT - len(suffix)]
+    budget = _MAX_IDENTITY_JSON_BYTES - len(suffix)
+    if len(json.dumps(prefix)) - 2 > budget:
+        length = (
+            bisect_right(
+                range(len(prefix) + 1), budget, key=lambda n: len(json.dumps(prefix[:n])) - 2
+            )
+            - 1
+        )
+        prefix = prefix[:length]
+    return prefix + suffix
 
 
 def _worker_id(config: Any) -> str:

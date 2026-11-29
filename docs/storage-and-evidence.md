@@ -31,7 +31,9 @@ selects `full`. CLI capture exposes the same choice as `--console-output`.
 Diagnostics retain at most 4,096 bytes per stream, lowered further to fit the
 request's provenance budget. Text uses UTF-8 replacement decoding; byte counts
 describe the original stream, not the encoded size of the decoded excerpt.
-Full streams have `output_streams` metadata; excerpts have `console_diagnostics`.
+Full streams have `output_streams` metadata. Each recorded byte count must match its retained
+stdout or stderr file, including oracle logs and partial prefixes. For excerpts,
+`console_diagnostics` counts must agree with the retained text under UTF-8 replacement decoding.
 `inspect_evidence` exposes counts and completeness, not excerpt text.
 Failed captures with no native artifacts can still preserve their diagnostics,
 execution outcome, and analysis failure without creating placeholder log files.
@@ -59,7 +61,11 @@ The first explicit preservation creates exactly:
 
 `repository.json` contains only `format_version` and `created_at`. It does not bind the repository
 to a project path and is not mutable lifecycle state. The default follows the platform user-data
-location; `FLAMEOX_DATA_DIR` overrides it. Flameox never creates or edits project Git files.
+location. Empty or relative platform data directories fall back to the user profile.
+`FLAMEOX_DATA_DIR` overrides the platform default. Flameox never creates or edits project Git files.
+
+Stored capture working directories retain the recording host’s POSIX or Windows spelling.
+Reading and replaying preserved inputs does not require that directory to exist on the reader.
 
 ## Identities
 
@@ -68,7 +74,9 @@ contains the exact payload and metadata needed to validate its digest and size.
 Multi-file native inputs remain separate content-addressed artifacts whose
 manifest layout binds their relative paths. An `EvidenceSource` rebuilds such a
 bundle only in session scratch, so NVBench and similar directory formats remain
-reanalyzable without introducing a mutable repository checkout.
+reanalyzable without introducing a mutable repository checkout. If the scratch volume cannot
+represent the member names distinctly, replay returns `IO_FAILURE`. The preserved evidence
+can be replayed on a volume that supports the layout.
 
 Derived identity keys retain wide native integers using typed decimal tags,
 without rounding them or conflating them with strings. Native JSON objects that
@@ -83,7 +91,8 @@ both logical and expanded artifact roles. If either collides, it assigns determi
 `source-NNNN/` namespaces to the source groups together. Relative paths are explicit layout fields,
 not parsed from newly published roles. Analysis inputs retain their original roles and identities.
 
-Evidence identity is SHA-256 of the RFC 8785 canonical manifest body. The body
+Evidence identity is SHA-256 of the RFC 8785 canonical manifest body. Readers verify the stored
+body and its validated projection against that identity, including the JSON types of nested fields. The body
 contains operation/provider identity, input digests, effective capture and
 analysis requests, the evidence-episode timestamp, data-file digests, coverage,
 and limitations. Process-local handles such as `analysis_id` and continuation
@@ -101,7 +110,8 @@ analysis inputs. Failed capture analyses inventory every retained source, includ
 that were outside the requested analysis.
 
 Published capture executions carry terminal verdicts. Capture and oracle verdicts must agree
-with their process outcomes, required artifacts and retained failure reasons. Each workload argv
+with their process outcomes, required artifacts and retained failure reasons. Experiment receipts
+are recorded in ascending block order, preserving the observed case order within each block. Each workload argv
 must match the case override or the target default. An oracle receipt must identify the declared
 oracle command, and every successful execution with a declared oracle must have its receipt.
 
@@ -137,6 +147,11 @@ GC. Startup may remove another staging owner only when its recorded process ID
 is provably dead.
 
 ## Queries and inspection
+
+Before first publication, queries leave a missing root or an incomplete set of valid empty layout
+directories untouched. A file or symlink in place of a required directory, unexpected content in
+the artifact or evidence namespaces, or published bundles without repository metadata indicate
+repository corruption. Concurrent publishers may already have work in their staging directories.
 
 `query_evidence` sorts the manifest inventory deterministically and computes an
 inventory digest before filtering. A continuation is bound to that inventory;

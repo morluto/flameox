@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import json
-import math
 from collections import defaultdict
 from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
 from typing import Any
 
-from flameox.canonical import unique_json_object
+from flameox.canonical import finite_json_float, unique_json_object
 from flameox.filesystem import open_binary
 from flameox.observations import (
     MAX_OBSERVATION_EVENT_BYTES,
@@ -21,13 +20,6 @@ from flameox.providers.pytest_attempts import TestAttempts
 from flameox.providers.pytest_fixtures import FixtureInvocation, Setup, observe_fixture_phase
 
 _MAX_LINE_BYTES = 64 * 1024
-
-
-def _finite_float(value: str) -> float:
-    number = float(value)
-    if not math.isfinite(number):
-        raise ValueError("event contains a non-finite number")
-    return number
 
 
 class ReliabilityProvider:
@@ -189,9 +181,11 @@ class ReliabilityProvider:
                 collected.add(event["nodeid"])
             elif event_name == "test_phase":
                 identity = (event.get("worker_id"), event["nodeid"])
-                if identity not in executions:
-                    executions[identity] = TestAttempts(index)
-                executions[identity].observe(event["phase"], event["outcome"])
+                phase, outcome = event["phase"], event["outcome"]
+                if identity in executions:
+                    executions[identity].observe(phase, outcome)
+                else:
+                    executions[identity] = TestAttempts(index, phase, outcome)
             elif event_name == "collection_error":
                 collection_errors.append(
                     {
@@ -219,7 +213,7 @@ class ReliabilityProvider:
             row = execution.outcome_row(nodeid)
             classification = row["classification"]
             outcomes["passed" if classification == "flaky" else classification] += 1
-            retried += len(execution.attempts) - 1
+            retried += execution.retry_count
             flaky += int(classification == "flaky")
             if classification in {"failed", "errored", "flaky"}:
                 if worker is not None:
@@ -363,8 +357,8 @@ class ReliabilityProvider:
                     event = json.loads(
                         raw,
                         object_pairs_hook=unique_json_object,
-                        parse_float=_finite_float,
-                        parse_constant=_finite_float,
+                        parse_float=finite_json_float,
+                        parse_constant=finite_json_float,
                     )
                     if not isinstance(event, dict):
                         raise ValueError("event must be an object")
