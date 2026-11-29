@@ -44,7 +44,10 @@ The broker shields asynchronous finalization from AnyIO cancellation scopes; cal
 detach or shield broker work themselves. Worker sessions retain their job directory until their
 child has settled, including when the owning request is cancelled or the consuming code fails.
 The worker harness has one synchronous session boundary; asynchronous requests
-enter it through the runtime's request-owned worker thread. For worker-produced data files,
+enter it through the runtime's request-owned worker thread. Worker request preparation,
+response publication, response reads, and reads of declared worker outputs report storage errors
+as `IO_FAILURE`.
+For worker-produced data files,
 the harness verifies bounded byte snapshots before exposing them to the provider. The provider
 reads those snapshots even if the original worker files change. Their combined declared bytes
 must fit the request's output limit, and the snapshots close when the provider leaves the read
