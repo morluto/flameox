@@ -1866,9 +1866,11 @@ class AnalysisRuntime:
     def preflight_rescue_destination(self, destination: str) -> str:
         """Validate a new rescue store before an expensive request begins."""
         self._require_active_session()
-        selected = self._rescue_destination(destination)
         try:
+            selected = self._rescue_destination(destination)
             destination_exists = os.path.lexists(selected)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise RuntimeFailure("INVALID_INPUT", "Rescue destination parent must exist") from exc
         except OSError as exc:
             raise RuntimeFailure(
                 "REPOSITORY_IO_FAILURE", "Rescue destination could not be validated."
@@ -1887,7 +1889,12 @@ class AnalysisRuntime:
         self, analysis_id: str, destination: str
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         self._require_active_session()
-        selected = self._rescue_destination(destination)
+        try:
+            selected = self._rescue_destination(destination)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise RuntimeFailure(
+                "REPOSITORY_IO_FAILURE", "Session evidence could not be rescued."
+            ) from exc
         rescue_key = (analysis_id, str(selected))
         rescues = self.rescues
         previous = rescues.get(rescue_key)
@@ -2009,8 +2016,8 @@ class AnalysisRuntime:
             overlaps = self._paths_overlap(selected, self.repository.root) or self._paths_overlap(
                 selected, self.scratch
             )
-        except (FileNotFoundError, NotADirectoryError) as error:
-            raise RuntimeFailure("INVALID_INPUT", "Rescue destination parent must exist") from error
+        except (FileNotFoundError, NotADirectoryError):
+            raise
         except (OSError, ValueError, RuntimeError) as error:
             raise RuntimeFailure(
                 "INVALID_INPUT", "Rescue destination cannot be resolved"

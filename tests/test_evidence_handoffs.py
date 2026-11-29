@@ -487,18 +487,21 @@ def test_rescue_store_survives_session_cleanup(tmp_path: Path, alias: bool) -> N
         if alias:
             scratch = tmp_path / "scratch-link"
             scratch.symlink_to(runtime.scratch, target_is_directory=True)
-        invalid_destinations = [scratch / "rescue"]
-        if not alias:
-            invalid_destinations.append(tmp_path / "missing" / ".." / "rescue")
-            invalid_destinations.append(source / ".." / "rescue")
-        for operation in (
-            runtime.preflight_rescue_destination,
-            lambda destination: runtime.rescue_evidence(handle, destination),
+        for operation, parent_error in (
+            (runtime.preflight_rescue_destination, "INVALID_INPUT"),
+            (
+                lambda destination: runtime.rescue_evidence(handle, destination),
+                "REPOSITORY_IO_FAILURE",
+            ),
         ):
-            for invalid in invalid_destinations:
-                with pytest.raises(RuntimeFailure) as failure:
-                    operation(str(invalid))
-                assert failure.value.code == "INVALID_INPUT"
+            with pytest.raises(RuntimeFailure) as overlap:
+                operation(str(scratch / "rescue"))
+            assert overlap.value.code == "INVALID_INPUT"
+            if not alias:
+                for invalid_parent in (tmp_path / "missing", source):
+                    with pytest.raises(RuntimeFailure) as failure:
+                        operation(str(invalid_parent / ".." / "rescue"))
+                    assert failure.value.code == parent_error
         assert not (tmp_path / "rescue").exists()
         assert Path(runtime.preflight_rescue_destination(str(destination))) == safe.resolve()
         receipt = runtime.rescue_evidence(handle, str(destination))
