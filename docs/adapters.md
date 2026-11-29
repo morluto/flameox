@@ -355,6 +355,7 @@ and continuation retain the same path scope.
 Nsight Systems rows preserve colliding native `table` columns under `value`; the outer `table`
 continues to identify the actual source table.
 
+The OTLP reader checks the admitted byte count and content digest before decoding the trace.
 OTLP nonfinite double attributes remain distinguishable from strings as tagged
 `{"type":"double","value":"NaN"}` (with `"Infinity"` or `"-Infinity"` for infinite values). Nested
 attributes use the same projection; native integer attributes retain exact values.

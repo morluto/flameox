@@ -212,6 +212,8 @@ def _failure_kind(code: ErrorCode) -> WorkerFailureKind:
         return WorkerFailureKind.ROW_OR_OUTPUT_LIMIT
     if code is ErrorCode.INVALID_INPUT:
         return WorkerFailureKind.INVALID_REQUEST
+    if code is ErrorCode.MISSING_OR_CHANGED_INPUT:
+        return WorkerFailureKind.INPUT_UNAVAILABLE
     if code is ErrorCode.UNSUPPORTED_FORMAT:
         return WorkerFailureKind.PROVIDER_INCOMPATIBLE
     if code is ErrorCode.INTERNAL_FAILURE:
