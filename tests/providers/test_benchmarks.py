@@ -22,10 +22,10 @@ from flameox.runtime_contracts import (
 )
 
 
-def _write_pyperf_suite(path: Path, values: list[float]) -> None:
+def _write_pyperf_suite(path: Path, values: list[float], *, unit: str = "second") -> None:
     run = pyperf.Run(
         values,
-        metadata={"name": "workload", "unit": "second", "loops": 1},
+        metadata={"name": "workload", "unit": unit, "loops": 1},
         collect_metadata=False,
     )
     pyperf.BenchmarkSuite([pyperf.Benchmark([run])]).dump(str(path), replace=True)
@@ -483,19 +483,27 @@ def test_benchmark_scaling_estimates_power_law_from_declared_numeric_dimension(
 
 @pytest.mark.process
 @settings(max_examples=5, deadline=None)
-@given(st.integers(2**53, 2**60), st.integers(1, 8))
-@example(2**53 + 1, 1)
-def test_native_benchmark_mean_and_ratio_preserve_integer_samples(base: int, delta: int) -> None:
+@pytest.mark.parametrize(
+    ("format_name", "unit"), [("samples", "count"), ("pyperf", "integer"), ("pyperf", "byte")]
+)
+@given(base=st.integers(2**53, 2**60), delta=st.integers(1, 8))
+@example(base=2**53 + 1, delta=1)
+def test_native_benchmark_mean_and_ratio_preserve_integer_samples(
+    base: int, delta: int, format_name: str, unit: str
+) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory)
         paths = [root / "base.json", root / "candidate.json"]
         for path, value in zip(paths, (base, base + delta), strict=True):
-            _write_benchmark_samples(path, [value, value])
+            if format_name == "pyperf":
+                _write_pyperf_suite(path, [value, value], unit=unit)
+            else:
+                _write_benchmark_samples(path, [value, value])
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
             result = runtime.analyze(
                 "compare_benchmarks",
-                [PathSource(path=str(path), format="samples") for path in paths],
+                [PathSource(path=str(path), format=format_name) for path in paths],
                 {},
             )
         finally:
