@@ -6,15 +6,13 @@ import json
 import shlex
 import sys
 from pathlib import Path
-from typing import Annotated, Any, Literal, NoReturn, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn, cast
 
 import anyio
 import typer
 from pydantic import TypeAdapter, ValidationError
 
 from flameox import __version__
-from flameox.mcp.server import run_server
-from flameox.mcp.tool_registry import operation_descriptor, operation_detail, tool_contracts
 from flameox.providers.environment import (
     DEFAULT_PREPARATION_TIMEOUT_SECONDS,
     MAX_PREPARATION_TIMEOUT_SECONDS,
@@ -23,7 +21,6 @@ from flameox.providers.environment import (
     external_provider_requirements,
     mcp_launcher,
 )
-from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     OPERATION_BY_CAPTURE_TOOL,
     OPERATION_BY_NAME,
@@ -51,6 +48,10 @@ from flameox.setup import (
 )
 from flameox.updates import latest_release_version, prepare_updated_releases, release_version
 from flameox.validation import validation_failure
+
+if TYPE_CHECKING:
+    from flameox.runtime import AnalysisRuntime
+
 
 app = typer.Typer(
     name="flameox",
@@ -80,12 +81,14 @@ def main(
 
 
 def _runtime(limits_json: str = "{}") -> AnalysisRuntime:
+    from flameox.runtime import AnalysisRuntime
+
     return AnalysisRuntime(limits=_startup_limits(limits_json))
 
 
 def _startup_limits(value: str) -> RequestLimits:
     try:
-        return RequestLimits.model_validate(_json_object(value, option="--limits"))
+        return RequestLimits.model_validate(_json_object(value, option="--limits"), strict=True)
     except ValidationError as error:
         _cli_failure(error)
 
@@ -569,14 +572,16 @@ def capture(
     """Capture a typed argv target after `--` and immediately analyze its output."""
     try:
         experiment = (
-            ExperimentDesign.model_validate(_json_object(experiment_json, option="--experiment"))
+            ExperimentDesign.model_validate(
+                _json_object(experiment_json, option="--experiment"), strict=True
+            )
             if experiment_json is not None
             else None
         )
         target = CaptureTarget(
             argv=argv,
             budget=WorkloadBudget.model_validate(
-                _json_object(workload_budget, option="--workload-budget")
+                _json_object(workload_budget, option="--workload-budget"), strict=True
             ),
             console_output=TypeAdapter(Literal["diagnostics", "full"]).validate_python(
                 console_output
@@ -705,6 +710,8 @@ def mcp_serve(
     ] = "{}",
 ) -> None:
     """Serve composable Flameox evidence tools over stdio."""
+    from flameox.mcp.server import run_server
+
     run_server(limits=_startup_limits(limits))
 
 
@@ -720,6 +727,7 @@ def mcp_inspect(
     ] = False,
 ) -> None:
     """Inspect the MCP catalog without starting a transport."""
+    from flameox.mcp.tool_registry import operation_descriptor, operation_detail, tool_contracts
 
     if tool_name is not None and full:
         _cli_failure(

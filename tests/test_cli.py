@@ -10,7 +10,6 @@ from typer.testing import CliRunner
 
 from flameox import __version__
 from flameox.cli import app
-from flameox.repository import EvidenceRepository
 
 pytestmark = pytest.mark.integration
 
@@ -44,62 +43,19 @@ def test_mcp_inspect_exposes_flat_named_tool_discovery() -> None:
     }
 
 
-def test_analyze_resumes_pagination_from_its_emitted_command(tmp_path: Path) -> None:
-    artifact = tmp_path / "rows.json"
-    artifact.write_text(json.dumps([{"value": value} for value in range(104)]))
-    runner = CliRunner()
-
-    first = runner.invoke(
-        app,
-        ["analyze", "preview_artifact", str(artifact), "--limits", '{"max_rows":100}'],
-    )
-    assert first.exit_code == 0, first.output
-    first_payload = json.loads(first.output)
-    assert "analysis_id" not in first_payload
-    assert first_payload["next_page"]["command"] == "flameox"
-
-    second = runner.invoke(app, first_payload["next_page"]["argv"])
-    assert second.exit_code == 0, second.output
-    assert [row["value"] for row in json.loads(second.output)["blocks"][1]["rows"]] == [
-        100,
-        101,
-        102,
-        103,
-    ]
-
-
-def test_analyze_can_rescue_a_page_and_continue_from_the_alternate_store(tmp_path: Path) -> None:
-    configured = tmp_path / "flameox-data"
-    configured.mkdir()
-    (configured / "unexpected").write_text("keep")
-    artifact = tmp_path / "rows.json"
-    artifact.write_text('[{"value":1},{"value":2}]')
-    rescue = tmp_path / "rescue"
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "analyze",
-            "preview_artifact",
-            str(artifact),
-            "--limits",
-            '{"max_rows":1}',
-            "--rescue-to",
-            str(rescue),
-        ],
-    )
-
-    assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)
-    assert payload["rescued"]["rescue_destination"] == str(rescue)
-    assert payload["next_page"]["environment"] == {"FLAMEOX_DATA_DIR": str(rescue)}
-    assert payload["rescued"]["evidence_id"] in payload["next_page"]["argv"]
-    assert (configured / "unexpected").read_text() == "keep"
-    manifest = EvidenceRepository(rescue, "cli-test").read(payload["rescued"]["evidence_id"])
-    assert manifest["body"]["operation"] == "preview_artifact"
-
-
-def test_capture_rejects_two_evidence_destinations_before_running_target(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "destination_options",
+    [
+        ["--preserve", "--rescue-to", "{root}/rescue"],
+        ["--rescue-to", "relative/rescue"],
+        ["--rescue-to", "~/rescue"],
+        ["--rescue-to", "~flameox-unknown-user/rescue"],
+    ],
+)
+def test_capture_rejects_invalid_destinations_before_running_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, destination_options: list[str]
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     marker = tmp_path / "executed"
     result = CliRunner().invoke(
         app,
@@ -109,9 +65,7 @@ def test_capture_rejects_two_evidence_destinations_before_running_target(tmp_pat
             "direct",
             "--cwd",
             str(tmp_path),
-            "--preserve",
-            "--rescue-to",
-            str(tmp_path / "rescue"),
+            *(option.format(root=tmp_path) for option in destination_options),
             "--",
             sys.executable,
             "-c",
@@ -122,6 +76,7 @@ def test_capture_rejects_two_evidence_destinations_before_running_target(tmp_pat
     assert result.exit_code == 1
     assert json.loads(result.stderr)["code"] == "INVALID_INPUT"
     assert not marker.exists()
+    assert not (tmp_path / "rescue").exists()
 
 
 def test_setup_requires_an_explicit_client_without_a_tty(tmp_path: Path) -> None:

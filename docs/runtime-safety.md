@@ -16,10 +16,13 @@ dangerous-variable and credential-name checks, exact executable binding, selecte
 explicit workload timeout,
 resource observation, process-group cleanup, and descendant cleanup behavior. The target remains a
 trusted local process with the operating-system permissions of Flameox; `cwd` is context, not a
-sandbox.
+sandbox. Executable bindings retain the filesystem's signed modification time in nanoseconds,
+including dates before the Unix epoch. Changing that time invalidates the binding.
 
 ## Request-owned work
 
+Capture snapshots the target and experiment design at admission. Later edits to the caller’s
+request objects cannot change workload arguments, oracle execution or recorded provenance.
 Capture and analysis run inside the live MCP request. Progress uses the request
 context. Cancellation propagates to the broker, which terminates the process
 group and settles bounded output readers before unwinding. In-progress work cannot be polled or
@@ -50,7 +53,9 @@ periods and reader-settlement bounds remain finite; they are not workload budget
 Writable-root growth checks account for the pre-launch baseline and perform a final persistent-output
 check after process exit. The broker and session sample regular file sizes without charging
 static symlink targets. Staging growth excludes writable subtrees. Read failures make the broker
-measurement unavailable and prevent admission when session scratch usage cannot be established.
+measurement unavailable. A scan that encounters an extra regular file reports the configured
+file-count ceiling. A byte-limit termination retains the triggering growth sample. Read failures
+prevent admission when session scratch usage cannot be established.
 Enforcement is sampled, not an atomic filesystem snapshot or strict disk
 quota. RSS remains unavailable when the process exits without a sample.
 
@@ -79,9 +84,10 @@ bundle is published. All remaining scratch disappears at shutdown.
 
 Capture admission reserves bytes and files until the request unwinds. Other captures and evidence
 materializations count that reservation even before its output exists; written bytes consume the
-reservation rather than being counted twice. Active capture roots cannot be evicted. One capture
-scope releases the reservation and removes unretained scratch on every exit, including cancellation
-and progress-callback failure.
+reservation rather than being counted twice. When new and active reservations alone exceed a
+session ceiling, admission fails before evicting any analysis or native scratch. Active capture
+roots cannot be evicted. The capture scope releases the reservation and removes unretained scratch
+on every exit, including cancellation and progress-callback failure.
 
 Evidence requests admit all selected source sizes and file counts before materializing any bundle.
 Active analysis inputs stay pinned during subsequent input acquisition and conversion. Evicting a

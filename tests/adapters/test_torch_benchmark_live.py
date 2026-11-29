@@ -15,6 +15,39 @@ pytestmark = [
 ]
 
 
+@pytest.mark.parametrize(
+    "failure", ["name", "event_name", "reserved_dimension", "unavailable_device"]
+)
+def test_invalid_benchmark_never_invokes_the_workload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    torch = pytest.importorskip("torch")
+    if failure == "unavailable_device" and torch.cuda.is_available():
+        pytest.skip("requires a host without CUDA")
+    output = tmp_path / "samples.json"
+    monkeypatch.setenv("FLAMEOX_BENCHMARK_OUTPUT", str(output))
+    monkeypatch.setenv(
+        "FLAMEOX_TORCH_BENCHMARK_CONFIG",
+        json.dumps({"cuda_event_timing": failure in {"event_name", "unavailable_device"}}),
+    )
+
+    def unexpected() -> None:
+        pytest.fail("invalid benchmark ran the workload")
+
+    name = {"name": "invalid name", "event_name": "a" * 200}.get(failure, "valid")
+    dimensions = {"producer": "native"} if failure == "reserved_dimension" else {}
+    expected_error = RuntimeError if failure == "unavailable_device" else ValueError
+    message = {
+        "name": "name",
+        "event_name": "at most 200 characters",
+        "reserved_dimension": "reserved keys: producer",
+        "unavailable_device": "CUDA is unavailable",
+    }[failure]
+    with pytest.raises(expected_error, match=message):
+        torch_benchmark(name, unexpected, dimensions=dimensions)
+    assert not output.exists()
+
+
 def test_torch_benchmark_records_distinct_host_and_cuda_event_series(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

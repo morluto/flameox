@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from flameox.benchmark_samples import BenchmarkSampleSum
 from flameox.canonical import canonical_identity_bytes
 from flameox.filesystem import open_binary, read_regular_bytes
 from flameox.providers.benchmark_comparison import AggregateSeries, compare_series
@@ -54,7 +55,7 @@ class NvbenchProvider:
             return None
         if not paths or any(format_name != "nvbench" for format_name in formats):
             return None
-        parsed = [self._read_bundle(path, max_rows=max_rows) for path in paths]
+        parsed = [self._read_bundle(path, operation=operation, max_rows=max_rows) for path in paths]
         if operation == "compare_benchmarks":
             return self._compare(parsed, arguments, max_rows=max_rows)
         if operation == "analyze_benchmark_scaling":
@@ -65,7 +66,7 @@ class NvbenchProvider:
                         "is_warmup": False,
                         "value_int": None,
                         "value_float": None,
-                        "sample_sum": total,
+                        "sample_sum": float(total),
                         "sample_count": count,
                     }
                     for bundle in parsed
@@ -126,7 +127,7 @@ class NvbenchProvider:
 
     @staticmethod
     def _read_bundle(  # noqa: C901 - bounded traversal mirrors the NVBench document hierarchy
-        path: Path, *, max_rows: int | None
+        path: Path, *, operation: str, max_rows: int | None
     ) -> _NvbenchBundle:
         if not path.is_dir():
             raise ProviderFailure(
@@ -211,7 +212,8 @@ class NvbenchProvider:
                         raise ProviderFailure(
                             "DECODE_FAILURE", "NVBench state identity is invalid"
                         ) from error
-                    _previous_identity, total, seen = series.get(key, (identity, 0.0, 0))
+                    _previous_identity, total, seen = series.setdefault(key, (identity, 0, 0))
+                    subtotal = BenchmarkSampleSum()
                     for row in _sidecar_rows(
                         sidecar,
                         count=count,
@@ -221,11 +223,13 @@ class NvbenchProvider:
                         series=series_name,
                     ):
                         measurement_count += 1
-                        total += float(cast(float, row["value_float"]))
-                        seen += 1
+                        value = cast(float, row["value_float"])
+                        if operation != "analyze_benchmark_scaling" or value > 0:
+                            subtotal.add(value)
+                            seen += 1
                         if max_rows is None or len(rows) < max_rows:
                             rows.append(row)
-                    series[key] = identity, total, seen
+                    series[key] = identity, total + subtotal.total(), seen
                     if measurement_count > _MAX_SAMPLES:
                         raise ProviderFailure(
                             "LIMIT_EXCEEDED", "NVBench sample count exceeds the limit"

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import Field, TypeAdapter
+from pydantic import Field, TypeAdapter, model_validator
 
 from flameox.models import ContractModel
 from flameox.workers.protocol import WorkerDefinition, WorkerOperationId
@@ -68,22 +68,42 @@ class PerfettoWindowRow(ContractModel):
     track_id: int
 
 
-class PerfettoExtractResult(ContractModel):
-    operation: Literal["extract"] = "extract"
-    truncated: bool
-    rows: tuple[PerfettoSliceRow, ...]
-    call_graph_rows: tuple[PerfettoCallGraphRow, ...] = ()
-    projected_total: int | None = None
-
-
-class PerfettoWindowResult(ContractModel):
-    operation: Literal["window"] = "window"
+class PerfettoPage[Row](ContractModel):
     total: Annotated[int, Field(ge=0)]
-    rows: tuple[PerfettoWindowRow, ...]
+    rows: tuple[Row, ...]
+
+    @model_validator(mode="after")
+    def rows_within_population(self) -> Self:
+        if len(self.rows) > self.total:
+            raise ValueError("Perfetto rows exceed the matching population")
+        return self
+
+
+class PerfettoSlicesResult(PerfettoPage[PerfettoSliceRow]):
+    operation: Literal["slices"] = "slices"
+
+
+class PerfettoPytorchResult(PerfettoPage[PerfettoSliceRow]):
+    operation: Literal["pytorch"] = "pytorch"
+    source_slice_count: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def matches_within_source(self) -> Self:
+        if self.total > self.source_slice_count:
+            raise ValueError("PyTorch events exceed the source slice count")
+        return self
+
+
+class PerfettoCallGraphResult(PerfettoPage[PerfettoCallGraphRow]):
+    operation: Literal["call_graph"] = "call_graph"
+
+
+class PerfettoWindowResult(PerfettoPage[PerfettoWindowRow]):
+    operation: Literal["window"] = "window"
 
 
 type PerfettoWorkerResult = Annotated[
-    PerfettoExtractResult | PerfettoWindowResult,
+    PerfettoSlicesResult | PerfettoPytorchResult | PerfettoCallGraphResult | PerfettoWindowResult,
     Field(discriminator="operation"),
 ]
 
@@ -94,5 +114,5 @@ PERFETTO_WORKER: WorkerDefinition[PerfettoWorkerRequest, PerfettoWorkerResult] =
     request=TypeAdapter(PerfettoWorkerRequest),
     response=TypeAdapter(PerfettoWorkerResult),
     name="Perfetto",
-    implementation="flameox.workers.perfetto/v1",
+    implementation="flameox.workers.perfetto/v2",
 )

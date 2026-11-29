@@ -16,6 +16,7 @@ from flameox.benchmark_samples import (
     BenchmarkDevice,
     BenchmarkSamplesV1,
     BenchmarkSeries,
+    BenchmarkSeriesLabel,
 )
 from flameox.observations import (
     MAX_OBSERVATION_EVENT_BYTES,
@@ -106,6 +107,12 @@ def torch_benchmark(
         raise TypeError("torch_benchmark operation must be callable")
     config = _torch_benchmark_config()
     output = _torch_benchmark_output()
+    host_label = BenchmarkSeriesLabel(name=name, dimensions=dict(dimensions or {}))
+    event_label = (
+        BenchmarkSeriesLabel(name=f"{name}.cuda_event", dimensions=host_label.dimensions)
+        if config.cuda_event_timing
+        else None
+    )
     try:
         import torch
         from torch.utils.benchmark import Timer
@@ -113,6 +120,8 @@ def torch_benchmark(
         raise RuntimeError("PyTorch is unavailable in the workload environment") from exc
 
     cuda_available = torch.cuda.is_available()
+    if event_label is not None and not cuda_available:
+        raise RuntimeError("CUDA-event timing was requested, but CUDA is unavailable")
     measurement = Timer(
         stmt="operation()",
         globals={"operation": operation},
@@ -120,19 +129,17 @@ def torch_benchmark(
     ).blocked_autorange(min_run_time=config.min_run_time_seconds)
     host_samples = _timer_samples_ns(measurement, config.max_samples)
     host = BenchmarkSeries(
-        name=name,
+        name=host_label.name,
         unit="ns",
         measurement_clock="host_monotonic",
         synchronization="device_synchronize" if cuda_available else "not_required",
         scope="operator",
         loop_count=_timer_loop_count(measurement),
-        dimensions=dict(dimensions or {}),
+        dimensions=host_label.dimensions,
         samples=host_samples,
     )
     benchmarks = [host]
-    if config.cuda_event_timing:
-        if not cuda_available:
-            raise RuntimeError("CUDA-event timing was requested, but CUDA is unavailable")
+    if event_label is not None:
         device, event_samples = _cuda_event_samples(
             torch,
             operation,
@@ -140,14 +147,14 @@ def torch_benchmark(
         )
         benchmarks.append(
             BenchmarkSeries(
-                name=f"{name}.cuda_event",
+                name=event_label.name,
                 unit="ns",
                 measurement_clock="cuda_event",
                 synchronization="device_synchronize",
                 scope="device",
                 loop_count=1,
                 device=device,
-                dimensions=dict(dimensions or {}),
+                dimensions=event_label.dimensions,
                 samples=event_samples,
             )
         )
@@ -312,12 +319,13 @@ def torch_profiler() -> Iterator[TorchProfilerSession]:
     selected_activities = []
     if "cpu" in activities:
         selected_activities.append(torch.profiler.ProfilerActivity.CPU)
-    if "cuda" in activities and not torch.cuda.is_available():
-        raise RuntimeError("the Flameox capture request requires CUDA, but CUDA is unavailable")
-    if "cuda" in activities:
-        selected_activities.append(torch.profiler.ProfilerActivity.CUDA)
-    if "cuda_if_available" in activities and torch.cuda.is_available():
-        selected_activities.append(torch.profiler.ProfilerActivity.CUDA)
+    if "cuda" in activities or "cuda_if_available" in activities:
+        if torch.cuda.is_available():
+            selected_activities.append(torch.profiler.ProfilerActivity.CUDA)
+        elif "cuda" in activities:
+            raise RuntimeError("the Flameox capture request requires CUDA, but CUDA is unavailable")
+        elif not selected_activities:
+            selected_activities.append(torch.profiler.ProfilerActivity.CPU)
     if not selected_activities:
         raise RuntimeError("no requested torch.profiler activity is available")
     output_root = Path(output_root_value)
@@ -350,15 +358,12 @@ def torch_profiler() -> Iterator[TorchProfilerSession]:
         with_flops=config["with_flops"],
         with_modules=config["with_modules"],
     )
-    failed = False
-    try:
-        with profile:
-            yield TorchProfilerSession(profile, torch)
-    except BaseException:
-        failed = True
-        raise
-    finally:
-        if not failed and cycle != cycle_count:
-            raise RuntimeError(
-                f"torch.profiler emitted {cycle} of {cycle_count} requested trace cycles"
-            )
+    with profile:
+        yield TorchProfilerSession(profile, torch)
+        # PyTorch can also export an unfinished recording when the context closes.
+        completed_cycles = cycle
+    if completed_cycles != cycle_count:
+        raise RuntimeError(
+            f"torch.profiler completed {completed_cycles} of {cycle_count} requested trace cycles. "
+            "Call session.step() after each scheduled workload step."
+        )
