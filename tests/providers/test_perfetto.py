@@ -161,6 +161,79 @@ def test_chrome_trace_projects_native_perfetto_evidence(tmp_path: Path) -> None:
 
 @pytest.mark.process
 @pytest.mark.optional
+@given(
+    duration_us=st.integers(1, 8_000_000_000_000_000),
+    reversed_order=st.booleans(),
+)
+@example(duration_us=6_000_000_000_000_000, reversed_order=False)
+@settings(max_examples=7, deadline=None)
+def test_call_graph_ranks_and_pages_by_exact_inclusive_duration(
+    duration_us: int, reversed_order: bool
+) -> None:
+    pytest.importorskip("perfetto")
+    if _trace_processor() is None:
+        pytest.skip("A native Trace Processor executable is required")
+
+    # Group names sort in the opposite order from their durations. Wide
+    # neighbors differ by only one microsecond and can round to the same float.
+    measurements = [
+        ("a", duration_us),
+        ("a", duration_us),
+        ("b", duration_us),
+        ("b", duration_us + 1),
+        ("c", duration_us * 2 + 1 if duration_us < 4_000_000_000_000_000 else duration_us),
+    ]
+    events = []
+    for track, (name, duration) in enumerate(measurements, 1):
+        events.extend(
+            [
+                {
+                    "name": "parent",
+                    "ph": "X",
+                    "ts": 0,
+                    "dur": duration + 10,
+                    "pid": track,
+                    "tid": track,
+                },
+                {"name": name, "ph": "X", "ts": 1, "dur": duration, "pid": track, "tid": track},
+            ]
+        )
+    if reversed_order:
+        events.reverse()
+
+    with TemporaryDirectory() as directory:
+        trace = Path(directory) / "trace.json"
+        trace.write_text(json.dumps({"traceEvents": events}))
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        rows = []
+        try:
+            operation = "inspect_trace_call_graph"
+            sources = [PathSource(path=str(trace), format="chrome-trace")]
+            limits = RequestLimits(max_rows=1)
+            continuation = None
+            for _ in range(3):
+                result = runtime.analyze(
+                    operation, sources, {}, limits=limits, continuation=continuation
+                )
+                assert result["coverage"]["rows_observed"] == 3
+                rows.extend(result["blocks"][1]["rows"])
+                continuation = result["continuation"]
+            assert continuation is None
+        finally:
+            runtime.close()
+
+    expected = []
+    for name in ("a", "b", "c"):
+        durations = [duration for label, duration in measurements if label == name]
+        expected.append((name, len(durations), 1000 * sum(durations)))
+    assert [
+        (row["child"], row["sample_count"], int(row["inclusive_duration_ns"])) for row in rows
+    ] == sorted(expected, key=lambda entry: (-entry[2], entry[0]))
+    assert all(row["parent"] == "parent" for row in rows)
+
+
+@pytest.mark.process
+@pytest.mark.optional
 @given(amount=st.integers(-(2**62), 2**62))
 @example(amount=2**62)
 @example(amount=-8)
@@ -307,31 +380,51 @@ def test_slice_native_identifiers_are_independent_across_pages(
         pytest.skip("A native Trace Processor executable is required")
     correlation_text, external_text = str(correlation), str(external)
     observations = [
-        ({"correlation": correlation, "external id": external}, (correlation_text, external_text)),
         (
-            {"correlationId": external_text, "External id": correlation_text},
-            (external_text, correlation_text),
+            {"correlation": correlation, "external id": external, "device": 4, "stream": 23},
+            (correlation_text, external_text, "4", "23"),
         ),
         (
-            {"Correlation ID": correlation_text, "correlation": correlation},
-            (correlation_text, None),
+            {
+                "correlationId": external_text,
+                "External id": correlation_text,
+                "deviceId": "10",
+                "streamId": "9",
+            },
+            (external_text, correlation_text, "10", "9"),
         ),
-        ({"External id": external}, (None, external_text)),
+        (
+            {
+                "Correlation ID": correlation_text,
+                "correlation": correlation,
+                "Device": "4",
+                "device": 4,
+                "stream": 11,
+                "streamId": 9,
+            },
+            (correlation_text, None, "4", None),
+        ),
+        ({"External id": external, "Stream": 23}, (None, external_text, None, "23")),
         (
             {
                 "correlation": correlation_text,
                 "Correlation ID": correlation_text + "x",
                 "external id": external_text,
+                "device": 2,
+                "deviceId": "10",
+                "stream": 11,
             },
-            (None, external_text),
+            (None, external_text, None, "11"),
         ),
         (
             {
                 "correlationId": correlation_text,
                 "External id": external_text,
                 "external id": external_text + "x",
+                "streamId": "9",
+                "Stream": 9,
             },
-            (correlation_text, None),
+            (correlation_text, None, None, "9"),
         ),
     ]
     with TemporaryDirectory() as directory:
@@ -351,7 +444,7 @@ def test_slice_native_identifiers_are_independent_across_pages(
         finally:
             runtime.close()
     observed = [
-        (row["correlation_id"], row.get("external_id"))
+        (row["correlation_id"], row.get("external_id"), row["device"], row["stream"])
         for page in (first, second)
         for row in page["blocks"][1]["rows"]
     ]

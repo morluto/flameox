@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-from http.client import HTTPException
+from http.client import HTTPException, HTTPResponse, IncompleteRead
 from urllib.request import Request, urlopen
 
-from packaging.version import InvalidVersion, Version
+from packaging.version import Version
 
 from flameox import __version__
 from flameox.canonical import unique_json_object
@@ -21,8 +21,8 @@ RELEASE_METADATA_MAX_BYTES = 1024 * 1024
 def release_version(value: str) -> str:
     try:
         version = Version(value)
-    except InvalidVersion as error:
-        raise SetupFailure(f"Invalid Flameox release version: {value!r}") from error
+    except ValueError as error:
+        raise SetupFailure("Invalid Flameox release version.") from error
     if version.local is not None:
         raise SetupFailure("Updates require a published release version, without a local suffix.")
     return str(version)
@@ -36,8 +36,11 @@ def latest_release_version() -> str:
     try:
         with urlopen(request, timeout=10) as response:
             data = response.read(RELEASE_METADATA_MAX_BYTES + 1)
-        if len(data) > RELEASE_METADATA_MAX_BYTES:
-            raise ValueError("release metadata exceeds the size limit")
+            if len(data) > RELEASE_METADATA_MAX_BYTES:
+                raise ValueError("release metadata exceeds the size limit")
+            # A bounded read can reach EOF early without raising IncompleteRead.
+            if isinstance(response, HTTPResponse) and response.length:
+                raise IncompleteRead(data, response.length)
         payload = json.loads(data, object_pairs_hook=unique_json_object)
         value = payload["info"]["version"]
         if payload["info"]["name"] != "flameox" or not isinstance(value, str):

@@ -12,8 +12,10 @@ include an expected SHA-256 checked before decoding. Flameox never searches pare
 treats local marker directories as discovery state. Executable binding uses the host’s path syntax.
 A bare name is searched in the request’s `PATH`, and relative paths resolve against its `cwd`.
 
-Environment overrides are bounded by count and length. The subprocess broker retains its
-dangerous-variable and credential-name checks, exact executable binding, selected output ceiling,
+Environment override names and values must be valid UTF-8 and fit their length bounds.
+Capture validates the size of each merged target and case environment before executable binding.
+The subprocess broker retains its dangerous-variable and credential-name checks, exact executable
+binding, selected output ceiling,
 explicit workload timeout,
 resource observation, process-group cleanup, and descendant cleanup behavior. The target remains a
 trusted local process with the operating-system permissions of Flameox; `cwd` is context, not a
@@ -48,7 +50,8 @@ process reaches broker-owned cleanup; an explicitly configured deadline remains 
 Cancellation before acquisition returns a cleanup receipt with an unreported
 termination, not a fabricated exit code. If the operating system cannot start an admitted executable,
 the capture records a failed attempt with an unreported return code and incomplete console streams.
-Earlier cases retain their native output. A failed oracle records its own launch error alongside the
+If the output sink cannot open, the attempt never starts and has no console receipt. Earlier
+cases retain their native output. A failed oracle records its own launch error alongside the
 workload’s observed exit code.
 
 No-deadline execution passes `None` to the standard

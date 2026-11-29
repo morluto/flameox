@@ -5,12 +5,15 @@ import errno
 import hashlib
 import json
 import os
+import subprocess
 import sys
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 from typing import Any
 
 import anyio
@@ -64,6 +67,29 @@ def test_directory_admission_agrees_with_persistable_member_names(stem: str, tem
                 assert manifest["body"]["source_layout"]["sources"][0]["relative_paths"] == [
                     relative
                 ]
+        finally:
+            runtime.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Uses raw POSIX filenames on Linux")
+@settings(max_examples=12, deadline=None)
+@given(suffix=st.integers(0x80, 0xFF), nested=st.booleans())
+def test_directory_admission_rejects_non_utf8_native_member(suffix: int, nested: bool) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        bundle, store = root / "bundle", root / "store"
+        parent = bundle / "nested" if nested else bundle
+        parent.mkdir(parents=True)
+        # One non-ASCII byte at the end cannot form a complete UTF-8 sequence.
+        member = os.fsencode(parent) + b"/samples-" + bytes([suffix])
+        with open(member, "wb") as stream:
+            stream.write(b"native")
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            with pytest.raises(RuntimeFailure) as error:
+                runtime.analyze("preview_artifact", [PathSource(path=str(bundle))], {})
+            assert error.value.code == "INVALID_INPUT"
+            assert not store.exists()
         finally:
             runtime.close()
 
@@ -254,16 +280,34 @@ def test_unpreserved_operations_create_no_durable_state(tmp_path: Path) -> None:
     assert not list(tmp_path.rglob("*.duckdb"))
 
 
-def test_preservation_rejects_input_mutation(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "mutation", ["file_contents", "directory_contents", "directory_member_symlink"]
+)
+def test_preservation_rejects_input_mutation(tmp_path: Path, mutation: str) -> None:
     artifact = tmp_path / "samples.json"
+    source = artifact
+    if mutation.startswith("directory"):
+        source = tmp_path / "bundle"
+        source.mkdir()
+        artifact = source / "samples.json"
     artifact.write_text("[]")
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
-        result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-        artifact.write_text('[{"changed":true}]')
+        result = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+        if mutation == "directory_member_symlink":
+            target = tmp_path / "replacement.json"
+            target.write_bytes(artifact.read_bytes())
+            artifact.unlink()
+            try:
+                artifact.symlink_to(target)
+            except (OSError, NotImplementedError):
+                pytest.skip("The filesystem does not allow symlinks")
+        else:
+            artifact.write_text('[{"changed":true}]')
         with pytest.raises(RuntimeFailure) as failure:
             runtime.preserve_evidence(result["analysis_id"])
         assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+        assert not runtime.repository.root.exists()
     finally:
         runtime.close()
 
@@ -509,6 +553,66 @@ def test_metadata_less_malformed_layout_is_corrupt_for_reads_and_publication(
         assert sorted(tmp_path.rglob("*")) == before
         if kind == "file":
             assert selected.read_bytes() == b"existing contents"
+    finally:
+        runtime.close()
+
+
+@pytest.mark.process
+def test_concurrent_cleanup_retains_live_staging_and_reclaims_it_after_exit(tmp_path: Path) -> None:
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        runtime.repository.initialize()
+        staging = runtime.repository.root / ".staging"
+        existing = set(staging.iterdir())
+        with subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE
+        ) as child:
+            owner = staging / f"{child.pid}-session"
+            owner.mkdir()
+            for i in range(32):
+                (owner / str(i)).write_bytes(b"native")
+            runtime.repository.cleanup_abandoned_staging()
+            assert child.poll() is None
+            assert len(list(owner.iterdir())) == 32
+            child.communicate(timeout=10)
+
+        # Stop the cleaner at the filesystem deletion boundary. Its real rename
+        # must leave a recoverable claim, even if the cleaner never returns.
+        crash = """
+import os, shutil, sys
+from pathlib import Path
+from flameox.runtime import AnalysisRuntime
+root = Path(sys.argv[1])
+remove = shutil.rmtree
+def stop_before_delete(claim):
+    shutil.rmtree = remove
+    peer = AnalysisRuntime(evidence_directory=root)
+    peer.repository.cleanup_abandoned_staging()
+    assert (claim / "0").read_bytes() == b"native"
+    os._exit(19)
+shutil.rmtree = stop_before_delete
+AnalysisRuntime(evidence_directory=root).repository.cleanup_abandoned_staging()
+"""
+        interrupted = subprocess.run(
+            [sys.executable, "-c", crash, str(runtime.repository.root)], timeout=15, check=False
+        )
+        assert interrupted.returncode == 19
+        assert not owner.exists()
+        (abandoned_claim,) = set(staging.iterdir()) - existing
+        assert len(list(abandoned_claim.iterdir())) == 32
+
+        together = Barrier(4)
+
+        def sweep() -> None:
+            together.wait(timeout=10)
+            runtime.repository.cleanup_abandoned_staging()
+
+        with ThreadPoolExecutor(max_workers=4) as cleaners:
+            results = [cleaners.submit(sweep) for _ in range(4)]
+            for result in results:
+                result.result()
+        assert not owner.exists()
+        assert set(staging.iterdir()) == existing
     finally:
         runtime.close()
 
@@ -807,18 +911,37 @@ def test_query_rejects_noninteger_limits_before_opening_a_repository(limit: Any)
             "created_before",
         ]
     ),
-    st.one_of(st.integers(), st.booleans(), st.lists(st.text(), max_size=2)),
+    st.one_of(
+        st.integers(),
+        st.booleans(),
+        st.lists(st.text(), max_size=2),
+        st.characters(min_codepoint=0xD800, max_codepoint=0xDFFF),
+    ),
+    st.booleans(),
 )
+@example("provider_id", "\udcff", False)
+@example("provider_id", "\udcff", True)
 @settings(max_examples=20, deadline=None)
-def test_query_rejects_mistyped_filters_before_inventory_lookup(field: str, value: Any) -> None:
+def test_query_rejects_mistyped_filters_before_inventory_lookup(
+    field: str, value: Any, populated: bool
+) -> None:
     with TemporaryDirectory() as directory:
         store = Path(directory) / "store"
         runtime = AnalysisRuntime(evidence_directory=store)
         try:
+            if populated:
+                artifact = Path(directory) / "observed.txt"
+                artifact.write_text("observed")
+                result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
+                runtime.preserve_evidence(result["analysis_id"])
             with pytest.raises(RuntimeFailure) as failure:
                 runtime.query_evidence(**{field: value})
             assert failure.value.code == "INVALID_INPUT"
-            assert not store.exists()
+            if field == "input_sha256":
+                with pytest.raises(RuntimeFailure) as read_failure:
+                    runtime.read_evidence(value)
+                assert read_failure.value.code == "INVALID_INPUT"
+            assert store.exists() is populated
         finally:
             runtime.close()
 
@@ -1090,3 +1213,53 @@ def test_published_inventory_and_session_handles_have_independent_lifetimes(
                         assert [item["sha256"] for item in body["artifacts"]] == [digest]
         finally:
             runtime.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses native symlink and parent traversal")
+@pytest.mark.parametrize("prefix", ["symlink", "missing", "regular-file"])
+def test_configured_store_uses_native_parent_traversal_at_first_use(
+    tmp_path: Path, prefix: str
+) -> None:
+    lexical = tmp_path / "lexical"
+    lexical.mkdir()
+    physical = tmp_path / "physical"
+    child = physical / "child"
+    child.mkdir(parents=True)
+    entry = lexical / "entry"
+    if prefix == "symlink":
+        entry.symlink_to(child, target_is_directory=True)
+    elif prefix == "regular-file":
+        entry.write_text("not a directory")
+    configured = entry / ".." / "new" / "store"
+    expected = physical / "new" / "store"
+    artifact = tmp_path / "native.txt"
+    artifact.write_text("native bytes\n")
+    runtime = AnalysisRuntime(evidence_directory=configured)
+    try:
+        page = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
+        assert not (physical / "new").exists()
+        if prefix != "symlink":
+            with pytest.raises(RuntimeFailure) as error:
+                runtime.preserve_evidence(page["analysis_id"])
+            assert error.value.code == "REPOSITORY_IO_FAILURE"
+            assert not (physical / "new").exists()
+            assert not (lexical / "new").exists()
+            return
+
+        preserved = runtime.preserve_evidence(page["analysis_id"])
+        assert (expected / "repository.json").is_file()
+        assert not (lexical / "new").exists()
+    finally:
+        runtime.close()
+
+    artifact.unlink()
+    reopened = AnalysisRuntime(evidence_directory=expected)
+    try:
+        replay = reopened.analyze(
+            "preview_artifact",
+            [EvidenceSource(kind="evidence", evidence_id=preserved["evidence_id"])],
+            {},
+        )
+        assert replay["blocks"] == page["blocks"]
+    finally:
+        reopened.close()

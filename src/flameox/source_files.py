@@ -15,6 +15,10 @@ from flameox.runtime_contracts import RuntimeFailure
 from flameox.runtime_errors import DomainError, ErrorCode
 
 
+class InvalidDirectoryMember(RuntimeFailure):
+    """A readable directory contains a member outside the native input contract."""
+
+
 @dataclass(frozen=True, slots=True)
 class NativeSource:
     path: Path
@@ -103,7 +107,7 @@ def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
                 for entry in entries:
                     item = Path(entry.path)
                     if entry.is_symlink():
-                        raise RuntimeFailure(
+                        raise InvalidDirectoryMember(
                             "INVALID_INPUT", f"Directory sources cannot contain symlinks: {item}"
                         )
                     if entry.is_dir(follow_symlinks=False):
@@ -114,12 +118,12 @@ def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
                         if max_files is not None and len(files) > max_files:
                             raise RuntimeFailure("LIMIT_EXCEEDED", "Input exceeds max_input_files")
                     else:
-                        raise RuntimeFailure(
+                        raise InvalidDirectoryMember(
                             "INVALID_INPUT",
                             f"Directory sources cannot contain special files: {item}",
                         )
     except ValueError as error:
-        raise RuntimeFailure(
+        raise InvalidDirectoryMember(
             "INVALID_INPUT", "Directory members must have normalized relative POSIX paths"
         ) from error
     except OSError as error:

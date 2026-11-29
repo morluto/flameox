@@ -24,9 +24,18 @@ class XctraceProvider:
         parents: list[Element] = []
         observed = 0
         fields_omitted = False
+        nested_text_omitted = False
+        finished: Element | None = None
         try:
             with open_binary(path) as stream:
                 for event, element in iterparse(stream, events=("start", "end")):
+                    if finished is not None:
+                        # A child's tail may arrive in the read after its end event.
+                        nested_text_omitted |= bool(finished.tail and not finished.tail.isspace())
+                        finished.clear()
+                        if parents:
+                            parents[-1].remove(finished)
+                        finished = None
                     if event == "start":
                         parents.append(element)
                         continue
@@ -55,10 +64,8 @@ class XctraceProvider:
                                     "text": text[:_MAX_TEXT_LENGTH] or None,
                                 }
                             )
-                    element.clear()
                     parents.pop()
-                    if parents:
-                        parents[-1].remove(element)
+                    finished = element
         except (LookupError, OSError, ParseError, ValueError) as error:
             raise ProviderFailure(
                 "DECODE_FAILURE", "xctrace table-of-contents XML is invalid"
@@ -74,6 +81,8 @@ class XctraceProvider:
                 "The XML projection omitted oversized names or excess attributes, "
                 "or shortened attribute values or element text."
             )
+        if nested_text_omitted:
+            limitations.append("The XML projection omitted text following nested elements.")
         return ProviderAnalysis(
             provider_id="xctrace",
             provider_version=provider_version,
@@ -82,6 +91,6 @@ class XctraceProvider:
                 {"type": "table", "rows": rows},
             ],
             rows_observed=observed,
-            complete=observed == len(rows) and not fields_omitted,
+            complete=observed == len(rows) and not fields_omitted and not nested_text_omitted,
             limitations=limitations,
         )
