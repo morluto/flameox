@@ -101,7 +101,9 @@ analysis inputs. Failed capture analyses inventory every retained source, includ
 that were outside the requested analysis.
 
 Published capture executions carry terminal verdicts. Capture and oracle verdicts must agree
-with their process outcomes, required artifacts and retained failure reasons.
+with their process outcomes, required artifacts and retained failure reasons. Each workload argv
+must match the case override or the target default. An oracle receipt must identify the declared
+oracle command, and every successful execution with a declared oracle must have its receipt.
 
 The stored envelope adds `format_version` and `evidence_id`. The canonical manifest remains the
 local repository and CLI contract. The MCP `inspect_evidence` tool exposes a separate redacted

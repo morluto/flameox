@@ -5,11 +5,13 @@ import errno
 import hashlib
 import json
 import os
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+import anyio
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
@@ -18,6 +20,9 @@ from flameox.adapters.artifact_preview import iter_preview_rows
 from flameox.canonical import canonical_bytes
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
+    CaptureTarget,
+    ExperimentCase,
+    ExperimentDesign,
     PathSource,
     RequestLimits,
     RuntimeFailure,
@@ -311,6 +316,83 @@ def test_cleanup_retains_staging_with_unverifiable_process_identity(
         runtime.close()
 
 
+def _rehash_bundle(bundle: Path, manifest: dict[str, Any]) -> Path:
+    evidence_id = hashlib.sha256(canonical_bytes(manifest["body"])).hexdigest()
+    manifest["evidence_id"] = evidence_id
+    destination = bundle.parent.parent / evidence_id[:2] / evidence_id
+    destination.parent.mkdir(exist_ok=True)
+    bundle.rename(destination)
+    (destination / "manifest.json").write_bytes(canonical_bytes(manifest))
+    return destination
+
+
+@pytest.mark.process
+@settings(max_examples=3, deadline=None)
+@given(label=st.text(alphabet="abc -", min_size=1, max_size=8))
+def test_persisted_capture_records_bind_each_workload_and_oracle_to_its_design(label: str) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        argv = [sys.executable, "-c", "print('ok')"]
+        override = [*argv, label]
+        oracle = [sys.executable, "-c", "pass"]
+        design = ExperimentDesign(
+            cases=[ExperimentCase(name="default"), ExperimentCase(name="override", argv=override)],
+            seed=0,
+            blocks=1,
+            estimand="mean_difference",
+            metric="wall_time_ns",
+            practical_threshold=0,
+            semantic_oracle=oracle,
+        )
+
+        async def capture() -> str:
+            result = await runtime.capture_and_analyze(
+                CaptureTarget(argv=argv, cwd=str(root), provider_id="direct"),
+                "preview_artifact",
+                preserve=True,
+                experiment=design,
+            )
+            return str(result["preserved"]["evidence_id"])
+
+        try:
+            evidence_id = anyio.run(capture)
+        finally:
+            runtime.close()
+        bundle = store / "evidence" / "sha256" / evidence_id[:2] / evidence_id
+        original = (bundle / "manifest.json").read_bytes()
+        reopened = AnalysisRuntime(evidence_directory=store)
+        try:
+            valid = reopened.read_evidence(evidence_id)["body"]["capture_request"]["executions"]
+            assert {e["case"]: e["argv"] for e in valid} == {"default": argv, "override": override}
+            assert all(e["semantic_oracle"]["status"] == "passed" for e in valid)
+            for change in (
+                "default",
+                "override",
+                "drop_oracle",
+                "undeclared_oracle",
+                "wrong_oracle",
+            ):
+                manifest = json.loads(original)
+                request = manifest["body"]["capture_request"]
+                by_case = {e["case"]: e for e in request["executions"]}
+                if change in ("default", "override"):
+                    by_case[change]["argv"] = override if change == "default" else argv
+                elif change == "drop_oracle":
+                    by_case["default"]["semantic_oracle"] = None
+                elif change == "undeclared_oracle":
+                    request["experiment"]["semantic_oracle"] = None
+                else:
+                    by_case["override"]["semantic_oracle"]["argv"] = argv
+                bundle = _rehash_bundle(bundle, manifest)
+                with pytest.raises(RuntimeFailure) as failure:
+                    reopened.read_evidence(bundle.name)
+                assert failure.value.code == "REPOSITORY_CORRUPTION"
+        finally:
+            reopened.close()
+
+
 @pytest.mark.parametrize(
     "field, replacement",
     [
@@ -363,12 +445,7 @@ def test_inventory_rejects_rehashed_manifests_with_inconsistent_fields(
                 body["inputs"][0][field] += 1
             else:
                 body["inputs"][0][field] = replacement
-            malformed_id = hashlib.sha256(canonical_bytes(manifest["body"])).hexdigest()
-            manifest["evidence_id"] = malformed_id
-            malformed_bundle = bundle.parent.parent / malformed_id[:2] / malformed_id
-            malformed_bundle.parent.mkdir(exist_ok=True)
-            bundle.rename(malformed_bundle)
-            (malformed_bundle / "manifest.json").write_bytes(canonical_bytes(manifest))
+            _rehash_bundle(bundle, manifest)
 
             with pytest.raises(RuntimeFailure) as failure:
                 runtime.query_evidence()
