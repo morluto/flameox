@@ -8,6 +8,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any, cast
 
+from flameox.canonical import unique_json_object
 from flameox.filesystem import open_binary, read_regular_bytes
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 
@@ -275,7 +276,10 @@ def _read_speedscope(path: Path) -> tuple[list[dict[str, Any]], list[Any]]:
     if path.stat().st_size > _MAX_PROFILE_BYTES:
         raise ProviderFailure("LIMIT_EXCEEDED", "py-spy profile exceeds 64 MiB")
     try:
-        document = json.loads(read_regular_bytes(path, max_bytes=_MAX_PROFILE_BYTES))
+        document = json.loads(
+            read_regular_bytes(path, max_bytes=_MAX_PROFILE_BYTES),
+            object_pairs_hook=unique_json_object,
+        )
     except (OSError, ValueError, RecursionError) as error:
         raise ProviderFailure("DECODE_FAILURE", "py-spy Speedscope profile is invalid") from error
     root = _object(document, "Speedscope profile")

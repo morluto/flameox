@@ -567,6 +567,8 @@ class AnalysisRuntime:
                     selected_limits.max_rows,
                     text_fragment_chars=text_fragment_chars,
                 )
+            except DomainError as error:
+                raise RuntimeFailure(error.code.value, error.message) from error
             except (
                 ijson.JSONError,
                 csv.Error,

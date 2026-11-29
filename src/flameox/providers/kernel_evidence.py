@@ -9,7 +9,7 @@ from pathlib import Path
 from statistics import mean
 from typing import Any, cast
 
-from flameox.canonical import canonical_identity_bytes, content_id
+from flameox.canonical import canonical_identity_bytes, content_id, unique_json_object
 from flameox.filesystem import open_binary, read_regular_bytes
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.providers.kernel_verdicts import KernelContradictions
@@ -70,7 +70,10 @@ class KernelEvidenceProvider:
         try:
             if path.stat().st_size > _MAX_KERNEL_BYTES:
                 raise ProviderFailure("LIMIT_EXCEEDED", "Kernel validation document exceeds 64 MiB")
-            value = json.loads(read_regular_bytes(path, max_bytes=_MAX_KERNEL_BYTES))
+            value = json.loads(
+                read_regular_bytes(path, max_bytes=_MAX_KERNEL_BYTES),
+                object_pairs_hook=unique_json_object,
+            )
         except ProviderFailure:
             raise
         except (OSError, ValueError, RecursionError) as error:
@@ -424,7 +427,10 @@ class KernelEvidenceProvider:
                         )
                     event_count += 1
                     try:
-                        event = _object(json.loads(raw), "Triton autotune event")
+                        event = _object(
+                            json.loads(raw, object_pairs_hook=unique_json_object),
+                            "Triton autotune event",
+                        )
                         unavailable = event.get("listener_unavailable")
                         if unavailable is not None:
                             limitations.append(_text(unavailable, "listener limitation"))
@@ -523,7 +529,11 @@ def _triton_cache(path: Path, *, max_rows: int) -> ProviderAnalysis:
         raise ProviderFailure("LIMIT_EXCEEDED", "Triton cache exceeds 64 KiB")
     try:
         document = _object(
-            json.loads(read_regular_bytes(path, max_bytes=_MAX_LINE_BYTES)), "Triton cache"
+            json.loads(
+                read_regular_bytes(path, max_bytes=_MAX_LINE_BYTES),
+                object_pairs_hook=unique_json_object,
+            ),
+            "Triton cache",
         )
     except (OSError, ValueError, RecursionError) as error:
         raise ProviderFailure("DECODE_FAILURE", "Triton cache is unreadable") from error

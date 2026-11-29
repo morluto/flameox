@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from flameox.canonical import canonical_identity_bytes
+from flameox.canonical import canonical_identity_bytes, unique_json_object
 from flameox.filesystem import open_binary, read_regular_bytes
 from flameox.providers.benchmark_comparison import AggregateSeries, compare_series
 from flameox.providers.benchmark_scaling import scaling_projection
@@ -142,7 +142,10 @@ class NvbenchProvider:
         if primary.stat().st_size > _MAX_JSON_BYTES:
             raise ProviderFailure("LIMIT_EXCEEDED", "NVBench JSON exceeds 64 MiB")
         try:
-            document = json.loads(read_regular_bytes(primary, max_bytes=_MAX_JSON_BYTES))
+            document = json.loads(
+                read_regular_bytes(primary, max_bytes=_MAX_JSON_BYTES),
+                object_pairs_hook=unique_json_object,
+            )
         except (OSError, ValueError, RecursionError) as error:
             raise ProviderFailure("DECODE_FAILURE", "NVBench JSON is invalid") from error
         root = _object(document, "NVBench document")

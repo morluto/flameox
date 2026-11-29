@@ -10,7 +10,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from flameox.canonical import digest_model, sha256_id
+from flameox.canonical import digest_model, sha256_id, unique_json_object
 from flameox.filesystem import open_binary, read_regular_bytes
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.providers.inference_comparison import assess_comparison, field_identities, mean_ratios
@@ -176,7 +176,10 @@ class InferenceExportProvider:
         try:
             if path.stat().st_size > maximum_bytes:
                 raise ValueError(f"{label} exceeds its document-size bound")
-            payload = json.loads(read_regular_bytes(path, max_bytes=maximum_bytes))
+            payload = json.loads(
+                read_regular_bytes(path, max_bytes=maximum_bytes),
+                object_pairs_hook=unique_json_object,
+            )
             if not isinstance(payload, dict):
                 raise ValueError(f"{label} must be a JSON object")
             return payload
@@ -350,7 +353,7 @@ class InferenceExportProvider:
             ]
             if len(lines) != 1:
                 raise ValueError("SGLang export must contain one aggregate JSONL record")
-            payload = json.loads(lines[0])
+            payload = json.loads(lines[0], object_pairs_hook=unique_json_object)
             if not isinstance(payload, dict) or not _SGLANG_REQUIRED.issubset(payload):
                 raise ValueError("SGLang aggregate fields are missing")
             if _SENSITIVE_SGLANG_FIELDS.intersection(payload) or any(
@@ -487,7 +490,7 @@ class InferenceExportProvider:
                         raise ValueError("Mooncake trace line exceeds its byte bound")
                     if not raw.strip():
                         continue
-                    payload = json.loads(raw)
+                    payload = json.loads(raw, object_pairs_hook=unique_json_object)
                     row = self._mooncake_row(payload, line_index)
                     if first_timestamp is None:
                         first_timestamp = int(row["timestamp_ms"])

@@ -8,9 +8,9 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, BinaryIO
 
-import ijson
 from ijson.common import ObjectBuilder
 
+from flameox.adapters.json_events import checked_json_events
 from flameox.filesystem import open_binary
 
 type Event = tuple[str, Any]
@@ -42,17 +42,7 @@ def _array_rows(events: Iterator[Event]) -> Iterator[dict[str, Any]]:
 
 def _preview_events(stream: BinaryIO) -> Iterator[Event]:
     # The float-mode backend also restricts integer tokens to machine width.
-    objects: list[set[str]] = []
-    for event, value in ijson.basic_parse(stream):
-        if event == "start_map":
-            objects.append(set())
-        elif event == "map_key":
-            if value in objects[-1]:
-                raise ValueError("Duplicate JSON object key")
-            objects[-1].add(value)
-        elif event == "end_map":
-            objects.pop()
-
+    for event, value in checked_json_events(stream):
         if isinstance(value, Decimal):
             value = float(value)
             if not math.isfinite(value):

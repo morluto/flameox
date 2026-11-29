@@ -42,3 +42,28 @@ def test_preview_checks_member_identity_within_each_object(
                 assert result["coverage"]["complete"]
         finally:
             runtime.close()
+
+
+@pytest.mark.parametrize("nested", [True, False])
+def test_preview_releases_member_names_when_a_section_closes(tmp_path: Path, nested: bool) -> None:
+    members = ",".join(f'"key{i}":0' for i in range(33_000))
+    child = "{" + members + "}"
+    sections = (
+        '{"parent":{' + members + ',"child":' + child + "}}"
+        if nested
+        else '{"parent":' + child + ',"sibling":' + child + "}"
+    )
+    path = tmp_path / "sections.json"
+    path.write_text(sections)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        if nested:
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze("preview_artifact", [PathSource(path=str(path))], {})
+            assert failure.value.code == "LIMIT_EXCEEDED"
+        else:
+            result = runtime.analyze("preview_artifact", [PathSource(path=str(path))], {})
+            assert result["coverage"]["complete"]
+            assert result["coverage"]["rows_returned"] == 2
+    finally:
+        runtime.close()

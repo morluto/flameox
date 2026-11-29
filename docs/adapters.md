@@ -136,6 +136,12 @@ Support is honest rather than substitutive. A missing Trace Processor does not
 turn a Perfetto request into a JSON preview; a missing `ncu` does not become an
 empty kernel report.
 
+The Speedscope, NVBench, kernel, inference-export and reliability readers reject duplicate JSON
+members. Streaming previews, SARIF and V8 CPU profiles check each object as its member names
+arrive. Across open objects, the streaming reader
+retains up to 65,536 names and object scopes and 1,048,576 characters of member names. Closing an
+object releases its names. A document that exceeds either bound returns `LIMIT_EXCEEDED`.
+
 ## Input and output ownership
 
 Handlers receive resolved paths, exact digests, explicit format/producer hints,
