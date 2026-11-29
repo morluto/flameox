@@ -19,6 +19,7 @@ import pytest
         ("scratch_files", 1),
         ("native_input", 4),
         ("trace_window", 2),
+        ("int96_range", 1),
         ("allocation_aliases", 2),
         ("sanitizer_population", 2),
     ],
