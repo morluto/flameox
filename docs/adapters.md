@@ -301,7 +301,9 @@ without shell parsing, but its startup is included in each command measurement; 
 capture provenance remains authoritative for the requested argv.
 
 Memray frame extraction applies record, frame, and aggregate bounds to the requested high-watermark
-or retained-end population. Allocation history contributes scalar byte/operation totals without
+or retained-end population. Each record contributes its bytes and allocation count once per
+distinct source location within the selected stack depth, including in recursive stacks.
+Allocation history contributes scalar byte/operation totals without
 producing unrelated frame rows; temporary-allocation projections are not computed. Summary totals
 remain independent of which supported frame population was requested.
 

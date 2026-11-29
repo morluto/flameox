@@ -13,6 +13,7 @@ import pytest
     ("problem", "obligations"),
     [
         ("accounting", 5),
+        ("recursive_attribution", 2),
         ("request_limits", 1),
         ("query_pagination", 2),
         ("trace_window", 2),
