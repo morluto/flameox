@@ -26,6 +26,8 @@ def default_data_directory() -> Path:
 
 
 def normalized_relative_path(value: str) -> str:
+    # POSIX can represent raw filename bytes that the evidence manifest cannot encode.
+    value.encode("utf-8")
     path = PurePosixPath(value)
     if (
         PureWindowsPath(value).anchor
