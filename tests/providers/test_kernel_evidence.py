@@ -11,7 +11,6 @@ from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import EvidenceSource, PathSource, RequestLimits, RuntimeFailure
-from flameox.source_files import directory_files
 
 
 def _kernel_document(value: float, *, status: str = "pass") -> dict[str, object]:
@@ -890,9 +889,6 @@ def test_triton_directory_continuations_bind_the_member_order(suffix: str) -> No
                 json.dumps({"key": [name], "configs_timings": [[{"kwargs": {}}, [1, 0.5, 2]]]})
             )
 
-        def windows_files(path: Path, *, max_files: int) -> list[Path]:
-            return sorted(directory_files(path, max_files=max_files), key=PureWindowsPath)
-
         operation = "inspect_triton_autotune"
         limits = RequestLimits(max_rows=1)
         runtime = AnalysisRuntime(evidence_directory=root / "store")
@@ -906,7 +902,7 @@ def test_triton_directory_continuations_bind_the_member_order(suffix: str) -> No
         try:
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr(runtime, "_projection_runtime_identity", legacy_identity)
-                patch.setattr("flameox.providers.kernel_evidence.directory_files", windows_files)
+                patch.setattr("flameox.source_files.PurePosixPath", PureWindowsPath)
                 previous = runtime.analyze(
                     operation,
                     [PathSource(path=str(bundle), format="triton-cache")],
