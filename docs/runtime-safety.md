@@ -108,7 +108,8 @@ Failed analyses use the same bounded handle cache as successful analyses.
 Provider projections have a separate least-recently-used cache bounded by entry count and serialized
 bytes. Continuation pages reuse the same immutable bounded projection, while every request still
 binds the projection to the Flameox implementation and any external decoder executable digest, and
-resolves and hashes its sources before and after analysis. Eviction changes latency only.
+resolves and hashes its sources before and after analysis. Cached perf, xctrace, and Nsight conversions are reused only when the decoder’s timeout, RSS,
+and output ceilings match. Page size changes can reuse the conversion. Eviction changes latency only.
 
 Capture performs compatibility, invocation binding, executable, aggregate scratch, and provenance
 admission before allocating request scratch or executing workload and oracle processes. These

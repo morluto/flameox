@@ -6,7 +6,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, cast
 from uuid import uuid4
 
 import anyio
@@ -22,6 +22,7 @@ from flameox.workers.protocol import (
     TYPED_WORKER_RESPONSE,
     WorkerApplication,
     WorkerDefinition,
+    WorkerFailed,
     WorkerFailureKind,
     WorkerOperationId,
     WorkerRequestEnvelope,
@@ -225,3 +226,48 @@ def test_worker_handles_only_addressed_requests_within_byte_bound(
             implementation=envelope.implementation,
             payload=2,
         )
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (0, WorkerFailureKind.INVALID_REQUEST),
+        (1, WorkerFailureKind.INPUT_MALFORMED),
+        (2, WorkerFailureKind.OUTPUT_INVALID),
+    ],
+)
+def test_worker_failure_identifies_the_rejected_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: int, expected: WorkerFailureKind
+) -> None:
+    definition = worker_definition()
+    request, response = tmp_path / "request", tmp_path / "response"
+    envelope = WorkerRequestEnvelope(
+        request_id="b" * 32,
+        operation=definition.operation,
+        implementation=definition.implementation,
+        payload=value,
+    )
+    request.write_text(envelope.model_dump_json())
+    monkeypatch.setattr(
+        sys, "argv", ["worker", "--request", str(request), "--response", str(response)]
+    )
+
+    def handle(number: int, _: Path) -> int:
+        if number == 1:
+            raise ValueError("unreadable native artifact")
+        return cast(int, "invalid worker output")
+
+    code = run_typed_worker(
+        WorkerApplication(
+            definition,
+            handle,
+            WorkerFailureKind.INPUT_MALFORMED,
+            "Malformed native artifact",
+            (ValueError,),
+        )
+    )
+    assert code == 1
+    result = TYPED_WORKER_RESPONSE.validate_json(response.read_bytes())
+    assert isinstance(result, WorkerFailed)
+    assert result.request_id == envelope.request_id
+    assert result.failure.kind == expected
