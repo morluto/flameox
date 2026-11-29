@@ -36,7 +36,14 @@ def test_invalid_benchmark_never_invokes_the_workload(
 
     name = {"name": "invalid name", "event_name": "a" * 200}.get(failure, "valid")
     dimensions = {"producer": "native"} if failure == "reserved_dimension" else {}
-    with pytest.raises((ValueError, RuntimeError)):
+    expected_error = RuntimeError if failure == "unavailable_device" else ValueError
+    message = {
+        "name": "name",
+        "event_name": "at most 200 characters",
+        "reserved_dimension": "reserved keys: producer",
+        "unavailable_device": "CUDA is unavailable",
+    }[failure]
+    with pytest.raises(expected_error, match=message):
         torch_benchmark(name, unexpected, dimensions=dimensions)
     assert not output.exists()
 
