@@ -87,7 +87,9 @@ Evidence identity is SHA-256 of the RFC 8785 canonical manifest body. The body
 contains operation/provider identity, input digests, effective capture and
 analysis requests, the evidence-episode timestamp, data-file digests, coverage,
 and limitations. Process-local handles such as `analysis_id` and continuation
-tokens are excluded from preserved data.
+tokens are excluded from preserved data. A capture and a separate analysis of its native
+files have distinct session handles. Preserving the capture records the execution, while
+preserving the analysis records the projection of those files.
 
 Content identity does not establish schema validity. Readers parse the complete manifest shape,
 including nested capture targets, executions, analysis inputs, offsets, and failure records, before

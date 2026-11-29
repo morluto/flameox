@@ -12,9 +12,9 @@ import shutil
 import sys
 import tempfile
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -451,13 +451,18 @@ class AnalysisRuntime:
         limits: RequestLimits | None = None,
         continuation: str | None = None,
     ) -> dict[str, Any]:
+        with self._analysis_scope():
+            return self._analyze(
+                operation, sources, arguments, limits=limits, continuation=continuation
+            )
+
+    @contextmanager
+    def _analysis_scope(self) -> Iterator[None]:
         self._require_active_session()
         protected = self._protected_sources.copy()
         retained_artifacts = set(self.scratch_artifacts)
         try:
-            return self._analyze(
-                operation, sources, arguments, limits=limits, continuation=continuation
-            )
+            yield
         except BaseException:
             for key in self.scratch_artifacts.keys() - retained_artifacts:
                 path = self.scratch_artifacts[key]
@@ -479,6 +484,7 @@ class AnalysisRuntime:
         *,
         limits: RequestLimits | None = None,
         continuation: str | None = None,
+        capture_request: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         spec = OPERATION_BY_NAME.get(operation)
         if spec is None:
@@ -579,7 +585,8 @@ class AnalysisRuntime:
             for requested, item in zip(sources, resolved, strict=True)
         ]
         analysis_id = hashlib.sha256(
-            self.session_id.encode() + canonical_bytes([analysis_request, replay_sources])
+            self.session_id.encode()
+            + canonical_bytes([analysis_request, replay_sources, capture_request])
         ).hexdigest()
         if cached := self.analyses.get(analysis_id):
             self.analyses.move_to_end(analysis_id)
@@ -692,7 +699,7 @@ class AnalysisRuntime:
                 "next_offset": offset + len(rows),
             }
         body = {
-            "evidence_kind": "analysis",
+            "evidence_kind": "capture" if capture_request is not None else "analysis",
             "operation": operation,
             "provider": result["provider"],
             "inputs": [
@@ -704,7 +711,7 @@ class AnalysisRuntime:
                 }
                 for item in resolved
             ],
-            "capture_request": None,
+            "capture_request": capture_request,
             "analysis_request": analysis_request,
             "episode": {"created_at": datetime.now(UTC).isoformat()},
             "coverage": result["coverage"],
@@ -1358,20 +1365,24 @@ class AnalysisRuntime:
                             "Capture produced no native artifacts for the requested analysis.",
                             details={"provider_id": target.provider_id},
                         )
-                    result = self.analyze(
-                        operation,
-                        [
-                            PathSource(
-                                path=str(item.path),
-                                format=item.format,
-                                producer=item.producer,
-                                expected_sha256=item.sha256,
-                            )
-                            for item in analysis_sources
-                        ],
-                        target.analysis_arguments,
-                        limits=selected_limits,
-                    )
+                    with self._analysis_scope():
+                        result = self._analyze(
+                            operation,
+                            [
+                                PathSource(
+                                    path=str(item.path),
+                                    format=item.format,
+                                    producer=item.producer,
+                                    expected_sha256=item.sha256,
+                                )
+                                for item in analysis_sources
+                            ],
+                            target.analysis_arguments,
+                            limits=selected_limits,
+                            capture_request=self._capture_request_body(
+                                target, mode, experiment, executions
+                            ),
+                        )
                 except RuntimeFailure as error:
                     result = self._capture_failure_result(
                         target=target,
@@ -1401,12 +1412,6 @@ class AnalysisRuntime:
                     cached.analysis_source_indices = self._captured_source_indices(
                         captured, analysis_sources
                     )
-                    cached.manifest_body["capture_request"] = {
-                        "target": target.model_dump(mode="json"),
-                        "mode": mode,
-                        "experiment": experiment.model_dump(mode="json") if experiment else None,
-                        "executions": executions,
-                    }
                     result = self._finalize_capture_result(
                         result,
                         cached,
@@ -1620,7 +1625,6 @@ class AnalysisRuntime:
             mode="json", exclude_none=False
         )
         cached.result = validated_result
-        cached.manifest_body["evidence_kind"] = "capture"
         cached.manifest_body["coverage"] = self._copy_result(validated_result["coverage"])
         cached.manifest_body["limitations"] = list(validated_result["limitations"])
         return self._copy_result(validated_result)
