@@ -124,6 +124,7 @@ from flameox.source_files import (
     copy_verified_file,
     hash_path,
     sha256_file,
+    verify_source_identity,
 )
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
 
@@ -716,19 +717,7 @@ class AnalysisRuntime:
             }
             limitations = provider_analysis.limitations
         for source in resolved:
-            current_identity = hash_path(
-                source.path,
-                max_bytes=selected_limits.max_input_bytes,
-                max_files=selected_limits.max_input_files,
-            )
-            if current_identity != (
-                source.sha256,
-                source.size_bytes,
-                source.directory_file_count,
-            ):
-                raise RuntimeFailure(
-                    "MISSING_OR_CHANGED_INPUT", f"Input changed during analysis: {source.path}"
-                )
+            verify_source_identity(source)
         result: dict[str, Any] = {
             "analysis_id": analysis_id,
             "operation": operation,
@@ -2473,7 +2462,7 @@ class AnalysisRuntime:
             source_rows = (
                 iter_text_fragments(source.path, text_fragment_chars)
                 if text_fragment_chars is not None
-                else iter_preview_rows(source.path, source.format)
+                else iter_preview_rows(source)
             )
             for row in source_rows:
                 if observed >= offset and len(rows) < limit:
@@ -2578,7 +2567,7 @@ class AnalysisRuntime:
                 and operation == "summarize_inference"
             ):
                 return self.aiperf.analyze(
-                    sources[0].path,
+                    sources[0],
                     max_rows=max_rows,
                     timeout_seconds=limits.timeout_seconds,
                     maximum_rss_bytes=limits.max_memory_bytes,
@@ -2589,7 +2578,7 @@ class AnalysisRuntime:
             ):
                 analyses = [
                     self.aiperf.analyze(
-                        source.path,
+                        source,
                         max_rows=max_rows,
                         timeout_seconds=limits.timeout_seconds,
                         maximum_rss_bytes=limits.max_memory_bytes,
@@ -2678,8 +2667,8 @@ class AnalysisRuntime:
                 if error.code is ErrorCode.UNAVAILABLE_CAPABILITY
                 else "EXECUTION_FAILURE"
                 if isinstance(error, ProcessExecutionError)
-                else "LIMIT_EXCEEDED"
-                if error.code is ErrorCode.LIMIT_EXCEEDED
+                else error.code.value
+                if error.code in {ErrorCode.LIMIT_EXCEEDED, ErrorCode.MISSING_OR_CHANGED_INPUT}
                 else "DECODE_FAILURE"
             )
             raise RuntimeFailure(

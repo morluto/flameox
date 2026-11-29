@@ -64,9 +64,14 @@ def test_active_environment_requires_the_release_extra_and_matching_dependencies
     assert active_provider_status(["memray"]) == expected
 
 
+_OVERSIZED_RELEASE_COMPONENT = "1." + "9" * (sys.int_info.str_digits_check_threshold + 1)
+
+
 @given(
     versions=st.lists(
-        st.sampled_from([None, "", "bad", "long", "bad-requirement", "0", "1"]),
+        st.sampled_from(
+            [None, "", "bad", _OVERSIZED_RELEASE_COMPONENT, "bad-requirement", "0", "1"]
+        ),
         min_size=1,
         max_size=3,
     ),
@@ -76,8 +81,8 @@ def test_active_environment_requires_the_release_extra_and_matching_dependencies
 @example(versions=["bad"], constrained=False)
 @example(versions=["bad"], constrained=True)
 @example(versions=["bad", None], constrained=True)
-@example(versions=["long", None], constrained=True)
-@example(versions=[None, "long"], constrained=True)
+@example(versions=[_OVERSIZED_RELEASE_COMPONENT, None], constrained=True)
+@example(versions=[_OVERSIZED_RELEASE_COMPONENT, "0"], constrained=True)
 @example(versions=["bad-requirement", None], constrained=True)
 def test_active_dependencies_distinguish_invalid_metadata_from_a_known_mismatch(
     versions: list[str | None], constrained: bool
@@ -92,13 +97,7 @@ def test_active_dependencies_distinguish_invalid_metadata_from_a_known_mismatch(
                 continue
             fields.append(f"Requires-Dist: {name}{'>=1' if constrained else ''}; extra == 'memory'")
             if version is not None:
-                # Metadata is read from the header, not the dist-info filename.
-                header = (
-                    "9" * (sys.int_info.str_digits_check_threshold + 1)
-                    if version == "long"
-                    else version
-                )
-                _install_metadata(root, name, header or None, [])
+                _install_metadata(root, name, version or None, [])
         _install_metadata(root, "flameox", __version__, fields)
         patch.syspath_prepend(directory)
         prior_limit = sys.get_int_max_str_digits()
@@ -109,7 +108,7 @@ def test_active_dependencies_distinguish_invalid_metadata_from_a_known_mismatch(
             sys.set_int_max_str_digits(prior_limit)
     if None in versions or (constrained and "0" in versions):
         assert observed is ProviderActivation.RESTART_REQUIRED
-    elif {"", "bad", "long", "bad-requirement"}.intersection(versions):
+    elif {"", "bad", _OVERSIZED_RELEASE_COMPONENT, "bad-requirement"}.intersection(versions):
         assert observed is ProviderActivation.UNKNOWN
     else:
         assert observed is ProviderActivation.READY
@@ -140,8 +139,7 @@ def test_stdio_reconnect_preserves_server_limits_and_activates_prepared_dependen
     active_requirements = requirements.copy() if advertises_extra else []
     if unusable_dependency:
         active_requirements.insert(0, "Requires-Dist: flameox-unusable-dep>=1")
-        version = "9" * (sys.int_info.str_digits_check_threshold + 1)
-        _install_metadata(initial, "flameox_unusable_dep", version, [])
+        _install_metadata(initial, "flameox_unusable_dep", _OVERSIZED_RELEASE_COMPONENT, [])
     _install_metadata(initial, "flameox", __version__, active_requirements)
     _install_metadata(prepared, "flameox", __version__, requirements)
     _install_metadata(prepared, "flameox_reconnect_dep", "1", [])

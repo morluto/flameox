@@ -23,6 +23,7 @@ import pytest
         ("perfetto_duration", 2),
         ("sanitizer_population", 2),
         ("provider_activation", 2),
+        ("worker_output_budget", 5),
     ],
 )
 def test_accounting_has_no_counterexample(problem: str, obligations: int) -> None:
