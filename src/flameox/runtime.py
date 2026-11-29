@@ -188,7 +188,7 @@ class AnalysisRuntime:
         limits: RequestLimits | None = None,
     ) -> None:
         self._session_state = _SessionState.ACTIVE
-        self.limits = limits or RequestLimits()
+        self._limits = RequestLimits.startup_snapshot(limits)
         self.session_id = f"{os.getpid()}-{secrets.token_hex(8)}"
         self._temporary = tempfile.TemporaryDirectory(prefix="flameox-session-")
         self.scratch = Path(self._temporary.name)
@@ -238,6 +238,11 @@ class AnalysisRuntime:
         self.dependencies = ProviderDependencies(
             self.broker, self.scratch, state_lock=self._request_lock
         )
+
+    @property
+    def limits(self) -> RequestLimits:
+        """Return a detached copy of this session's startup ceilings."""
+        return self._limits.model_copy(deep=True)
 
     async def run_in_request[T](self, operation: Callable[[], T]) -> T:
         """Join blocking state work before releasing its ownership to another request."""
