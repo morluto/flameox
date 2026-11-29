@@ -2316,7 +2316,6 @@ class AnalysisRuntime:
                         source.format or self._sniff(path),
                         source.producer,
                         "input" if len(sources) == 1 else f"input-{source_index + 1:04d}",
-                        directory_file_count=None if members is None else len(members),
                         directory_members=members,
                     )
                 )
@@ -2423,7 +2422,6 @@ class AnalysisRuntime:
             source.format,
             source.producer,
             source.role,
-            directory_file_count=len(members),
             directory_members=members,
         )
 

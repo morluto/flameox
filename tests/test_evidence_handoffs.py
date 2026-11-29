@@ -30,7 +30,8 @@ from flameox.runtime_contracts import (
 
 @settings(max_examples=8, deadline=None)
 @given(payload=st.binary(max_size=128))
-def test_directory_preview_projects_the_admitted_inventory(payload: bytes) -> None:
+@pytest.mark.parametrize("restore", [False, True], ids=["changed", "restored"])
+def test_directory_preview_projects_the_admitted_inventory(restore: bool, payload: bytes) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory)
         bundle = root / "bundle"
@@ -46,13 +47,21 @@ def test_directory_preview_projects_the_admitted_inventory(payload: bytes) -> No
             try:
                 return read_rows(*args, **kwargs)
             finally:
-                member.write_bytes(payload)
-                extra.unlink()
+                if restore:
+                    member.write_bytes(payload)
+                    extra.unlink()
 
         try:
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr(runtime, "_read_rows", preview_during_revision)
-                result = runtime.analyze("preview_artifact", [PathSource(path=str(bundle))], {})
+                sources = [PathSource(path=str(bundle))]
+                limits = RequestLimits(max_input_files=1)
+                if not restore:
+                    with pytest.raises(RuntimeFailure) as failure:
+                        runtime.analyze("preview_artifact", sources, {}, limits=limits)
+                    assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+                    return
+                result = runtime.analyze("preview_artifact", sources, {}, limits=limits)
             assert result["blocks"][1]["rows"] == [
                 {
                     "path": member.name,

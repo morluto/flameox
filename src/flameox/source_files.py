@@ -43,12 +43,15 @@ class NativeSource:
     format: str
     producer: str | None
     role: str
-    directory_file_count: int | None = None
     directory_members: tuple[NativeMember, ...] | None = None
 
     @property
+    def directory_file_count(self) -> int | None:
+        return None if self.directory_members is None else len(self.directory_members)
+
+    @property
     def is_directory(self) -> bool:
-        return self.directory_file_count is not None or self.directory_members is not None
+        return self.directory_members is not None
 
     def open_verified(self) -> AbstractContextManager[BinaryIO]:
         if self.is_directory:
@@ -172,20 +175,6 @@ def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
     return sorted(files, key=lambda member: PurePosixPath(member.relative_to(path).as_posix()))
 
 
-def hash_path(
-    path: Path,
-    *,
-    max_bytes: int | None = None,
-    max_files: int | None = None,
-    expected_sha256: str | None = None,
-) -> tuple[str, int, int | None]:
-    """Return the digest, size, and directory member count (None for a regular file)."""
-    digest, size, members = hash_path_members(
-        path, max_bytes=max_bytes, max_files=max_files, expected_sha256=expected_sha256
-    )
-    return digest, size, None if members is None else len(members)
-
-
 def hash_path_members(
     path: Path,
     *,
@@ -222,7 +211,7 @@ def verify_source_identity(source: NativeSource) -> None:
     changed = f"Input changed during analysis: {source.path}"
     member_limit = source.directory_file_count if source.directory_file_count is not None else 1
     try:
-        current = hash_path(
+        current = hash_path_members(
             source.path,
             max_bytes=source.size_bytes,
             max_files=member_limit,
@@ -232,5 +221,5 @@ def verify_source_identity(source: NativeSource) -> None:
         raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed) from error
     except OSError as error:
         raise RuntimeFailure("IO_FAILURE", "Could not verify the admitted input.") from error
-    if current != (source.sha256, source.size_bytes, source.directory_file_count):
+    if current != (source.sha256, source.size_bytes, source.directory_members):
         raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed)

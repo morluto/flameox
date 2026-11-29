@@ -210,37 +210,6 @@ def test_source_revalidation_does_not_read_bytes_beyond_admission(
         runtime.close()
 
 
-def test_directory_preview_rejects_members_added_after_admission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    source = tmp_path / "bundle"
-    source.mkdir()
-    (source / "original").write_bytes(b"")
-    rows: list[dict[str, Any]] = []
-
-    def grows_before_preview(admitted: NativeSource) -> Iterator[dict[str, Any]]:
-        (admitted.path / "new").write_bytes(b"")
-        for row in iter_preview_rows(admitted):
-            rows.append(row)
-            yield row
-
-    monkeypatch.setattr("flameox.runtime.iter_preview_rows", grows_before_preview)
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(
-                "preview_artifact",
-                [PathSource(path=str(source), format="text")],
-                {},
-                limits=RequestLimits(max_input_files=1),
-            )
-        assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
-        # Preview emits the admitted inventory; revalidation rejects the extra member.
-        assert rows == [{"path": "original", "size_bytes": 0}]
-    finally:
-        runtime.close()
-
-
 def test_interrupted_evidence_publication_never_exposes_partial_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

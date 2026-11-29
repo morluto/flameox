@@ -11,7 +11,7 @@ from flameox.adapters.json_preview import iter_json_rows, project_json_decimal
 from flameox.canonical import unique_json_object
 from flameox.filesystem import open_binary, open_text
 from flameox.runtime_contracts import RuntimeFailure
-from flameox.source_files import NativeSource, directory_files
+from flameox.source_files import NativeSource
 
 
 def iter_preview_rows(source: NativeSource) -> Iterator[dict[str, Any]]:
@@ -19,15 +19,6 @@ def iter_preview_rows(source: NativeSource) -> Iterator[dict[str, Any]]:
     if source.directory_members is not None:
         for member in source.directory_members:
             yield {"path": member.relative_path, "size_bytes": member.size_bytes}
-    elif source.directory_file_count is not None:
-        try:
-            members = directory_files(path, max_files=source.directory_file_count)
-        except RuntimeFailure as error:
-            raise RuntimeFailure(
-                "MISSING_OR_CHANGED_INPUT", f"Directory changed before preview: {path}"
-            ) from error
-        for item in members:
-            yield {"path": item.relative_to(path).as_posix(), "size_bytes": item.stat().st_size}
     elif path.is_dir():
         raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", f"Input changed before preview: {path}")
     elif format_name == "parquet":
