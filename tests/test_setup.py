@@ -106,14 +106,22 @@ def test_setup_rejects_edits_to_an_existing_configuration_during_staging(
         assert not list(destination.parent.glob(f".{destination.name}.*.tmp"))
 
 
-@pytest.mark.parametrize("operation", ["setup", "update"])
-@pytest.mark.parametrize("change", ["preferred-file", "profile-alias"])
+@pytest.mark.parametrize(
+    ("operation", "change"),
+    [
+        ("setup", "preferred-file"),
+        ("update", "preferred-file"),
+        ("setup", "profile-alias"),
+        ("update", "profile-alias"),
+        ("setup", "create-through-alias"),
+    ],
+)
 @settings(max_examples=4, deadline=None)
 @given(preference=st.integers(0, 1024))
 def test_publication_rechecks_the_active_client_configuration_selection(
     operation: str, change: str, preference: int
 ) -> None:
-    if change == "profile-alias" and os.name == "nt":
+    if change != "preferred-file" and os.name == "nt":
         pytest.skip("The directory alias fixture requires POSIX symlinks")
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
         root = Path(directory).resolve()
@@ -121,45 +129,56 @@ def test_publication_rechecks_the_active_client_configuration_selection(
         alternative = root / "alternative" / "config"
         current.mkdir(parents=True)
         alternative.mkdir(parents=True)
-        profile = current
-        if change == "profile-alias":
-            alias = root / "profile"
+        alias = root / "profile"
+        if change != "preferred-file":
             alias.symlink_to(current.parent, target_is_directory=True)
-            profile = alias / "config"
+        profile = current if change == "preferred-file" else alias / "config"
 
         client = SetupClient.OPENCODE
         patch.setenv("OPENCODE_CONFIG_DIR", str(profile))
         (template,) = plan_client_setup([client], [], home=root)
         original = json.dumps({**json.loads(template.content), "preference": preference})
-        existing = current / "opencode.json"
-        existing.write_text(original)
+        creates_file = change == "create-through-alias"
+        selected = current / ("opencode.jsonc" if creates_file else "opencode.json")
+        if not creates_file:
+            selected.write_text(original)
         if operation == "setup":
             (planned,) = plan_client_setup([client], ["memray"], home=root)
         else:
             (installed,) = read_client_installations([client], home=root)
             planned = installed.plan_update("1.2.3").setup
-        assert planned.path == profile / existing.name
+        assert planned.path == profile / selected.name
 
-        if change == "profile-alias":
-            inactive = alternative / existing.name
-            inactive.write_text(original)
+        def retarget() -> None:
             alias.unlink()
             alias.symlink_to(alternative.parent, target_is_directory=True)
+
+        if change == "profile-alias":
+            inactive = alternative / selected.name
+            inactive.write_text(original)
+            retarget()
         else:
-            inactive = current / "opencode.jsonc"
+            inactive = (alternative if creates_file else current) / "opencode.jsonc"
             fsync = os.fsync
 
             def prefer_new_file(descriptor: int) -> None:
                 fsync(descriptor)
-                staging = existing.parent.glob(f".{existing.name}.*.tmp")
+                staging = selected.parent.glob(f".{selected.name}.*.tmp")
                 if any(os.path.samestat(path.stat(), os.fstat(descriptor)) for path in staging):
-                    inactive.write_text(original)
+                    if creates_file:
+                        retarget()
+                    else:
+                        inactive.write_text(original)
 
             patch.setattr(os, "fsync", prefer_new_file)
 
         with pytest.raises(SetupFailure, match="configuration location changed"):
             apply_client_setup([planned])
-        assert existing.read_text() == inactive.read_text() == original
+        if creates_file:
+            assert planned.original is None
+            assert not selected.exists() and not inactive.exists()
+        else:
+            assert selected.read_text() == inactive.read_text() == original
         assert not list(current.glob(".*.tmp"))
         assert not list(alternative.glob(".*.tmp"))
 
