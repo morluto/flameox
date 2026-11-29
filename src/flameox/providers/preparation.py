@@ -9,7 +9,7 @@ from pathlib import Path
 
 import anyio
 
-from flameox import __version__
+from flameox.canonical import unique_json_object
 from flameox.command_binding import ExecutableResolver
 from flameox.executable_models import ResolvedExecutable
 from flameox.execution import (
@@ -25,12 +25,13 @@ from flameox.providers.environment import (
     MAX_PREPARATION_TIMEOUT_SECONDS,
     ProviderActivation,
     ProviderPreparation,
+    ReleaseMatch,
     SetupFailure,
     active_provider_status,
     external_provider_requirements,
     mcp_launcher,
 )
-from flameox.runtime_contracts import RuntimeFailure
+from flameox.runtime_contracts import RequestLimits, RuntimeFailure
 from flameox.runtime_errors import DomainError
 
 # Keep the standalone collector aligned with the tested version in uv.lock.
@@ -41,10 +42,16 @@ class ProviderDependencies:
     """Own verified executable bindings, never an installed-provider inventory."""
 
     def __init__(
-        self, broker: SubprocessBroker, scratch: Path, *, state_lock: anyio.Lock | None = None
+        self,
+        broker: SubprocessBroker,
+        scratch: Path,
+        *,
+        limits: RequestLimits,
+        state_lock: anyio.Lock | None = None,
     ) -> None:
         self.broker = broker
         self.scratch = scratch
+        self._limits = limits
         self._py_spy: ResolvedExecutable | None = None
         self._state_lock = state_lock or anyio.Lock()
 
@@ -140,7 +147,7 @@ class ProviderDependencies:
         ]
         output = await self._run(command, timeout)
         try:
-            receipt = json.loads(output.stdout)
+            receipt = json.loads(output.stdout, object_pairs_hook=unique_json_object)
             if receipt["version"] != PY_SPY_VERSION:
                 raise ValueError("version mismatch")
             path = Path(receipt["executable"])
@@ -185,15 +192,21 @@ class ProviderDependencies:
             # it neither changes active imports nor discards unrelated collector bindings.
             command = [launcher_command, *launcher_args, "--version"]
             output = await self._run(command, timeout_seconds)
-            if output.stdout.strip() != __version__.encode():
+            if (
+                ReleaseMatch.for_running_release(output.stdout.decode(errors="replace"))
+                is not ReleaseMatch.SAME
+            ):
                 raise SetupFailure("Prepared Flameox release does not match the running release.")
+        server_args = [*launcher_args, "mcp", "serve"]
+        if ceilings := self._limits.model_dump(exclude_defaults=True):
+            server_args.extend(["--limits", json.dumps(ceilings, separators=(",", ":"))])
         preparation = ProviderPreparation(
             requested,
             managed,
             external_provider_requirements(requested),
             command,
             launcher_command,
-            [*launcher_args, "mcp", "serve"],
+            server_args,
             activation if managed else ProviderActivation.NOT_APPLICABLE,
         )
         # Publish session state only after every requested preparation succeeds.

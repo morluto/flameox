@@ -102,6 +102,9 @@ class SpanDiagnostics:
         if len(raw) != width:
             self.warn(f"{label}:invalid_length:{len(raw)}")
             return f"invalid-{raw.hex()}"
+        if not any(raw):
+            self.warn(f"{label}:all_zero")
+            return f"invalid-{raw.hex()}"
         return raw.hex()
 
     def span_ids(self, span: Any, ordinal: int) -> tuple[str, str, str | None]:

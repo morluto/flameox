@@ -39,7 +39,7 @@ class ExecutableIdentity(ContractModel):
     mode: int = Field(ge=0)
     device: int = Field(ge=0)
     inode: int = Field(ge=0)
-    modified_ns: int = Field(ge=0)
+    modified_ns: int
 
 
 class ExecutablePolicyDecision(ContractModel):
