@@ -38,6 +38,7 @@ import pytest
         ("cooperating_publication", ["sat", "unsat", "sat"]),
         ("publication_directory", ["sat", "unsat", "unsat", "sat", "unsat"]),
         ("perfetto_process_group", ["sat", "unsat", "unsat"]),
+        ("benchmark_fork_lock", ["sat", "unsat", "unsat"]),
         ("torch_duration", ["unsat"] * 3),
     ],
 )

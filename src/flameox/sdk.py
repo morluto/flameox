@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -35,18 +35,33 @@ _PHASE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     default=None,
 )
 _WRITE_LOCK = threading.Lock()
+# Keep descriptor registration and closure consistent with the fork snapshot.
+_BENCHMARK_FORK_GUARD = threading.Lock()
+_BENCHMARK_LOCK_DESCRIPTORS: set[int] = set()
 _TORCH_BENCHMARK_CONFIG = "FLAMEOX_TORCH_BENCHMARK_CONFIG"
 _TORCH_BENCHMARK_OUTPUT = "FLAMEOX_BENCHMARK_OUTPUT"
 
 
-def _reset_observation_lock_after_fork() -> None:
+def _reset_writer_locks_after_fork() -> None:
     # Threads other than the forking thread do not survive in the child.
     global _WRITE_LOCK
     _WRITE_LOCK = threading.Lock()
+    try:
+        # A child's copy of a flock descriptor can keep its parent's lock alive.
+        for descriptor in _BENCHMARK_LOCK_DESCRIPTORS:
+            with suppress(OSError):
+                os.close(descriptor)
+        _BENCHMARK_LOCK_DESCRIPTORS.clear()
+    finally:
+        _BENCHMARK_FORK_GUARD.release()
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_reset_observation_lock_after_fork)
+    os.register_at_fork(
+        before=_BENCHMARK_FORK_GUARD.acquire,
+        after_in_parent=_BENCHMARK_FORK_GUARD.release,
+        after_in_child=_reset_writer_locks_after_fork,
+    )
 
 
 def observe(name: str, **values: Any) -> None:
@@ -277,7 +292,10 @@ def _benchmark_output_lock(output: Path) -> Iterator[None]:
     # Atomic publication replaces the output inode. Keep a stable lock in request scratch.
     output.parent.mkdir(parents=True, exist_ok=True)
     lock_path = output.with_name(f".{output.name}.lock")
-    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    owner = os.getpid()
+    with _BENCHMARK_FORK_GUARD:
+        descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        _BENCHMARK_LOCK_DESCRIPTORS.add(descriptor)
     try:
         if sys.platform == "win32":
             import msvcrt
@@ -289,7 +307,13 @@ def _benchmark_output_lock(output: Path) -> Iterator[None]:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
         yield
     finally:
-        os.close(descriptor)
+        # The child hook has already closed this descriptor in a forked child.
+        if os.getpid() == owner:
+            with _BENCHMARK_FORK_GUARD:
+                try:
+                    os.close(descriptor)
+                finally:
+                    _BENCHMARK_LOCK_DESCRIPTORS.remove(descriptor)
 
 
 def _append_torch_benchmark_document(
