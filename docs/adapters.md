@@ -202,6 +202,9 @@ budget. The native OTLP decoder and both summaries still run within worker resou
 Trace windows include instants at the start and exclude instants at the end. Positive-duration
 spans and slices match when their intervals overlap. Perfetto counts matching rows before paging. The worker
 verifies the length and digest of the native trace as it streams it to Trace Processor.
+Perfetto and AIPerf finish checking the admitted bytes when a decoder rejects a prefix.
+A size or digest mismatch reports changed input. A decoder error on verified bytes
+reports a decode failure.
 For PyTorch, `source_slice_count` counts all positive-duration slices and `pytorch_event_count`
 counts the subset matching the PyTorch selection. `Bytes` and `Allocation Bytes` are alternative
 spellings of a slice allocation. Matching values contribute one signed byte count. Conflicting

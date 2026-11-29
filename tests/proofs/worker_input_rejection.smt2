@@ -34,3 +34,22 @@
 (assert (distinct (next-state (next-state Reading 0 false) 0 true) Rejected))
 (check-sat)
 (pop)
+
+; If decoding stopped before EOF, there is a possible invalid input for
+; which reporting the provisional decoder error would hide failed admission.
+(declare-const decoder-rejected-prefix Bool)
+(declare-const digest-ok Bool)
+(define-fun admit-decode-failure () Bool
+  (and decoder-rejected-prefix (= (next-state Reading 0 digest-ok) Verified)))
+
+(push)
+(assert decoder-rejected-prefix)
+(assert (not digest-ok))
+(check-sat)
+(pop)
+
+(push)
+(assert admit-decode-failure)
+(assert (not digest-ok))
+(check-sat)
+(pop)

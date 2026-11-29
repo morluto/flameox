@@ -72,9 +72,16 @@ class _VerifyingRawInput(io.RawIOBase):
         raise _input_changed() from cause
 
 
+def _verify_remaining_input(stream: BinaryIO) -> None:
+    while stream.read(1024 * 1024):
+        pass
+
+
 @contextmanager
-def open_verified_worker_input(source: WorkerInputFile) -> Iterator[BinaryIO]:
-    """Allow a successful read only after checking the admitted length and digest."""
+def open_verified_worker_input(
+    source: WorkerInputFile, *, verify_on_error: tuple[type[Exception], ...] = ()
+) -> Iterator[BinaryIO]:
+    """Verify unread bytes at normal exit or before reporting a selected decoder error."""
     path = Path(source.path)
     with ExitStack() as opened:
         try:
@@ -85,7 +92,9 @@ def open_verified_worker_input(source: WorkerInputFile) -> Iterator[BinaryIO]:
         except (DomainError, OSError) as error:
             raise _input_changed() from error
         with io.BufferedReader(_VerifyingRawInput(file, source)) as stream:
-            yield stream
-            # A row limit may leave an unparsed tail. Verify its bytes before returning.
-            while stream.read(1024 * 1024):
-                pass
+            try:
+                yield stream
+            except verify_on_error:
+                _verify_remaining_input(stream)
+                raise
+            _verify_remaining_input(stream)
