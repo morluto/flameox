@@ -47,9 +47,9 @@ class _QueuedDirectory:
     parent: _QueuedDirectory | None
 
 
-def _open_child(directory: _QueuedDirectory, parent_fd: int) -> int | None:
+def _open_matching(directory: _QueuedDirectory, name: str, relative_to: int) -> int | None:
     try:
-        descriptor = os.open(directory.path.name, _DIRECTORY_OPEN_FLAGS, dir_fd=parent_fd)
+        descriptor = os.open(name, _DIRECTORY_OPEN_FLAGS, dir_fd=relative_to)
     except OSError as error:
         if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
             return None  # The queued name vanished or became a non-directory or symlink.
@@ -73,7 +73,7 @@ def _reopen_directory(directory: _QueuedDirectory, root_fd: int) -> int | None:
     keep_open = False
     try:
         for child in reversed(lineage):
-            next_fd = _open_child(child, descriptor)
+            next_fd = _open_matching(child, child.path.name, descriptor)
             if next_fd is None:
                 return None
             os.close(descriptor)
@@ -92,25 +92,41 @@ def _descriptor_file_sizes(root: Path, exclude: tuple[Path, ...]) -> Iterator[tu
         return
     descriptor: int | None = None
     try:
-        pending = [_QueuedDirectory(root, os.fstat(root_fd), None)]
-        previous: _QueuedDirectory | None = None
+        current = _QueuedDirectory(root, os.fstat(root_fd), None)
+        pending = [current]
         while pending:
             directory = pending.pop()
-            # Reuse the open parent on descent. When returning to a queued
-            # sibling, reopen its ancestry from the retained root instead of
-            # holding a descriptor open for each level.
-            if descriptor is not None and directory.parent is previous:
-                next_fd = _open_child(directory, descriptor)
+            parent = directory.parent
+            if parent is None:
+                descriptor = os.dup(root_fd)
+            else:
+                # Walk back to the parent of the next pending directory. If
+                # a live rename breaks that lineage, retry from the root.
+                while (
+                    descriptor is not None and current is not parent and current.parent is not None
+                ):
+                    ancestor = current.parent
+                    try:
+                        ancestor_fd = _open_matching(ancestor, "..", descriptor)
+                    except OSError:
+                        ancestor_fd = None
+                    os.close(descriptor)
+                    descriptor = ancestor_fd
+                    current = ancestor
+                if current is not parent or descriptor is None:
+                    if descriptor is not None:
+                        os.close(descriptor)
+                        descriptor = None
+                    descriptor = _reopen_directory(parent, root_fd)
+                    current = parent
+                if descriptor is None:
+                    continue
+                next_fd = _open_matching(directory, directory.path.name, descriptor)
+                if next_fd is None:
+                    continue
                 os.close(descriptor)
                 descriptor = next_fd
-            else:
-                if descriptor is not None:
-                    os.close(descriptor)
-                    descriptor = None
-                descriptor = _reopen_directory(directory, root_fd)
-            previous = directory
-            if descriptor is None:
-                continue
+            current = directory
             with os.scandir(descriptor) as entries:
                 for entry in entries:
                     path = directory.path / entry.name

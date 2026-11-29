@@ -5,6 +5,8 @@ import os
 import stat
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -91,6 +93,7 @@ def test_writable_sample_stays_bound_to_admitted_directories(
         assert measured == stable_bytes
 
 
+@pytest.mark.process
 @pytest.mark.skipif(os.name != "posix", reason="Exercises the POSIX descriptor ceiling")
 @settings(max_examples=4, deadline=None)
 @given(depth=st.integers(72, 108), size=st.integers(0, 32))
@@ -110,6 +113,7 @@ def test_writable_scan_handles_deep_directories_under_descriptor_limit(
                 sys.executable,
                 "-c",
                 """
+import os
 import resource
 import sys
 from pathlib import Path
@@ -117,7 +121,17 @@ from flameox.scratch_usage import bounded_tree_size
 
 _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
 resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard))
+opened = 0
+original_open = os.open
+
+def count_open(*args, **kwargs):
+    global opened
+    opened += 1
+    return original_open(*args, **kwargs)
+
+os.open = count_open
 print(bounded_tree_size(Path(sys.argv[1]), max_files=1))
+print(opened)
 """,
                 str(root),
             ],
@@ -125,7 +139,48 @@ print(bounded_tree_size(Path(sys.argv[1]), max_files=1))
             capture_output=True,
             text=True,
         )
-        assert result.stdout.strip() == str(size)
+        measured, opened = result.stdout.splitlines()
+        assert measured == str(size)
+        assert int(opened) <= 4 * depth + 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Exercises POSIX directory replacement")
+@settings(max_examples=5, deadline=None)
+@given(retained_bytes=st.integers(1, 32), moved_bytes=st.integers(0, 32))
+def test_writable_scan_resumes_queued_sibling_after_live_directory_moves(
+    retained_bytes: int, moved_bytes: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        base = Path(directory).resolve()
+        root = base / "root"
+        parent = root / "nested"
+        sibling = parent / "a"
+        moving = parent / "b"
+        sibling.mkdir(parents=True)
+        moving.mkdir()
+        (sibling / "data").write_bytes(b"a" * retained_bytes)
+        (moving / "data").write_bytes(b"b" * moved_bytes)
+        parent_identity, moving_identity = parent.stat(), moving.stat()
+        scandir = os.scandir
+        moved = False
+
+        @contextmanager
+        def scan(path: Any = ".") -> Iterator[Iterator[os.DirEntry[str]]]:
+            nonlocal moved
+            with scandir(path) as entries:
+                if isinstance(path, int):
+                    identity = os.fstat(path)
+                    if os.path.samestat(identity, parent_identity):
+                        yield iter(sorted(entries, key=lambda entry: entry.name))
+                        return
+                    if not moved and os.path.samestat(identity, moving_identity):
+                        moving.rename(base / "moved")
+                        moved = True
+                yield entries
+
+        patch.setattr(os, "scandir", scan)
+        assert bounded_tree_size(root, max_files=2) == retained_bytes + moved_bytes
+        assert moved
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Exercises POSIX search and read permissions")
