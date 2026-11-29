@@ -5,7 +5,7 @@ from __future__ import annotations
 import errno
 import os
 import stat
-from collections.abc import Generator, Iterator
+from collections.abc import Generator, Iterator, Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -146,3 +146,51 @@ def bounded_tree_size(
     except OSError:
         return TreeScanFailure.UNAVAILABLE
     return size
+
+
+@dataclass(frozen=True, slots=True)
+class ScratchReservation:
+    """Capacity committed while a capture is still growing."""
+
+    size_bytes: int
+    file_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class ScratchCommitment:
+    size_bytes: int
+    file_count: int
+    writable_root_files: int
+
+
+def scratch_commitment(
+    root: Path,
+    reservations: Mapping[Path, ScratchReservation],
+    *,
+    consuming_root: Path | None = None,
+) -> ScratchCommitment:
+    """Charge observed files and the unconsumed share of other captures' reservations."""
+    remaining = {
+        path: reservation
+        for path, reservation in reservations.items()
+        if consuming_root is None or not consuming_root.is_relative_to(path)
+    }
+    used_bytes = used_files = writable_root_files = 0
+    with closing(regular_file_sizes(root)) as entries:
+        for path, size in entries:
+            used_bytes += size
+            used_files += 1
+            if consuming_root is not None and path.is_relative_to(consuming_root):
+                writable_root_files += 1
+            for owner, reservation in remaining.items():
+                if path.is_relative_to(owner):
+                    remaining[owner] = ScratchReservation(
+                        max(0, reservation.size_bytes - size),
+                        max(0, reservation.file_count - 1),
+                    )
+
+    return ScratchCommitment(
+        used_bytes + sum(reservation.size_bytes for reservation in remaining.values()),
+        used_files + sum(reservation.file_count for reservation in remaining.values()),
+        writable_root_files,
+    )

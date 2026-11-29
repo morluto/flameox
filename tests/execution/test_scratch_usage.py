@@ -13,7 +13,13 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from flameox.scratch_usage import TreeScanFailure, bounded_tree_size
+from flameox.scratch_usage import (
+    ScratchCommitment,
+    ScratchReservation,
+    TreeScanFailure,
+    bounded_tree_size,
+    scratch_commitment,
+)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Exercises POSIX directory replacement")
@@ -244,3 +250,45 @@ def test_only_a_missing_writable_root_counts_as_empty(
             assert bounded_tree_size(path, max_files=1) is TreeScanFailure.UNAVAILABLE
         else:
             assert bounded_tree_size(path, max_files=1) == 0
+
+
+@settings(max_examples=30, deadline=None)
+@given(
+    sizes=st.lists(st.lists(st.integers(0, 128), max_size=6), min_size=5, max_size=5),
+    budgets=st.lists(st.tuples(st.integers(0, 512), st.integers(0, 9)), min_size=2, max_size=2),
+    consumer=st.one_of(st.none(), st.integers(0, 4)),
+)
+def test_scratch_commitment_charges_actual_and_outstanding_bytes_and_files(
+    sizes: list[list[int]], budgets: list[tuple[int, int]], consumer: int | None
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        regions = [
+            root / "first" / "writable",
+            root / "first" / "other",
+            root / "second",
+            root / "settled",
+            root / "unreserved",
+        ]
+        for region, files in zip(regions, sizes, strict=True):
+            region.mkdir(parents=True)
+            for index, size in enumerate(files):
+                (region / str(index)).write_bytes(bytes(size))
+        reservations = {
+            root / "first": ScratchReservation(*budgets[0]),
+            root / "second": ScratchReservation(*budgets[1]),
+        }
+        used_bytes = sum(map(sum, sizes))
+        used_files = sum(map(len, sizes))
+        for region_ids, (byte_budget, file_budget) in zip(((0, 1), (2,)), budgets, strict=True):
+            if consumer in region_ids:
+                continue
+            materialized = [size for region_id in region_ids for size in sizes[region_id]]
+            used_bytes += max(0, byte_budget - sum(materialized))
+            used_files += max(0, file_budget - len(materialized))
+
+        assert scratch_commitment(
+            root, reservations, consuming_root=regions[consumer] if consumer is not None else None
+        ) == ScratchCommitment(
+            used_bytes, used_files, len(sizes[consumer]) if consumer is not None else 0
+        )

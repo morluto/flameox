@@ -118,7 +118,7 @@ from flameox.runtime_contracts import (
     WorkloadBudget,
 )
 from flameox.runtime_errors import DomainError, ErrorCode
-from flameox.scratch_usage import regular_file_sizes
+from flameox.scratch_usage import ScratchCommitment, ScratchReservation, scratch_commitment
 from flameox.source_files import (
     NativeSource,
     copy_verified_file,
@@ -187,13 +187,6 @@ class BoundCapture:
         }
 
 
-@dataclass(frozen=True, slots=True)
-class _ScratchCommitment:
-    size_bytes: int
-    file_count: int
-    writable_root_files: int
-
-
 class _SessionState(Enum):
     ACTIVE = auto()
     CLOSING = auto()
@@ -255,7 +248,7 @@ class AnalysisRuntime:
         self.rescues: OrderedDict[tuple[str, str], RescueReceipt] = OrderedDict()
         self.scratch_artifacts: OrderedDict[tuple[str, str], Path] = OrderedDict()
         self._protected_sources: set[Path] = set()
-        self._capture_reservations: dict[Path, tuple[int, int]] = {}
+        self._capture_reservations: dict[Path, ScratchReservation] = {}
         self._request_lock = anyio.Lock()
         self._active_preparations = 0
         self.dependencies = ProviderDependencies(
@@ -432,8 +425,10 @@ class AnalysisRuntime:
     ) -> None:
         commitments = self._capture_reservations.values()
         if (
-            reserved_bytes + sum(size for size, _ in commitments) > MAX_SESSION_SCRATCH_BYTES
-            or reserved_files + sum(count for _, count in commitments) > MAX_SESSION_SCRATCH_FILES
+            reserved_bytes + sum(reservation.size_bytes for reservation in commitments)
+            > MAX_SESSION_SCRATCH_BYTES
+            or reserved_files + sum(reservation.file_count for reservation in commitments)
+            > MAX_SESSION_SCRATCH_FILES
         ):
             raise RuntimeFailure(
                 "LIMIT_EXCEEDED", "Reservations exceed the session scratch ceiling"
@@ -1753,7 +1748,9 @@ class AnalysisRuntime:
             reserved_bytes += sum(len(content) for _, content in invocation.support_files)
             reserved_files += len(invocation.support_files)
         self._prune_scratch(reserved_bytes=reserved_bytes, reserved_files=reserved_files)
-        self._capture_reservations[request_scratch] = (reserved_bytes, reserved_files)
+        self._capture_reservations[request_scratch] = ScratchReservation(
+            reserved_bytes, reserved_files
+        )
 
     def preserve_evidence(self, analysis_id: str) -> dict[str, Any]:
         self._require_active_session()
@@ -2885,26 +2882,15 @@ class AnalysisRuntime:
             raise RuntimeFailure("INVALID_INPUT", "cwd must be a directory")
         return resolved
 
-    def _scratch_commitment(self, *, consuming_root: Path | None = None) -> _ScratchCommitment:
+    def _scratch_commitment(self, *, consuming_root: Path | None = None) -> ScratchCommitment:
         try:
-            sizes = dict(regular_file_sizes(self.scratch))
+            return scratch_commitment(
+                self.scratch, self._capture_reservations, consuming_root=consuming_root
+            )
         except OSError as error:
             raise RuntimeFailure(
                 "LIMIT_EXCEEDED", "Session scratch usage could not be measured"
             ) from error
-        used_bytes, used_files = sum(sizes.values()), len(sizes)
-        for root, (reserved_bytes, reserved_files) in self._capture_reservations.items():
-            if consuming_root is not None and consuming_root.is_relative_to(root):
-                continue
-            allocated = [size for path, size in sizes.items() if path.is_relative_to(root)]
-            used_bytes += max(0, reserved_bytes - sum(allocated))
-            used_files += max(0, reserved_files - len(allocated))
-        root_files = (
-            sum(path.is_relative_to(consuming_root) for path in sizes)
-            if consuming_root is not None
-            else 0
-        )
-        return _ScratchCommitment(used_bytes, used_files, root_files)
 
     @asynccontextmanager
     async def _capture_scope(self) -> AsyncIterator[Path]:

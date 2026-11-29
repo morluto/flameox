@@ -82,6 +82,12 @@ file ceiling and after a metadata error.
 The model assumes the operating system binds directory-relative reads to the opened handle.
 Windows concurrent traversal awaits a matching host check.
 
+The [scratch commitment model](../tests/proofs/scratch_commitment.smt2) checks
+that debiting each observed file gives the same remaining reservation as debiting
+the full sample. The argument applies independently to bytes and files. Generated
+directory layouts cover overlapping request activity, an already settled subtree,
+and writable roots nested inside a capture reservation.
+
 ## Evidence and limits
 
 Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with
