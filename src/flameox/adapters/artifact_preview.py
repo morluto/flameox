@@ -25,14 +25,12 @@ def iter_preview_rows(path: Path, format_name: str) -> Iterator[dict[str, Any]]:
             yield from parquet_rows(parquet, batch_size=256)
     elif format_name == "csv":
         with open_text(path, newline="", encoding="utf-8") as stream:
-            reader = csv.DictReader(stream, strict=True)
-            headers = reader.fieldnames or []
+            reader = csv.reader(stream, strict=True)
+            headers = next(reader, [])
             if len(headers) != len(set(headers)):
                 raise ValueError("CSV headers must be distinct")
             for row in reader:
-                if None in row or any(value is None for value in row.values()):
-                    raise ValueError("CSV row does not match its headers")
-                yield dict(row)
+                yield dict(zip(headers, row, strict=True))
     elif format_name in {"jsonl", "pytest", "observations"}:
         with open_text(path, encoding="utf-8") as stream:
             for line in stream:
