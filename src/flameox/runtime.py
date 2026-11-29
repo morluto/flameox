@@ -2627,7 +2627,7 @@ class AnalysisRuntime:
                 return None
             return self.perfetto.analyze(
                 operation,
-                sources[0].path,
+                sources[0],
                 arguments,
                 max_rows=max_rows,
                 timeout_seconds=limits.timeout_seconds,
@@ -2644,8 +2644,8 @@ class AnalysisRuntime:
                 if error.code is ErrorCode.UNAVAILABLE_CAPABILITY
                 else "EXECUTION_FAILURE"
                 if isinstance(error, ProcessExecutionError)
-                else "LIMIT_EXCEEDED"
-                if error.code is ErrorCode.LIMIT_EXCEEDED
+                else error.code.value
+                if error.code in {ErrorCode.LIMIT_EXCEEDED, ErrorCode.MISSING_OR_CHANGED_INPUT}
                 else "DECODE_FAILURE"
             )
             raise RuntimeFailure(
