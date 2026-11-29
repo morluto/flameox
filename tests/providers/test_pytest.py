@@ -420,6 +420,66 @@ def test_pytest_fixture_capture_attributes_session_work_per_xdist_worker(
 
 
 @pytest.mark.process
+@pytest.mark.parametrize("label", ["🚀", "\x01"])
+def test_pytest_capture_keeps_long_fixture_and_test_identities_within_the_event_budget(
+    tmp_path: Path, label: str
+) -> None:
+    from hashlib import sha256
+
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\ndisable_test_id_escaping_and_forfeit_all_rights_to_community_support = True\n"
+    )
+    name = label * 3500
+    test_file = tmp_path / "test_names.py"
+    test_file.write_text(
+        "import pytest\n"
+        f"@pytest.fixture(autouse=True, name={name!r})\n"
+        "def marker(): pass\n"
+        f"@pytest.mark.parametrize('case', [0, 1], ids={[name + 'a', name + 'b']!r})\n"
+        "def test_case(case): pass\n"
+    )
+
+    async def exercise() -> None:
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+        try:
+            result = await runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=[sys.executable, "-m", "pytest", "-q", test_file.name],
+                    cwd=str(tmp_path),
+                    provider_id="pytest",
+                ),
+                "inspect_pytest_fixtures",
+            )
+            native = next(item for item in result["inputs"] if item["format"] == "pytest")
+            records = Path(native["path"]).read_bytes().splitlines(keepends=True)
+            assert max(map(len, records)) <= 64 * 1024
+            events = [json.loads(record) for record in records]
+            assert events[-1]["exitstatus"] == 0
+            collected = {e["nodeid"] for e in events if e["event"] == "test_collected"}
+            cases = [f"{test_file.name}::test_case[{name}{suffix}]" for suffix in "ab"]
+
+            def represents(identity: str, full: str) -> bool:
+                return identity == full or identity.endswith(
+                    f"...[sha256:{sha256(full.encode()).hexdigest()}]"
+                )
+
+            assert len(collected) == 2
+            assert all(any(represents(identity, full) for identity in collected) for full in cases)
+            phases = [
+                (e["nodeid"], e["phase"])
+                for e in events
+                if e["event"] == "fixture_phase" and represents(e["fixture"], name)
+            ]
+            assert sorted(phases) == sorted(
+                (i, step) for i in collected for step in ("setup", "teardown")
+            )
+        finally:
+            runtime.close()
+
+    anyio.run(exercise)
+
+
+@pytest.mark.process
 def test_pytest_fixture_capture_retains_teardown_failure(tmp_path: Path) -> None:
     (tmp_path / "conftest.py").write_text(
         "import pytest\n\n"

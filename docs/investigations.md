@@ -155,10 +155,13 @@ starts the next observed attempt. `retried` counts these transitions. `phase_out
 contains the final attempt’s observed phases, and `phase_attempts` retains earlier reports
 when retries occur. Collected
 test counts describe logical test identities; executed counts include worker replicas. Test
-identities longer than the event bound retain a prefix and a digest of the complete identity.
+and fixture identities that exceed the character or encoded JSON byte bound retain a prefix
+and a digest of the complete identity.
 
 The capture plugin is scoped to the owned pytest invocation and propagated through pytest arguments
 to xdist workers; it does not export plugin state that would instrument nested pytest processes.
+The fixture teardown timer wraps finalizers registered during fixture setup. Callbacks added
+after setup can contribute to the test teardown duration outside that fixture interval.
 A completed timing callback proves only that teardown was observed. Fixture success or failure is
 combined with pytest's teardown report, and attribution that pytest cannot identify precisely
 remains incomplete rather than being reported as a successful finalizer.
