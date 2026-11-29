@@ -11,19 +11,11 @@ import tomlkit
 
 from flameox import __version__
 from flameox.setup import (
-    ClientUpdatePlan,
     SetupClient,
     apply_client_setup,
     plan_client_setup,
     read_client_installations,
 )
-
-
-def plan_client_update(
-    clients: list[SetupClient], version: str, *, home: Path
-) -> list[ClientUpdatePlan]:
-    return [item.plan_update(version) for item in read_client_installations(clients, home=home)]
-
 
 pytestmark = [
     pytest.mark.e2e,
@@ -33,9 +25,25 @@ pytestmark = [
 
 
 @pytest.mark.parametrize(
-    "failure", [None, "resolver", "version", "extras", "catalog", "timeout", "output"]
+    ("second_client", "failure"),
+    [
+        (SetupClient.OPENCODE, None),
+        (SetupClient.CODEX, None),
+        *(
+            (SetupClient.CODEX, failure)
+            for failure in (
+                "resolver",
+                "version",
+                "extras",
+                "extras_object",
+                "catalog",
+                "unnamed_tool",
+                "timeout",
+                "output",
+            )
+        ),
+    ],
 )
-@pytest.mark.parametrize("second_client", [SetupClient.CODEX, SetupClient.OPENCODE])
 def test_installed_update_verifies_every_environment_before_switching_client_pins(
     tmp_path: Path, failure: str | None, second_client: SetupClient
 ) -> None:
@@ -45,9 +53,9 @@ def test_installed_update_verifies_every_environment_before_switching_client_pin
     apply_client_setup(plans)
     apply_client_setup(
         [
-            plan.setup
-            for plan in plan_client_update(
-                [SetupClient.CURSOR, second_client], "0.1.0", home=tmp_path
+            installation.plan_update("0.1.0").setup
+            for installation in read_client_installations(
+                [SetupClient.CURSOR, second_client], home=tmp_path
             )
         ]
     )
@@ -93,12 +101,13 @@ def test_installed_update_verifies_every_environment_before_switching_client_pin
         "    if failure == 'output':\n"
         "        sys.stdout.buffer.write(b'x' * (2 * 1024 * 1024))\n"
         "        sys.exit(0)\n"
-        "    if failure in ('version', 'extras') and args[-2] == '-c':\n"
+        "    if failure in ('version', 'extras', 'extras_object') and args[-2] == '-c':\n"
         f"        version = '0.0.0' if failure == 'version' else {__version__!r}\n"
-        "        print(json.dumps({'version': version, 'extras': []}))\n"
+        "        extras = {'memory': False} if failure == 'extras_object' else []\n"
+        "        print(json.dumps({'version': version, 'extras': extras}))\n"
         "        sys.exit(0)\n"
-        "    if failure == 'catalog' and args[-1] == 'inspect':\n"
-        "        print('{\"tools\": []}')\n"
+        "    if failure in ('catalog','unnamed_tool') and args[-1] == 'inspect':\n"
+        "        print(json.dumps({'tools': [] if failure == 'catalog' else [None]}))\n"
         "        sys.exit(0)\n"
         "offset = args.index('--from') + 2\n"
         "forwarded = args[offset + 1:]\n"

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import tempfile
 import time
@@ -10,6 +9,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from packaging.requirements import Requirement
+from pydantic import BaseModel, Field, ValidationError
 
 from flameox.command_binding import ExecutableResolver
 from flameox.environment_policy import is_dangerous_environment_name
@@ -26,6 +26,19 @@ RELEASE_METADATA_PROBE = (
     "import importlib.metadata,json; d=importlib.metadata.distribution('flameox'); "
     "print(json.dumps({'version':d.version,'extras':d.metadata.get_all('Provides-Extra') or []}))"
 )
+
+
+class _ReleaseMetadata(BaseModel):
+    version: str
+    extras: list[str]
+
+
+class _CatalogTool(BaseModel):
+    name: str = Field(min_length=1)
+
+
+class _ToolCatalog(BaseModel):
+    tools: list[_CatalogTool] = Field(min_length=1)
 
 
 def verify_releases(
@@ -92,10 +105,8 @@ def _verify_release(
                 "--from",
                 requirement,
             )
-            for arguments in (
-                ("python", "-c", RELEASE_METADATA_PROBE),
-                ("flameox", "mcp", "inspect"),
-            ):
+
+            def probe(*arguments: str) -> bytes:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise SetupFailure("Flameox release preparation exceeded its overall timeout.")
@@ -116,18 +127,20 @@ def _verify_release(
                         f"Could not prepare {requirement}.\n"
                         f"uvx stderr:\n{result.stderr.decode(errors='replace')}"
                     )
-                if arguments[0] == "python":
-                    metadata = json.loads(result.stdout)
-                    if metadata["version"] != expected_version:
-                        raise SetupFailure(f"Prepared release does not match {requirement}.")
-                    if not requested.extras.issubset(set(metadata["extras"])):
-                        raise SetupFailure(
-                            f"Prepared release does not provide extras for {requirement}."
-                        )
-                else:
-                    catalog = json.loads(result.stdout)
-                    if not isinstance(catalog["tools"], list) or not catalog["tools"]:
-                        raise SetupFailure(f"Prepared {requirement} did not expose a tool catalog.")
+                return result.stdout
+
+            metadata = _ReleaseMetadata.model_validate_json(
+                probe("python", "-c", RELEASE_METADATA_PROBE), strict=True
+            )
+            if metadata.version != expected_version:
+                raise SetupFailure(f"Prepared release does not match {requirement}.")
+            if not requested.extras.issubset(metadata.extras):
+                raise SetupFailure(f"Prepared release does not provide extras for {requirement}.")
+            _ToolCatalog.model_validate_json(probe("flameox", "mcp", "inspect"), strict=True)
+        except ValidationError as error:
+            raise SetupFailure(
+                f"Invalid release metadata or tool catalog for {requirement}."
+            ) from error
         except ProcessExecutionError as error:
             diagnostic = (error.stderr or b"").decode(errors="replace")
             raise SetupFailure(

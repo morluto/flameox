@@ -23,6 +23,7 @@ from flameox.command_binding import ExecutableResolver
 from flameox.execution import ExecutionRequest, SubprocessBroker
 from flameox.filesystem import BoundedFileSystem
 from flameox.installation import verify_releases
+from flameox.opencode_config import update_mcp_entry
 from flameox.providers.availability import MANAGED_PROVIDER_EXTRAS
 from flameox.providers.environment import (
     DEFAULT_PREPARATION_TIMEOUT_SECONDS,
@@ -136,10 +137,13 @@ class ClientSetupPlan:
     content: str
 
     @property
-    def environment(self) -> dict[str, str]:
+    def release_environment(self) -> tuple[Requirement, dict[str, str]]:
         document = _parse_client_configuration(self.client, self.path, self.content)
         entry = document[self.client.server_section]["flameox"]
-        return _client_environment(self.client, self.path, entry)
+        command = _entry_command(self.client, entry)
+        return _installed_launcher_requirement(command, self.path), _client_environment(
+            self.client, self.path, entry
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,7 +192,9 @@ class ClientInstallation:
             args[5] = requirement
             content = tomlkit.dumps(document)
         elif self.client is SetupClient.OPENCODE:
-            content = _jsonc_update_launcher(self.original, requirement)
+            content = update_mcp_entry(
+                self.original, self.client.server_section, {"command": updated}
+            )
         else:
             entry["args"] = updated[1:]
             content = f"{json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True)}\n"
@@ -268,187 +274,6 @@ def _json_entry(client: SetupClient, command: str, args: list[str]) -> dict[str,
     return {"command": command, "args": args}
 
 
-@dataclass(frozen=True, slots=True)
-class _JsoncProperty:
-    key: str
-    key_start: int
-    value_start: int
-    value_end: int
-    has_trailing_comma: bool
-
-
-def _jsonc_skip_trivia(source: str, index: int) -> int:
-    if index == 0 and source.startswith("\ufeff"):
-        index += 1
-    while True:
-        while index < len(source) and source[index].isspace():
-            index += 1
-        if source.startswith("//", index):
-            newline = source.find("\n", index + 2)
-            index = len(source) if newline == -1 else newline + 1
-            continue
-        if source.startswith("/*", index):
-            comment_end = source.find("*/", index + 2)
-            if comment_end == -1:
-                raise SetupFailure("OpenCode configuration contains an unterminated comment.")
-            index = comment_end + 2
-            continue
-        return index
-
-
-def _jsonc_string_end(source: str, index: int) -> int:
-    quote = source[index]
-    index += 1
-    while index < len(source):
-        character = source[index]
-        if character == "\\":
-            index += 2
-        elif character == quote:
-            return index + 1
-        else:
-            index += 1
-    raise SetupFailure("OpenCode configuration contains an unterminated string.")
-
-
-def _jsonc_value_end(source: str, index: int) -> int:
-    index = _jsonc_skip_trivia(source, index)
-    if index == len(source):
-        raise SetupFailure("OpenCode configuration ends before a value.")
-    if source[index] in "\"'":
-        return _jsonc_string_end(source, index)
-    if source[index] not in "[{":
-        while index < len(source) and source[index] not in ",}]" and not source[index].isspace():
-            if source.startswith(("//", "/*"), index):
-                break
-            index += 1
-        return index
-
-    closing = {"{": "}", "[": "]"}
-    stack = [closing[source[index]]]
-    index += 1
-    while stack:
-        index = _jsonc_skip_trivia(source, index)
-        if index == len(source):
-            raise SetupFailure("OpenCode configuration ends before a value is complete.")
-        character = source[index]
-        if character in "\"'":
-            index = _jsonc_string_end(source, index)
-        elif character in closing:
-            stack.append(closing[character])
-            index += 1
-        elif character == stack[-1]:
-            stack.pop()
-            index += 1
-        else:
-            index += 1
-    return index
-
-
-def _jsonc_object_properties(source: str, object_start: int) -> tuple[list[_JsoncProperty], int]:
-    if object_start == len(source) or source[object_start] != "{":
-        raise SetupFailure("OpenCode configuration must contain a JSON object.")
-    properties: list[_JsoncProperty] = []
-    index = _jsonc_skip_trivia(source, object_start + 1)
-    while index < len(source) and source[index] != "}":
-        key_start = index
-        if source[index] in "\"'":
-            key_end = _jsonc_string_end(source, index)
-            key = json5.loads(source[index:key_end])
-            if not isinstance(key, str):
-                raise SetupFailure("OpenCode configuration contains an invalid property name.")
-        else:
-            key_end = index
-            while key_end < len(source) and (source[key_end].isalnum() or source[key_end] in "_$"):
-                key_end += 1
-            key = source[index:key_end]
-            if not key:
-                raise SetupFailure("OpenCode configuration contains an invalid property name.")
-        index = _jsonc_skip_trivia(source, key_end)
-        if index == len(source) or source[index] != ":":
-            raise SetupFailure("OpenCode configuration is missing a property separator.")
-        value_start = _jsonc_skip_trivia(source, index + 1)
-        value_end = _jsonc_value_end(source, value_start)
-        index = _jsonc_skip_trivia(source, value_end)
-        has_trailing_comma = index < len(source) and source[index] == ","
-        properties.append(
-            _JsoncProperty(key, key_start, value_start, value_end, has_trailing_comma)
-        )
-        if has_trailing_comma:
-            index = _jsonc_skip_trivia(source, index + 1)
-        if index == len(source) or source[index] == "}":
-            break
-    if index == len(source) or source[index] != "}":
-        raise SetupFailure("OpenCode configuration contains an incomplete JSON object.")
-    return properties, index
-
-
-def _jsonc_line_indent(source: str, index: int, fallback: str) -> str:
-    line_start = source.rfind("\n", 0, index) + 1
-    indentation = source[line_start:index]
-    return indentation if indentation.strip() == "" else fallback
-
-
-def _jsonc_property_text(name: str, value: object, indent: str) -> str:
-    rendered_value = json.dumps(value, ensure_ascii=False, indent=2)
-    return f"{indent}{json.dumps(name)}: {rendered_value.replace(chr(10), chr(10) + indent)}"
-
-
-def _jsonc_insert_property(
-    source: str,
-    object_end: int,
-    properties: list[_JsoncProperty],
-    property_text: str,
-    fallback_indent: str,
-) -> str:
-    closing_indent = _jsonc_line_indent(source, object_end, fallback_indent)
-    if properties and not properties[-1].has_trailing_comma:
-        last_value_end = properties[-1].value_end
-        source = f"{source[:last_value_end]},{source[last_value_end:]}"
-        object_end += 1
-    return f"{source[:object_end]}\n{property_text}\n{closing_indent}{source[object_end:]}"
-
-
-def _jsonc_update_mcp_entry(source: str, section_name: str, entry: object) -> str:
-    root_start = _jsonc_skip_trivia(source, 0)
-    root_properties, root_end = _jsonc_object_properties(source, root_start)
-    root_indent = (
-        _jsonc_line_indent(source, root_properties[0].key_start, "  ") if root_properties else "  "
-    )
-    section = next((item for item in root_properties if item.key == section_name), None)
-    if section is None:
-        entry_indent = f"{root_indent}  "
-        section_value = (
-            f"{{\n{_jsonc_property_text('flameox', entry, entry_indent)}\n{root_indent}}}"
-        )
-        return _jsonc_insert_property(
-            source,
-            root_end,
-            root_properties,
-            f"{root_indent}{json.dumps(section_name)}: {section_value}",
-            "",
-        )
-
-    section_start = _jsonc_skip_trivia(source, section.value_start)
-    section_properties, section_end = _jsonc_object_properties(source, section_start)
-    entry_indent = (
-        _jsonc_line_indent(source, section_properties[0].key_start, f"{root_indent}  ")
-        if section_properties
-        else f"{root_indent}  "
-    )
-    existing = next((item for item in section_properties if item.key == "flameox"), None)
-    if existing is not None:
-        rendered_entry = json.dumps(entry, ensure_ascii=False, indent=2)
-        rendered_entry = rendered_entry.replace(chr(10), chr(10) + entry_indent)
-        return f"{source[: existing.value_start]}{rendered_entry}{source[existing.value_end :]}"
-    return _jsonc_insert_property(
-        source,
-        section_end,
-        section_properties,
-        _jsonc_property_text("flameox", entry, entry_indent),
-        root_indent,
-    )
-
-
 def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -461,7 +286,7 @@ def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def _read_configuration(path: Path) -> str:
     with (
         BoundedFileSystem((path.parent,)).open_regular(path) as descriptor,
-        os.fdopen(descriptor, "r", closefd=False) as stream,
+        os.fdopen(descriptor, "r", encoding="utf-8", newline="", closefd=False) as stream,
     ):
         return stream.read()
 
@@ -526,13 +351,14 @@ def _json_plan(
     entry = _json_entry(client, command, args)
     existing = section.get("flameox")
     if isinstance(existing, dict) and all(
-        existing.get(key) == value for key, value in entry.items()
+        type(existing.get(key)) is type(value) and existing[key] == value
+        for key, value in entry.items()
     ):
         return source, source or "", "already_current"
     action: Literal["create", "update"] = "update" if existing is not None else "create"
     section["flameox"] = {**existing, **entry} if isinstance(existing, dict) else entry
     if client is SetupClient.OPENCODE and source is not None:
-        content = _jsonc_update_mcp_entry(source, section_name, section["flameox"])
+        content = update_mcp_entry(source, section_name, entry)
     else:
         content = f"{json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True)}\n"
     return source, content, action
@@ -610,11 +436,7 @@ def read_client_installations(
             continue
         if not isinstance(entry, MutableMapping):
             raise SetupFailure(f"Unrecognized Flameox launcher in {path}; rerun setup.")
-        if client is SetupClient.OPENCODE:
-            command_line = entry.get("command")
-        else:
-            args = entry.get("args")
-            command_line = [entry.get("command"), *args] if isinstance(args, list) else None
+        command_line = _entry_command(client, entry)
         requirement = _installed_launcher_requirement(command_line, path)
         environment = _client_environment(client, path, entry)
         assert isinstance(command_line, list) and original is not None
@@ -630,6 +452,13 @@ def read_client_installations(
             )
         )
     return installations
+
+
+def _entry_command(client: SetupClient, entry: MutableMapping[str, Any]) -> object:
+    if client is SetupClient.OPENCODE:
+        return entry.get("command")
+    args = entry.get("args")
+    return [entry.get("command"), *args] if isinstance(args, list) else None
 
 
 def _installed_launcher_requirement(command_line: object, path: Path) -> Requirement:
@@ -658,24 +487,6 @@ def _installed_launcher_requirement(command_line: object, path: Path) -> Require
     except (InvalidRequirement, InvalidVersion) as error:
         raise SetupFailure(message) from error
     return requirement
-
-
-def _jsonc_update_launcher(source: str, requirement: str) -> str:
-    # Replace the one string token, retaining comments inside the launcher and its array.
-    start = _jsonc_skip_trivia(source, 0)
-    for name in ("mcp", "flameox", "command"):
-        properties, _ = _jsonc_object_properties(source, start)
-        property_ = next(item for item in properties if item.key == name)
-        start = _jsonc_skip_trivia(source, property_.value_start)
-    index = _jsonc_skip_trivia(source, start + 1)
-    for position in range(7):
-        end = _jsonc_value_end(source, index)
-        if position == 6:
-            result = source[:index] + json.dumps(requirement) + source[end:]
-            return result
-        index = _jsonc_skip_trivia(source, end)
-        index = _jsonc_skip_trivia(source, index + 1)
-    raise SetupFailure("Could not locate the Flameox release pin in the JSONC launcher.")
 
 
 def _verify_client_original(plan: ClientSetupPlan) -> None:
@@ -741,8 +552,15 @@ def prepare_providers(
     launcher_command, launcher_args = mcp_launcher(managed)
     server_args = [*launcher_args, "mcp", "serve"]
     preparation_command = [launcher_command, *launcher_args, "mcp", "inspect"]
-    requirement = launcher_args[launcher_args.index("--from") + 1]
-    environments = [(requirement, plan.environment) for plan in plans]
+    requirement = Requirement(launcher_args[launcher_args.index("--from") + 1])
+    environments = []
+    for plan in plans:
+        planned_requirement, environment = plan.release_environment
+        if planned_requirement != requirement:
+            raise SetupFailure(
+                f"Provider selection does not match the launcher planned for {plan.path}"
+            )
+        environments.append((str(planned_requirement), environment))
     verify_releases(environments, timeout_seconds=timeout_seconds)
 
     return ProviderPreparation(
