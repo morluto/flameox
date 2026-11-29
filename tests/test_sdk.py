@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import subprocess
 import sys
 from contextlib import ExitStack
+from multiprocessing.synchronize import Event
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -14,6 +16,38 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from flameox.sdk import observe, phase, torch_profiler
+
+
+def _append_series(
+    output: str,
+    name: str,
+    paused: Event | None,
+    release: Event | None,
+) -> None:
+    from flameox import sdk
+    from flameox.atomic import atomic_write_json
+    from flameox.benchmark_samples import BenchmarkSeries
+
+    def pause_before_replacement(path: Path, payload: object) -> None:
+        if paused is not None and release is not None:
+            paused.set()
+            assert release.wait(timeout=30)
+        atomic_write_json(path, payload)
+
+    with patch("flameox.sdk.atomic_write_json", pause_before_replacement):
+        sdk._append_torch_benchmark_document(
+            Path(output),
+            producer_version="test",
+            benchmarks=(
+                BenchmarkSeries(
+                    name=name,
+                    unit="ns",
+                    measurement_clock="host_monotonic",
+                    synchronization="not_required",
+                    samples=(1,),
+                ),
+            ),
+        )
 
 
 @pytest.mark.e2e
@@ -125,6 +159,35 @@ def test_nested_observations_restore_the_enclosing_phase(names: list[str], fail:
         *(("flameox.phase.end", name) for name in reversed(names)),
         ("outside", None),
     ]
+
+
+@pytest.mark.process
+def test_benchmark_publication_waits_for_a_paused_writer(tmp_path: Path) -> None:
+    output = tmp_path / "samples.json"
+    context = multiprocessing.get_context("spawn")
+    paused, release = context.Event(), context.Event()
+    first = context.Process(target=_append_series, args=(str(output), "first", paused, release))
+    second = context.Process(target=_append_series, args=(str(output), "second", None, None))
+    try:
+        first.start()
+        assert paused.wait(timeout=30)
+        second.start()
+        # The second writer must not read or publish while the first holds the document.
+        second.join(timeout=2)
+        assert second.is_alive()
+        assert not output.exists()
+        release.set()
+        for writer in (first, second):
+            writer.join(timeout=30)
+            assert writer.exitcode == 0
+    finally:
+        release.set()
+        for writer in (first, second):
+            if writer.is_alive():
+                writer.kill()
+                writer.join()
+    names = [item["name"] for item in json.loads(output.read_bytes())["benchmarks"]]
+    assert names == ["first", "second"]
 
 
 @pytest.mark.integration

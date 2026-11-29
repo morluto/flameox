@@ -49,7 +49,9 @@ and npm checks are defined there; contributor commands are in
 Hypothesis reports minimized counterexamples. Replay a generated run with
 `uv run pytest --hypothesis-seed=<seed>` and the same test selection. With Z3 on `PATH`,
 `uv run pytest -o addopts='' -q tests/proofs` checks stream accounting, paired differences
-and request-limit recovery. The architecture CI job also runs those proofs.
+and request-limit recovery. The Compute Sanitizer proof checks the prefix length and per-class
+counts after every record, assuming each parsed record has exactly one class. Generated XML
+tests connect that model to the worker and runtime. The architecture CI job also runs those proofs.
 
 For a fixed inventory and predicate, the pagination proof checks the initial state and each
 scan transition. The emitted count stays within capacity and equals the number of matches
@@ -83,10 +85,13 @@ cleanup and retry behavior, not installed xctrace or Nsight compatibility. Setup
 do not establish project or administrator policy precedence, Windows behavior, or private-index
 resolution. Real uvx preparation and native-client loading require separate matching host checks.
 
+On POSIX asyncio, broker tests cancel the request before launch and during pipe connection after
+a real workload has spawned a child. They check the reported termination and verify that both
+processes have stopped. Windows subprocess transport acquisition requires a matching host check.
+
 The V8 worker tests exercise exact and one-over node and sample limits in CPU and heap profiles
 whose nodes aggregate to a single frame. They use lowered worker budgets.
 
-Other proof gaps include resource-baseline races and unavailable metrics, cancellation during
-process startup, and a managed
-dependency reconnect branch. Vendor hardware, permissions, and other platforms require matching
-host workflows. A skipped provider test is not provider verification.
+Other proof gaps include resource-baseline races and unavailable metrics, and a managed dependency
+reconnect branch. Vendor hardware, permissions, and other platforms require matching host
+workflows. A skipped provider test is not provider verification.

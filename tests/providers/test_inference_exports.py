@@ -683,6 +683,50 @@ def test_aiperf_runtime_comparison_uses_prompt_free_request_metrics(tmp_path: Pa
     assert not (tmp_path / ".flameox").exists()
 
 
+def test_aiperf_rejects_records_with_duplicate_members(tmp_path: Path) -> None:
+    pytest.importorskip("aiperf")
+    record = {
+        "metadata": {
+            "session_num": 1,
+            "x_request_id": "request-0",
+            "conversation_id": "conversation-0",
+            "turn_index": 0,
+            "request_start_ns": 1_000,
+            "request_end_ns": 11_000_000,
+            "worker_id": "worker-0",
+            "record_processor_id": "processor-0",
+            "benchmark_phase": "profiling",
+            "was_cancelled": False,
+        },
+        "metrics": {
+            "input_sequence_length": {"value": 20, "unit": "tokens"},
+            "output_sequence_length": {"value": 3, "unit": "tokens"},
+            "time_to_first_token": {"value": 2, "unit": "ms"},
+            "request_latency": {"value": 10, "unit": "ms"},
+        },
+        "error": None,
+    }
+    text = json.dumps(record).replace(
+        '"request_latency": {"value": 10, "unit": "ms"}',
+        '"request_latency": {"value": 10, "unit": "ms"}, '
+        '"request_latency": {"value": 99, "unit": "ms"}',
+    )
+    assert text.count("request_latency") == 2
+    export = tmp_path / "duplicate.aiperf.jsonl"
+    export.write_text(text + "\n")
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze(
+                "summarize_inference",
+                [PathSource(path=str(export), format="aiperf", producer="aiperf")],
+                {},
+            )
+    finally:
+        runtime.close()
+    assert failure.value.code == "DECODE_FAILURE"
+
+
 @pytest.mark.process
 def test_aiperf_analysis_reports_missing_optional_package_as_unavailable(
     tmp_path: Path,

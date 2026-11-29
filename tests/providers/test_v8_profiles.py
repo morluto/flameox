@@ -775,3 +775,22 @@ def test_v8_reader_enforces_node_and_sample_budgets_before_frame_aggregation(
                     V8_PROFILE_WORKER, request.validated_copy(update={bound: count - 1})
                 )
             assert failure.value.code == ErrorCode.LIMIT_EXCEEDED
+
+
+@pytest.mark.parametrize("duplicate", [False, True], ids=["name-budget", "duplicate-member"])
+def test_v8_root_validation_shares_the_checked_member_stream(
+    tmp_path: Path, duplicate: bool
+) -> None:
+    from flameox.workers.v8_profiles import _validate_profile_root
+
+    path = tmp_path / "profile.cpuprofile"
+    if duplicate:
+        path.write_text('{"nodes":[],"samples":[],"timeDeltas":[],"x":{"a":1,"a":2}}')
+    else:
+        # Distinct names in one open object must stop the first pass at the shared budget.
+        members = ",".join(f'"k{index}":0' for index in range(70_000))
+        path.write_text('{"nodes":[],"samples":[],"timeDeltas":[],"x":{' + members + "}}")
+    with pytest.raises(DomainError) as failure:
+        _validate_profile_root(path, {"nodes": "start_array", "samples": "start_array"})
+    expected = ErrorCode.DECODE_FAILURE if duplicate else ErrorCode.LIMIT_EXCEEDED
+    assert failure.value.code == expected

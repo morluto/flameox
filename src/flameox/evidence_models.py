@@ -25,6 +25,7 @@ from flameox.capture_outcome import (
 from flameox.paths import normalized_relative_path
 from flameox.runtime_contracts import (
     LOWERCASE_SHA256_PATTERN,
+    MAX_SAFE_JSON_INTEGER,
     Argv,
     CaptureTarget,
     ExperimentDesign,
@@ -244,6 +245,38 @@ class CaptureRequest(EvidenceModel):
     mode: Literal["single", "experiment"]
     experiment: ExperimentDesign | None
     executions: list[CaptureExecution]
+
+    @field_validator("experiment", mode="before")
+    @classmethod
+    def read_numeric_threshold(cls, value: object) -> object:
+        # Existing manifests stored thresholds as binary64. RFC 8785 can spell
+        # such a float as an integer token. New wide integers use decimal strings.
+        if isinstance(value, dict):
+            threshold = value.get("practical_threshold")
+            if isinstance(threshold, int) and threshold > MAX_SAFE_JSON_INTEGER:
+                try:
+                    return {**value, "practical_threshold": float(threshold)}
+                except OverflowError as error:
+                    raise ValueError("numeric threshold exceeds the binary64 range") from error
+        return value
+
+    @model_validator(mode="after")
+    def executions_cover_schedule(self) -> CaptureRequest:
+        if (self.mode == "experiment") != (self.experiment is not None):
+            raise ValueError("capture mode must agree with the experiment design")
+        expected = (
+            {("single", 1)}
+            if self.experiment is None
+            else {
+                (case.name, block)
+                for case in self.experiment.cases
+                for block in range(1, self.experiment.blocks + 1)
+            }
+        )
+        scheduled = {(execution.case, execution.block) for execution in self.executions}
+        if scheduled != expected or len(self.executions) != len(expected):
+            raise ValueError("capture must record each scheduled case and block exactly once")
+        return self
 
     @model_validator(mode="after")
     def execution_commands_match_design(self) -> CaptureRequest:
