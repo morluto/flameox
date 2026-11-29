@@ -162,11 +162,14 @@ jobs:
         if: steps.version.outputs.skip != 'true'
         env:
           EXISTING_BRANCH: ${{ steps.existing-pr.outputs.branch }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          gh auth setup-git
           branch="${EXISTING_BRANCH:-release-flameox}"
+          lease=$(bash tools/release_branch_lease.sh observe "$branch")
           git checkout -B "$branch" origin/main
-          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          printf 'branch=%s\nlease=%s\n' "$branch" "$lease" >> "$GITHUB_OUTPUT"
 
       - name: Bump synchronized package versions
         if: steps.version.outputs.skip != 'true'
@@ -213,8 +216,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_BRANCH: ${{ steps.branch.outputs.branch }}
+          RELEASE_LEASE: ${{ steps.branch.outputs.lease }}
         run: |
-          gh auth setup-git
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add \
@@ -225,10 +228,7 @@ jobs:
             server.json \
             CHANGELOG.md
           git commit -m "chore(main): release flameox $RELEASE_VERSION"
-          git fetch origin \
-            "refs/heads/$RELEASE_BRANCH:refs/remotes/origin/$RELEASE_BRANCH" \
-            2>/dev/null || true
-          git push --force-with-lease origin "$RELEASE_BRANCH"
+          bash tools/release_branch_lease.sh publish "$RELEASE_BRANCH" "$RELEASE_LEASE"
 
       - name: Create or update release PR
         if: steps.version.outputs.skip != 'true'
