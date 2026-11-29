@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import signal
+import subprocess
 import sys
 from collections.abc import Callable
 from contextlib import suppress
@@ -22,7 +23,10 @@ from flameox.command_binding import ExecutableResolver
 from flameox.execution import (
     ExecutionRequest,
     ProcessCancelledError,
+    ProcessDiscoverySource,
     ProcessExecutionError,
+    ProcessObservation,
+    ProcessSnapshotPhase,
     ResourcePolicy,
     SubprocessBroker,
 )
@@ -902,3 +906,63 @@ sys.exit(0)
             assert not process_is_alive(int(pid_path.read_text()))
         finally:
             _settle_group_fixture(pid_path)
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="Requires separate process groups")
+@pytest.mark.parametrize("identity", ["matching", "reused", "unknown"])
+async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, identity: str
+) -> None:
+    with subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(20)"],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ) as candidate:
+        try:
+            born = psutil.Process(candidate.pid).create_time()
+            retained_birth = {"matching": born, "reused": born - 1, "unknown": None}[identity]
+            retained = ProcessObservation(
+                pid=candidate.pid,
+                create_time=retained_birth,
+                discovery_source=ProcessDiscoverySource.ANCESTRY,
+                snapshot_phase=ProcessSnapshotPhase.RUNNING,
+            )
+            broker = SubprocessBroker()
+            snapshot = broker._snapshot_processes
+            memory_info = psutil.Process.memory_info
+            resident = 256 * 1024**2
+
+            def record_prior_member(*args: Any, **kwargs: Any) -> tuple[ProcessObservation, ...]:
+                observations = snapshot(*args, **kwargs)
+                if args[1] is ProcessSnapshotPhase.RUNNING:
+                    return (*observations, retained)
+                return observations
+
+            def read_rss(process: psutil.Process) -> Any:
+                if process.pid == candidate.pid:
+                    return SimpleNamespace(rss=resident)
+                return memory_info(process)
+
+            monkeypatch.setattr(broker, "_snapshot_processes", record_prior_member)
+            monkeypatch.setattr(psutil.Process, "memory_info", read_rss)
+            outcome = await broker.run(
+                request(
+                    tmp_path,
+                    "-c",
+                    "import time; time.sleep(.15)",
+                    resource_policy=ResourcePolicy(
+                        filesystem_path=tmp_path, minimum_free_bytes=0, sampling_interval_ms=25
+                    ),
+                )
+            )
+            resources = outcome.process.resources
+            assert resources is not None
+            assert resources.peak_rss_bytes is not None
+            assert (resources.peak_rss_bytes >= resident) == (identity == "matching")
+            assert process_is_alive(candidate.pid) == (identity != "matching")
+            assert outcome.process.cleanup_complete
+        finally:
+            if candidate.poll() is None:
+                candidate.kill()

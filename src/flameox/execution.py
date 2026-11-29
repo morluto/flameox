@@ -7,7 +7,7 @@ import signal
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from concurrent.futures import CancelledError as FutureCancelledError
 from contextlib import suppress
 from dataclasses import dataclass
@@ -312,6 +312,13 @@ class _ResourcePolicyExceeded(Exception):
     ) -> None:
         self.summary = summary
         self.cause = cause
+
+
+@dataclass(frozen=True, slots=True)
+class _RssSample:
+    size_bytes: int | None
+    access_denied: bool
+    identities: dict[int, float]
 
 
 class _ProcessCleanupIncomplete(Exception):
@@ -990,8 +997,12 @@ class SubprocessBroker:
                 minimum_free = free if minimum_free is None else min(minimum_free, cast(int, free))
             rss = None
             if process.returncode is None:
-                rss, access_denied = self._sample_rss(process.pid, tracked_descendants)
-                if access_denied:
+                sample = await asyncio.to_thread(
+                    self._sample_rss, process.pid, tracked_descendants.copy()
+                )
+                tracked_descendants.update(sample.identities)
+                rss = sample.size_bytes
+                if sample.access_denied:
                     unavailable.add("peak_rss_bytes")
                 if rss is not None:
                     peak_rss = rss if peak_rss is None else max(peak_rss, rss)
@@ -1043,14 +1054,12 @@ class SubprocessBroker:
             termination=None,
         )
 
-    def _sample_rss(
-        self, pid: int, tracked_descendants: dict[int, float | None]
-    ) -> tuple[int | None, bool]:
+    def _sample_rss(self, pid: int, tracked_descendants: Mapping[int, float | None]) -> _RssSample:
         """Observe the process family that the broker owns and can still identify."""
         try:
             root = psutil.Process(pid)
         except psutil.NoSuchProcess:
-            return None, False
+            return _RssSample(None, False, {})
 
         current: list[psutil.Process] = []
         access_denied = False
@@ -1069,7 +1078,8 @@ class SubprocessBroker:
             for member in self._group_members(pid):
                 if member.pid != pid:
                     descendants.setdefault(member.pid, member)
-        self._remember_descendants(descendants.values(), tracked_descendants)
+        identities: dict[int, float | None] = {}
+        self._remember_descendants(descendants.values(), identities)
 
         rss: int | None = None
         for observed in (root, *descendants.values()):
@@ -1081,7 +1091,11 @@ class SubprocessBroker:
                 access_denied = True
             else:
                 rss = (rss or 0) + measured
-        return rss, access_denied
+        return _RssSample(
+            rss,
+            access_denied,
+            {pid: birth for pid, birth in identities.items() if birth is not None},
+        )
 
     def _writable_growth(
         self,
@@ -1267,7 +1281,7 @@ class SubprocessBroker:
     @staticmethod
     def _tracked_processes(
         current: Iterable[psutil.Process],
-        tracked_descendants: dict[int, float | None],
+        tracked_descendants: Mapping[int, float | None],
         *,
         root_pid: int,
     ) -> tuple[psutil.Process, ...]:
