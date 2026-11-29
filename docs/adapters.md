@@ -246,6 +246,10 @@ Projection identity includes every non-axis dimension that can distinguish a ser
 device, dtype, variant, scope, and worker identity where applicable. Providers must not blend those
 series. When a composite native label is successfully decomposed into named dimensions, the raw
 label must not remain as a redundant identity that changes with the selected axis.
+When an NVBench export supplies its device inventory, each sampled state binds its local device
+ordinal to the reported model name and SM version when present. Comparisons and scaling retain
+that identity.
+
 An NVBench directory contains exactly one root regular file with a case-insensitive
 `.json` extension. Nested files and empty directories do not select the report.
 NVBench reads schema major 1 and accepts a boolean skip marker on each state. Malformed
@@ -254,7 +258,7 @@ The root report and each referenced sidecar are read from the admitted directory
 The reader checks each member's byte length and digest before decoding it.
 NVBench reads exact coordinate strings and their native types from `axis_values`. Its display
 label can round floats and print powers of two as exponents. The `axis_types` dimension keeps
-identically spelled values of different native types distinct. Axes named `device`,
+identically spelled values of different native types distinct. Axes named `device`, `device_model`,
 `type_config_index`, or `axis_types`, and names already beginning with `axis.`, gain an `axis.`
 prefix in the projection. A null or empty array declares a state without axes. For older inputs
 that omit `axis_values`, Flameox decodes the state label and retains it when a component is
