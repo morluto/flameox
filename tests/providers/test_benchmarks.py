@@ -524,7 +524,11 @@ def test_scaling_pools_positive_samples_before_converting_the_axis_mean(
             "synchronization": "not_required",
         }
         one = {**template, "dimensions": {"N": "1"}}
-        two = {**template, "dimensions": {"N": "2"}, "samples": [expected * 2**power, -1]}
+        two: dict[str, object] = {
+            **template,
+            "dimensions": {"N": "2"},
+            "samples": [expected * 2**power, -1],
+        }
         rest_samples = [rest] * small_count + [0, -1] * small_count
         missing = {**template, "samples": [0, 1, 2]}
         pooled = [[{**one, "samples": [first, *rest_samples]}, two, missing]]
