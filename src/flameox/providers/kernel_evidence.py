@@ -548,6 +548,7 @@ def _triton_cache_directory(source: NativeSource, *, max_rows: int) -> ProviderA
     for member in members:
         if not member.relative_path.endswith(".autotune.json"):
             continue
+        _check_triton_cache_size(member.size_bytes)
         cache = _read_triton_cache(member.read_verified(source.path), member.size_bytes)
         rows.extend(
             {**row, "cache_path": member.relative_path, "key_digest": cache.key_digest}
