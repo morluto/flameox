@@ -95,6 +95,11 @@ def test_invalid_cli_arguments_use_safe_typed_diagnostics(tmp_path: Path) -> Non
             ["--operation", "rank_cpu_hotspots", "--capture-arguments", '{"native":1}'],
             "native",
         ),
+        (
+            "py-spy",
+            ["--operation", "rank_cpu_hotspots", "--capture-arguments", '{"subprocesses":"false"}'],
+            "subprocesses",
+        ),
     ):
         invalid_capture = subprocess.run(
             [
