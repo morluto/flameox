@@ -4,6 +4,7 @@ import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from statistics import fmean
 from typing import Any
 
@@ -39,10 +40,12 @@ def _positive_measurement_mean(
     try:
         input_value = Decimal(str(raw_input))
         projected_input = float(input_value)
-        numeric_value = float(value)
+        if sample_mean is None and sample_sum is not None:
+            measurement_mean = float(Fraction(value) / row.get("sample_sum_denominator", 1) / count)
+        else:
+            measurement_mean = float(value)
     except (InvalidOperation, ValueError, OverflowError):
         return None
-    measurement_mean = numeric_value if sample_mean is not None else numeric_value / count
     if (
         not math.isfinite(projected_input)
         or not math.isfinite(measurement_mean)

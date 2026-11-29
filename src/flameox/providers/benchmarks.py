@@ -240,11 +240,6 @@ class BenchmarkProvider:
         for rows in row_sets:
             values: AggregateSeries = {}
             for row in rows:
-                if row.get("sample_sum_overflow") is True:
-                    raise ProviderFailure(
-                        "LIMIT_EXCEEDED",
-                        "Benchmark comparison sample sum exceeds finite numeric range.",
-                    )
                 identity = benchmark_series_identity(row)
                 key = canonical_identity_bytes(identity)
                 _identity, prior_sum, prior_count = values.setdefault(key, (identity, 0, 0))
