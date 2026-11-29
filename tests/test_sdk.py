@@ -166,6 +166,31 @@ def test_invalid_profiler_settings_fail_before_creating_output_or_entering_workl
         assert not output.exists()
 
 
+@given(field=st.sampled_from(("num_threads", "max_samples", "cuda_event_timing")))
+@example(field="nesting")
+def test_invalid_benchmark_configuration_fails_before_the_workload(field: str) -> None:
+    from flameox.sdk import torch_benchmark
+
+    value = "false" if field == "cuda_event_timing" else "1"
+    raw = (
+        "[" * 2000 + "]" * 2000
+        if field == "nesting"
+        else f'{{"{field}":{value},"{field}":{value}}}'
+    )
+    with TemporaryDirectory() as directory:
+        output = Path(directory) / "samples.json"
+        with (
+            patch.dict(
+                os.environ, FLAMEOX_TORCH_BENCHMARK_CONFIG=raw, FLAMEOX_BENCHMARK_OUTPUT=str(output)
+            ),
+            pytest.raises(RuntimeError, match="configuration is invalid"),
+        ):
+            torch_benchmark(
+                "work", lambda: pytest.fail("invalid configuration entered the workload")
+            )
+        assert not output.exists()
+
+
 def test_provider_profiler_envelope_round_trips_through_the_existing_sdk_format() -> None:
     args = TorchProfilerCaptureArguments(activities=["cpu"], warmup=0)
     expected = json.loads(_LEGACY_PROFILER_CONFIG)

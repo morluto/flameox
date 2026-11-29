@@ -87,7 +87,8 @@ splitting one series into repeated trials with the same identity preserves its m
 Flameox benchmark exports and pyperf keep exact sums through aggregation, including byte and
 count measurements above the JSON safe-integer range.
 
-For a PyTorch benchmark capture, the SDK reads the same limits advertised by the capture tool.
+For a PyTorch benchmark capture, the SDK validates the advertised limits before invoking the
+measured callable. Duplicate configuration keys are invalid even when both values agree.
 Integral JSON numbers such as `2.0` are valid sample and thread counts. Enabling CUDA-event
 timing adds a device series alongside the host series.
 
