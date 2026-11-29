@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from flameox.adapters.json_preview import iter_json_rows
+from flameox.adapters.json_preview import iter_json_rows, project_json_decimal
 from flameox.canonical import unique_json_object
 from flameox.filesystem import open_text
 from flameox.source_files import directory_files
@@ -38,7 +38,9 @@ def iter_preview_rows(path: Path, format_name: str) -> Iterator[dict[str, Any]]:
             for line in stream:
                 if format_name != "jsonl" and not line.strip():
                     continue
-                value = json.loads(line, object_pairs_hook=unique_json_object)
+                value = json.loads(
+                    line, parse_float=project_json_decimal, object_pairs_hook=unique_json_object
+                )
                 yield value if isinstance(value, dict) else {"value": value}
     elif format_name in {
         "json",
