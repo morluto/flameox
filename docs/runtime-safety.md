@@ -44,7 +44,11 @@ The broker shields asynchronous finalization from AnyIO cancellation scopes; cal
 detach or shield broker work themselves. Worker sessions retain their job directory until their
 child has settled, including when the owning request is cancelled or the consuming code fails.
 The worker harness has one synchronous session boundary; asynchronous requests
-enter it through the runtime's request-owned worker thread.
+enter it through the runtime's request-owned worker thread. For worker-produced data files,
+the harness verifies bounded byte snapshots before exposing them to the provider. The provider
+reads those snapshots even if the original worker files change. Their combined declared bytes
+must fit the request's output limit, and the snapshots close when the provider leaves the read
+scope. AIPerf also stops decoding at the row count admitted by the request and worker receipt.
 
 Ordinary subprocess startup checks for request-scope cancellation before launch.
 Transport acquisition is shielded from repeated scope cancellation so a created
