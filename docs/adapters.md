@@ -86,7 +86,11 @@ arguments without rerunning capture.
 V8 CPU and heap hotspot rows include their extracted function, file, frame identity,
 symbolization state, and native zero-based line/column coordinates. Omitted coordinates
 use `-1` for unavailable; explicitly exported zero remains a valid first line or column.
-Source maps are not resolved. CPU counts use exported sample node IDs rather than optional
+Frames aggregate repeated call paths from the same script. If a function, URL, line and column
+match across different native script IDs, each script gets a separate row. A missing script ID
+at that location remains unattributed to any specific script. Script-disambiguated frame IDs
+are scoped to the artifact because a different V8 isolate can reuse a script ID. Unambiguous
+URL-based frame IDs can still match across captures. Source maps are not resolved. CPU counts use exported sample node IDs rather than optional
 `hitCount` metadata. Inclusive CPU counts sum call-tree occurrences and can repeat recursive
 frames. Heap `sample_count` counts native allocation sample records per
 frame, including records from multiple call-tree nodes with the same identity. `self_value`
