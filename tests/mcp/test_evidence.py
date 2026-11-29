@@ -14,7 +14,28 @@ from mcp_types import TextContent
 from flameox.mcp.server import FlameoxServer
 from flameox.repository import EvidenceRepository
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import MAX_ROWS, EvidenceSource
+from flameox.runtime_contracts import MAX_ROWS, EvidenceSource, RequestLimits
+
+
+@pytest.mark.anyio
+async def test_embedded_server_keeps_its_startup_ceiling_across_connections(tmp_path: Path) -> None:
+    artifact = tmp_path / "values.json"
+    artifact.write_text("[1,2]")
+    startup = RequestLimits(max_rows=1)
+    original = FlameoxServer(evidence_directory=tmp_path / "store", limits=startup)
+    startup.max_rows = 2
+    replacement = FlameoxServer(evidence_directory=tmp_path / "store", limits=startup)
+    arguments = {"sources": [{"path": str(artifact)}], "page_size": 2}
+    for server in (original, replacement, original):
+        async with Client(server, raise_exceptions=True) as client:
+            page = await client.call_tool("preview_artifact", arguments)
+            if server is original:
+                assert page.is_error
+                assert page.structured_content["code"] == "LIMIT_EXCEEDED"
+                assert page.structured_content["details"]["safe_retry"]["max_rows"] == 1
+            else:
+                assert not page.is_error
+                assert page.structured_content["coverage"]["rows_returned"] == 2
 
 
 @pytest.mark.process
