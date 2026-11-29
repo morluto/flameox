@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.providers.aiperf import AIPerfProvider
@@ -122,9 +122,13 @@ raise SystemExit(run_typed_worker(WorkerApplication(
 
 @pytest.mark.optional
 @pytest.mark.process
+@pytest.mark.parametrize("revision", ["tail", "invalid_prefix"])
 @settings(max_examples=4, deadline=None)
 @given(padding=st.integers(min_value=262_144, max_value=393_216))
-def test_aiperf_verifies_the_native_tail_without_normalizing_it(padding: int) -> None:
+@example(padding=262_144)
+def test_aiperf_verifies_native_bytes_when_normalization_stops_early(
+    padding: int, revision: str
+) -> None:
     pytest.importorskip("aiperf")
     native = {
         "metadata": {
@@ -158,7 +162,7 @@ def test_aiperf_verifies_the_native_tail_without_normalizing_it(padding: int) ->
         result = harness.run_typed_sync(AIPERF_WORKER, request)
         assert result.truncated and result.row_count == 1
 
-        path.write_bytes(admitted[:-1] + b"\t")
+        path.write_bytes(admitted[:-1] + b"\t" if revision == "tail" else b"!" + admitted[1:])
         with pytest.raises(DomainError) as failure:
             harness.run_typed_sync(AIPERF_WORKER, request)
         assert failure.value.code == ErrorCode.MISSING_OR_CHANGED_INPUT

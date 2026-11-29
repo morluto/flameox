@@ -173,6 +173,8 @@ def test_invalid_cli_arguments_use_safe_typed_diagnostics(tmp_path: Path) -> Non
 
     for invalid_json in (
         "{bad",
+        '{"offset":0,"offset":1}',
+        r'{"private":{"k":1,"\u006b":2}}',
         '{"unused":' + "[" * 10_000 + "0" + "]" * 10_000 + "}",
         '{"unused":' + "9" * 5_000 + "}",
     ):

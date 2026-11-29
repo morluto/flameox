@@ -5,11 +5,12 @@ from typing import Annotated
 from pydantic import Field, JsonValue, TypeAdapter, model_validator
 
 from flameox.models import ContractModel
+from flameox.workers.input_file import WorkerInputFile
 from flameox.workers.protocol import WorkerDefinition, WorkerOperationId
 
 
 class ComputeSanitizerWorkerRequest(ContractModel):
-    artifact_path: str = Field(min_length=1, max_length=4_096)
+    source: WorkerInputFile
     max_records: Annotated[int, Field(gt=0, le=100_000_000)]
     max_frames: Annotated[int, Field(gt=0, le=4_096)]
 
@@ -37,5 +38,5 @@ COMPUTE_SANITIZER_WORKER = WorkerDefinition(
     request=TypeAdapter(ComputeSanitizerWorkerRequest),
     response=TypeAdapter(ComputeSanitizerWorkerResult),
     name="Compute Sanitizer",
-    implementation="flameox.workers.compute_sanitizer/v2",
+    implementation="flameox.workers.compute_sanitizer/v3",
 )
