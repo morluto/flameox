@@ -53,7 +53,7 @@ from flameox.execution import (
     SubprocessBroker,
 )
 from flameox.experiments import experiment_blocks
-from flameox.filesystem import open_binary
+from flameox.filesystem import open_binary, resolve_directory
 from flameox.pagination import analysis_continuation, analysis_offset
 from flameox.paths import default_data_directory
 from flameox.process_models import ProcessResult, process_exit_code, process_returncode
@@ -2873,14 +2873,10 @@ class AnalysisRuntime:
 
     @staticmethod
     def _resolve_capture_cwd(value: str) -> Path:
-        candidate = Path(value)
         try:
-            resolved = candidate.resolve(strict=True)
+            return resolve_directory(Path(value))
         except (OSError, ValueError, RuntimeError) as exc:
             raise RuntimeFailure("INVALID_INPUT", "cwd must be an existing directory") from exc
-        if not resolved.is_dir():
-            raise RuntimeFailure("INVALID_INPUT", "cwd must be a directory")
-        return resolved
 
     def _scratch_commitment(self, *, consuming_root: Path | None = None) -> _ScratchCommitment:
         try:

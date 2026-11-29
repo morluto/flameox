@@ -44,6 +44,7 @@ from flameox.environment_policy import (
     is_valid_environment_entry,
 )
 from flameox.executable_models import ResolvedExecutable
+from flameox.filesystem import resolve_directory
 from flameox.models import ContractModel
 from flameox.process_models import (
     ProcessCancellationCause,
@@ -1331,17 +1332,12 @@ class SubprocessBroker:
 
     def _resolve_cwd(self, cwd: Path, allowed_roots: tuple[Path, ...]) -> Path:
         try:
-            resolved = cwd.resolve()
-            roots = tuple(root.resolve() for root in allowed_roots)
+            resolved = resolve_directory(cwd)
+            roots = tuple(resolve_directory(root) for root in allowed_roots)
         except (OSError, RuntimeError, ValueError) as error:
             raise DomainError(
                 ErrorCode.INVALID_INPUT, "Working directory or allowed root cannot be resolved."
             ) from error
-        if not resolved.is_dir():
-            raise DomainError(
-                ErrorCode.INVALID_INPUT,
-                f"Working directory does not exist: {resolved}",
-            )
         for root in roots:
             try:
                 resolved.relative_to(root)
