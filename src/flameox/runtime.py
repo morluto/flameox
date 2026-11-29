@@ -847,6 +847,10 @@ class AnalysisRuntime:
         self, operation: str, sources: Sequence[NativeSource]
     ) -> dict[str, str]:
         identity = {"flameox": __version__}
+        if operation in {"preview_artifact", "inspect_triton_autotune"} and any(
+            source.is_directory for source in sources
+        ):
+            identity["directory_order"] = "posix-parts-v1"
         if operation == "inspect_trace_window" and any(
             source.format == "otlp" for source in sources
         ):
@@ -2306,6 +2310,7 @@ class AnalysisRuntime:
                     ) from exc
                 digest, size, directory_count = hash_path(
                     path,
+                    expected_sha256=source.expected_sha256,
                     max_bytes=limits.max_input_bytes - total_size,
                     max_files=limits.max_input_files - total_files,
                 )
@@ -2455,7 +2460,10 @@ class AnalysisRuntime:
         source = selection.source
         try:
             identity = hash_path(
-                path, max_bytes=source.size_bytes, max_files=len(selection.members)
+                path,
+                max_bytes=source.size_bytes,
+                max_files=len(selection.members),
+                expected_sha256=source.sha256,
             )
         except RuntimeFailure as error:
             raise self._repository_failure(
