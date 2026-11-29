@@ -250,8 +250,13 @@ class AnalysisRuntime:
         self._protected_sources: set[Path] = set()
         self._capture_reservations: dict[Path, tuple[int, int]] = {}
         self._request_lock = anyio.Lock()
+        self._active_preparations = 0
         self.dependencies = ProviderDependencies(
-            self.broker, self.scratch, limits=self.limits, state_lock=self._request_lock
+            self.broker,
+            self.scratch,
+            limits=self.limits,
+            state_lock=self._request_lock,
+            preparation_scope=self._prepare_in_session,
         )
 
     @property
@@ -278,11 +283,25 @@ class AnalysisRuntime:
             group.start_soon(execute)
         return result.result()
 
+    @contextmanager
+    def _prepare_in_session(self) -> Iterator[None]:
+        """Keep scratch alive while installers run outside the request lock."""
+        self._require_active_session()
+        self._active_preparations += 1
+        try:
+            yield
+        finally:
+            self._active_preparations -= 1
+
     def close(self) -> None:
         """Expire the session after its requests settle. A failed cleanup can be retried."""
         if self._session_state is _SessionState.CLOSED:
             return
-        if self._request_lock.statistics().locked or self._capture_reservations:
+        if (
+            self._request_lock.statistics().locked
+            or self._capture_reservations
+            or self._active_preparations
+        ):
             raise RuntimeFailure("SESSION_BUSY", "Finish or cancel active requests before closing")
         self._session_state = _SessionState.CLOSING
         self.analyses.clear()
@@ -2678,6 +2697,16 @@ class AnalysisRuntime:
             operation, source.path, source.format, arguments, max_rows=max_rows
         )
 
+    @staticmethod
+    def _conversion_key(
+        source: NativeSource, decoder: str, limits: RequestLimits
+    ) -> tuple[str, str]:
+        # A warm session must enforce the same decoder budgets as a cold request.
+        return (
+            source.sha256,
+            f"{decoder}:{limits.timeout_seconds}:{limits.max_memory_bytes}:{limits.max_output_bytes}",
+        )
+
     def _perf_data_hotspots(
         self, source: NativeSource, limits: RequestLimits, *, max_rows: int
     ) -> ProviderAnalysis:
@@ -2685,7 +2714,9 @@ class AnalysisRuntime:
             "perf", cwd=source.path.parent, environment=dict(os.environ)
         )
         provider_version = binding.identity.sha256
-        key = (source.sha256, f"perf-script:{PERF_SCRIPT_FIELDS}:{provider_version}")
+        key = self._conversion_key(
+            source, f"perf-script:{PERF_SCRIPT_FIELDS}:{provider_version}", limits
+        )
         cached = self.scratch_artifacts.get(key)
         if cached is not None and cached.is_file():
             self.scratch_artifacts.move_to_end(key)
@@ -2758,7 +2789,7 @@ class AnalysisRuntime:
             exporter.value, cwd=source.path.parent, environment=dict(os.environ)
         )
         version = binding.identity.sha256
-        key = (source.sha256, f"{exporter.value}:{version}")
+        key = self._conversion_key(source, f"{exporter.value}:{version}", limits)
         cached = self.scratch_artifacts.get(key)
         if cached is not None:
             exported = exporter.output(cached)
