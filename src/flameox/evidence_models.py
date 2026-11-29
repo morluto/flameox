@@ -41,6 +41,13 @@ type Nonempty = Annotated[str, Field(min_length=1)]
 type Count = Annotated[int, Field(ge=0)]
 
 
+MAX_CAPTURE_DIAGNOSTIC_BYTES = 4096
+
+
+def capture_role_prefix(sequence_number: int) -> str:
+    return f"capture-{sequence_number:04d}/"
+
+
 class EvidenceModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
@@ -136,14 +143,21 @@ class OutputStreams(EvidenceModel):
             raise ValueError("Output I/O failures cannot claim complete streams")
         return self
 
+    def validate_source_sizes(self, sizes: dict[str, int], prefix: str) -> None:
+        if (self.stdout_bytes, self.stderr_bytes) != (
+            sizes.get(prefix + "stdout"),
+            sizes.get(prefix + "stderr"),
+        ):
+            raise ValueError("Full console byte counts must match the retained stream files")
+
 
 class ConsoleDiagnostics(EvidenceModel):
-    stdout: str = Field(max_length=4096)
-    stderr: str = Field(max_length=4096)
+    stdout: str = Field(max_length=MAX_CAPTURE_DIAGNOSTIC_BYTES)
+    stderr: str = Field(max_length=MAX_CAPTURE_DIAGNOSTIC_BYTES)
     stdout_observed_bytes: int = Field(ge=0)
     stderr_observed_bytes: int = Field(ge=0)
-    stdout_retained_bytes: int = Field(ge=0)
-    stderr_retained_bytes: int = Field(ge=0)
+    stdout_retained_bytes: int = Field(ge=0, le=MAX_CAPTURE_DIAGNOSTIC_BYTES)
+    stderr_retained_bytes: int = Field(ge=0, le=MAX_CAPTURE_DIAGNOSTIC_BYTES)
     stdout_omitted_bytes: int = Field(ge=0)
     stderr_omitted_bytes: int = Field(ge=0)
     stdout_complete: bool
@@ -157,6 +171,11 @@ class ConsoleDiagnostics(EvidenceModel):
             omitted = getattr(self, f"{stream}_omitted_bytes")
             if observed != retained + omitted:
                 raise ValueError("Console byte counts must satisfy observed = retained + omitted")
+            text = getattr(self, stream)
+            encoded = len(text.encode("utf-8"))
+            # A decoded replacement character can represent one to three source bytes.
+            if not encoded - 2 * text.count("\ufffd") <= retained <= encoded:
+                raise ValueError("Retained byte count cannot produce the recorded console text")
         return self
 
 
@@ -281,6 +300,9 @@ class CaptureRequest(EvidenceModel):
                 for block in range(1, self.experiment.blocks + 1)
             }
         )
+        blocks = [execution.block for execution in self.executions]
+        if blocks != sorted(blocks):
+            raise ValueError("capture executions must follow the declared block order")
         scheduled = {(execution.case, execution.block) for execution in self.executions}
         if scheduled != expected or len(self.executions) != len(expected):
             raise ValueError("capture must record each scheduled case and block exactly once")
@@ -459,6 +481,27 @@ class ManifestBody(EvidenceModel):
                 role,
             ):
                 raise ValueError("Inventory input differs from its recorded source")
+        return self
+
+    @model_validator(mode="after")
+    def console_files(self) -> ManifestBody:
+        capture = self.capture_request
+        if capture is None:
+            return self
+        sizes = {
+            source.role: source.size_bytes
+            for source in self.source_layout.sources
+            if not source.is_directory
+            and source.format == "text"
+            and source.producer == capture.target.provider_id
+        }
+        for number, execution in enumerate(capture.executions, 1):
+            prefix = capture_role_prefix(number)
+            if execution.output_streams is not None:
+                execution.output_streams.validate_source_sizes(sizes, prefix)
+            oracle = execution.semantic_oracle
+            if oracle is not None and oracle.output_streams is not None:
+                oracle.output_streams.validate_source_sizes(sizes, prefix + "oracle_")
         return self
 
 

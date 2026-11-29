@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
+from flameox.adapters import torch_profiler
 from flameox.runtime_contracts import (
     BenchmarkSamplesCaptureArguments,
     CaptureArguments,
@@ -229,26 +230,10 @@ def _torch_profiler(request: CaptureBuildRequest, _: ManagedExecutable) -> Captu
     )
     output_root = request.directory / "torch-profiler"
     output = output_root / "torch-trace-cycle-0000.json"
-    config = {
-        "mode": "sdk",
-        "activities": arguments.activities,
-        "schedule": {
-            "wait": arguments.wait,
-            "warmup": arguments.warmup,
-            "active": arguments.active,
-            "repeat": 1,
-            "skip_first": arguments.skip_first,
-        },
-        "record_shapes": arguments.record_shapes,
-        "profile_memory": arguments.profile_memory,
-        "with_stack": arguments.with_stack,
-        "with_flops": arguments.with_flops,
-        "with_modules": arguments.with_modules,
-    }
     environment = {
         **request.environment,
-        "FLAMEOX_TORCH_PROFILER_CONFIG": json.dumps(config, separators=(",", ":"), sort_keys=True),
-        "FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT": str(output_root),
+        torch_profiler.CONFIG_ENV: torch_profiler.encode_config(arguments),
+        torch_profiler.OUTPUT_ROOT_ENV: str(output_root),
     }
     return CaptureInvocation(
         tuple(request.target_argv),
@@ -351,18 +336,6 @@ def _rocprof(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoc
     arguments = cast(RocprofCaptureArguments, _arguments(request, RocprofCaptureArguments))
     output_root = request.directory / "rocprof"
     output = output_root / "rocprofv3_results.pftrace"
-    options = [
-        flag
-        for enabled, flag in (
-            (arguments.hip_trace, "--hip-trace"),
-            (arguments.kernel_trace, "--kernel-trace"),
-            (arguments.memory_copy_trace, "--memory-copy-trace"),
-            (arguments.memory_allocation_trace, "--memory-allocation-trace"),
-            (arguments.scratch_memory_trace, "--scratch-memory-trace"),
-            (arguments.marker_trace, "--marker-trace"),
-        )
-        if enabled
-    ]
     argv = (
         "rocprofv3",
         "--output-format",
@@ -371,7 +344,7 @@ def _rocprof(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoc
         "rocprofv3",
         "-d",
         str(output_root),
-        *options,
+        *("--" + domain.replace("_", "-") for domain in arguments.enabled_domains),
         "--",
         *request.target_argv,
     )

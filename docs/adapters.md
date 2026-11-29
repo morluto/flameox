@@ -47,7 +47,11 @@ SARIF analysis accepts an explicit absolute `source_root` in its options when th
 report is exported outside the source tree. Paths and include/exclude filters are
 normalized against that root without reading source contents. Outside-root paths,
 traversal, remote URIs and unsupported URI bases remain rejected. If omitted, the
-artifact's analysis directory remains the default; use an explicit root for replay.
+artifact's analysis directory remains the default; use an explicit root for replay. Relative
+paths and file URIs accept percent escapes for literal percent signs, question marks, and number
+signs in filenames. Malformed escapes and query or fragment delimiters invalidate that candidate.
+
+ROCprof capture enables kernel dispatch tracing by default. Disabling it requires enabling another trace domain.
 
 The registry covers CPU profiles, memory profiles, benchmarks, inference
 exports, execution traces, GPU launches and kernel metrics, correctness and
@@ -182,7 +186,9 @@ budget. The native OTLP decoder and both summaries still run within worker resou
 Trace windows include instants at the start and exclude instants at the end. Positive-duration
 spans and slices match when their intervals overlap. Perfetto counts matching rows before paging.
 For PyTorch, `source_slice_count` counts all positive-duration slices and `pytorch_event_count`
-counts the subset matching the PyTorch selection.
+counts the subset matching the PyTorch selection. `Bytes` and `Allocation Bytes` are alternative
+spellings of a slice allocation. Matching values contribute one signed byte count. Conflicting
+values leave `allocation_bytes` null and the slice remains in the PyTorch selection.
 Trace and PyTorch slice rows report `input_shapes_status`. With `text`, `input_shapes`
 contains the exported string. With `indexed_only`, Perfetto exposes dimensions but drops
 empty arrays, so full argument shapes and scalar positions require the native trace.
@@ -190,6 +196,9 @@ With `unavailable`, Perfetto exposes no shape values. This includes both absent 
 and arrays made up entirely of empty arrays.
 
 Nsight Systems CUDA runtime, driver, and synchronization tables feed `summarize_trace_operations`.
+MPI rank and communicator mappings, OS runtime callchains and arguments, NVTX schema and scope
+metadata, and Vulkan memory type entries remain available in `summarize_trace`. They do not
+contribute to operation counts. An empty event table contributes zero observed events.
 `inspect_gpu_launches` selects device kernel and memory activity; CUDA API calls and profiler overhead
 cannot establish that a GPU launch occurred. The native `CUPTI_ACTIVITY_KIND_*` table family
 contains both host and device evidence and must not be selected as one accelerator population.
@@ -201,6 +210,8 @@ Projection identity includes every non-axis dimension that can distinguish a ser
 device, dtype, variant, scope, and worker identity where applicable. Providers must not blend those
 series. When a composite native label is successfully decomposed into named dimensions, the raw
 label must not remain as a redundant identity that changes with the selected axis.
+NVBench reads schema major 1 and accepts a boolean skip marker on each state. Malformed
+collection types are decode failures, and oversized collections report the applicable limit.
 NVBench retains its raw state label if any meaningful component cannot be decoded,
 repeats a key, or conflicts with native dimensions. Such labels remain distinct
 even when their decoded numeric dimensions match.
@@ -228,7 +239,10 @@ ignorable sample.
 The runtime projects provider blocks into the RFC 8785 JSON domain before
 bounding or preservation. Native integers outside JSON's interoperable safe
 integer range are represented as exact decimal strings; they are never rounded
-or allowed to fail later during canonicalization.
+or allowed to fail later during canonicalization. JSON and JSONL previews also use exact decimal
+strings for fractional or exponent-form numbers when a JSON float would change their value.
+Wide integral values in those forms use strings as well. Scientific notation keeps large
+exponents compact.
 
 Native inputs remain byte-for-byte unchanged. Capture outputs stay in bounded
 session scratch until explicit preservation. Large derived tables are immutable
@@ -284,6 +298,11 @@ With the PyTorch profiler SDK, call `session.step()` after each scheduled worklo
 Closing the context early can flush a partial native trace. Flameox retains that trace for
 inspection and reports an incomplete schedule as a workload failure. Selecting only
 `cuda_if_available` records CPU activity when CUDA is unavailable.
+The PyTorch SDK session is active inside the `torch_profiler()` context. After exit,
+`step()` and entering a session phase raise `RuntimeError`, including after a workload exception.
+The PyTorch profiler SDK validates its environment before creating the output directory or
+entering the workload. Schedule bounds, activities and recording flags use the capture
+provider's request contract.
 
 Pyperf command capture preserves multiline typed argv through a metadata-safe launcher because
 pyperf rejects newline characters in its display metadata. The launcher executes the original argv
@@ -298,7 +317,9 @@ remain independent of which supported frame population was requested.
 OTLP encoding comes from native content rather than the artifact filename, including after
 preservation relocates JSON into an extensionless payload. Ambiguous protobuf prefixes are
 validated as protobuf when JSON decoding fails. The reader accepts native hexadecimal trace, span,
-parent, and link IDs as well as base64 IDs from generic Protobuf JSON writers. Within one span,
+parent, and link IDs as well as base64 IDs from generic Protobuf JSON writers. A supplied all-zero
+identifier carries the invalid-ID prefix and a field-specific limitation. An omitted parent ID
+identifies a root span. Within one span,
 lifecycle transitions at the same timestamp place the start first, followed by events in native
 order, then the end. See the [OTLP JSON encoding](https://opentelemetry.io/docs/specs/otlp/#json-protobuf-encoding).
 
@@ -311,6 +332,7 @@ OTLP nonfinite double attributes remain distinguishable from strings as tagged
 `{"type":"double","value":"NaN"}` (with `"Infinity"` or `"-Infinity"` for infinite values). Nested
 attributes use the same projection; native integer attributes retain exact values.
 
+SARIF counts and candidate selection are independent of whether a run lists its tool driver before or after its results.
 SARIF candidate coordinates index the native result within each run. Signed invocation exit
 codes are preserved when all reported codes agree. An explicitly unsuccessful invocation or
 invalid `executionSuccessful` flag marks candidate coverage incomplete. Findings already

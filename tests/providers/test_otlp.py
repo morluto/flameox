@@ -292,13 +292,10 @@ def test_native_otlp_window_returns_exactly_overlapping_spans(
 
 @pytest.mark.process
 @given(
-    trace_ids=st.lists(
-        st.binary(min_size=16, max_size=16).filter(any), min_size=2, max_size=2, unique=True
-    ),
-    span_ids=st.lists(
-        st.binary(min_size=8, max_size=8).filter(any), min_size=3, max_size=3, unique=True
-    ),
+    trace_ids=st.lists(st.binary(min_size=16, max_size=16), min_size=2, max_size=2, unique=True),
+    span_ids=st.lists(st.binary(min_size=8, max_size=8), min_size=3, max_size=3, unique=True),
 )
+@example(trace_ids=[bytes(16)] * 2, span_ids=[bytes(8)] * 3)
 @settings(max_examples=10, deadline=None)
 def test_native_json_and_protobuf_preserve_the_same_otlp_identities(
     trace_ids: list[bytes], span_ids: list[bytes]
@@ -312,6 +309,17 @@ def test_native_json_and_protobuf_preserve_the_same_otlp_identities(
 
     trace_id, linked_trace_id = trace_ids
     span_id, parent_id, linked_span_id = span_ids
+    identifiers = {
+        "trace_id": trace_id,
+        "span_id": span_id,
+        "parent_span_id": parent_id,
+        "linked_trace_id": linked_trace_id,
+        "linked_span_id": linked_span_id,
+    }
+    expected_limitations = {f"{key}:all_zero" for key, raw in identifiers.items() if not any(raw)}
+    expected_ids = {
+        key: raw.hex() if any(raw) else "invalid-" + raw.hex() for key, raw in identifiers.items()
+    }
     request = ExportTraceServiceRequest()
     scope = request.resource_spans.add().scope_spans.add()
     span = scope.spans.add(
@@ -346,7 +354,7 @@ def test_native_json_and_protobuf_preserve_the_same_otlp_identities(
             ):
                 path.write_bytes(payload)
                 observed = runtime.analyze("summarize_trace", [source], {})
-                assert observed["limitations"] == []
+                assert set(observed["limitations"]) == expected_limitations
                 projections.append(observed["blocks"])
         finally:
             runtime.close()
@@ -356,13 +364,11 @@ def test_native_json_and_protobuf_preserve_the_same_otlp_identities(
     rows = protobuf[1]["rows"]
     (span_row,) = [row for row in rows if row["table"] == "spans"]
     (link_row,) = [row for row in rows if row["table"] == "links"]
-    for row in (span_row, link_row):
-        assert (row["trace_id"], row["span_id"]) == (trace_id.hex(), span_id.hex())
-    assert span_row["parent_span_id"] == parent_id.hex()
-    assert (link_row["linked_trace_id"], link_row["linked_span_id"]) == (
-        linked_trace_id.hex(),
-        linked_span_id.hex(),
-    )
+    for row, fields in (
+        (span_row, ("trace_id", "span_id", "parent_span_id")),
+        (link_row, ("trace_id", "span_id", "linked_trace_id", "linked_span_id")),
+    ):
+        assert {key: row[key] for key in fields} == {key: expected_ids[key] for key in fields}
     assert json.loads(span_row["attributes_json"]) == {
         "traceId": {"type": "bytes", "base64": base64.b64encode(trace_id).decode("ascii")}
     }
