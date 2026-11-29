@@ -166,17 +166,14 @@ def test_invalid_profiler_settings_fail_before_creating_output_or_entering_workl
         assert not output.exists()
 
 
-@given(field=st.sampled_from(("num_threads", "max_samples", "cuda_event_timing")))
-@example(field="nesting")
-def test_invalid_benchmark_configuration_fails_before_the_workload(field: str) -> None:
+@settings(max_examples=8)
+@given(raw=st.integers(1, 256).map(lambda threads: f'{{"num_threads":1,"num_threads":{threads}}}'))
+@example(raw='{"max_samples":2,"max_samples":2}')
+@example(raw='{"cuda_event_timing":true,"cuda_event_timing":false}')
+@example(raw="[" * 2000 + "]" * 2000)
+def test_invalid_benchmark_configuration_fails_before_the_workload(raw: str) -> None:
     from flameox.sdk import torch_benchmark
 
-    value = "false" if field == "cuda_event_timing" else "1"
-    raw = (
-        "[" * 2000 + "]" * 2000
-        if field == "nesting"
-        else f'{{"{field}":{value},"{field}":{value}}}'
-    )
     with TemporaryDirectory() as directory:
         output = Path(directory) / "samples.json"
         with (
