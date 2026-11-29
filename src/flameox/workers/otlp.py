@@ -21,7 +21,11 @@ from flameox.workers.protocol import WorkerApplication, WorkerFailureKind, run_t
 
 
 def _handle(request: OtlpWorkerRequest, _job_root: Path) -> OtlpWorkerResult:
-    trace = read_otlp(Path(request.artifact_path))
+    trace = read_otlp(
+        Path(request.artifact_path),
+        size_bytes=request.artifact_size_bytes,
+        expected_sha256=request.artifact_sha256,
+    )
     diagnostics = SpanDiagnostics()
     if request.operation in {OtlpOperation.SUMMARY, OtlpOperation.WINDOW}:
         return _inventory(trace, diagnostics, request)
@@ -57,6 +61,8 @@ def _inventory(
             diagnostics.messages.add("otlp_row_limit_exceeded")
             break
         tables[table].append({"table": table, **row})
+    if malformed := diagnostics.spans_without_valid_interval:
+        diagnostics.messages.add(f"Skipped {malformed} span(s) without a valid time interval.")
     return OtlpWorkerResult(
         rows=tuple(row for rows in tables.values() for row in rows),
         metrics=OtlpInventoryCounts(
@@ -66,6 +72,9 @@ def _inventory(
             events_count=counts["events"],
             links_count=counts["links"],
             counts_are_lower_bounds=observed > request.row_limit,
+            spans_without_valid_interval=diagnostics.spans_without_valid_interval
+            if request.operation is OtlpOperation.WINDOW
+            else None,
         ),
         limitations=tuple(sorted(diagnostics.messages)),
     )

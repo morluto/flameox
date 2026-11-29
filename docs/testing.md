@@ -52,6 +52,7 @@ Hypothesis reports minimized counterexamples. Replay a generated run with
 and request-limit recovery. The scaling accounting proof checks that splitting measurements at the same coordinate preserves the omission count, assuming the reader supplies accurate native and positive counts. Generated native suites exercise that assumption. The Compute Sanitizer proof checks the prefix length and per-class
 counts after every record, assuming each parsed record has exactly one class. Generated XML
 tests connect that model to the worker and runtime. The architecture CI job also runs those proofs.
+The Perfetto duration model proves integer carry bounds and ordering for the three-part sums.
 
 The Perfetto allocation proof checks the empty aggregate and each additional slice argument.
 Given SQL integer extrema that ignore nulls, the projection reports a byte count exactly when
@@ -67,6 +68,12 @@ consumed. A continuation starts at the first unread match and advances beyond th
 page start. Generated repository tests exercise publication, restart, and cursor invalidation
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
+
+Worker output verification checks the declared-length budget at initialization, after every read,
+and at the one-byte EOF probe. The model assumes each descriptor read returns at most the
+requested count. Filesystem tests exercise size changes between the descriptor check and the first
+read, and verify that later writes leave the consumer's byte snapshot unchanged. The snapshot
+accounting checks that all retained bytes fit the admitted bundle total.
 
 ## Evidence and limits
 

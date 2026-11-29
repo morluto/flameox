@@ -32,6 +32,11 @@ def _series_fields(series: BenchmarkSeries, series_index: int) -> dict[str, Any]
         "unit": series.unit,
         "series_index": series_index,
         "loop_count": series.loop_count,
+        **(
+            {"intra_op_threads": series.intra_op_threads}
+            if series.intra_op_threads is not None
+            else {}
+        ),
         "scope": series.scope,
         "phase": series.phase,
         "worker_id": series.worker_id,

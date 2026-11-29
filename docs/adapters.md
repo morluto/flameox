@@ -73,7 +73,9 @@ Artifact analysis and typed capture are separate contracts:
 
 An em dash means callers provide an explicit artifact path; it does not mean
 the format is unsupported. The offline inference readers omit prompts,
-generations, error text, endpoints, tools, payloads, and prefix-hash values.
+generations, error text, endpoints, tools, payloads, and prefix-hash values. The AIPerf worker
+verifies the complete native byte stream before returning a projection, even when the row limit
+leaves part of the export unparsed.
 
 Pstats ranks integer call counts at native precision. On recursive cProfile edges, total calls
 include every invocation and primitive calls exclude recursive re-entry. The standard-library
@@ -128,7 +130,8 @@ population, truncation flags, and nullable millisecond timings. A missing measur
 truncated timing vector leaves its mean unavailable and coverage incomplete.
 Native timing values retain producer order, including positive-infinity sentinels;
 they are not averaged as repeated samples. The best configuration is derived
-using Triton's lexicographic comparison. Native caches do not prove cache hits,
+using Triton's lexicographic comparison. The selected native candidate index distinguishes
+rows with the same configuration digest. Native caches do not prove cache hits,
 device identity, semantic correctness, or representative performance improvement.
 
 The `inspect_triton_autotune` capture request uses Triton 3.7 in the declared workload interpreter.
@@ -188,14 +191,17 @@ Semantic selection happens before bounding. A provider must filter for the reque
 before applying row, byte, or worker limits, and `rows_observed`, `complete`, and truncation must
 describe that same projected population. A bounded prefix of unrelated native rows is not evidence
 that the requested activity is absent. OTLP time windows apply their span predicate before resource
-and scope rows consume the normalization budget; only owning context for retained spans is emitted.
+and scope rows consume the normalization budget. Window queries skip spans with missing or
+reversed timestamps and flag incomplete source coverage when they encounter one. Full summaries
+retain those native spans for inspection. Only owning context for retained spans is emitted.
 OTLP operation summaries group all timed spans by operation, kind, and status before ranking
 by total duration. Integral mean durations retain exact nanoseconds, including values above the
 JSON safe-integer range. Fractional means use floating point. Lifecycle summaries count all transitions and return the earliest transitions
 across the trace. Resource, scope, and link rows consume only the inventory projection's row
 budget. The native OTLP decoder and both summaries still run within worker resource limits.
 Trace windows include instants at the start and exclude instants at the end. Positive-duration
-spans and slices match when their intervals overlap. Perfetto counts matching rows before paging.
+spans and slices match when their intervals overlap. Perfetto counts matching rows before paging. The worker
+verifies the length and digest of the native trace as it streams it to Trace Processor.
 For PyTorch, `source_slice_count` counts all positive-duration slices and `pytorch_event_count`
 counts the subset matching the PyTorch selection. `Bytes` and `Allocation Bytes` are alternative
 spellings of a slice allocation. Matching values contribute one signed byte count. Conflicting
@@ -205,6 +211,9 @@ contains the exported string. With `indexed_only`, Perfetto exposes dimensions b
 empty arrays, so full argument shapes and scalar positions require the native trace.
 With `unavailable`, Perfetto exposes no shape values. This includes both absent arguments
 and arrays made up entirely of empty arrays.
+
+Perfetto call graphs rank edges by the exact sum of child-slice nanoseconds before paging.
+Totals above JSON's safe-integer range use decimal strings.
 
 Perfetto slice rows preserve native `correlation_id` and `external_id` independently as text.
 Kineto can export a CUDA correlation ID and the ID of a linked CPU activity on the same slice.
@@ -226,6 +235,8 @@ Projection identity includes every non-axis dimension that can distinguish a ser
 device, dtype, variant, scope, and worker identity where applicable. Providers must not blend those
 series. When a composite native label is successfully decomposed into named dimensions, the raw
 label must not remain as a redundant identity that changes with the selected axis.
+An NVBench directory contains exactly one root regular file with a case-insensitive
+`.json` extension. Nested files and empty directories do not select the report.
 NVBench reads schema major 1 and accepts a boolean skip marker on each state. Malformed
 collection types are decode failures, and oversized collections report the applicable limit.
 NVBench reads exact coordinate strings and their native types from `axis_values`. Its display
@@ -238,9 +249,11 @@ ambiguous. These label-only inputs lack native type information for matching typ
 
 Numeric aggregation requires compatible semantic units. Providers normalize convertible units to
 one declared output unit before pooling and reject incompatible dimensions; for example, seconds
-and nanoseconds may become seconds, while bytes and elapsed time cannot share a CPU-hotspot total.
+and nanoseconds may become seconds, while bytes and elapsed time cannot share a CPU-hotspot total. Sampled time profiles require native weights for each stack.
+Count-only profiles may omit weights and then contribute one count per stack.
 Speedscope sample counts written with integral decimal or exponent notation retain their integer precision during aggregation.
-Fractional sampled weights are accumulated without intermediate rounding. Reordering samples
+Speedscope time weights are converted to seconds before rounding each sample to binary64.
+The resulting fractional sampled weights are accumulated exactly. Reordering samples
 therefore preserves frame and caller-edge totals.
 Rows and metrics expose the normalized unit so consumers never have to infer it from the format.
 
@@ -337,8 +350,13 @@ The PyTorch profiler SDK validates its environment before creating the output di
 entering the workload. Schedule bounds, activities and recording flags use the capture
 provider's request contract.
 
+The xctrace table-of-contents projection includes element text before the first nested element.
+When non-whitespace text after a nested element is omitted, coverage is incomplete and the
+result identifies the omission.
+
 The pyperf reader recognizes plain JSON and gzip suites from their bytes, including after
-preservation removes the original filename.
+preservation removes the original filename. The reader validates warmup values across the whole
+suite before applying the sample page or series projection.
 
 Pyperf benchmark names must fit on one line without leading or trailing whitespace.
 Capture validates the name before starting the workload.
@@ -376,6 +394,7 @@ from the first page. SARIF continuations issued before candidate binding also re
 Nsight Systems rows preserve colliding native `table` columns under `value`; the outer `table`
 continues to identify the actual source table.
 
+The OTLP reader checks the admitted byte count and content digest before decoding the trace.
 OTLP nonfinite double attributes remain distinguishable from strings as tagged
 `{"type":"double","value":"NaN"}` (with `"Infinity"` or `"-Infinity"` for infinite values). Nested
 attributes use the same projection; native integer attributes retain exact values.
@@ -385,5 +404,8 @@ SARIF candidate coordinates index the native result within each run. Signed invo
 codes are preserved when all reported codes agree. An explicitly unsuccessful invocation or
 invalid `executionSuccessful` flag marks candidate coverage incomplete. A malformed invocation
 collection, entry, or exit code also marks coverage incomplete and withholds the aggregate exit status. Findings already
-present in the export remain available. Compute Sanitizer counts direct `record` children of `ComputeSanitizerOutput` and reports misplaced nested records as a limitation. It marks
-coverage incomplete when host-stack frames are omitted, separately from omitted record counts.
+present in the export remain available.
+
+Compute Sanitizer counts direct `record` children of `ComputeSanitizerOutput` and reports misplaced
+nested records as a limitation. Numeric validation also covers records and host-stack frames past
+the retention limits. Coverage is incomplete when either records or host-stack frames are omitted.

@@ -15,6 +15,10 @@ from flameox.runtime_contracts import RuntimeFailure
 from flameox.runtime_errors import DomainError, ErrorCode
 
 
+class InvalidDirectoryMember(RuntimeFailure):
+    """A readable directory contains a member outside the native input contract."""
+
+
 @dataclass(frozen=True, slots=True)
 class NativeSource:
     path: Path
@@ -114,7 +118,7 @@ def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
                 for entry in entries:
                     item = Path(entry.path)
                     if entry.is_symlink():
-                        raise RuntimeFailure(
+                        raise InvalidDirectoryMember(
                             "INVALID_INPUT", f"Directory sources cannot contain symlinks: {item}"
                         )
                     if entry.is_dir(follow_symlinks=False):
@@ -125,12 +129,12 @@ def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
                         if max_files is not None and len(files) > max_files:
                             raise RuntimeFailure("LIMIT_EXCEEDED", "Input exceeds max_input_files")
                     else:
-                        raise RuntimeFailure(
+                        raise InvalidDirectoryMember(
                             "INVALID_INPUT",
                             f"Directory sources cannot contain special files: {item}",
                         )
     except ValueError as error:
-        raise RuntimeFailure(
+        raise InvalidDirectoryMember(
             "INVALID_INPUT", "Directory members must have normalized relative POSIX paths"
         ) from error
     except OSError as error:
@@ -165,3 +169,22 @@ def hash_path(
         members.append((item.relative_to(path).as_posix(), digest))
         size += item_size
     return bundle_digest(members, expected=expected_sha256), size, len(files)
+
+
+def verify_source_identity(source: NativeSource) -> None:
+    """Recheck an admitted input within its original byte and member bounds."""
+    changed = f"Input changed during analysis: {source.path}"
+    member_limit = source.directory_file_count if source.directory_file_count is not None else 1
+    try:
+        current = hash_path(
+            source.path,
+            max_bytes=source.size_bytes,
+            max_files=member_limit,
+            expected_sha256=source.sha256,
+        )
+    except RuntimeFailure as error:
+        raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed) from error
+    except OSError as error:
+        raise RuntimeFailure("IO_FAILURE", "Could not verify the admitted input.") from error
+    if current != (source.sha256, source.size_bytes, source.directory_file_count):
+        raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed)

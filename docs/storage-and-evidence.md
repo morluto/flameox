@@ -62,7 +62,10 @@ The first explicit preservation creates exactly:
 `repository.json` contains only `format_version` and `created_at`. It does not bind the repository
 to a project path and is not mutable lifecycle state. The default follows the platform user-data
 location. Empty or relative platform data directories fall back to the user profile.
-`FLAMEOX_DATA_DIR` overrides the platform default. Flameox never creates or edits project Git files.
+`FLAMEOX_DATA_DIR` overrides the platform default. Parent traversal in that directory follows the
+native filesystem. Traversal through a missing entry or non-directory prevents durable access to
+that store. Session-only analysis remains available.
+Flameox never creates or edits project Git files.
 
 Stored capture working directories retain the recording host’s POSIX or Windows spelling.
 Reading and replaying preserved inputs does not require that directory to exist on the reader.
@@ -152,7 +155,8 @@ analysis revalidates the immutable bundle and returns the same evidence referenc
 Every bundle is independently valid and retained. There are no generations,
 HEAD refs, commits, mutable indexes, catalog locks, trash manifests, or general
 GC. Startup may remove another staging owner only when its recorded process ID
-is provably dead.
+is provably dead. Each cleaner claims the directory by renaming it under its own process ID
+before removing it. A later cleanup can reclaim this directory if the cleaner exits early.
 
 ## Queries and inspection
 
@@ -194,8 +198,8 @@ Records with zero or several analysis inputs require an explicit selector from `
 Directory previews and Triton cache bundle analyses order members by relative POSIX path components
 on every host. Restart older pages from the beginning because their offsets used the host’s path order.
 
-Member paths are normalized relative POSIX paths, with no drive, root, backslash, or parent
-traversal. Analysis rejects a native directory containing an unsupported member path with
+Member paths are normalized relative POSIX paths that must be encodable as UTF-8. They cannot have
+a drive, root, backslash, or parent traversal. Analysis rejects a native directory containing an unsupported member path with
 `INVALID_INPUT` before it hashes member contents. Members must be distinct and prefix-free.
 A bundle cannot contain both a file `a` and another file `a/b`. Readers reject impossible
 layouts as repository corruption before materialization.

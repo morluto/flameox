@@ -13,8 +13,8 @@ from typing import Any, Literal, Never
 
 import json5
 import tomlkit
-from packaging.requirements import InvalidRequirement, Requirement
-from packaging.version import InvalidVersion, Version
+from packaging.requirements import Requirement
+from packaging.version import Version
 from tomlkit.exceptions import TOMLKitError
 from tomlkit.items import InlineTable
 
@@ -27,7 +27,7 @@ from flameox.environment_policy import is_valid_environment_entry
 from flameox.execution import ExecutionRequest, SubprocessBroker
 from flameox.filesystem import BoundedFileSystem
 from flameox.installation import verify_releases
-from flameox.paths import absolute_environment_directory
+from flameox.paths import absolute_environment_directory, resolve_parent_traversal
 from flameox.providers.availability import MANAGED_PROVIDER_EXTRAS
 from flameox.providers.environment import (
     DEFAULT_PREPARATION_TIMEOUT_SECONDS,
@@ -116,19 +116,24 @@ class SetupClient(StrEnum):
 
     def active_config_path(self, home: Path) -> Path:
         try:
-            path = self.config_path(home).absolute()
+            if (
+                self is SetupClient.OPENCODE
+                and not os.environ.get("OPENCODE_CONFIG_DIR")
+                and os.environ.get("OPENCODE_CONFIG")
+            ):
+                return resolve_parent_traversal(Path(os.environ["OPENCODE_CONFIG"]).absolute())
+            path = resolve_parent_traversal(self.config_path(home).absolute())
             if self is not SetupClient.OPENCODE:
                 return path
-            if not os.environ.get("OPENCODE_CONFIG_DIR") and os.environ.get("OPENCODE_CONFIG"):
-                return Path(os.environ["OPENCODE_CONFIG"]).absolute()
             names: tuple[str, ...] = ("opencode.jsonc", "opencode.json")
             if not os.environ.get("OPENCODE_CONFIG_DIR"):
                 names += ("config.json",)
             candidates = [path.with_name(name) for name in names]
             return next((item for item in candidates if item.exists() or item.is_symlink()), path)
-        except OSError as error:
+        except (OSError, ValueError, RuntimeError) as error:
+            path = getattr(error, "filename", None) or home
             raise SetupFailure(
-                f"Could not inspect {self.display_name} configuration: {error.filename or home}"
+                f"Could not inspect {self.display_name} configuration: {path}"
             ) from error
 
 
@@ -294,6 +299,7 @@ def _registration_section(
         raise SetupFailure(
             f"{client.display_name} configuration {name!r} must be an object: {path}"
         )
+    section_path: tuple[str, ...] = (name,)
     if client is SetupClient.OPENCODE and "servers" in section:
         servers = section["servers"]
         if not isinstance(servers, MutableMapping):
@@ -306,8 +312,15 @@ def _registration_section(
             if "flameox" in section and "flameox" in servers:
                 raise SetupFailure(f"Flameox is registered in both OpenCode MCP sections: {path}")
             if "flameox" not in section:
-                return (name, "servers"), servers
-    return (name,), section
+                section_path, section = (name, "servers"), servers
+    entry = section.get("flameox")
+    if isinstance(entry, MutableMapping) and _uses_remote_transport(client, entry):
+        raise SetupFailure(
+            f"The {client.display_name} Flameox registration contains HTTP transport settings "
+            f"in {path}. "
+            "Move or remove that registration before configuring the local stdio launcher."
+        )
+    return section_path, section
 
 
 def _read_configuration(path: Path) -> str:
@@ -355,15 +368,6 @@ def _parse_client_configuration(
         raise SetupFailure(
             f"{client.display_name} configuration must contain a JSON object: {path}"
         )
-    section = document.get(client.server_section)
-    if isinstance(section, MutableMapping):
-        entry = section.get("flameox")
-        if isinstance(entry, MutableMapping) and _uses_remote_transport(client, entry):
-            raise SetupFailure(
-                f"The {client.display_name} Flameox registration contains HTTP transport settings "
-                f"in {path}. "
-                "Move or remove that registration before configuring the local stdio launcher."
-            )
     return document
 
 
@@ -377,12 +381,15 @@ def _uses_remote_transport(client: SetupClient, entry: MutableMapping[str, Any])
             "bearer_token_env_var",
             "oauth_resource",
         }.isdisjoint(entry)
+    if client is SetupClient.OPENCODE:
+        return entry.get("type") == "remote" or "url" in entry
+    if client is SetupClient.CURSOR:
+        return "url" in entry
+    if client is SetupClient.ANTIGRAVITY:
+        return "url" in entry or "serverUrl" in entry
     if client is SetupClient.GEMINI and ("url" in entry or "httpUrl" in entry):
         return True
-    return client in (SetupClient.CLAUDE, SetupClient.GEMINI) and entry.get("type") in (
-        "http",
-        "sse",
-    )
+    return entry.get("type") in ("http", "sse")
 
 
 def _environment_text(value: str) -> str:
@@ -451,12 +458,10 @@ def _codex_plan(
     args: list[str],
 ) -> tuple[str | None, str, Literal["create", "update", "already_current"]]:
     source, document = _read_client_configuration(SetupClient.CODEX, path)
-    servers = document.get("mcp_servers")
-    if servers is None:
+    _, servers = _registration_section(SetupClient.CODEX, document, path)
+    if "mcp_servers" not in document:
         servers = tomlkit.table()
         document["mcp_servers"] = servers
-    if not isinstance(servers, MutableMapping):
-        raise SetupFailure(f"Codex configuration 'mcp_servers' must be a table: {path}")
     entry = servers.get("flameox")
     expected = {"command": command, "args": args}
     if entry is not None:
@@ -648,7 +653,7 @@ def _installed_launcher_requirement(command_line: object, path: Path) -> Require
         ):
             raise SetupFailure(message)
         Version(pins[0].version)
-    except (InvalidRequirement, InvalidVersion) as error:
+    except ValueError as error:
         raise SetupFailure(message) from error
     return requirement
 

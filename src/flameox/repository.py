@@ -21,8 +21,10 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import psutil
 from pydantic import BaseModel
 
+from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes, unique_json_object
 from flameox.evidence_models import (
     ANALYSIS_DATA_PATH,
@@ -40,6 +42,7 @@ from flameox.evidence_models import (
 from flameox.evidence_query import EvidenceQueryFilters, creation_bounds_reversed
 from flameox.filesystem import BoundedFileSystem
 from flameox.pagination import decode_page_token, encode_page_token, page_offset
+from flameox.paths import resolve_parent_traversal
 from flameox.runtime_contracts import (
     LOWERCASE_SHA256_PATTERN,
     MAX_SAFE_JSON_INTEGER,
@@ -47,6 +50,7 @@ from flameox.runtime_contracts import (
 )
 from flameox.runtime_errors import DomainError
 from flameox.source_files import (
+    InvalidDirectoryMember,
     NativeSource,
     bundle_digest,
     copy_verified_file,
@@ -95,14 +99,6 @@ class EvidenceSelection:
     members: tuple[tuple[str | None, NativeSource], ...]
 
 
-def _fsync_directory(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
 # Children present during first-use initialization, before repository.json is published.
 # Independent publishers can have active work in their own staging directories.
 _INITIAL_DIRECTORIES: dict[str, tuple[str, ...] | None] = {
@@ -126,6 +122,18 @@ class EvidenceRepository:
     def __init__(self, root: Path, session_id: str) -> None:
         self.root = root.expanduser().absolute()
         self.session_id = session_id
+        self._traversal_failure: OSError | ValueError | RuntimeError | None = None
+        try:
+            self.root = resolve_parent_traversal(self.root)
+        except (OSError, ValueError, RuntimeError) as error:
+            # Session-only analysis can still run and rescue to a different store.
+            self._traversal_failure = error
+
+    def _require_resolved_root(self) -> None:
+        if self._traversal_failure is not None:
+            raise RepositoryError(
+                "REPOSITORY_IO_FAILURE", "Evidence directory parent traversal is unavailable."
+            ) from self._traversal_failure
 
     @property
     def exists(self) -> bool:
@@ -152,6 +160,7 @@ class EvidenceRepository:
         return False
 
     def _inspect_state(self) -> _RepositoryState:
+        self._require_resolved_root()
         if not self.exists:
             if not self._metadata_missing_is_corruption():
                 return _RepositoryState.UNINITIALIZED
@@ -188,7 +197,7 @@ class EvidenceRepository:
             self._write_file(self.root / "repository.json", canonical_bytes(metadata))
         except FileExistsError:
             self._validate_repository()
-        _fsync_directory(self.root)
+        fsync_directory(self.root, missing_ok=False)
         self._validate_repository()
 
     def preserve(
@@ -215,7 +224,7 @@ class EvidenceRepository:
             try:
                 (stage / "data").mkdir()
                 self._write_file(stage / ANALYSIS_DATA_PATH, analysis_bytes)
-                _fsync_directory(stage / "data")
+                fsync_directory(stage / "data", missing_ok=False)
                 self._write_file(stage / "manifest.json", canonical_bytes(manifest))
                 self._validate_evidence(stage, expected=manifest)
                 self._publish_directory(stage, destination)
@@ -295,6 +304,10 @@ class EvidenceRepository:
             return [source.path]
         try:
             return directory_files(source.path, max_files=source.directory_file_count)
+        except InvalidDirectoryMember as error:
+            raise RepositoryError(
+                "MISSING_OR_CHANGED_INPUT", "Directory membership changed before preservation."
+            ) from error
         except RuntimeFailure as error:
             if error.code != "LIMIT_EXCEEDED":
                 raise
@@ -653,12 +666,15 @@ class EvidenceRepository:
             ("operation", operation),
             ("provider_id", provider_id),
         ):
-            if text is not None and not isinstance(text, str):
+            if text is None:
+                continue
+            if not isinstance(text, str):
                 raise RepositoryError("INVALID_INPUT", f"{name} must be a string")
-        if input_sha256 is not None and (
-            not isinstance(input_sha256, str)
-            or re.fullmatch(LOWERCASE_SHA256_PATTERN, input_sha256) is None
-        ):
+            try:
+                text.encode("utf-8")
+            except UnicodeEncodeError as error:
+                raise RepositoryError("INVALID_INPUT", f"{name} must be valid UTF-8") from error
+        if input_sha256 is not None and not _is_digest(input_sha256):
             raise RepositoryError(
                 "INVALID_INPUT", "input_sha256 must be a lowercase SHA-256 digest"
             )
@@ -730,17 +746,25 @@ class EvidenceRepository:
         self._validate_repository()
         staging = self.root / ".staging"
         for owner in staging.iterdir():
-            if owner.name == self.session_id or not owner.is_dir():
+            if owner.name == self.session_id or owner.is_symlink() or not owner.is_dir():
                 continue
             pid_text = owner.name.split("-", 1)[0]
-            if not pid_text.isdigit():
+            if not pid_text.isascii() or not pid_text.isdecimal():
                 continue
             try:
-                os.kill(int(pid_text), 0)
-            except ProcessLookupError:
-                shutil.rmtree(owner)
-            except (PermissionError, OSError, ValueError, OverflowError):
+                pid = int(pid_text)
+                if pid == 0 or psutil.pid_exists(pid):
+                    continue
+            except (OSError, ValueError, OverflowError):
                 continue
+            # Claim the tree before traversing it. A later sweep can recover the
+            # claim under our PID if this process exits before deletion finishes.
+            claimed = staging / f"{self.session_id}-cleanup-{uuid4().hex}"
+            try:
+                owner.rename(claimed)
+            except FileNotFoundError:
+                continue
+            shutil.rmtree(claimed)
 
     def _publish_artifact(self, artifact: NativeSource) -> dict[str, Any]:
         if not artifact.path.is_file():
@@ -784,13 +808,13 @@ class EvidenceRepository:
         self._assert_no_symlink_path(destination.parent)
         destination.parent.mkdir(parents=True, exist_ok=True)
         self._assert_no_symlink_path(destination.parent)
-        _fsync_directory(stage)
+        fsync_directory(stage, missing_ok=False)
         try:
             stage.rename(destination)
         except OSError as error:
             if error.errno not in {errno.EEXIST, errno.ENOTEMPTY}:
                 raise
-        _fsync_directory(destination.parent)
+        fsync_directory(destination.parent, missing_ok=False)
 
     def _new_stage(self, kind: str) -> Path:
         root = self.root / ".staging" / self.session_id
@@ -928,6 +952,7 @@ class EvidenceRepository:
         return manifests
 
     def _assert_no_symlink_path(self, path: Path) -> None:
+        self._require_resolved_root()
         try:
             relative = path.relative_to(self.root)
         except ValueError as exc:
@@ -992,7 +1017,7 @@ class EvidenceRepository:
 
     @staticmethod
     def _validate_id(value: str) -> None:
-        if len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
+        if not _is_digest(value):
             raise RepositoryError(
                 "INVALID_INPUT", "evidence_id must be a lowercase SHA-256 digest."
             )
@@ -1011,7 +1036,7 @@ class EvidenceRepository:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.link(temporary, path)
-            _fsync_directory(path.parent)
+            fsync_directory(path.parent, missing_ok=False)
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -1021,8 +1046,4 @@ def _empty_digest() -> str:
 
 
 def _is_digest(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and len(value) == 64
-        and all(character in "0123456789abcdef" for character in value)
-    )
+    return isinstance(value, str) and re.fullmatch(LOWERCASE_SHA256_PATTERN, value) is not None
