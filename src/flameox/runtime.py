@@ -952,11 +952,6 @@ class AnalysisRuntime:
                 "inspect_trace_window",
             }:
                 identity["perfetto"] = self.perfetto.projection_identity()
-            if any(source.format == "nsight-compute" for source in sources) and operation in {
-                "inspect_gpu_kernel_metrics",
-                "compare_kernel_validation",
-            }:
-                identity["nsight-compute"] = self._bind_nsight_reader().identity
         except ProviderFailure as error:
             raise RuntimeFailure(
                 error.code,

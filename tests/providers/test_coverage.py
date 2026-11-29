@@ -160,6 +160,7 @@ def test_coverage_preflights_input_and_protocol_scratch_together(
         finally:
             runtime.close()
 
+
 @pytest.mark.process
 @pytest.mark.parametrize("stage", ["free-space", "write", "verify"])
 @settings(max_examples=4, deadline=None)
@@ -222,9 +223,6 @@ def test_coverage_staging_io_failure_preserves_input_and_allows_retry(
             assert not list((runtime.scratch / "artifact-workers").iterdir())
             result = runtime.analyze("summarize_coverage", sources, {})
             assert result["blocks"][0]["values"]["line_count"] == lines
-        finally:
-            runtime.close()
-
         finally:
             runtime.close()
 
