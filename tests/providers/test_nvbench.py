@@ -258,6 +258,7 @@ def test_nvbench_scaling_uses_numeric_state_dimensions(tmp_path: Path, native_ax
 
     [row] = result["blocks"][1]["rows"]
     assert row["status"] == "estimated"
+    assert any(item.startswith("2 measurement(s) lacked") for item in result["limitations"])
     assert row["point_count"] == 3
     assert row["exponent"] == pytest.approx(2.0)
     if native_axes:

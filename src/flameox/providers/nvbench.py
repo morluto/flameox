@@ -4,6 +4,7 @@ import json
 import math
 import re
 import struct
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +35,7 @@ class _NvbenchBundle:
     measurement_count: int
     benchmark_names: set[str]
     series: AggregateSeries
+    sample_counts: Counter[bytes]
 
 
 class NvbenchProvider:
@@ -66,10 +68,11 @@ class NvbenchProvider:
                         **identity,
                         "sample_sum": total.numerator,
                         "sample_sum_denominator": total.denominator,
-                        "sample_count": count,
+                        "sample_count": bundle.sample_counts[key],
+                        "positive_sample_count": count,
                     }
                     for bundle in parsed
-                    for identity, total, count in bundle.series.values()
+                    for key, (identity, total, count) in bundle.series.items()
                 ],
                 arguments,
                 provider_id="nvbench",
@@ -173,6 +176,7 @@ class NvbenchProvider:
         benchmarks = _array(root.get("benchmarks"), "benchmarks", maximum=_MAX_BENCHMARKS)
         rows: list[dict[str, Any]] = []
         series: AggregateSeries = {}
+        sample_counts: Counter[bytes] = Counter()
         benchmark_names: set[str] = set()
         measurement_count = 0
         state_count = 0
@@ -221,6 +225,7 @@ class NvbenchProvider:
                             "DECODE_FAILURE", "NVBench state identity is invalid"
                         ) from error
                     _previous_identity, total, seen = series.setdefault(key, (identity, 0, 0))
+                    sample_counts[key] += count
                     subtotal = BenchmarkSampleSum()
                     for index, value in enumerate(_sidecar_values(sidecar, count)):
                         measurement_count += 1
@@ -248,6 +253,7 @@ class NvbenchProvider:
             measurement_count,
             benchmark_names,
             series,
+            sample_counts,
         )
 
 
