@@ -242,6 +242,7 @@ def test_kernel_compare_requires_complete_semantic_identity(
         "status": "consistent",
         "input_count": 2,
         "compatible_metric_count": 0,
+        "incomplete_coverage_inputs": [],
         "unmatched_identity_count": 2,
         "consistency_failure_count": 0,
         "consistency_failures": [],
@@ -343,22 +344,87 @@ def test_kernel_validation_preserves_outputless_cases(tmp_path: Path) -> None:
     ]
 
 
-def test_kernel_validation_defaults_omitted_coverage_to_incomplete(tmp_path: Path) -> None:
-    artifact = tmp_path / "validation.json"
-    document = _kernel_document(0.0)
-    del document["coverage_complete"]
-    artifact.write_text(json.dumps(document))
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "inspect_kernel_validation",
-            [PathSource(path=str(artifact), format="kernel-validation")],
-            {},
-        )
-    finally:
-        runtime.close()
+@settings(max_examples=12, deadline=None)
+@given(flags=st.lists(st.sampled_from((True, False, None)), min_size=2, max_size=3))
+@example(flags=[True, None])
+def test_kernel_coverage_requires_each_producer_to_declare_it_complete(
+    flags: list[bool | None],
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = []
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            for index, flag in enumerate(flags):
+                document = _kernel_document(0)
+                if flag is None:
+                    del document["coverage_complete"]
+                else:
+                    document["coverage_complete"] = flag
+                path = root / f"{index}.json"
+                path.write_text(json.dumps(document))
+                sources.append(PathSource(path=str(path), format="kernel-validation"))
+                summary = runtime.analyze("inspect_kernel_validation", sources[-1:], {})
+                assert summary["blocks"][0]["values"]["coverage_complete"] is bool(flag)
+                assert summary["coverage"]["complete"] is bool(flag)
+                assert summary["truncation"] is None
+            compared = runtime.analyze("compare_kernel_validation", sources, {})
+            assert compared["blocks"][0]["values"]["incomplete_coverage_inputs"] == [
+                i for i, flag in enumerate(flags) if not flag
+            ]
+            assert compared["coverage"]["complete"] is all(flags)
+            assert compared["truncation"] is None
+        finally:
+            runtime.close()
 
-    assert result["blocks"][0]["values"]["coverage_complete"] is False
+
+@settings(max_examples=20, deadline=None)
+@given(
+    values=st.lists(st.sampled_from((None, "positive_infinity", 0, 7)), min_size=3, max_size=3),
+    baseline=st.integers(0, 2),
+)
+@example(values=[7, "positive_infinity", None], baseline=1)
+def test_kernel_measurement_identity_survives_absent_and_infinite_values(
+    values: list[int | str | None], baseline: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = []
+        for index, value in enumerate(values):
+            status = "inconclusive" if value is None else "pass"
+            document: Any = _kernel_document(0, status=status)
+            metric = document["cases"][0]["outputs"][0]["metrics"][0]
+            metric.update(name="psnr", unit="dB", comparator=">=", threshold=0)
+            if value == "positive_infinity":
+                metric["value"] = {"kind": value, "reason": "zero_mse_exact_agreement"}
+            elif value is None:
+                metric["value"] = None
+            else:
+                metric["value"] = {"kind": "finite", "value": value}
+            path = root / f"{index}.json"
+            path.write_text(json.dumps(document))
+            sources.append(PathSource(path=str(path), format="kernel-validation"))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            compared = runtime.analyze(
+                "compare_kernel_validation", sources, {"baseline_index": baseline}
+            )
+        finally:
+            runtime.close()
+    metrics = compared["blocks"][0]["values"]
+    assert (metrics["compatible_metric_count"], metrics["unmatched_identity_count"]) == (1, 0)
+    rows = compared["blocks"][1]["rows"]
+    assert [row["candidate_index"] for row in rows] == [i for i in range(3) if i != baseline]
+    left = values[baseline]
+    for row in rows:
+        right = values[row["candidate_index"]]
+        assert (row["baseline_value"], row["candidate_value"]) == (left, right)
+        assert row["candidate_status"] == ("inconclusive" if right is None else "pass")
+        if isinstance(left, int) and isinstance(right, int):
+            assert row["delta"] == right - left
+            assert row["ratio"] == (right / left if left else None)
+        else:
+            assert row["delta"] is None and row["ratio"] is None
 
 
 @pytest.mark.parametrize("kind", ["finite", "infinite_pass", "infinite_fail"])

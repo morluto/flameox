@@ -171,4 +171,8 @@ Kernel-validation producers retain authority over their declared verdicts, but F
 internal consistency. Structurally ambiguous documents, including duplicate semantic measurements,
 are rejected. Status or comparator contradictions remain visible as bounded consistency failures and
 make the derived summary inconclusive; producer statuses and native JSON remain unchanged. Cases with
-no outputs still produce case evidence rows.
+no outputs still produce case evidence rows. Kernel summaries and comparisons report incomplete
+coverage when any contributing producer omits its coverage declaration or sets it to false.
+Matching metrics retain each producer's value and verdict, including exact agreement reported as
+positive infinity and unavailable measurements reported as null. Deltas and ratios require two
+finite measurements, and ratios also require a nonzero baseline.
