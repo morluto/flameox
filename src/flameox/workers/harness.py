@@ -256,15 +256,8 @@ class IsolatedWorkerHarness:
         definition: WorkerDefinition[RequestT, ResponseT],
         request_id: str,
     ) -> ResponseT:
-        if exit_code == WorkerExitCode.RESPONSE_IO_FAILURE:
-            raise DomainError(
-                ErrorCode.IO_FAILURE, f"Could not publish the {definition.name} worker response."
-            )
-        if (
-            exit_code not in {WorkerExitCode.SUCCESS, WorkerExitCode.FAILURE}
-            or not response_path.is_file()
-        ):
-            raise DomainError(
+        def untrusted_response() -> DomainError:
+            return DomainError(
                 ErrorCode.DECODE_FAILURE,
                 f"{definition.name} worker transport failed before a trustworthy response.",
                 details={
@@ -272,14 +265,30 @@ class IsolatedWorkerHarness:
                     "stderr": stderr.decode(errors="replace")[-2_000:],
                 },
             )
+
+        if exit_code == WorkerExitCode.RESPONSE_IO_FAILURE:
+            raise DomainError(
+                ErrorCode.IO_FAILURE, f"Could not publish the {definition.name} worker response."
+            )
+        if exit_code not in {WorkerExitCode.SUCCESS, WorkerExitCode.FAILURE}:
+            raise untrusted_response()
         try:
             raw = BoundedFileSystem((response_path.parent,)).read_bytes(
                 response_path,
                 max_bytes=self.runtime.max_response_bytes,
                 require_single_link=True,
             )
+        except DomainError as error:
+            if error.code is not ErrorCode.EXECUTION_FAILURE:
+                raise
+            raise untrusted_response() from error
+        except OSError as error:
+            raise DomainError(
+                ErrorCode.IO_FAILURE, f"Could not read the {definition.name} worker response."
+            ) from error
+        try:
             envelope = decode_worker_envelope(raw, TYPED_WORKER_RESPONSE.validate_json)
-        except (OSError, ValueError, RecursionError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise DomainError(
                 ErrorCode.DECODE_FAILURE,
                 f"{definition.name} worker response violates the transport contract.",

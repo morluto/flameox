@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import cProfile
+import errno
 import hashlib
 import os
 import signal
@@ -92,9 +93,19 @@ def test_pstats_worker_requires_unambiguous_request_members(
 
 
 @pytest.mark.process
-@pytest.mark.parametrize("values", [(1,), (1, 2), (2, 1)])
+@pytest.mark.parametrize(
+    ("values", "storage"),
+    [
+        ((1,), "readable"),
+        ((1, 2), "readable"),
+        ((2, 1), "readable"),
+        ((1,), "read-error"),
+        ((), "missing"),
+        ((), "directory"),
+    ],
+)
 def test_harness_requires_one_result_for_a_worker_request(
-    tmp_path: Path, values: tuple[int, ...]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, values: tuple[int, ...], storage: str
 ) -> None:
     members = ",".join(f'"payload":{value}' for value in values)
     (tmp_path / "lifecycle_worker.py").write_text(
@@ -103,15 +114,48 @@ def test_harness_requires_one_result_for_a_worker_request(
         "del response['payload']\n"
         "response['kind'] = 'success'\n"
         f"wire = json.dumps(response)[:-1] + ',' + {members!r} + '}}'\n"
-        "pathlib.Path(sys.argv[4]).write_text(wire)\n"
+        "target = pathlib.Path(sys.argv[4])\n"
+        f"storage = {storage!r}\n"
+        "if storage == 'directory':\n"
+        "    target.mkdir()\n"
+        "elif storage != 'missing':\n"
+        "    target.write_text(wire)\n"
     )
     harness = IsolatedWorkerHarness(WorkerRuntimeConfig(tmp_path, tmp_path, tmp_path))
-    if len(values) == 1:
+    if storage == "read-error":
+        load = harness._load_typed_response
+        original_read = os.read
+
+        def read_reply(
+            exit_code: int | None,
+            stderr: bytes,
+            response_path: Path,
+            *,
+            definition: WorkerDefinition[int, int],
+            request_id: str,
+        ) -> int:
+            identity = response_path.stat()
+
+            def fail_reply_read(descriptor: int, count: int) -> bytes:
+                if os.path.samestat(os.fstat(descriptor), identity):
+                    raise OSError(errno.EIO, "controlled worker response read failure")
+                return original_read(descriptor, count)
+
+            with pytest.MonkeyPatch.context() as fault:
+                fault.setattr(os, "read", fail_reply_read)
+                return load(
+                    exit_code, stderr, response_path, definition=definition, request_id=request_id
+                )
+
+        monkeypatch.setattr(harness, "_load_typed_response", read_reply)
+
+    if len(values) == 1 and storage == "readable":
         assert harness.run_typed_sync(worker_definition(), 1) == values[0]
     else:
         with pytest.raises(DomainError) as failure:
             harness.run_typed_sync(worker_definition(), 1)
-        assert failure.value.code is ErrorCode.DECODE_FAILURE
+        expected = ErrorCode.IO_FAILURE if storage == "read-error" else ErrorCode.DECODE_FAILURE
+        assert failure.value.code is expected
     assert not list((tmp_path / "artifact-workers").iterdir())
 
 
