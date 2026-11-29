@@ -26,7 +26,7 @@ from typing import Any, cast
 import anyio
 import ijson
 from packaging.specifiers import SpecifierSet
-from packaging.version import InvalidVersion, Version
+from packaging.version import Version
 
 from flameox import __version__
 from flameox.adapters.artifact_preview import iter_preview_rows
@@ -1704,15 +1704,15 @@ class AnalysisRuntime:
                 )
             )
             version = probe.stdout.decode("utf-8", errors="replace").strip()
-            available = (
-                process_exit_code(probe.process.termination) == 0
-                and bool(version)
-                and Version(version) in SpecifierSet(supported_versions)
-            )
-        except (DomainError, InvalidVersion, OSError, UnicodeError):
-            available = False
-        if available:
-            return
+        except (DomainError, OSError, UnicodeError):
+            pass
+        else:
+            if process_exit_code(probe.process.termination) == 0 and version:
+                try:
+                    if Version(version) in SpecifierSet(supported_versions):
+                        return
+                except ValueError:
+                    pass
         raise RuntimeFailure(
             "UNAVAILABLE_CAPABILITY",
             (
@@ -2752,7 +2752,13 @@ class AnalysisRuntime:
         limits: RequestLimits,
     ) -> ProviderAnalysis | None:
         if operation == "summarize_coverage" and source.format == "coverage":
-            self._prune_scratch(reserved_bytes=source.size_bytes, reserved_files=1)
+            worker_bytes, worker_files = self.source_evidence.coverage_scratch_budget(
+                limits.max_output_bytes
+            )
+            self._prune_scratch(
+                reserved_bytes=source.size_bytes + worker_bytes,
+                reserved_files=1 + worker_files,
+            )
             return self.source_evidence.coverage(
                 source,
                 max_rows=max_rows,
