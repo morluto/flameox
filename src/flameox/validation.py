@@ -60,6 +60,7 @@ def validation_failure(error: ValidationError) -> dict[str, Any]:
 
 _MIN_ECHO_LENGTH = 4
 _MAX_INPUT_STRINGS = 4_096
+_FIELD_NAME = re.compile(r"[a-z][a-z0-9_]*")
 
 
 def _echoes_input(message: str, value: object) -> bool:
@@ -71,7 +72,7 @@ def _echoes_input(message: str, value: object) -> bool:
 
 
 def _input_strings(value: object) -> Iterator[str]:
-    """Yield bounded string keys and leaves from rejected input in traversal order."""
+    """Yield bounded caller strings from rejected input in traversal order."""
     pending = [value]
     seen = 0
     while pending and seen < _MAX_INPUT_STRINGS:
@@ -82,6 +83,8 @@ def _input_strings(value: object) -> Iterator[str]:
         elif isinstance(item, dict):
             for key, child in item.items():
                 pending.append(child)
-                pending.append(key)
+                # Snake-case keys name schema fields that fixed messages may cite.
+                if not (isinstance(key, str) and _FIELD_NAME.fullmatch(key)):
+                    pending.append(key)
         elif isinstance(item, list | tuple):
             pending.extend(item)

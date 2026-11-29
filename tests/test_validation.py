@@ -5,7 +5,7 @@ import json
 import pytest
 from pydantic import BaseModel, ValidationError, field_validator
 
-from flameox.runtime_contracts import DirectTarget
+from flameox.runtime_contracts import DirectTarget, WindowArguments
 from flameox.validation import validation_failure
 
 
@@ -44,3 +44,8 @@ def test_caller_free_validator_messages_are_kept() -> None:
     failure = _failure(DirectTarget, {"argv": ["true"], "cwd": "relative/directory"})
     assert failure["field_path"] == ["cwd"]
     assert "cwd must be an absolute path" in str(failure["message"])
+
+
+def test_fixed_messages_that_cite_field_names_are_kept() -> None:
+    failure = _failure(WindowArguments, {"start_ns": 5, "end_ns": 5})
+    assert "end_ns must be greater than start_ns" in str(failure["message"])
