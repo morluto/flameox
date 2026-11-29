@@ -507,6 +507,88 @@ def test_otlp_projections_rank_the_full_native_population(
 
 
 @pytest.mark.process
+@given(
+    raw_id=st.binary(min_size=8, max_size=8),
+    invalid=st.sampled_from(["!", " ", ".", "\x00", "é"]),
+    extension=st.from_regex(r"future[A-Z][A-Za-z]{0,10}", fullmatch=True),
+    value=st.one_of(st.none(), st.integers(), st.lists(st.text(max_size=15), max_size=4)),
+)
+@settings(max_examples=5, deadline=None)
+@example(extension="futureMetadata", value=37, raw_id=b"\xff" * 8, invalid="!")
+def test_otlp_json_extensions_preserve_known_trace_evidence(
+    extension: str, value: object, raw_id: bytes, invalid: str
+) -> None:
+    import base64
+    import json
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as directory:
+        trace = Path(directory) / "trace"
+        _write_otlp_trace(trace, include_event=True, json_encoding=True)
+        document = json.loads(trace.read_bytes())
+        resource = document["resourceSpans"][0]
+        scope = resource["scopeSpans"][0]
+        span = scope["spans"][1]
+        span["parentSpanId"] = raw_id.hex()
+        attribute = {"bytesValue": base64.b64encode(raw_id).decode()}
+        span["attributes"] = [{"key": "payload", "value": attribute}]
+        trace.write_text(json.dumps(document))
+        runtime = AnalysisRuntime()
+        sources = [PathSource(path=str(trace), format="otlp")]
+        try:
+            original = runtime.analyze("summarize_trace", sources, {})
+            span["parentSpanId"] = base64.urlsafe_b64encode(raw_id).decode().rstrip("=")
+            attribute["bytesValue"] = span["parentSpanId"]
+            for message in (document, resource, scope, scope["scope"], span, span["events"][0]):
+                message[extension] = {"kind": "unknown-to-this-reader", "payload": value}
+            trace.write_text(json.dumps(document))
+            extended = runtime.analyze("summarize_trace", sources, {})
+            span["parentSpanId"] += invalid
+            trace.write_text(json.dumps(document))
+            with pytest.raises(RuntimeFailure) as malformed:
+                runtime.analyze("summarize_trace", sources, {})
+            assert malformed.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
+    assert original["blocks"][0]["values"]["spans_count"] == 3
+    assert extended["blocks"] == original["blocks"]
+
+
+@pytest.mark.process
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"resourceLogs": []},
+        {"arbitrary": {"spans": []}},
+        {"resourceSpans": [{"scopeSpans": [{"spans": [{"kind": "UNRECOGNIZED_KIND"}]}]}]},
+        {"resourceSpans": "invalid", "future": 1},
+        {"resourceSpans": [{"scopeSpans": [{"spans": [{"parentSpanId": "!!!!"}]}]}]},
+        {
+            "resourceSpans": [
+                {"resource": {"attributes": [{"key": "x", "value": {"bytesValue": "Y!Q=="}}]}}
+            ]
+        },
+    ],
+)
+def test_otlp_json_rejects_unrecognized_envelopes_and_invalid_known_fields(
+    tmp_path: Path, document: dict[str, object]
+) -> None:
+    import json
+
+    from flameox.runtime_contracts import RuntimeFailure
+
+    trace = tmp_path / "trace.json"
+    trace.write_text(json.dumps(document))
+    runtime = AnalysisRuntime()
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze("summarize_trace", [PathSource(path=str(trace), format="otlp")], {})
+        assert failure.value.code == "DECODE_FAILURE"
+    finally:
+        runtime.close()
+
+
+@pytest.mark.process
 def test_otlp_operations_rank_groups_beyond_the_worker_row_limit() -> None:
     from tempfile import TemporaryDirectory
 

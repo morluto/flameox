@@ -339,9 +339,12 @@ unknown allocator kinds leave the history totals unavailable. The reader streams
 independently of the selected frame population. Temporary-allocation projections are not computed.
 
 OTLP encoding comes from native content rather than the artifact filename, including after
-preservation relocates JSON into an extensionless payload. Ambiguous protobuf prefixes are
-validated as protobuf when JSON decoding fails. The reader accepts native hexadecimal trace, span,
-parent, and link IDs as well as base64 IDs from generic Protobuf JSON writers. A supplied all-zero
+preservation relocates JSON into an extensionless payload. A nonempty JSON trace request
+identifies its `resourceSpans` collection. Unknown fields in that envelope and its nested
+messages are ignored. Known fields retain protobuf validation, including enum values. Ambiguous
+protobuf prefixes are validated as protobuf when JSON decoding fails. The reader accepts native hexadecimal trace, span,
+parent, and link IDs as well as base64 IDs from generic Protobuf JSON writers. Known bytes fields accept standard
+or URL-safe base64 with optional padding. Invalid encodings fail decoding. A supplied all-zero
 identifier carries the invalid-ID prefix and a field-specific limitation. An omitted parent ID
 identifies a root span. Within one span,
 lifecycle transitions at the same timestamp place the start first, followed by events in native
