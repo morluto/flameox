@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import sys
 from fractions import Fraction
 from pathlib import Path
@@ -755,6 +756,31 @@ def test_aiperf_retains_empty_metric_failures_without_inventing_counts(
         runtime.close()
 
 
+def _aiperf_record() -> dict[str, Any]:
+    return {
+        "metadata": {
+            "session_num": 7,
+            "x_request_id": "request-7",
+            "conversation_id": "conversation-a",
+            "turn_index": 2,
+            "request_start_ns": 125,
+            "request_end_ns": 10_000_125,
+            "worker_id": "worker-0",
+            "record_processor_id": "processor-0",
+            "benchmark_phase": "profiling",
+            "was_cancelled": False,
+        },
+        "metrics": {
+            "input_sequence_length": {"value": 20, "unit": "tokens"},
+            "output_sequence_length": {"value": 3, "unit": "tokens"},
+            "time_to_first_token": {"value": 2, "unit": "ms"},
+            "request_latency": {"value": 10, "unit": "ms"},
+        },
+        "error": None,
+        "raw_prompt": "must never leave the isolated reader",
+    }
+
+
 @pytest.mark.optional
 @pytest.mark.process
 def test_aiperf_runtime_comparison_uses_prompt_free_request_metrics(tmp_path: Path) -> None:
@@ -763,30 +789,17 @@ def test_aiperf_runtime_comparison_uses_prompt_free_request_metrics(tmp_path: Pa
     def write_export(path: Path, latencies_ms: tuple[int, int]) -> None:
         records = []
         for index, latency_ms in enumerate(latencies_ms):
-            records.append(
-                {
-                    "metadata": {
-                        "session_num": index + 1,
-                        "x_request_id": f"request-{index}",
-                        "conversation_id": f"conversation-{index}",
-                        "turn_index": index,
-                        "request_start_ns": 1_000 + index,
-                        "request_end_ns": 1_000_000 + latency_ms * 1_000_000,
-                        "worker_id": "worker-0",
-                        "record_processor_id": "processor-0",
-                        "benchmark_phase": "profiling",
-                        "was_cancelled": False,
-                    },
-                    "metrics": {
-                        "input_sequence_length": {"value": 20, "unit": "tokens"},
-                        "output_sequence_length": {"value": 3, "unit": "tokens"},
-                        "time_to_first_token": {"value": 2, "unit": "ms"},
-                        "request_latency": {"value": latency_ms, "unit": "ms"},
-                    },
-                    "error": None,
-                    "raw_prompt": "must never leave the isolated reader",
-                }
+            record = _aiperf_record()
+            record["metadata"].update(
+                session_num=index + 1,
+                x_request_id=f"request-{index}",
+                conversation_id=f"conversation-{index}",
+                turn_index=index,
+                request_start_ns=1_000 + index,
+                request_end_ns=1_000_000 + latency_ms * 1_000_000,
             )
+            record["metrics"]["request_latency"]["value"] = latency_ms
+            records.append(record)
         path.write_text("\n".join(json.dumps(record) for record in records) + "\n")
 
     baseline = tmp_path / "baseline.aiperf.jsonl"
@@ -828,28 +841,7 @@ def test_aiperf_runtime_comparison_uses_prompt_free_request_metrics(tmp_path: Pa
 
 def test_aiperf_rejects_records_with_duplicate_members(tmp_path: Path) -> None:
     pytest.importorskip("aiperf")
-    record = {
-        "metadata": {
-            "session_num": 1,
-            "x_request_id": "request-0",
-            "conversation_id": "conversation-0",
-            "turn_index": 0,
-            "request_start_ns": 1_000,
-            "request_end_ns": 11_000_000,
-            "worker_id": "worker-0",
-            "record_processor_id": "processor-0",
-            "benchmark_phase": "profiling",
-            "was_cancelled": False,
-        },
-        "metrics": {
-            "input_sequence_length": {"value": 20, "unit": "tokens"},
-            "output_sequence_length": {"value": 3, "unit": "tokens"},
-            "time_to_first_token": {"value": 2, "unit": "ms"},
-            "request_latency": {"value": 10, "unit": "ms"},
-        },
-        "error": None,
-    }
-    text = json.dumps(record).replace(
+    text = json.dumps(_aiperf_record()).replace(
         '"request_latency": {"value": 10, "unit": "ms"}',
         '"request_latency": {"value": 10, "unit": "ms"}, '
         '"request_latency": {"value": 99, "unit": "ms"}',
@@ -878,20 +870,7 @@ def test_aiperf_analysis_reports_missing_optional_package_as_unavailable(
         pytest.skip("AIPerf is installed; its successful analysis path is covered separately")
 
     export = tmp_path / "missing-reader.aiperf.jsonl"
-    export.write_text(
-        json.dumps(
-            {
-                "metadata": {"session_num": 1, "request_start_ns": 1},
-                "metrics": {
-                    "input_sequence_length": {"value": 20, "unit": "tokens"},
-                    "output_sequence_length": {"value": 3, "unit": "tokens"},
-                    "request_latency": {"value": 10, "unit": "ms"},
-                },
-                "error": None,
-            }
-        )
-        + "\n"
-    )
+    export.write_text(json.dumps(_aiperf_record()) + "\n")
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
         with pytest.raises(RuntimeFailure) as failure:
@@ -909,34 +888,51 @@ def test_aiperf_analysis_reports_missing_optional_package_as_unavailable(
 
 @pytest.mark.optional
 @pytest.mark.process
+@settings(max_examples=4, deadline=None)
+@given(whole=st.integers(0, 1_000_000), unit=st.sampled_from(["us", "µs", "ms", "s"]))
+@example(whole=100_004, unit="us")
+def test_aiperf_unit_conversion_rounds_once_to_nearest_nanosecond(whole: int, unit: str) -> None:
+    pytest.importorskip("aiperf")
+    factor = {"us": 1000, "µs": 1000, "ms": 10**6, "s": 10**9}[unit]
+    midpoint = (whole + 0.5) / factor
+    values = [math.nextafter(midpoint, 0), midpoint, math.nextafter(midpoint, math.inf)]
+    records = []
+    for value in values:
+        record = _aiperf_record()
+        record["metrics"].update(
+            request_latency={"value": value, "unit": unit},
+            time_to_first_token={"value": 0, "unit": "ns"},
+            output_sequence_length={"value": 2, "unit": "tokens"},
+        )
+        records.append(json.dumps(record))
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "requests.jsonl"
+        path.write_text("\n".join(records))
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            page = runtime.analyze(
+                "summarize_inference", [PathSource(path=str(path), format="aiperf")], {}
+            )
+        finally:
+            runtime.close()
+    for row, value in zip(page["blocks"][1]["rows"], values, strict=True):
+        observed = row["latency_ns"]
+        error = abs(Fraction(value) * factor - observed)
+        assert error <= Fraction(1, 2)
+        if error == Fraction(1, 2):
+            assert observed % 2 == 0
+        assert row["tpot_ns"] == observed
+
+
+@pytest.mark.optional
+@pytest.mark.process
 @pytest.mark.parametrize("mode", ["exact", "scaled_overflow", "giant_tokens", "giant_duration"])
 def test_aiperf_export_is_projected_without_prompts_or_repository(
     tmp_path: Path, mode: str
 ) -> None:
     pytest.importorskip("aiperf")
     export = tmp_path / "profile_export.jsonl"
-    payload: dict[str, Any] = {
-        "metadata": {
-            "session_num": 7,
-            "x_request_id": "request-7",
-            "conversation_id": "conversation-a",
-            "turn_index": 2,
-            "request_start_ns": 125,
-            "request_end_ns": 10_000_125,
-            "worker_id": "worker-0",
-            "record_processor_id": "processor-0",
-            "benchmark_phase": "profiling",
-            "was_cancelled": False,
-        },
-        "metrics": {
-            "input_sequence_length": {"value": 20, "unit": "tokens"},
-            "output_sequence_length": {"value": 3, "unit": "tokens"},
-            "time_to_first_token": {"value": 2, "unit": "ms"},
-            "request_latency": {"value": 10, "unit": "ms"},
-        },
-        "error": None,
-        "raw_prompt": "must never leave the isolated reader",
-    }
+    payload = _aiperf_record()
     metrics = payload["metrics"]
     if mode == "exact":
         metrics["input_sequence_length"]["value"] = 2**53 + 1

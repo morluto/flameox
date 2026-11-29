@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,7 +12,9 @@ from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
+    EvidenceSource,
     PathSource,
+    RequestLimits,
     RuntimeFailure,
 )
 
@@ -76,6 +79,60 @@ def _bundle(
         )
     )
     return root
+
+
+@given(
+    stem=st.text(alphabet="abcdefgh", min_size=1, max_size=8),
+    extension=st.sampled_from([".json", ".JSON", ".JsOn"]),
+)
+@settings(max_examples=8, deadline=None)
+def test_nvbench_report_membership_survives_preservation_and_restart(
+    stem: str, extension: str
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        bundle = _bundle(root / "bundle", [0.25, 0.5])
+        primary = bundle / ("results" + extension)
+        (bundle / "results.json").rename(primary)
+        source = PathSource(path=str(bundle), format="nvbench")
+        options = RequestLimits(max_rows=1)
+        operation = "summarize_benchmarks"
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            first = runtime.analyze(operation, [source], {}, limits=options)
+            saved = runtime.preserve_evidence(first["analysis_id"])
+        finally:
+            runtime.close()
+
+        (bundle / (stem + ".json")).mkdir()
+        (bundle / stem).mkdir()
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            second = runtime.analyze(
+                operation, [source], {}, limits=options, continuation=first["continuation"]
+            )
+            shutil.copyfile(primary, bundle / stem / "nested.json")
+            assert (
+                runtime.analyze(operation, [source], {}, limits=options)["blocks"]
+                == first["blocks"]
+            )
+            duplicate = bundle / "unrelated.JSON"
+            shutil.copyfile(primary, duplicate)
+            with pytest.raises(RuntimeFailure) as error:
+                runtime.analyze(operation, [source], {}, limits=options)
+            assert error.value.code == "UNSUPPORTED_FORMAT"
+            shutil.rmtree(bundle)
+            replay = runtime.analyze(
+                operation,
+                [EvidenceSource(kind="evidence", evidence_id=saved["evidence_id"])],
+                {},
+                limits=options,
+                continuation=first["continuation"],
+            )
+        finally:
+            runtime.close()
+        assert second["blocks"] == replay["blocks"]
+        assert second["blocks"][1]["rows"][0]["value_float"] == 0.5
 
 
 @pytest.mark.parametrize("type_config_index", [None, 2**63 + 42])
