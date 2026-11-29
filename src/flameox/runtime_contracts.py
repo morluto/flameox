@@ -737,7 +737,8 @@ class TorchBenchmarkRuntimeArguments(StrictModel):
         default=1, description="PyTorch intra-op threads used by the benchmark.", ge=1, le=256
     )
     cuda_event_timing: bool = Field(
-        default=False, description="Also record a separate synchronized CUDA-event series."
+        default=False,
+        description="Also record a synchronized device-event series using CUDA or ROCm/HIP.",
     )
 
 
