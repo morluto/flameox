@@ -47,6 +47,7 @@ from flameox.runtime_contracts import (
 )
 from flameox.runtime_errors import DomainError
 from flameox.source_files import (
+    InvalidDirectoryMember,
     NativeSource,
     bundle_digest,
     copy_verified_file,
@@ -295,15 +296,16 @@ class EvidenceRepository:
             return [source.path]
         try:
             return directory_files(source.path, max_files=source.directory_file_count)
+        except InvalidDirectoryMember as error:
+            raise RepositoryError(
+                "MISSING_OR_CHANGED_INPUT", "Directory membership changed before preservation."
+            ) from error
         except RuntimeFailure as error:
-            if error.code not in {"INVALID_INPUT", "LIMIT_EXCEEDED"}:
+            if error.code != "LIMIT_EXCEEDED":
                 raise
-            message = (
-                "Directory grew beyond its admitted file count."
-                if error.code == "LIMIT_EXCEEDED"
-                else "Directory members changed or could not be reverified before preservation."
-            )
-            raise RepositoryError("MISSING_OR_CHANGED_INPUT", message) from error
+            raise RepositoryError(
+                "MISSING_OR_CHANGED_INPUT", "Directory grew beyond its admitted file count."
+            ) from error
 
     @staticmethod
     def _publication_layout(
