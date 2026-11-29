@@ -28,6 +28,42 @@ from flameox.runtime_contracts import (
 )
 
 
+@settings(max_examples=8, deadline=None)
+@given(payload=st.binary(max_size=128))
+def test_directory_preview_projects_the_admitted_inventory(payload: bytes) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        bundle = root / "bundle"
+        bundle.mkdir()
+        member, extra = bundle / "member", bundle / "extra"
+        member.write_bytes(payload)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        read_rows = runtime._read_rows
+
+        def preview_during_revision(*args: Any, **kwargs: Any) -> Any:
+            member.write_bytes(payload + b"x")
+            extra.touch()
+            try:
+                return read_rows(*args, **kwargs)
+            finally:
+                member.write_bytes(payload)
+                extra.unlink()
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime, "_read_rows", preview_during_revision)
+                result = runtime.analyze("preview_artifact", [PathSource(path=str(bundle))], {})
+            assert result["blocks"][1]["rows"] == [
+                {
+                    "path": member.name,
+                    "size_bytes": len(payload),
+                    "input_sha256": result["inputs"][0]["sha256"],
+                }
+            ]
+        finally:
+            runtime.close()
+
+
 @pytest.mark.integration
 @settings(max_examples=10, deadline=None)
 @given(

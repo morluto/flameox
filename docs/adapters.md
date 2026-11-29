@@ -227,6 +227,8 @@ series. When a composite native label is successfully decomposed into named dime
 label must not remain as a redundant identity that changes with the selected axis.
 NVBench reads schema major 1 and accepts a boolean skip marker on each state. Malformed
 collection types are decode failures, and oversized collections report the applicable limit.
+The root report and each referenced sidecar are read from the admitted directory inventory.
+The reader checks each member's byte length and digest before decoding it.
 NVBench retains its raw state label if any meaningful component cannot be decoded,
 repeats a key, or conflicts with native dimensions. Such labels remain distinct
 even when their decoded numeric dimensions match.

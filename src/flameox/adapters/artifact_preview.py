@@ -5,19 +5,19 @@ from __future__ import annotations
 import csv
 import json
 from collections.abc import Iterator
-from pathlib import Path
 from typing import Any
 
 from flameox.adapters.json_preview import iter_json_rows, project_json_decimal
 from flameox.canonical import unique_json_object
 from flameox.filesystem import open_binary, open_text
-from flameox.source_files import directory_files
+from flameox.source_files import NativeSource
 
 
-def iter_preview_rows(path: Path, format_name: str) -> Iterator[dict[str, Any]]:
-    if path.is_dir():
-        for item in directory_files(path):
-            yield {"path": item.relative_to(path).as_posix(), "size_bytes": item.stat().st_size}
+def iter_preview_rows(source: NativeSource) -> Iterator[dict[str, Any]]:
+    path, format_name = source.path, source.format
+    if source.directory_members is not None:
+        for member in source.directory_members:
+            yield {"path": member.relative_path, "size_bytes": member.size_bytes}
     elif format_name == "parquet":
         from flameox.adapters.parquet import open_parquet, parquet_rows
 

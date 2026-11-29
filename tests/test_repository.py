@@ -30,6 +30,7 @@ from flameox.runtime_contracts import (
     RequestLimits,
     RuntimeFailure,
 )
+from flameox.source_files import NativeSource
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Uses literal backslash and colon in filenames")
@@ -105,8 +106,9 @@ def test_source_kind_changed_after_decoding_cannot_return_successful_analysis(
         source.write_bytes(b"")
     runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
 
-    def replaced(path: Path, format_name: str) -> Iterator[dict[str, Any]]:
-        yield from iter_preview_rows(path, format_name)
+    def replaced(admitted: NativeSource) -> Iterator[dict[str, Any]]:
+        yield from iter_preview_rows(admitted)
+        path = admitted.path
         if directory_first:
             path.rmdir()
             path.write_bytes(b"")

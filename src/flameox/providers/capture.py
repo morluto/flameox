@@ -509,10 +509,10 @@ def resolve_capture_artifacts(
             raise RuntimeFailure(
                 "INVALID_INPUT", "Node capture directory contains unexpected output"
             )
-        digest, size, directory_count = hash_path(
+        digest, size, directory_members = hash_path(
             member, max_bytes=remaining_bytes, max_files=remaining_files
         )
-        file_count = 1 if directory_count is None else directory_count
+        file_count = 1 if directory_members is None else len(directory_members)
         remaining_bytes -= size
         remaining_files -= file_count
         if file_count:
@@ -524,7 +524,7 @@ def resolve_capture_artifacts(
                     format_name,
                     provider_id,
                     f"{role}/{member.name}" if profiles else role,
-                    directory_file_count=directory_count,
+                    directory_members=directory_members,
                 )
             )
     return sources
