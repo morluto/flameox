@@ -72,10 +72,8 @@ _SLICE_QUERY = f"""
             THEN a.string_value END) AS phase,
         {_slice_identifier("correlation", "correlationId", "Correlation ID")} AS correlation_id,
         {_slice_identifier("External id", "external id")} AS external_id,
-        max(CASE WHEN a.key IN ('args.device', 'args.deviceId', 'args.Device')
-            THEN coalesce(a.string_value, cast(a.int_value AS TEXT)) END) AS device,
-        max(CASE WHEN a.key IN ('args.stream', 'args.streamId', 'args.Stream')
-            THEN coalesce(a.string_value, cast(a.int_value AS TEXT)) END) AS stream
+        {_slice_identifier("device", "deviceId", "Device")} AS device,
+        {_slice_identifier("stream", "streamId", "Stream")} AS stream
     FROM slice AS s
     LEFT JOIN args AS a ON a.arg_set_id = s.arg_set_id
     LEFT JOIN thread_track AS tt ON tt.id = s.track_id
