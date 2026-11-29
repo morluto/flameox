@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextvars
 import json
+import math
 import os
 import sys
 import threading
@@ -229,12 +230,18 @@ def _timer_samples_ns(measurement: Any, max_samples: int) -> tuple[int, ...]:
     values = getattr(measurement, "times", None)
     if not isinstance(values, list | tuple) or not values:
         raise RuntimeError("torch.utils.benchmark.Timer returned no samples")
-    samples: list[int] = []
-    for value in values[:max_samples]:
-        if not isinstance(value, float) or value < 0 or value != value:
-            raise RuntimeError("torch.utils.benchmark.Timer returned an invalid sample")
-        samples.append(round(value * 1_000_000_000))
-    return tuple(samples)
+    return tuple(
+        _sample_nanoseconds(value, scale=1_000_000_000, source="torch.utils.benchmark.Timer")
+        for value in values[:max_samples]
+    )
+
+
+def _sample_nanoseconds(value: object, *, scale: int, source: str) -> int:
+    if isinstance(value, float) and value >= 0:
+        nanoseconds = value * scale
+        if math.isfinite(nanoseconds):
+            return round(nanoseconds)
+    raise RuntimeError(f"{source} returned an invalid sample")
 
 
 def _cuda_event_samples(
@@ -261,9 +268,7 @@ def _cuda_event_samples(
         end.record()
         torch.cuda.synchronize()
         elapsed_ms = start.elapsed_time(end)
-        if not isinstance(elapsed_ms, float) or elapsed_ms < 0 or elapsed_ms != elapsed_ms:
-            raise RuntimeError("CUDA event timing returned an invalid sample")
-        samples.append(round(elapsed_ms * 1_000_000))
+        samples.append(_sample_nanoseconds(elapsed_ms, scale=1_000_000, source="CUDA event timing"))
     return device, tuple(samples)
 
 
