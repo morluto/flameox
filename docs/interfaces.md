@@ -155,7 +155,8 @@ operation/provider pairs before execution.
 `inspect_evidence` accepts an exact `evidence_id` and returns a validated, redacted projection of
 its canonical manifest inline. It includes ordered `analysis_sources`, logical source selectors,
 artifact identities, coverage, and capture/analysis status. Pass `analysis_sources` unchanged to a
-named analysis tool to replay native artifacts. The projection omits argv, environment values,
+named analysis tool to replay native artifacts. If the original input set exceeds the request limit,
+`analysis_sources` is empty. Choose a bounded subset from `logical_sources`. The projection omits argv, environment values,
 working directories, and host paths. The local CLI `evidence show` command is the explicit
 full-provenance view. Missing or corrupt evidence uses the ordinary structured tool-failure contract.
 
