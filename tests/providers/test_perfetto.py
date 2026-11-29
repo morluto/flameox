@@ -5,13 +5,14 @@ import os
 import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import PathSource, RequestLimits
+from flameox.runtime_contracts import PathSource, RequestLimits, RuntimeFailure
 
 
 def _trace_processor() -> str | None:
@@ -19,6 +20,53 @@ def _trace_processor() -> str | None:
     if configured:
         return shutil.which(configured)
     return shutil.which("trace_processor_shell") or shutil.which("trace_processor")
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@pytest.mark.parametrize("operation", ["summarize_trace", "inspect_trace_window"])
+@settings(max_examples=4, deadline=None)
+@given(duration=st.integers(1, 100))
+def test_perfetto_uses_the_admitted_bytes_for_each_query(operation: str, duration: int) -> None:
+    pytest.importorskip("perfetto")
+    if _trace_processor() is None:
+        pytest.skip("Trace Processor executable unavailable")
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        path = root / "trace"
+        written = json.dumps(
+            {
+                "traceEvents": [
+                    {"name": "work", "ph": "X", "pid": 1, "tid": 1, "ts": 1, "dur": duration}
+                ]
+            }
+        ).encode()
+        original = written + b" "
+        path.write_bytes(original)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        dispatch = runtime.workers.run_typed_sync_session
+
+        def revise_source(*args: Any, **kwargs: Any) -> Any:
+            path.write_bytes(written + b"\t")
+            return dispatch(*args, **kwargs)
+
+        args = {"start_ns": 0, "end_ns": 200_000} if operation == "inspect_trace_window" else {}
+        source = PathSource(path=str(path), format="chrome-trace")
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime.workers, "run_typed_sync_session", revise_source)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, [source], args)
+            assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            assert failure.value.message == "The worker input changed after admission."
+
+            path.write_bytes(original)
+            result = runtime.analyze(operation, [source], args)
+            (row,) = result["blocks"][1]["rows"]
+            assert row["name"] == "work"
+            assert row["dur"] == duration * 1_000
+        finally:
+            runtime.close()
 
 
 @pytest.mark.golden

@@ -2652,7 +2652,7 @@ class AnalysisRuntime:
                 return None
             return self.perfetto.analyze(
                 operation,
-                sources[0].path,
+                sources[0],
                 arguments,
                 max_rows=max_rows,
                 timeout_seconds=limits.timeout_seconds,
