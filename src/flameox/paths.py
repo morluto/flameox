@@ -25,7 +25,23 @@ def default_data_directory() -> Path:
     return base / "flameox"
 
 
+def resolve_parent_traversal(path: Path) -> Path:
+    """Resolve through the last parent step, keeping any trailing components."""
+    if ".." not in path.parts:
+        return path
+    trailing: list[str] = []
+    while path.name != "..":
+        trailing.append(path.name)
+        path = path.parent
+    # Check the native prefix before realpath can fold traversal through a file.
+    if not path.is_dir():
+        raise NotADirectoryError(str(path))
+    return path.resolve(strict=True).joinpath(*reversed(trailing))
+
+
 def normalized_relative_path(value: str) -> str:
+    # POSIX can represent raw filename bytes that the evidence manifest cannot encode.
+    value.encode("utf-8")
     path = PurePosixPath(value)
     if (
         PureWindowsPath(value).anchor
