@@ -668,6 +668,54 @@ def test_budget_counts_only_owned_regular_files(tmp_path: Path, layout: str) -> 
     assert summary.staging_growth_bytes == (0 if layout == "same" else 41)
 
 
+_REPARENTED_GROUP_PROGRAM = """
+import os, signal, sys, time
+from pathlib import Path
+
+exec(sys.argv[1])
+Path('ready').touch()
+while not Path('launch').exists():
+    time.sleep(.005)
+
+parent = os.fork()
+if parent == 0:
+    previous_parent = os.getpid()
+    child = os.fork()
+    if child == 0:
+        with open(os.devnull, 'wb') as sink:
+            os.dup2(sink.fileno(), 1)
+            os.dup2(sink.fileno(), 2)
+        while os.getppid() == previous_parent:
+            time.sleep(.005)
+        Path('reparented.pid').write_text(str(os.getpid()))
+        exec(sys.argv[2])
+        time.sleep(20)
+        os._exit(0)
+    os._exit(0)
+os.waitpid(parent, 0)
+if len(sys.argv) > 3:
+    exec(sys.argv[3])
+time.sleep(20)
+"""
+
+
+def _settle_group_fixture(pid_path: Path) -> None:
+    if pid_path.exists() and process_is_alive(child := int(pid_path.read_text())):
+        with suppress(psutil.NoSuchProcess):
+            process = psutil.Process(child)
+            if _REPARENTED_GROUP_PROGRAM in process.cmdline():
+                process.kill()
+
+
+async def _release_group_fixture(root: Path) -> None:
+    while not (root / "ready").exists():
+        await anyio.sleep(0.005)
+    # The initial broker sample runs before the process opens this gate.
+    await anyio.sleep(0.1)
+    (root / "launch").touch()
+    await wait_for_pid_file(root / "reparented.pid")
+
+
 @pytest.mark.anyio
 @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX process groups and reparenting")
 @settings(max_examples=4, deadline=None)
@@ -676,38 +724,12 @@ async def test_cancellation_settles_a_reparented_group_member(exit_code: int) ->
     with TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         pid_path = root / "reparented.pid"
-        program = """
-import os, signal, sys, time
-from pathlib import Path
-
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(int(sys.argv[1])))
-Path('ready').touch()
-while not Path('launch').exists():
-    time.sleep(.005)
-
-parent = os.fork()
-if parent == 0:
-    reaper = os.getpid()
-    child = os.fork()
-    if child == 0:
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        with open(os.devnull, 'wb') as sink:
-            os.dup2(sink.fileno(), 1)
-            os.dup2(sink.fileno(), 2)
-        while os.getppid() == reaper:
-            time.sleep(.005)
-        Path('reparented.pid').write_text(str(os.getpid()))
-        time.sleep(20)
-        os._exit(0)
-    os._exit(0)
-os.waitpid(parent, 0)
-time.sleep(20)
-"""
         execution = request(
             root,
             "-c",
-            program,
-            str(exit_code),
+            _REPARENTED_GROUP_PROGRAM,
+            f"signal.signal(signal.SIGTERM, lambda *_: sys.exit({exit_code}))",
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
             timeout_seconds=None,
             resource_policy=ResourcePolicy(
                 filesystem_path=root, minimum_free_bytes=0, sampling_interval_ms=10_000
@@ -717,12 +739,7 @@ time.sleep(20)
             with anyio.fail_after(8), anyio.CancelScope() as scope:
 
                 async def request_cancellation() -> None:
-                    while not (root / "ready").exists():
-                        await anyio.sleep(0.005)
-                    # The first process sample runs while the root waits for this marker.
-                    await anyio.sleep(0.1)
-                    (root / "launch").touch()
-                    await wait_for_pid_file(pid_path)
+                    await _release_group_fixture(root)
                     scope.cancel()
 
                 async with anyio.create_task_group() as group:
@@ -736,8 +753,71 @@ time.sleep(20)
             assert cancelled.value.process.cleanup_complete
             assert not process_is_alive(child)
         finally:
-            if pid_path.exists() and process_is_alive(child := int(pid_path.read_text())):
-                with suppress(psutil.NoSuchProcess):
-                    process = psutil.Process(child)
-                    if program in process.cmdline():
-                        process.kill()
+            _settle_group_fixture(pid_path)
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX group signals")
+@pytest.mark.parametrize("deliver_signal", [True, False], ids=["delayed", "unconfirmed"])
+async def test_group_cleanup_preserves_receipt_while_signal_is_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deliver_signal: bool
+) -> None:
+    pid_path = tmp_path / "reparented.pid"
+    exit_after_reparent = """
+while not Path('reparented.pid').exists():
+    time.sleep(.005)
+print('captured output', flush=True)
+sys.exit(7)
+"""
+    execution = request(
+        tmp_path,
+        "-c",
+        _REPARENTED_GROUP_PROGRAM,
+        "",
+        "",
+        exit_after_reparent,
+        resource_policy=ResourcePolicy(
+            filesystem_path=tmp_path, minimum_free_bytes=0, sampling_interval_ms=10_000
+        ),
+    )
+    group_id: int | None = None
+    probes = 0
+    killpg = os.killpg
+
+    async def observe_root(pid: int) -> None:
+        nonlocal group_id
+        group_id = pid
+
+    def defer_group_signal(pid: int, sig: int) -> None:
+        nonlocal probes
+        if pid == group_id:
+            if sig == signal.SIGKILL:
+                return
+            if sig == 0:
+                probes += 1
+                if deliver_signal and probes == 3:
+                    killpg(pid, signal.SIGKILL)
+        killpg(pid, sig)
+
+    monkeypatch.setattr(os, "killpg", defer_group_signal)
+    try:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(_release_group_fixture, tmp_path)
+            if deliver_signal:
+                outcome = await SubprocessBroker().run(execution, on_started=observe_root)
+                assert outcome.process.cleanup_complete is True
+                assert outcome.process.termination == ExitedProcessTermination(exit_code=7)
+                assert outcome.stdout == b"captured output\n"
+                assert not process_is_alive(int(pid_path.read_text()))
+            else:
+                with pytest.raises(ProcessExecutionError) as failure:
+                    await SubprocessBroker().run(execution, on_started=observe_root)
+                error = failure.value
+                assert error.code is ErrorCode.EXECUTION_FAILURE
+                assert error.process.cleanup_complete is False
+                assert error.process.termination == ExitedProcessTermination(exit_code=7)
+                assert error.stdout == b"captured output\n"
+                assert process_is_alive(int(pid_path.read_text()))
+            assert probes >= 3
+    finally:
+        _settle_group_fixture(pid_path)

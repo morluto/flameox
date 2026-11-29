@@ -314,6 +314,10 @@ class _ResourcePolicyExceeded(Exception):
         self.cause = cause
 
 
+class _ProcessCleanupIncomplete(Exception):
+    """The root exited before cleanup of its descendants could be confirmed."""
+
+
 class SubprocessBroker:
     _MAX_OBSERVED_PROCESSES = 10_000
 
@@ -558,7 +562,7 @@ class SubprocessBroker:
                     await self._wait_root_exit(process)
                     stop_observation.set()
                     if not await self._terminate(process, request, tracked_descendants):
-                        raise OSError("Descendant cleanup did not complete")
+                        raise _ProcessCleanupIncomplete
                     assert process.returncode is not None
                     return process.returncode
 
@@ -592,39 +596,44 @@ class SubprocessBroker:
                 retention.mark_incomplete()
             console = await finish_console(retention)
             retryable = False
+            failure_cause: ProcessCancellationCause | None
             if isinstance(exc, TimeoutError):
-                cause = ProcessCancellationCause.TIMEOUT
+                failure_cause = ProcessCancellationCause.TIMEOUT
                 code = ErrorCode.EXECUTION_TIMEOUT
                 message = f"Process exceeded {request.timeout_seconds} seconds."
                 retryable = True
             elif isinstance(exc, OutputLimitExceeded):
-                cause = ProcessCancellationCause.OUTPUT_LIMIT
+                failure_cause = ProcessCancellationCause.OUTPUT_LIMIT
                 code = ErrorCode.LIMIT_EXCEEDED
                 message = f"Process output exceeded {request.max_output_bytes} bytes."
             elif isinstance(exc, _ResourcePolicyExceeded):
-                cause = exc.cause
+                failure_cause = exc.cause
                 resources = exc.summary
                 code = (
                     ErrorCode.EXECUTION_FAILURE
-                    if cause is ProcessCancellationCause.WRITABLE_SCAN_UNAVAILABLE
+                    if failure_cause is ProcessCancellationCause.WRITABLE_SCAN_UNAVAILABLE
                     else ErrorCode.LIMIT_EXCEEDED
                 )
-                message = _RESOURCE_FAILURE_MESSAGES[cause]
+                message = _RESOURCE_FAILURE_MESSAGES[failure_cause]
             elif isinstance(exc, OutputSinkFailure):
-                cause = ProcessCancellationCause.IO_FAILURE
+                failure_cause = ProcessCancellationCause.IO_FAILURE
                 code = ErrorCode.EXECUTION_FAILURE
                 message = "Process output could not be written to the request-owned sink."
+            elif isinstance(exc, _ProcessCleanupIncomplete):
+                failure_cause = None
+                code = ErrorCode.EXECUTION_FAILURE
+                message = "Descendant cleanup could not be confirmed."
             elif isinstance(exc, asyncio.CancelledError):
-                cause = ProcessCancellationCause.CALLER_CANCELLED
+                failure_cause = ProcessCancellationCause.CALLER_CANCELLED
             else:
                 raise
             failure_process = ProcessResult(
                 termination=process_termination_from_returncode(process.returncode),
                 wall_time_ns=time.monotonic_ns() - started,
-                cancellation_cause=cause,
+                cancellation_cause=failure_cause,
                 cleanup_complete=cleanup_complete,
                 observed_output_bytes=output_budget.observed_bytes
-                if cause is ProcessCancellationCause.OUTPUT_LIMIT
+                if failure_cause is ProcessCancellationCause.OUTPUT_LIMIT
                 else None,
                 peak_rss_bytes=resources.peak_rss_bytes if resources is not None else None,
                 resources=resources,
