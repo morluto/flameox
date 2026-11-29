@@ -22,7 +22,7 @@ from flameox.providers.preparation import PY_SPY_VERSION
 
 
 def _install_metadata(root: Path, name: str, version: str | None, fields: list[str]) -> None:
-    info = root / f"{name}-{version or '0'}.dist-info"
+    info = root / f"{name}-0.dist-info"
     info.mkdir()
     headers = ["Metadata-Version: 2.3", f"Name: {name}"]
     if version is not None:
@@ -64,14 +64,23 @@ def test_active_environment_requires_the_release_extra_and_matching_dependencies
     assert active_provider_status(["memray"]) == expected
 
 
+_OVERSIZED_RELEASE_COMPONENT = "1." + "9" * 641
+
+
 @given(
-    versions=st.lists(st.sampled_from([None, "", "bad", "0", "1"]), min_size=1, max_size=3),
+    versions=st.lists(
+        st.sampled_from([None, "", "bad", _OVERSIZED_RELEASE_COMPONENT, "0", "1"]),
+        min_size=1,
+        max_size=3,
+    ),
     constrained=st.booleans(),
 )
 @example(versions=[""], constrained=False)
 @example(versions=["bad"], constrained=False)
 @example(versions=["bad"], constrained=True)
 @example(versions=["bad", None], constrained=True)
+@example(versions=[_OVERSIZED_RELEASE_COMPONENT, None], constrained=True)
+@example(versions=[_OVERSIZED_RELEASE_COMPONENT, "0"], constrained=True)
 def test_active_dependencies_distinguish_invalid_metadata_from_a_known_mismatch(
     versions: list[str | None], constrained: bool
 ) -> None:
@@ -85,10 +94,15 @@ def test_active_dependencies_distinguish_invalid_metadata_from_a_known_mismatch(
                 _install_metadata(root, name, version or None, [])
         _install_metadata(root, "flameox", __version__, fields)
         patch.syspath_prepend(directory)
-        observed = active_provider_status(["memray"])
+        previous_limit = sys.get_int_max_str_digits()
+        try:
+            sys.set_int_max_str_digits(640)
+            observed = active_provider_status(["memray"])
+        finally:
+            sys.set_int_max_str_digits(previous_limit)
     if None in versions or (constrained and "0" in versions):
         assert observed is ProviderActivation.RESTART_REQUIRED
-    elif "" in versions or "bad" in versions:
+    elif any(version in {"", "bad", _OVERSIZED_RELEASE_COMPONENT} for version in versions):
         assert observed is ProviderActivation.UNKNOWN
     else:
         assert observed is ProviderActivation.READY

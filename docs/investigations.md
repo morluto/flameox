@@ -84,6 +84,7 @@ causal performance change.
 For pyperf, the selected axis comes from each run’s native metadata. Runs with different
 coordinates remain separate when they use the same benchmark name and loop count.
 
+The omission count includes each measured sample whose value or selected coordinate is ineligible. Warmups are excluded.
 Scaling uses stable positive means to avoid overflow from adding finite samples before averaging.
 It omits measurements outside its finite numeric range and reports the omission; a series without
 enough remaining points is inconclusive. Benchmark comparison returns a typed `LIMIT_EXCEEDED`
@@ -100,7 +101,10 @@ measured callable. Duplicate configuration keys are invalid even when both value
 The host timer synchronizes the current PyTorch accelerator before each clock reading when one
 is available. The series records this as `device_synchronize`, including on MPS.
 Integral JSON numbers such as `2.0` are valid sample and thread counts. Enabling CUDA-event
-timing adds a device series alongside the host series.
+timing adds a device series alongside the host series. ROCm builds of PyTorch use the
+`.hip_event` suffix, `hip_event` clock and `hip` device type. Both run with the requested intra-op
+thread count. Each series records it as `intra_op_threads`. Comparison and scaling group
+series by this count. Older exports with an unknown count group only with each other.
 
 Comparison and scaling aggregate native samples into per-series summaries inside their
 bounded readers. The sample population may therefore exceed the result-row page size without being
