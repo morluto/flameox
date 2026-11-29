@@ -23,6 +23,25 @@ _OPERATION_TABLE_PREFIXES = (
     "VULKAN",
     "DX12",
 )
+# These tables describe or link recorded operations. Their rows are not additional events.
+_OPERATION_LOOKUP_TABLES = {
+    "MPI_COMMUNICATORS",
+    "MPI_RANKS",
+    "NVTXT_META_EVENTS",
+    "NVTX_EVENTS_PAYLOAD_SCHEMAS",
+    "NVTX_PAYLOAD_ENUM_ENTRIES",
+    "NVTX_PAYLOAD_ENUMS",
+    "NVTX_PAYLOAD_SCHEMA_ENTRIES",
+    "NVTX_PAYLOAD_SCHEMA_RELATIONS",
+    "NVTX_PAYLOAD_SCHEMAS",
+    "NVTX_SCOPES",
+    "NVTX_SEMANTICS_CORRELATION",
+    "NVTX_SEMANTICS_COUNTER",
+    "OSRT_ARGUMENTS",
+    "OSRT_CALLCHAINS",
+    "OSRT_FILE_ACCESS_DESCRIPTORS",
+    "VULKAN_MEMORY_TYPES",
+}
 _ACCELERATOR_TABLE_PREFIXES = (
     "CUDA_GPU_",
     "CUDA_KERNEL",
@@ -68,7 +87,10 @@ class NsightSystemsParquetProvider:
             ]
         elif operation == "summarize_trace_operations":
             files = [
-                file for file in files if file.stem.upper().startswith(_OPERATION_TABLE_PREFIXES)
+                file
+                for file in files
+                if (name := file.stem.upper()).startswith(_OPERATION_TABLE_PREFIXES)
+                and name not in _OPERATION_LOOKUP_TABLES
             ]
         elif operation == "summarize_trace_lifecycle":
             files = [
@@ -109,7 +131,10 @@ class NsightSystemsParquetProvider:
         ]
         if no_accelerator_activity:
             limitations.append("no_accelerator_activity_observed")
-        if operation in {"summarize_trace_operations", "summarize_trace_lifecycle"} and not files:
+        if (
+            operation in {"summarize_trace_operations", "summarize_trace_lifecycle"}
+            and observed == 0
+        ):
             limitations.append(f"no_{operation.removeprefix('summarize_trace_')}_activity_observed")
         metrics: dict[str, Any] = {"table_count": len(tables), "row_count": observed}
         if operation == "inspect_gpu_launches":
