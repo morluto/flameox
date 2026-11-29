@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 from pydantic import Field, TypeAdapter
 
 from flameox.models import ContractModel
+from flameox.workers.input_file import WorkerInputFile
 from flameox.workers.protocol import WorkerDefinition, WorkerOperationId, WorkerOutputFile
 
 AIPERF_NATIVE_MODEL: Literal["aiperf.common.models.MetricRecordInfo"] = (
@@ -28,7 +29,7 @@ type AIPerfErrorCategory = Literal[
 
 
 class AIPerfWorkerRequest(ContractModel):
-    artifact_path: str = Field(min_length=1, max_length=4_096)
+    source: WorkerInputFile
     max_rows: Annotated[int, Field(gt=0, le=1_000_000)]
     max_line_bytes: Annotated[int, Field(gt=0, le=4 * 1024 * 1024)]
 
@@ -69,5 +70,5 @@ AIPERF_WORKER = WorkerDefinition(
     request=TypeAdapter(AIPerfWorkerRequest),
     response=TypeAdapter(AIPerfWorkerResult),
     name="AIPerf",
-    implementation="flameox.workers.aiperf/v1",
+    implementation="flameox.workers.aiperf/v2",
 )

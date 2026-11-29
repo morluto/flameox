@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from io import BytesIO
-from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
@@ -10,12 +9,14 @@ from pydantic import ValidationError
 from flameox.canonical import canonical_identity_bytes, digest_model
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.providers.inference_comparison import compare_inference_metric
+from flameox.source_files import NativeSource
 from flameox.workers.aiperf_contract import (
     AIPERF_WORKER,
     AIPerfProjectionRow,
     AIPerfWorkerRequest,
 )
 from flameox.workers.harness import IsolatedWorkerHarness
+from flameox.workers.input_file import WorkerInputFile
 
 _PROJECTED_LINE_BYTES = 16 * 1024
 
@@ -43,7 +44,7 @@ class AIPerfProvider:
 
     def analyze(
         self,
-        path: Path,
+        source: NativeSource,
         *,
         max_rows: int,
         timeout_seconds: float,
@@ -53,7 +54,9 @@ class AIPerfProvider:
         with self.harness.run_typed_sync_session(
             AIPERF_WORKER,
             AIPerfWorkerRequest(
-                artifact_path=str(path),
+                source=WorkerInputFile(
+                    path=str(source.path), sha256=source.sha256, byte_length=source.size_bytes
+                ),
                 max_rows=max_rows,
                 max_line_bytes=1024 * 1024,
             ),

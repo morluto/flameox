@@ -204,6 +204,8 @@ def _execute_request[RequestT, ResponseT](
 
 
 def _failure_kind(code: ErrorCode) -> WorkerFailureKind:
+    if code is ErrorCode.MISSING_OR_CHANGED_INPUT:
+        return WorkerFailureKind.INPUT_UNAVAILABLE
     if code is ErrorCode.UNAVAILABLE_CAPABILITY:
         return WorkerFailureKind.PROVIDER_UNAVAILABLE
     if code in {

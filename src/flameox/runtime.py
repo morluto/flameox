@@ -2544,7 +2544,7 @@ class AnalysisRuntime:
                 and operation == "summarize_inference"
             ):
                 return self.aiperf.analyze(
-                    sources[0].path,
+                    sources[0],
                     max_rows=max_rows,
                     timeout_seconds=limits.timeout_seconds,
                     maximum_rss_bytes=limits.max_memory_bytes,
@@ -2555,7 +2555,7 @@ class AnalysisRuntime:
             ):
                 analyses = [
                     self.aiperf.analyze(
-                        source.path,
+                        source,
                         max_rows=max_rows,
                         timeout_seconds=limits.timeout_seconds,
                         maximum_rss_bytes=limits.max_memory_bytes,
@@ -2646,6 +2646,8 @@ class AnalysisRuntime:
                 if isinstance(error, ProcessExecutionError)
                 else "LIMIT_EXCEEDED"
                 if error.code is ErrorCode.LIMIT_EXCEEDED
+                else "MISSING_OR_CHANGED_INPUT"
+                if error.code is ErrorCode.MISSING_OR_CHANGED_INPUT
                 else "DECODE_FAILURE"
             )
             raise RuntimeFailure(
