@@ -32,6 +32,7 @@ class AIPerfWorkerRequest(ContractModel):
     source: WorkerInputFile
     max_rows: Annotated[int, Field(gt=0, le=1_000_000)]
     max_line_bytes: Annotated[int, Field(gt=0, le=4 * 1024 * 1024)]
+    max_projection_bytes: Annotated[int, Field(strict=True, gt=0, le=64 * 1024 * 1024)]
 
 
 class AIPerfProjectionRow(ContractModel):
