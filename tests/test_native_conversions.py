@@ -123,6 +123,8 @@ def test_native_export_failure_discards_partial_files_and_retry_reuses_success(
         ("output-root", "xcrun"),
         ("output-directory", "perf"),
         ("output-directory", "xcrun"),
+        ("read-export-file", "xcrun"),
+        ("read-export-directory", "nsys"),
     ],
 )
 @settings(max_examples=3, deadline=None)
@@ -136,29 +138,38 @@ def test_native_converter_io_failure_preserves_input_and_allows_retry(
         root = Path(directory).resolve()
         uses_tree = converter == "xcrun"
         tool = root / converter
-        source = root / ("native.trace" if uses_tree else "perf.data")
+        format_name = {"perf": "perf-data", "xcrun": "xctrace", "nsys": "nsys-rep"}[converter]
+        source = root / format_name
         if uses_tree:
             source.mkdir()
         native = source / "member" if uses_tree else source
         native.write_bytes(payload)
         ran = root / "ran"
+        table = root / "output.parquet"
+        if converter == "nsys":
+            pq.write_table(pa.table({"start_ns": [1]}), table)
         tool.write_text(f"""#!{sys.executable}
 from pathlib import Path
-import sys
+import shutil, sys
 
 Path({str(ran)!r}).touch()
-if {uses_tree!r}:
-    out = Path(sys.argv[sys.argv.index('--output') + 1])
-    out.write_text('<trace><run name="unit"/></trace>')
-else:
+if {converter!r} == "perf":
     print(' 1 unit+0x0')
+else:
+    out = Path(sys.argv[sys.argv.index('--output') + 1])
+    if {converter!r} == "xcrun":
+        out.write_text('<trace><run name="unit"/></trace>')
+    else:
+        out = out.with_suffix('.parquetdir')
+        out.mkdir()
+        shutil.copyfile({str(table)!r}, out / 'CUDA_GPU_KERN_SUM.parquet')
 """)
         tool.chmod(0o755)
         settings.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         fault = OSError(reason, "test native staging storage failure")
-        operation = "summarize_trace" if uses_tree else "rank_cpu_hotspots"
-        sources = [PathSource(path=str(source), format="xctrace" if uses_tree else "perf-data")]
+        operation = "rank_cpu_hotspots" if converter == "perf" else "summarize_trace"
+        sources = [PathSource(path=str(source), format=format_name)]
         output_root = runtime.scratch / "conversions"
         disk_usage, mkdtemp, mkdir = shutil.disk_usage, tempfile.mkdtemp, Path.mkdir
         open_regular = BoundedFileSystem.open_regular
@@ -191,7 +202,9 @@ else:
         def open_file(
             fs: BoundedFileSystem, path: Path, **kwargs: Any
         ) -> AbstractContextManager[int]:
-            if stage == "verify-file" and is_staged(path):
+            if (stage == "verify-file" and is_staged(path)) or (
+                stage == "read-export-file" and path.is_relative_to(output_root)
+            ):
                 raise fault
             return open_regular(fs, path, **kwargs)
 
@@ -200,7 +213,9 @@ else:
 
         def enumerate_files(path: Path, *, max_files: int | None = None) -> list[Path]:
             with pytest.MonkeyPatch.context() as scan:
-                if stage == "verify-tree" and is_staged(path):
+                if (stage == "verify-tree" and is_staged(path)) or (
+                    stage == "read-export-directory" and path.is_relative_to(output_root)
+                ):
                     scan.setattr(os, "scandir", unreadable_directory)
                 return directory_files(path, max_files=max_files)
 
@@ -214,7 +229,7 @@ else:
                 with pytest.raises(RuntimeFailure) as failure:
                     runtime.analyze(operation, sources, {})
                 assert failure.value.code == "IO_FAILURE"
-            assert ran.exists() == stage.startswith("verify-")
+            assert ran.exists() == stage.startswith(("verify-", "read-export-"))
             assert native.read_bytes() == payload
             assert not list(runtime.scratch.glob("native-input-*"))
             assert not output_root.exists() or not list(output_root.iterdir())
