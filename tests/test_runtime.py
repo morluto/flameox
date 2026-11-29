@@ -4,6 +4,8 @@ import asyncio
 import json
 import os
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -13,6 +15,8 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from flameox.execution import ExecutionOutcome, ExecutionRequest
+from flameox.filesystem import BoundedFileSystem
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     CaptureTarget,
@@ -104,42 +108,66 @@ def test_profile_capture_still_rejects_experiments_before_execution(
     assert not marker.exists()
 
 
+@pytest.mark.process
+@pytest.mark.parametrize("merged_entries", [31, 32, 33])
+@settings(max_examples=4, deadline=None)
+@given(base_entries=st.integers(8, 25), overridden_entries=st.integers(1, 5))
 def test_experiment_environment_limit_applies_after_overrides_are_merged(
-    tmp_path: Path,
+    merged_entries: int, base_entries: int, overridden_entries: int
 ) -> None:
-    async def exercise() -> None:
-        runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-        try:
-            with pytest.raises(RuntimeFailure) as failure:
-                await runtime.capture_and_analyze(
-                    CaptureTarget(
-                        argv=[sys.executable, "-c", "pass"],
-                        cwd=str(tmp_path),
-                        provider_id="direct",
-                        environment={f"TARGET_{index}": "value" for index in range(32)},
-                    ),
-                    "preview_artifact",
-                    experiment=ExperimentDesign(
-                        cases=[
-                            ExperimentCase(
-                                name="baseline",
-                                environment={f"CASE_{index}": "value" for index in range(32)},
-                            ),
-                            ExperimentCase(name="candidate"),
-                        ],
-                        blocks=1,
-                        seed=1,
-                        metric="wall_time_ns",
-                        estimand="median_difference",
-                        practical_threshold=0,
-                    ),
-                )
-        finally:
-            runtime.close()
+    base = {f"CAPTURE_TEST_{index}": "target" for index in range(base_entries)}
+    case = {f"CAPTURE_TEST_{index}": "case" for index in range(overridden_entries)}
+    case.update({f"CAPTURE_TEST_{index}": "new" for index in range(base_entries, merged_entries)})
+    assert len(base.keys() | case.keys()) == merged_entries
 
-        assert failure.value.code == "INVALID_INPUT"
+    with TemporaryDirectory() as temp:
+        root = Path(temp)
+        marker = root / "executed"
+        target = CaptureTarget(
+            argv=[
+                sys.executable,
+                "-c",
+                "import os\nfrom pathlib import Path\n"
+                "with Path('executed').open('a') as marker:\n"
+                "    print(os.environ['CAPTURE_TEST_0'], file=marker)\n"
+                "print('result')",
+            ],
+            cwd=str(root),
+            provider_id="direct",
+            environment=base,
+        )
+        design = ExperimentDesign(
+            cases=[
+                ExperimentCase(name="baseline"),
+                ExperimentCase(name="candidate", environment=case),
+            ],
+            blocks=1,
+            seed=1,
+            metric="wall_time_ns",
+            estimand="median_difference",
+            practical_threshold=0,
+        )
 
-    anyio.run(exercise)
+        async def exercise() -> None:
+            runtime = AnalysisRuntime(evidence_directory=root / "store")
+            try:
+                if merged_entries > 32:
+                    with pytest.raises(RuntimeFailure) as failure:
+                        await runtime.capture_and_analyze(
+                            target, "preview_artifact", experiment=design
+                        )
+                    assert failure.value.code == "INVALID_INPUT"
+                    assert not marker.exists()
+                else:
+                    result = await runtime.capture_and_analyze(
+                        target, "preview_artifact", experiment=design
+                    )
+                    assert result["capture"]["outcome"]["succeeded_count"] == 2
+                    assert sorted(marker.read_text().splitlines()) == ["case", "target"]
+            finally:
+                runtime.close()
+
+        anyio.run(exercise)
 
 
 @pytest.mark.process
@@ -380,6 +408,69 @@ def test_direct_capture_reports_progress_and_preserves_native_output(
             runtime.close()
 
     anyio.run(exercise)
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("growth", [1, 20_480])
+def test_capture_never_hashes_a_stream_larger_than_its_settled_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: str, growth: int
+) -> None:
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    broker_run = runtime.broker.run
+    native_open = BoundedFileSystem.open_regular
+    grown_path: Path | None = None
+    opened_for_hashing = False
+
+    async def grow_after_settlement(
+        request: ExecutionRequest, **callbacks: Any
+    ) -> ExecutionOutcome:
+        nonlocal grown_path
+        result = await broker_run(request, **callbacks)
+        output = result.output_sink
+        assert output is not None
+        grown_path, settled = (
+            (output.stdout_path, output.stdout_bytes)
+            if stream == "stdout"
+            else (output.stderr_path, output.stderr_bytes)
+        )
+        assert grown_path.stat().st_size == settled == 3
+        with grown_path.open("ab") as handle:
+            handle.write(b"x" * growth)
+        return result
+
+    @contextmanager
+    def observe_input(fs: BoundedFileSystem, path: Path, **options: Any) -> Iterator[int]:
+        nonlocal opened_for_hashing
+        with native_open(fs, path, **options) as descriptor:
+            if path == grown_path:
+                opened_for_hashing = True
+            yield descriptor
+
+    monkeypatch.setattr(runtime.broker, "run", grow_after_settlement)
+    monkeypatch.setattr(BoundedFileSystem, "open_regular", observe_input)
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            anyio.run(
+                runtime.capture_and_analyze,
+                CaptureTarget(
+                    argv=[
+                        sys.executable,
+                        "-c",
+                        "import sys; sys.stdout.buffer.write(b'ok\\n'); "
+                        "sys.stderr.buffer.write(b'ok\\n')",
+                    ],
+                    cwd=str(tmp_path),
+                    provider_id="direct",
+                    console_output="full",
+                ),
+                "preview_artifact",
+            )
+        assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+        assert grown_path is not None
+        assert not opened_for_hashing
+    finally:
+        runtime.close()
 
 
 @pytest.mark.process

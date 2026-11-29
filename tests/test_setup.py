@@ -91,15 +91,20 @@ def test_json_launcher_lifecycle_preserves_neighbors_and_current_bytes(
 
 
 @settings(max_examples=20, deadline=None)
-@given(st.integers(1, 999999), st.integers(-600, 600))
-@example(1, 400)
-def test_setup_and_update_preserve_unrelated_json_tokens(mantissa: int, exponent: int) -> None:
+@given(st.integers(1, 999999), st.integers(-600, 600), st.sampled_from(["\u2028", "\u2029"]))
+@example(1, 400, "\u2028")
+def test_setup_and_update_preserve_unrelated_json_tokens(
+    mantissa: int, exponent: int, separator: str
+) -> None:
     with TemporaryDirectory() as directory:
         home = Path(directory)
         path = SetupClient.CURSOR.active_config_path(home)
         path.parent.mkdir(parents=True)
-        neighbor = f'"scale" : {mantissa}.0000000000000000001e{exponent}'
-        path.write_text("{" + neighbor + ',"mcpServers":{}}')
+        neighbor = f'"work{separator}scale" : {mantissa}.0000000000000000001e{exponent}'
+        previous = json.dumps(
+            {"flameox": {"command": f"old{separator}launcher"}}, ensure_ascii=False
+        )
+        path.write_text("{" + neighbor + ',"mcpServers":' + previous + "}")
         apply_client_setup(plan_client_setup([SetupClient.CURSOR], [], home=home))
         assert neighbor in path.read_text()
         (installation,) = read_client_installations([SetupClient.CURSOR], home=home)
@@ -493,15 +498,67 @@ def test_hard_linked_configurations_publish_each_clients_registration(
     assert not cursor.samefile(opencode)
 
 
-def test_missing_case_variant_registrations_follow_the_host_filesystem(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("nested", [".claude.json/inside.json", ".claude.json/more/inside.json"])
+def test_setup_rejects_file_and_parent_destinations_before_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: str, reverse: bool
 ) -> None:
-    shared = tmp_path / ".claude.json"
-    other = tmp_path / ".CLAUDE.JSON"
-    shared.touch()
-    aliases = other.exists()
-    shared.unlink()
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(tmp_path / nested))
+    clients = [SetupClient.CLAUDE, SetupClient.OPENCODE]
+    with pytest.raises(SetupFailure, match="directory"):
+        plan_client_setup(clients[::-1] if reverse else clients, [], home=tmp_path)
+    assert not (tmp_path / ".claude.json").exists()
+
+
+@pytest.mark.parametrize(
+    "ancestor_kind", ["file", "symlink_to_file", "dangling_symlink", "directory_symlink"]
+)
+def test_setup_revalidates_existing_ancestor_before_any_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ancestor_kind: str
+) -> None:
+    ancestor = tmp_path / "selected"
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(ancestor / "nested" / "opencode.jsonc"))
+    clients = [SetupClient.CURSOR, SetupClient.OPENCODE]
+    plans = plan_client_setup(clients, [], home=tmp_path)
+    if ancestor_kind == "file":
+        ancestor.write_text("occupied")
+    else:
+        target = tmp_path / "target"
+        if ancestor_kind == "symlink_to_file":
+            target.write_text("occupied")
+        elif ancestor_kind == "directory_symlink":
+            target.mkdir()
+        try:
+            ancestor.symlink_to(target, target_is_directory=ancestor_kind == "directory_symlink")
+        except (OSError, NotImplementedError):
+            pytest.skip("The filesystem does not allow symlinks")
+    if ancestor_kind == "directory_symlink":
+        apply_client_setup(plan_client_setup(clients, [], home=tmp_path))
+        assert plans[0].path.is_file()
+        assert (target / "nested" / "opencode.jsonc").is_file()
+        return
+    with pytest.raises(SetupFailure, match="directory"):
+        plan_client_setup(clients, [], home=tmp_path)
+    with pytest.raises(SetupFailure, match="directory"):
+        apply_client_setup(plans)
+    assert not plans[0].path.exists()
+
+
+@pytest.mark.parametrize("parent", ["Clients", "Café"])
+def test_missing_case_variant_registrations_follow_the_host_filesystem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parent: str
+) -> None:
+    directory = tmp_path / parent
+    other_directory = tmp_path / parent.lower()
+    directory.mkdir()
+    aliases = other_directory.exists()
+    directory.rmdir()
+    shared = directory / ".claude.json"
+    other = other_directory / ".CLAUDE.JSON"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(directory))
     monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
     monkeypatch.setenv("OPENCODE_CONFIG", str(other))
     clients = [SetupClient.CLAUDE, SetupClient.OPENCODE]
@@ -598,24 +655,31 @@ def test_codex_remote_settings_never_become_a_mixed_stdio_registration(
 
 
 @pytest.mark.parametrize(
-    ("client", "remote"),
+    ("client", "field", "value", "nested"),
     [
-        (SetupClient.CLAUDE, {"type": "http", "url": "https://private.invalid/"}),
-        (SetupClient.CLAUDE, {"type": "sse", "url": "https://private.invalid/"}),
-        (SetupClient.GEMINI, {"url": "https://private.invalid/"}),
-        (SetupClient.GEMINI, {"httpUrl": "https://private.invalid/"}),
-        (SetupClient.GEMINI, {"type": "http", "url": "https://private.invalid/"}),
-        (SetupClient.GEMINI, {"type": "sse", "url": "https://private.invalid/"}),
+        (SetupClient.CLAUDE, "type", "http", False),
+        (SetupClient.CLAUDE, "type", "sse", False),
+        (SetupClient.GEMINI, "url", "https://private.invalid/", False),
+        (SetupClient.GEMINI, "httpUrl", "https://private.invalid/", False),
+        (SetupClient.GEMINI, "type", "http", False),
+        (SetupClient.GEMINI, "type", "sse", False),
+        (SetupClient.CURSOR, "url", "https://private.invalid/", False),
+        (SetupClient.ANTIGRAVITY, "url", "https://private.invalid/", False),
+        (SetupClient.ANTIGRAVITY, "serverUrl", "https://private.invalid/", False),
+        (SetupClient.OPENCODE, "type", "remote", False),
+        (SetupClient.OPENCODE, "type", "remote", True),
+        (SetupClient.OPENCODE, "url", "https://private.invalid/", True),
     ],
 )
 def test_native_remote_selection_is_checked_even_with_a_matching_local_pin(
-    tmp_path: Path, client: SetupClient, remote: dict[str, str]
+    tmp_path: Path, client: SetupClient, field: str, value: str, nested: bool
 ) -> None:
     (plan,) = plan_client_setup([client], [], home=tmp_path)
     local = json.loads(plan.content)[client.server_section]["flameox"]
     plan.path.parent.mkdir(exist_ok=True, parents=True)
-    for registration in (remote, local | remote):
-        source = json.dumps({client.server_section: {"flameox": registration}})
+    for registration in ({field: value}, local | {field: value}):
+        section = {"flameox": registration}
+        source = json.dumps({client.server_section: {"servers": section} if nested else section})
         plan.path.write_text(source)
         with pytest.raises(SetupFailure, match="transport") as setup:
             plan_client_setup([client], [], home=tmp_path)
@@ -634,3 +698,47 @@ def test_claude_stdio_registration_can_keep_unrelated_url_metadata(tmp_path: Pat
     plan.path.write_text(json.dumps(document))
     assert plan_client_setup([client], [], home=tmp_path)[0].action == "already_current"
     assert len(read_client_installations([client], home=tmp_path)) == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses native symlink and parent traversal")
+@pytest.mark.parametrize("entry_kind", ["symlink", "missing", "regular-file"])
+def test_client_override_follows_native_parent_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry_kind: str
+) -> None:
+    lexical, physical = tmp_path / "lexical", tmp_path / "physical"
+    lexical.mkdir()
+    child = physical / "child"
+    child.mkdir(parents=True)
+    entry = lexical / "entry"
+    if entry_kind == "symlink":
+        entry.symlink_to(child, target_is_directory=True)
+    elif entry_kind == "regular-file":
+        entry.write_text("not a directory")
+
+    expected = physical / "profile.jsonc"
+    expected.write_text('{ /* physical comment */ theme: "native" }')
+    lexical_peer = lexical / expected.name
+    lexical_bytes = b'{ /* lexical comment */ theme: "other" }'
+    lexical_peer.write_bytes(lexical_bytes)
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(entry / ".." / expected.name))
+    clients = [SetupClient.OPENCODE]
+
+    if entry_kind != "symlink":
+        with pytest.raises(SetupFailure, match="Could not inspect OpenCode configuration"):
+            plan_client_setup(clients, [], home=tmp_path)
+        with pytest.raises(SetupFailure, match="Could not inspect OpenCode configuration"):
+            read_client_installations(clients, home=tmp_path)
+        assert lexical_peer.read_bytes() == lexical_bytes
+        return
+
+    (plan,) = plan_client_setup(clients, [], home=tmp_path)
+    assert "physical comment" in plan.content
+    assert apply_client_setup([plan])[0].path.samefile(expected)
+    (installed,) = read_client_installations(clients, home=tmp_path)
+    apply_client_setup([installed.plan_update("9.1.2").setup])
+    document = json5.loads(expected.read_text())
+    assert document["theme"] == "native"
+    assert "physical comment" in expected.read_text()
+    assert "flameox==9.1.2" in document["mcp"]["flameox"]["command"]
+    assert lexical_peer.read_bytes() == lexical_bytes
