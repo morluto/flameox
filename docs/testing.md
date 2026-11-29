@@ -49,7 +49,7 @@ and npm checks are defined there; contributor commands are in
 Hypothesis reports minimized counterexamples. Replay a generated run with
 `uv run pytest --hypothesis-seed=<seed>` and the same test selection. With Z3 on `PATH`,
 `uv run pytest -o addopts='' -q tests/proofs` checks stream accounting, paired differences
-and request-limit recovery. The Compute Sanitizer proof checks the prefix length and per-class
+and request-limit recovery. The scaling accounting proof checks that splitting measurements at the same coordinate preserves the omission count, assuming the reader supplies accurate native and positive counts. Generated native suites exercise that assumption. The Compute Sanitizer proof checks the prefix length and per-class
 counts after every record, assuming each parsed record has exactly one class. Generated XML
 tests connect that model to the worker and runtime. The architecture CI job also runs those proofs.
 The native input proof checks the unread budget from admission through EOF and verified state.
