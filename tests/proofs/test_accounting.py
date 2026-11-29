@@ -12,7 +12,7 @@ import pytest
 @pytest.mark.parametrize(
     ("problem", "expected_verdicts"),
     [
-        ("accounting", ["unsat"] * 5),
+        ("accounting", ["unsat"] * 6),
         ("request_limits", ["unsat"] * 1),
         ("query_pagination", ["unsat"] * 2),
         ("scratch_files", ["unsat"] * 1),

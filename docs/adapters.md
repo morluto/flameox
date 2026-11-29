@@ -244,9 +244,13 @@ NVBench reads schema major 1 and accepts a boolean skip marker on each state. Ma
 collection types are decode failures, and oversized collections report the applicable limit.
 The root report and each referenced sidecar are read from the admitted directory inventory.
 The reader checks each member's byte length and digest before decoding it.
-NVBench retains its raw state label if any meaningful component cannot be decoded,
-repeats a key, or conflicts with native dimensions. Such labels remain distinct
-even when their decoded numeric dimensions match.
+NVBench reads exact coordinate strings and their native types from `axis_values`. Its display
+label can round floats and print powers of two as exponents. The `axis_types` dimension keeps
+identically spelled values of different native types distinct. Axes named `device`,
+`type_config_index`, or `axis_types`, and names already beginning with `axis.`, gain an `axis.`
+prefix in the projection. A null or empty array declares a state without axes. For older inputs
+that omit `axis_values`, Flameox decodes the state label and retains it when a component is
+ambiguous. These label-only inputs lack native type information for matching typed series.
 
 Numeric aggregation requires compatible semantic units. Providers normalize convertible units to
 one declared output unit before pooling and reject incompatible dimensions; for example, seconds
