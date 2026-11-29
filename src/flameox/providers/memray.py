@@ -8,6 +8,7 @@ import pyarrow.parquet as pq
 from flameox.filesystem import open_binary
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.source_files import NativeSource
 from flameox.workers.harness import IsolatedWorkerHarness
 from flameox.workers.memray_contract import (
     MEMRAY_WORKER,
@@ -29,10 +30,15 @@ class MemrayProvider:
     def __init__(self, harness: IsolatedWorkerHarness) -> None:
         self.harness = harness
 
+    @staticmethod
+    def worker_scratch_budget(max_output_bytes: int) -> tuple[int, int]:
+        # The worker writes two Parquet tables and exchanges a request and a response.
+        return max_output_bytes + _PROTOCOL_OVERHEAD_BYTES, len(_EXPECTED_OUTPUTS) + 2
+
     def analyze(
         self,
         operation: str,
-        path: Path,
+        source: NativeSource,
         *,
         max_rows: int,
         max_input_bytes: int,
@@ -40,6 +46,8 @@ class MemrayProvider:
         timeout_seconds: float,
         maximum_rss_bytes: int,
     ) -> ProviderAnalysis:
+        if source.size_bytes > max_input_bytes:
+            raise ProviderFailure("LIMIT_EXCEEDED", "Memray capture exceeds the input-byte limit.")
         metric: Literal["memory.high_watermark", "memory.retained_end"] = (
             "memory.high_watermark"
             if operation == "rank_allocation_hotspots"
@@ -54,18 +62,16 @@ class MemrayProvider:
             max_aggregate_rows=aggregate_limit,
             max_output_bytes=max_output_bytes,
         )
-        request = MemrayWorkerRequest(
-            artifact_path=str(path),
-            metric=metric,
-            limits=limits,
-        )
+        request = MemrayWorkerRequest(metric=metric, limits=limits)
+        worker_bytes, _ = self.worker_scratch_budget(max_output_bytes)
         try:
-            with self.harness.run_typed_sync_session(
+            with self.harness.run_staged_input_session(
                 MEMRAY_WORKER,
                 request,
+                source,
                 timeout_seconds=timeout_seconds,
                 maximum_rss_bytes=maximum_rss_bytes,
-                maximum_writable_growth_bytes=max_output_bytes + _PROTOCOL_OVERHEAD_BYTES,
+                maximum_writable_growth_bytes=worker_bytes,
             ) as (result, job_root):
                 files = self._validated_files(result, job_root)
                 rows, observed = self._read_rows(files, metric, max_rows=max_rows)

@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 from coverage import CoverageData
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
@@ -14,6 +14,7 @@ from flameox.runtime_contracts import (
     MAX_ROWS,
     PathSource,
     RequestLimits,
+    RuntimeFailure,
 )
 
 
@@ -52,6 +53,35 @@ def test_coverage_data_uses_isolated_reader_and_continuation(tmp_path: Path) -> 
     assert [row["line_from"] for row in first["blocks"][1]["rows"]] == [1, 2]
     assert [row["line_from"] for row in second["blocks"][1]["rows"]] == [3]
     assert not (tmp_path / ".flameox").exists()
+
+
+@pytest.mark.process
+@settings(max_examples=8, deadline=None)
+@given(prefix_length=st.integers(0, 1024))
+@example(prefix_length=0)
+@example(prefix_length=16)
+def test_rejected_coverage_preserves_native_bytes_across_retries(prefix_length: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / ".coverage"
+        data = CoverageData(basename=str(artifact))
+        data.add_lines({"unit.py": {1}})
+        data.write()
+        original = artifact.read_bytes()[:prefix_length]
+        artifact.write_bytes(original)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            for _ in range(2):
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(
+                        "summarize_coverage",
+                        [PathSource(path=str(artifact), format="coverage")],
+                        {},
+                    )
+                assert artifact.read_bytes() == original
+                assert failure.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
 
 
 @pytest.mark.process
