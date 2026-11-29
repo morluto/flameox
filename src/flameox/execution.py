@@ -503,6 +503,7 @@ class SubprocessBroker:
                     cleanup_complete=True,
                     resources=error.summary,
                 ),
+                containment=ProcessContainment.BROKER,
                 process_observations=(),
             ) from error
         retention: ConsoleRetention = None
