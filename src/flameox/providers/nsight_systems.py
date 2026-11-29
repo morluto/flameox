@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
 
-from flameox.adapters.parquet import open_parquet
+from flameox.adapters.parquet import open_parquet, parquet_rows
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 
 _OPERATION_TABLE_PREFIXES = (
@@ -83,17 +84,13 @@ class NsightSystemsParquetProvider:
                     observed += parquet.metadata.num_rows
                     if len(rows) >= max_rows:
                         continue
-                    for batch in parquet.iter_batches(batch_size=min(256, max_rows - len(rows))):
-                        for value in batch.to_pylist():
-                            normalized = json.loads(json.dumps(value, default=str))
-                            normalized = (
-                                {"value": normalized} if "table" in normalized else normalized
-                            )
-                            rows.append({"table": file.stem, **normalized})
-                            if len(rows) >= max_rows:
-                                break
-                        if len(rows) >= max_rows:
-                            break
+                    remaining = max_rows - len(rows)
+                    for value in islice(
+                        parquet_rows(parquet, batch_size=min(256, remaining)), remaining
+                    ):
+                        normalized = json.loads(json.dumps(value, default=str))
+                        normalized = {"value": normalized} if "table" in normalized else normalized
+                        rows.append({"table": file.stem, **normalized})
         except (OSError, pa.ArrowException) as error:
             raise ProviderFailure(
                 "DECODE_FAILURE", "Nsight Systems Parquet table is invalid"
