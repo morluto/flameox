@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import time
@@ -13,6 +14,7 @@ from packaging.utils import canonicalize_name
 from packaging.version import Version
 from pydantic import BaseModel, Field, ValidationError
 
+from flameox.canonical import unique_json_object
 from flameox.command_binding import ExecutableResolver
 from flameox.environment_policy import is_dangerous_environment_name
 from flameox.execution import (
@@ -100,7 +102,7 @@ def _verify_release(
             expected_version = next(iter(requested.specifier)).version
             launcher = (*UVX_RELEASE_PREFIX, requirement)
 
-            def probe(*arguments: str) -> bytes:
+            def probe(*arguments: str) -> object:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise SetupFailure("Flameox release preparation exceeded its overall timeout.")
@@ -121,9 +123,11 @@ def _verify_release(
                         f"Could not prepare {requirement}.\n"
                         f"uvx stderr:\n{result.stderr.decode(errors='replace')}"
                     )
-                return result.stdout
+                return json.loads(
+                    result.stdout.decode("utf-8"), object_pairs_hook=unique_json_object
+                )
 
-            metadata = _ReleaseMetadata.model_validate_json(
+            metadata = _ReleaseMetadata.model_validate(
                 probe("python", "-c", RELEASE_METADATA_PROBE), strict=True
             )
             if Version(metadata.version) != Version(expected_version):
@@ -132,7 +136,7 @@ def _verify_release(
                 canonicalize_name(extra) for extra in metadata.extras
             ):
                 raise SetupFailure(f"Prepared release does not provide extras for {requirement}.")
-            _ToolCatalog.model_validate_json(probe("flameox", "mcp", "inspect"), strict=True)
+            _ToolCatalog.model_validate(probe("flameox", "mcp", "inspect"), strict=True)
         except ValidationError as error:
             raise SetupFailure(
                 f"Invalid release metadata or tool catalog for {requirement}."

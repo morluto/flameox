@@ -12,6 +12,7 @@ class PyperfWorkerRequest(ContractModel):
     artifact_path: str = Field(min_length=1, max_length=4_096)
     max_rows: Annotated[int, Field(gt=0, le=100_000)]
     projection: Literal["samples", "series"] = "samples"
+    input_dimension: str | None = Field(default=None, min_length=1, max_length=120)
     metric: str | None = Field(default=None, min_length=1, max_length=200)
 
 
