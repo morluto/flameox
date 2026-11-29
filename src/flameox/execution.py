@@ -332,7 +332,22 @@ class _ResourceBaseline:
     enforced: dict[Path, int]
 
     @classmethod
-    def measure(cls, policy: ResourcePolicy) -> _ResourceBaseline:
+    async def measure(cls, policy: ResourcePolicy) -> _ResourceBaseline:
+        pending = asyncio.create_task(asyncio.to_thread(cls._measure, policy))
+        try:
+            return await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            # Join the filesystem read before the caller can release its paths.
+            with anyio.CancelScope(shield=True):
+                while not pending.done():
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.wait((pending,))
+                if not pending.cancelled():
+                    pending.exception()
+            raise
+
+    @classmethod
+    def _measure(cls, policy: ResourcePolicy) -> _ResourceBaseline:
         writable = {
             root: bounded_tree_size(root, max_files=policy.max_observed_files)
             for root in dict.fromkeys(policy.writable_roots)
@@ -481,44 +496,31 @@ class SubprocessBroker:
             else asyncio.get_running_loop().time() + request.timeout_seconds
         )
         process_observations: list[ProcessObservation] = []
-        try:
-            baseline = (
-                _ResourceBaseline.measure(request.resource_policy)
-                if request.resource_policy is not None
-                else None
-            )
-        except _ResourcePolicyExceeded as error:
-            raise ProcessExecutionError(
-                error.code,
-                _RESOURCE_FAILURE_MESSAGES[error.cause],
-                process=ProcessResult(
-                    wall_time_ns=time.monotonic_ns() - started,
-                    cancellation_cause=error.cause,
-                    cleanup_complete=True,
-                    resources=error.summary,
-                ),
-                process_observations=(),
-            ) from error
+        baseline: _ResourceBaseline | None = None
         retention: ConsoleRetention = None
-        if request.output_directory is not None:
-            try:
-                retention = AsyncOutputSink(request.output_directory)
-            except OSError as error:
-                raise ProcessExecutionError(
-                    ErrorCode.EXECUTION_FAILURE,
-                    "Could not open the request-owned output sink.",
-                    process=ProcessResult(
-                        wall_time_ns=time.monotonic_ns() - started,
-                        cancellation_cause=ProcessCancellationCause.IO_FAILURE,
-                        cleanup_complete=True,
-                    ),
-                    process_observations=(),
-                ) from error
-        elif request.diagnostic_bytes is not None:
-            retention = DiagnosticStreams(request.diagnostic_bytes)
         acquisition_timeout = asyncio.timeout_at(deadline)
         try:
             async with acquisition_timeout:
+                if request.resource_policy is not None:
+                    await anyio.lowlevel.checkpoint_if_cancelled()
+                    baseline = await _ResourceBaseline.measure(request.resource_policy)
+                    await anyio.lowlevel.checkpoint_if_cancelled()
+                if request.output_directory is not None:
+                    try:
+                        retention = AsyncOutputSink(request.output_directory)
+                    except OSError as error:
+                        raise ProcessExecutionError(
+                            ErrorCode.EXECUTION_FAILURE,
+                            "Could not open the request-owned output sink.",
+                            process=ProcessResult(
+                                wall_time_ns=time.monotonic_ns() - started,
+                                cancellation_cause=ProcessCancellationCause.IO_FAILURE,
+                                cleanup_complete=True,
+                            ),
+                            process_observations=(),
+                        ) from error
+                elif request.diagnostic_bytes is not None:
+                    retention = DiagnosticStreams(request.diagnostic_bytes)
                 await anyio.lowlevel.checkpoint_if_cancelled()
                 # Acquire the handle before request-scope cancellation can unwind.
                 # asyncio's transport startup cleanup is not level-cancellation safe.
@@ -537,6 +539,18 @@ class SubprocessBroker:
                         stderr=asyncio.subprocess.PIPE,
                         start_new_session=os.name == "posix",
                     )
+        except _ResourcePolicyExceeded as error:
+            raise ProcessExecutionError(
+                error.code,
+                _RESOURCE_FAILURE_MESSAGES[error.cause],
+                process=ProcessResult(
+                    wall_time_ns=time.monotonic_ns() - started,
+                    cancellation_cause=error.cause,
+                    cleanup_complete=True,
+                    resources=error.summary,
+                ),
+                process_observations=(),
+            ) from error
         except BaseException as exc:
             if retention is not None:
                 retention.mark_incomplete()
