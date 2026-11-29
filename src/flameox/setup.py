@@ -27,6 +27,7 @@ from flameox.environment_policy import is_valid_environment_entry
 from flameox.execution import ExecutionRequest, SubprocessBroker
 from flameox.filesystem import BoundedFileSystem
 from flameox.installation import verify_releases
+from flameox.paths import absolute_environment_directory
 from flameox.providers.availability import MANAGED_PROVIDER_EXTRAS
 from flameox.providers.environment import (
     DEFAULT_PREPARATION_TIMEOUT_SECONDS,
@@ -76,7 +77,7 @@ class SetupClient(StrEnum):
         gemini_home = Path(os.environ.get("GEMINI_CLI_HOME") or home)
         opencode_home = Path(
             os.environ.get("OPENCODE_CONFIG_DIR")
-            or Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "opencode"
+            or absolute_environment_directory("XDG_CONFIG_HOME", home / ".config") / "opencode"
         )
         return {
             SetupClient.CLAUDE: claude_home / ".claude.json",

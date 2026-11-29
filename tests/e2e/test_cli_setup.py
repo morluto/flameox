@@ -132,6 +132,7 @@ def test_interactive_setup_reviews_changes_and_cancellation_never_prepares(
         ("codex", {"CODEX_HOME": "profile"}, "profile/config.toml"),
         ("gemini", {"GEMINI_CLI_HOME": "profile"}, "profile/.gemini/settings.json"),
         ("opencode", {"XDG_CONFIG_HOME": "xdg"}, "xdg/opencode/opencode.jsonc"),
+        ("opencode", {"XDG_CONFIG_HOME": "./relative"}, ".config/opencode/opencode.jsonc"),
         ("opencode", {"OPENCODE_CONFIG": "custom.jsonc"}, "custom.jsonc"),
         (
             "opencode",
@@ -150,7 +151,9 @@ def test_setup_and_update_use_the_selected_client_profile(
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     for name, value in overrides.items():
-        monkeypatch.setenv(name, str(tmp_path / value) if value else "")
+        monkeypatch.setenv(
+            name, str(tmp_path / value) if value and not value.startswith("./") else value
+        )
     environment = dict(os.environ)
     executable = str(Path(sys.executable).with_name("flameox"))
 
