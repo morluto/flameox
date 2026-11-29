@@ -130,7 +130,9 @@ workers; Flameox reports the maximum accumulated worker work separately and does
 quantity as wall-clock critical-path duration. Interrupted runs preserve incomplete invocations
 instead of assigning missing finalizers a zero duration. An import may contain only setup or
 only teardown for an invocation. Repeated or reversed fixture phases and outcomes that the
-capture plugin cannot emit for that phase produce `DECODE_FAILURE`.
+capture plugin cannot emit for that phase produce `DECODE_FAILURE`. A teardown marked
+`incomplete` has no measured duration. An import that supplies both is rejected before
+its value can contribute to fixture work.
 
 Session completion also retains pytest's nonzero `run_finished.exitstatus`. Repeated phase reports
 remain an ordered attempt history; a failed attempt followed by a passing attempt is reported as
