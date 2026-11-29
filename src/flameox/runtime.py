@@ -3071,7 +3071,7 @@ class AnalysisRuntime:
                 raise RuntimeFailure(
                     "EXECUTION_FAILURE", f"{exporter.value} did not create its trace export"
                 )
-            digest, size, members = hash_path(
+            digest, size, members = hash_path_members(
                 output, max_bytes=limits.max_output_bytes, max_files=MAX_SESSION_SCRATCH_FILES
             )
             converted = NativeSource(
