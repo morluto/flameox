@@ -390,7 +390,9 @@ def test_failed_capture_preserves_native_output_across_restart(tmp_path: Path) -
 
 def test_native_coverage_capture_survives_cli_to_mcp_handoff(tmp_path: Path) -> None:
     store = tmp_path / "evidence"
-    script = tmp_path / "workload.py"
+    source_dir = tmp_path / "source,$HOME"
+    source_dir.mkdir()
+    script = source_dir / "work,load.py"
     script.write_text(
         "def double(value):\n    return value * 2\n\n"
         "assert double(3) == 6\nprint('semantic oracle passed')\n"
@@ -407,7 +409,7 @@ def test_native_coverage_capture_survives_cli_to_mcp_handoff(tmp_path: Path) -> 
         "--cwd",
         str(tmp_path),
         "--capture-arguments",
-        json.dumps({"branch": True, "source": [str(tmp_path)]}),
+        json.dumps({"branch": True, "source": [str(source_dir)]}),
         "--preserve",
         "--",
         sys.executable,
