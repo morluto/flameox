@@ -409,8 +409,15 @@ def _codex_plan(
     if not isinstance(entry, MutableMapping):
         entry = tomlkit.inline_table() if isinstance(servers, InlineTable) else tomlkit.table()
         servers["flameox"] = entry
-    entry["command"] = command
-    entry["args"] = args
+    if entry.get("command") != command:
+        entry["command"] = command
+    existing_args = entry.get("args")
+    if isinstance(existing_args, list) and len(existing_args) == len(args):
+        for index, value in enumerate(args):
+            if existing_args[index] != value:
+                existing_args[index] = value
+    else:
+        entry["args"] = args
     return source, tomlkit.dumps(document), action
 
 
