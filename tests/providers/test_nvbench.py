@@ -5,6 +5,7 @@ import shutil
 import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import pytest
 from hypothesis import given, settings
@@ -186,6 +187,63 @@ def test_nvbench_comparison_preserves_an_undefined_ratio_for_zero_baselines(tmp_
     try:
         result = runtime.analyze("compare_benchmarks", sources, {})
         assert result["blocks"][1]["rows"][0]["ratio"] is None
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize(
+    "candidate_model,sm_version,compatible",
+    [("GPU", 900, True), ("other GPU", 900, False), ("GPU", 890, False)],
+)
+@pytest.mark.parametrize("reverse_inventory", [False, True])
+def test_nvbench_comparison_binds_the_device_ordinal_to_its_declared_model(
+    tmp_path: Path, candidate_model: str, sm_version: int, compatible: bool, reverse_inventory: bool
+) -> None:
+    sources = []
+    for n, model in enumerate(("GPU", candidate_model)):
+        root = _bundle(
+            tmp_path / str(n),
+            [1.0 + n],
+            axis_values=[{"name": "device_model", "type": "int64", "value": "8"}],
+        )
+        path = root / "results.json"
+        doc = json.loads(path.read_bytes())
+        devices = [
+            {"id": 0, "name": model, "sm_version": sm_version if n else 900},
+            {"id": 1, "name": f"unselected-{n}", "sm_version": 800},
+        ]
+        doc["devices"] = devices[::-1] if n and reverse_inventory else devices
+        path.write_text(json.dumps(doc))
+        sources.append(PathSource(path=str(root), format="nvbench"))
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        result = runtime.analyze("compare_benchmarks", sources, {})
+    finally:
+        runtime.close()
+    rows = result["blocks"][1]["rows"]
+    assert result["blocks"][0]["values"]["compatible_metric_count"] == int(compatible)
+    assert [row["ratio"] for row in rows] == ([2.0] if compatible else [])
+    if compatible:
+        assert rows[0]["dimensions"]["device_model"] == {"name": "GPU", "sm_version": 900}
+        assert rows[0]["dimensions"]["axis.device_model"] == "8"
+
+
+@pytest.mark.parametrize("device_ids", [[], [1], [0, 0], [False]])
+def test_sampled_nvbench_device_must_resolve_unambiguously_in_an_existing_inventory(
+    tmp_path: Path, device_ids: list[object]
+) -> None:
+    bundle = _bundle(tmp_path / "bundle", [1.0])
+    path = bundle / "results.json"
+    doc = json.loads(path.read_bytes())
+    doc["devices"] = [{"id": ordinal, "name": "GPU"} for ordinal in device_ids]
+    path.write_text(json.dumps(doc))
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze(
+                "summarize_benchmarks", [PathSource(path=str(bundle), format="nvbench")], {}
+            )
+        assert failure.value.code == "DECODE_FAILURE"
     finally:
         runtime.close()
 
@@ -672,3 +730,56 @@ def test_nvbench_pooled_mean_is_independent_of_sidecar_sample_order(tmp_path: Pa
     row = result["blocks"][-1]["rows"][0]
     assert row["baseline_mean"] == row["candidate_mean"] == (2**54 + 4) / 5
     assert row["ratio"] == 1.0
+
+
+@pytest.mark.parametrize("member_name", ["results.json", "results.json-bin/0.bin"])
+@settings(max_examples=8, deadline=None)
+@given(sample=st.integers(1, 2**20))
+def test_nvbench_decodes_only_admitted_bundle_members(member_name: str, sample: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = _bundle(root / "bundle", [float(sample)])
+        member = path / member_name
+        original = member.read_bytes()
+        revised = (
+            original.replace(b"cub.scan", b"cub.sort")
+            if member_name.endswith(".json")
+            else struct.pack("<f", sample + 1)
+        )
+        assert len(revised) == len(original) and revised != original
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        analyze = runtime.nvbench.analyze
+
+        def read_during_revision(*args: Any, **kwargs: Any) -> Any:
+            member.write_bytes(revised)
+            try:
+                return analyze(*args, **kwargs)
+            finally:
+                member.write_bytes(original)
+
+        source = PathSource(path=str(path), format="nvbench")
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime.nvbench, "analyze", read_during_revision)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("summarize_benchmarks", [source], {})
+            assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+
+            for payload, benchmark, value in (
+                (original, "cub.scan.sample_times", sample),
+                (
+                    revised,
+                    "cub.sort.sample_times"
+                    if member_name.endswith(".json")
+                    else "cub.scan.sample_times",
+                    sample if member_name.endswith(".json") else sample + 1,
+                ),
+            ):
+                member.write_bytes(payload)
+                result = runtime.analyze("summarize_benchmarks", [source], {})
+                [row] = result["blocks"][1]["rows"]
+                assert row["benchmark"] == benchmark
+                assert row["value_float"] == value
+                assert member.read_bytes() == payload
+        finally:
+            runtime.close()
