@@ -8,13 +8,14 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any, cast
 
-from flameox.filesystem import open_binary, read_regular_bytes
+from flameox.canonical import unique_json_object
+from flameox.filesystem import read_regular_bytes
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
+from flameox.providers.perf import rank_collapsed_stacks
 
 _MAX_PROFILE_BYTES = 64 * 1024 * 1024
 _MAX_FRAMES = 100_000
 _MAX_SAMPLES = 1_000_000
-_MAX_LINE_BYTES = 256 * 1024
 _SPEEDSCOPE_TIME_SCALES = {
     "nanoseconds": 1e-9,
     "microseconds": 1e-6,
@@ -38,7 +39,7 @@ class CpuProfileProvider:
         if format_name == "py-spy":
             return self._speedscope(operation, path, arguments, max_rows=max_rows)
         if format_name == "perf" and operation == "rank_cpu_hotspots":
-            return self._collapsed(path, max_rows=max_rows)
+            return rank_collapsed_stacks(path, max_rows=max_rows)
         return None
 
     @staticmethod
@@ -153,66 +154,8 @@ class CpuProfileProvider:
             ],
             rows_observed=len(rows),
             complete=len(rows) <= max_rows,
+            source_complete=unresolved_sample_count == 0,
             limitations=limitations,
-        )
-
-    @staticmethod
-    def _collapsed(path: Path, *, max_rows: int) -> ProviderAnalysis:
-        aggregates: defaultdict[str, int] = defaultdict(int)
-        sample_count = 0
-        try:
-            with open_binary(path) as stream:
-                while raw := stream.readline(_MAX_LINE_BYTES + 1):
-                    if len(raw) > _MAX_LINE_BYTES:
-                        raise ProviderFailure(
-                            "LIMIT_EXCEEDED", "Collapsed perf stack line is too large"
-                        )
-                    line = raw.decode("utf-8").strip()
-                    if not line:
-                        continue
-                    stack_text, separator, count_text = line.rpartition(" ")
-                    if not separator or not count_text.isdigit() or not stack_text:
-                        raise ProviderFailure("DECODE_FAILURE", "Collapsed perf stack is invalid")
-                    try:
-                        count = int(count_text)
-                    except ValueError as error:
-                        raise ProviderFailure(
-                            "DECODE_FAILURE", "Collapsed perf sample count is invalid"
-                        ) from error
-                    frames = [frame for frame in stack_text.split(";") if frame]
-                    if not frames:
-                        raise ProviderFailure(
-                            "DECODE_FAILURE", "Collapsed perf stack has no frames"
-                        )
-                    sample_count += count
-                    aggregates[frames[-1]] += count
-                    if len(aggregates) > _MAX_FRAMES:
-                        raise ProviderFailure(
-                            "LIMIT_EXCEEDED", "Collapsed perf frame count exceeds the limit"
-                        )
-        except UnicodeDecodeError as error:
-            raise ProviderFailure(
-                "DECODE_FAILURE", "Collapsed perf stacks must be UTF-8"
-            ) from error
-        rows = [
-            {"function": function, "self_samples": count, "unit": "samples"}
-            for function, count in sorted(aggregates.items(), key=lambda item: (-item[1], item[0]))
-        ]
-        return ProviderAnalysis(
-            provider_id="perf-collapsed",
-            provider_version="collapsed-stacks-v1",
-            blocks=[
-                {
-                    "type": "metrics",
-                    "values": {"frame_count": len(rows), "sample_count": sample_count},
-                },
-                {"type": "table", "rows": rows[:max_rows]},
-            ],
-            rows_observed=len(rows),
-            complete=len(rows) <= max_rows,
-            limitations=[
-                "Input must be collapsed perf stacks, not raw perf.data or perf script output."
-            ],
         )
 
 
@@ -275,7 +218,10 @@ def _read_speedscope(path: Path) -> tuple[list[dict[str, Any]], list[Any]]:
     if path.stat().st_size > _MAX_PROFILE_BYTES:
         raise ProviderFailure("LIMIT_EXCEEDED", "py-spy profile exceeds 64 MiB")
     try:
-        document = json.loads(read_regular_bytes(path, max_bytes=_MAX_PROFILE_BYTES))
+        document = json.loads(
+            read_regular_bytes(path, max_bytes=_MAX_PROFILE_BYTES),
+            object_pairs_hook=unique_json_object,
+        )
     except (OSError, ValueError, RecursionError) as error:
         raise ProviderFailure("DECODE_FAILURE", "py-spy Speedscope profile is invalid") from error
     root = _object(document, "Speedscope profile")

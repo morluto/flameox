@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 _MAX_CANONICAL_INTEGER = 2**53 - 1
@@ -14,8 +14,9 @@ class ProviderAnalysis:
     provider_version: str
     blocks: list[dict[str, Any]]
     rows_observed: int
-    complete: bool
+    complete: bool  # Whether the projection fit within provider limits.
     limitations: list[str]
+    source_complete: bool = True  # Native data needed to interpret the projection is present.
 
 
 class ProviderFailure(RuntimeError):
@@ -40,12 +41,11 @@ def canonical_provider_projection(analysis: ProviderAnalysis | None) -> Provider
     """Project native provider values into Flameox's lossless canonical JSON domain."""
     if analysis is None:
         return None
-    return ProviderAnalysis(
+    return replace(
+        analysis,
         provider_id=_canonical_text(analysis.provider_id),
         provider_version=_canonical_text(analysis.provider_version),
         blocks=canonical_result_value(analysis.blocks),
-        rows_observed=analysis.rows_observed,
-        complete=analysis.complete,
         limitations=[_canonical_text(item) for item in analysis.limitations],
     )
 
@@ -71,7 +71,7 @@ def canonical_result_value(value: Any) -> Any:
         if math.isnan(value):
             return "NaN"
         return "Infinity" if value > 0 else "-Infinity"
-    if isinstance(value, list):
+    if isinstance(value, list | tuple):
         return [canonical_result_value(item) for item in value]
     if isinstance(value, dict):
         return {

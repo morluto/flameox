@@ -59,6 +59,13 @@ def process_exit_code(termination: ProcessTermination) -> int | None:
     return termination.exit_code if isinstance(termination, ExitedProcessTermination) else None
 
 
+def process_returncode(termination: ProcessTermination) -> int | None:
+    """Recover the subprocess return code, including a reported POSIX signal."""
+    if isinstance(termination, SignalledProcessTermination):
+        return -termination.signal
+    return process_exit_code(termination)
+
+
 type ResourcePolicyCancellationCause = Literal[
     ProcessCancellationCause.STORAGE_RESERVE_EXCEEDED,
     ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED,
@@ -88,6 +95,7 @@ class ProcessResult(ContractModel):
     wall_time_ns: Annotated[int, Field(ge=0)] | None = None
     peak_rss_bytes: Annotated[int, Field(ge=0)] | None = None
     cancellation_cause: ProcessCancellationCause | None = None
+    observed_output_bytes: Annotated[int, Field(ge=0)] | None = None
     cleanup_complete: bool | None = None
     resources: RuntimeResourceSummary | None = None
     stdout: str | None = None

@@ -115,7 +115,10 @@ jobs:
           uv build --out-dir dist/python
           uvx --from twine==7.0.0 twine check dist/python/*
           npm pack ./npm --pack-destination "$PWD/dist/npm" --json > dist/npm-pack.json
-          sha256sum dist/python/* dist/npm/*.tgz > dist/SHA256SUMS
+          {
+            (cd dist/python && sha256sum -- *)
+            (cd dist/npm && sha256sum -- *.tgz)
+          } > dist/SHA256SUMS
 
       - name: Verify built wheel and npm archive
         env:
@@ -126,6 +129,10 @@ jobs:
           npm_archive="dist/npm/flameox-${RELEASE_VERSION}.tgz"
           test -f "$wheel"
           test -f "$npm_archive"
+
+          download=$(mktemp -d)
+          cp dist/python/* "$npm_archive" dist/SHA256SUMS "$download/"
+          (cd "$download" && sha256sum --check --strict SHA256SUMS)
 
           actual_version=$(
             uvx \
@@ -150,6 +157,8 @@ jobs:
             --with "$wheel" \
             python -c \
             'import duckdb; assert duckdb.sql("select current_timestamp").fetchone()[0].tzinfo'
+
+          FLAMEOX_TEST_NPM_ARCHIVE="$PWD/$npm_archive" node --test npm/test/package.test.cjs
 
           package_json=$(tar -xOf "$npm_archive" package/package.json)
           if [[ "$(jq -r '.name' <<< "$package_json")" != "flameox" ]] ||

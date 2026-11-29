@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
+from fractions import Fraction
 from typing import Any
 
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 
-type AggregateSeries = dict[bytes, tuple[dict[str, Any], float, int]]
+type AggregateSeries = dict[bytes, tuple[dict[str, Any], int | Fraction, int]]
 
 
 def compare_series(
@@ -39,29 +39,30 @@ def compare_series(
     rows: list[dict[str, Any]] = []
     for key in sorted(common):
         identity, baseline_total, baseline_count = series[baseline_index][key]
-        baseline_mean = baseline_total / baseline_count
+        baseline_mean = Fraction(baseline_total) / baseline_count
         for input_index, values in enumerate(series):
             if input_index == baseline_index:
                 continue
             _identity, candidate_total, candidate_count = values[key]
-            candidate_mean = candidate_total / candidate_count
-            ratio = candidate_mean / baseline_mean if baseline_mean else None
-            if not math.isfinite(baseline_mean) or not math.isfinite(candidate_mean):
-                raise ProviderFailure(
-                    "LIMIT_EXCEEDED", "Benchmark comparison mean exceeds finite numeric range."
-                )
-            if ratio is not None and not math.isfinite(ratio):
+            candidate_mean = Fraction(candidate_total) / candidate_count
+            try:
+                ratio = float(candidate_mean / baseline_mean) if baseline_mean else None
+            except OverflowError as error:
                 raise ProviderFailure(
                     "LIMIT_EXCEEDED", "Benchmark comparison ratio exceeds finite numeric range."
-                )
+                ) from error
             if len(rows) < max_rows:
                 rows.append(
                     {
                         **identity,
                         "baseline_index": baseline_index,
                         "candidate_index": input_index,
-                        "baseline_mean": baseline_mean,
-                        "candidate_mean": candidate_mean,
+                        "baseline_mean": baseline_mean.numerator
+                        if isinstance(baseline_total, int) and baseline_mean.denominator == 1
+                        else float(baseline_mean),
+                        "candidate_mean": candidate_mean.numerator
+                        if isinstance(candidate_total, int) and candidate_mean.denominator == 1
+                        else float(candidate_mean),
                         "ratio": ratio,
                     }
                 )

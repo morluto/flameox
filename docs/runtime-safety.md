@@ -9,17 +9,21 @@ safe.
 The MCP runtime has no workspace or project root. Capture requires an existing absolute `cwd` and
 analysis requires explicit absolute inputs; neither falls back to server startup state. Inputs may
 include an expected SHA-256 checked before decoding. Flameox never searches parent directories or
-treats local marker directories as discovery state.
+treats local marker directories as discovery state. Executable binding uses the host’s path syntax.
+A bare name is searched in the request’s `PATH`, and relative paths resolve against its `cwd`.
 
 Environment overrides are bounded by count and length. The subprocess broker retains its
 dangerous-variable and credential-name checks, exact executable binding, selected output ceiling,
 explicit workload timeout,
 resource observation, process-group cleanup, and descendant cleanup behavior. The target remains a
 trusted local process with the operating-system permissions of Flameox; `cwd` is context, not a
-sandbox.
+sandbox. Executable bindings retain the filesystem's signed modification time in nanoseconds,
+including dates before the Unix epoch. Changing that time invalidates the binding.
 
 ## Request-owned work
 
+Capture snapshots the target and experiment design at admission. Later edits to the caller’s
+request objects cannot change workload arguments, oracle execution or recorded provenance.
 Capture and analysis run inside the live MCP request. Progress uses the request
 context. Cancellation propagates to the broker, which terminates the process
 group and settles bounded output readers before unwinding. In-progress work cannot be polled or
@@ -40,7 +44,10 @@ Ordinary subprocess startup checks for request-scope cancellation before launch.
 Transport acquisition is shielded from repeated scope cancellation so a created
 process reaches broker-owned cleanup; an explicitly configured deadline remains active.
 Cancellation before acquisition returns a cleanup receipt with an unreported
-termination, not a fabricated exit code.
+termination, not a fabricated exit code. If the operating system cannot start an admitted executable,
+the capture records a failed attempt with an unreported return code and incomplete console streams.
+Earlier cases retain their native output. A failed oracle records its own launch error alongside the
+workload’s observed exit code.
 
 No-deadline execution passes `None` to the standard
 [`asyncio.timeout_at`](https://docs.python.org/3.12/library/asyncio-task.html#asyncio.timeout_at)
@@ -83,11 +90,13 @@ conversion outputs and materialized evidence are evicted to make room; their `an
 then report `EXPIRED_SESSION_ANALYSIS`. Successful preservation releases capture scratch after the immutable
 bundle is published. All remaining scratch disappears at shutdown.
 
-Capture admission reserves bytes and files until the request unwinds. Other captures and evidence
+Capture admission reserves output capacity and the exact size and file count of provider setup
+files until the request unwinds. Other captures and evidence
 materializations count that reservation even before its output exists; written bytes consume the
-reservation rather than being counted twice. Active capture roots cannot be evicted. One capture
-scope releases the reservation and removes unretained scratch on every exit, including cancellation
-and progress-callback failure.
+reservation rather than being counted twice. When new and active reservations alone exceed a
+session ceiling, admission fails before evicting any analysis or native scratch. Active capture
+roots cannot be evicted. The capture scope releases the reservation and removes unretained scratch
+on every exit, including cancellation and progress-callback failure.
 
 Evidence requests admit all selected source sizes and file counts before materializing any bundle.
 Active analysis inputs stay pinned during subsequent input acquisition and conversion. Evicting a
@@ -129,6 +138,9 @@ empty successful evidence.
 Capture execution results identify the cancellation cause, configured threshold, available
 observation, unit, and a bounded recovery hint when the broker terminates a process for timeout,
 output, memory, writable-growth, or storage-reserve policy.
+For a full-console output limit, `observed` counts the bytes the broker read across stdout and
+stderr, including bytes beyond the retained prefix. The process may have produced more bytes
+than the broker read before its readers settled.
 
 ## Repository integrity
 

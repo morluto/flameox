@@ -7,10 +7,10 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from flameox.canonical import digest_model
+from flameox.canonical import canonical_identity_bytes, digest_model
 from flameox.filesystem import open_binary
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
-from flameox.providers.inference_comparison import assess_comparison, mean_ratios
+from flameox.providers.inference_comparison import compare_inference_metric
 from flameox.workers.aiperf_contract import (
     AIPERF_WORKER,
     AIPerfProjectionRow,
@@ -54,25 +54,14 @@ class AIPerfProvider:
             int(value) for row in successful if (value := row.get("latency_ns")) is not None
         ]
         ttfts = [int(value) for row in successful if (value := row.get("ttft_ns")) is not None]
-        scheduled = [int(value) for row in rows if (value := row.get("scheduled_ns")) is not None]
-        first_scheduled = min(scheduled) if scheduled else None
-        workload = [
-            {
-                "input_tokens": row["input_tokens"],
-                "output_tokens": row["output_tokens"],
-                "scheduled_offset_ns": (
-                    int(row["scheduled_ns"]) - first_scheduled
-                    if first_scheduled is not None and row.get("scheduled_ns") is not None
-                    else None
-                ),
-            }
-            for row in rows
-        ]
         limitations = [
             "Prompt and response bodies are intentionally excluded from normalized evidence."
         ]
         if result.truncated:
-            limitations.append("AIPerf requests were truncated by the declared row bound.")
+            limitations.append(
+                "AIPerf request metrics describe the projected prefix. The complete workload "
+                "identity is unavailable because additional native requests were omitted."
+            )
         token_totals: dict[str, int | None] = {}
         missing_counts: dict[str, int] = {}
         for field in ("input_tokens", "output_tokens"):
@@ -83,6 +72,28 @@ class AIPerfProvider:
                 limitations.append(
                     f"{missing} requests lack {field}; its total and workload identity are unknown."
                 )
+        identity: dict[str, str] = {}
+        if not result.truncated and not missing_counts:
+            scheduled = [
+                int(value) for row in rows if (value := row.get("scheduled_ns")) is not None
+            ]
+            first_scheduled = min(scheduled) if scheduled else None
+            workload = [
+                {
+                    "input_tokens": row["input_tokens"],
+                    "output_tokens": row["output_tokens"],
+                    "scheduled_offset_ns": (
+                        int(row["scheduled_ns"]) - first_scheduled
+                        if first_scheduled is not None and row.get("scheduled_ns") is not None
+                        else None
+                    ),
+                }
+                for row in rows
+            ]
+            identity["workload"] = digest_model(
+                sorted(workload, key=canonical_identity_bytes),
+                projection="flameox.inference.workload/v2",
+            )
         return ProviderAnalysis(
             provider_id="aiperf",
             provider_version=result.aiperf_version,
@@ -91,21 +102,18 @@ class AIPerfProvider:
                     "type": "metrics",
                     "values": {
                         "request_count": len(rows),
+                        "request_metrics_scope": "projected_requests"
+                        if result.truncated
+                        else "all_requests",
                         "successful_requests": len(successful),
                         **token_totals,
                         **missing_counts,
                         "median_ttft_ns": statistics.median(ttfts) if ttfts else None,
                         "p95_latency_ns": self._percentile(latencies, 0.95),
-                        "comparison_identity": {}
-                        if missing_counts
-                        else {
-                            "workload": digest_model(
-                                workload, projection="flameox.inference.workload/v1"
-                            )
-                        },
-                        "comparison_identity_unavailable": ["system", "workload"]
-                        if missing_counts
-                        else ["system"],
+                        "comparison_identity": identity,
+                        "comparison_identity_unavailable": ["system"]
+                        if identity
+                        else ["system", "workload"],
                     },
                 },
                 {"type": "table", "rows": rows},
@@ -150,16 +158,6 @@ class AIPerfProvider:
         *,
         max_rows: int,
     ) -> ProviderAnalysis:
-        if len(analyses) < 2:
-            raise ProviderFailure("INVALID_INPUT", "compare_inference requires at least 2 inputs")
-        if any(not item.complete for item in analyses):
-            raise ProviderFailure(
-                "LIMIT_EXCEEDED",
-                "compare_inference requires complete request projections within the row limit",
-            )
-        baseline_index = int(arguments.get("baseline_index", 0))
-        if baseline_index >= len(analyses):
-            raise ProviderFailure("INVALID_INPUT", "baseline_index does not select an input")
         metric = str(arguments.get("metric") or "latency_ns")
         if metric not in {
             "input_tokens",
@@ -170,66 +168,13 @@ class AIPerfProvider:
             "mean_itl_ns",
         }:
             raise ProviderFailure("INVALID_INPUT", f"Unsupported inference metric: {metric}")
-        series = [AIPerfProvider._metric_values(item, metric) for item in analyses]
-        if any(not values for values in series):
-            raise ProviderFailure(
-                "INVALID_INPUT", f"Every input must contain successful {metric} observations"
-            )
-        comparisons = mean_ratios(series, baseline_index)
-        baseline = comparisons[baseline_index][0]
-        compatibility, identity_differences, identity_unavailable = assess_comparison(
-            analyses, arguments
-        )
-        rows: list[dict[str, Any]] = []
-        for index, values in enumerate(series):
-            if index == baseline_index:
-                continue
-            candidate, ratio = comparisons[index]
-            rows.append(
-                {
-                    "metric": metric,
-                    "baseline_index": baseline_index,
-                    "candidate_index": index,
-                    "baseline_mean": baseline,
-                    "candidate_mean": candidate,
-                    "ratio": ratio,
-                    "baseline_samples": len(series[baseline_index]),
-                    "candidate_samples": len(values),
-                    "compatibility": compatibility,
-                    "identity_differences": identity_differences,
-                    "identity_unavailable": identity_unavailable,
-                }
-            )
-        return ProviderAnalysis(
-            provider_id="aiperf",
-            provider_version=analyses[0].provider_version,
-            blocks=[
-                {
-                    "type": "metrics",
-                    "values": {
-                        "input_count": len(analyses),
-                        "metric": metric,
-                        "compatibility": compatibility,
-                        "identity_differences": identity_differences,
-                        "identity_unavailable": identity_unavailable,
-                    },
-                },
-                {"type": "table", "rows": rows[:max_rows]},
-            ],
-            rows_observed=len(rows),
-            complete=len(rows) <= max_rows,
-            limitations=[
-                "Ratios compare arithmetic means of successful prompt-free request projections.",
-                "The inference system identity is unavailable from AIPerf request records.",
-                *(
-                    [
-                        "Known-different identities were compared only because heterogeneous "
-                        "mode was explicit."
-                    ]
-                    if compatibility == "heterogeneous"
-                    else []
-                ),
-            ],
+        return compare_inference_metric(
+            analyses,
+            arguments,
+            metric=metric,
+            metric_values=AIPerfProvider._metric_values,
+            max_rows=max_rows,
+            measurement_scope="Ratios compare arithmetic means of successful prompt-free requests.",
         )
 
     @staticmethod

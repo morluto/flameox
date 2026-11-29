@@ -9,6 +9,7 @@ from urllib.request import Request, urlopen
 from packaging.version import InvalidVersion, Version
 
 from flameox import __version__
+from flameox.canonical import unique_json_object
 from flameox.installation import verify_releases
 from flameox.providers.environment import SetupFailure
 from flameox.setup import ClientUpdatePlan
@@ -37,7 +38,7 @@ def latest_release_version() -> str:
             data = response.read(RELEASE_METADATA_MAX_BYTES + 1)
         if len(data) > RELEASE_METADATA_MAX_BYTES:
             raise ValueError("release metadata exceeds the size limit")
-        payload = json.loads(data)
+        payload = json.loads(data, object_pairs_hook=unique_json_object)
         value = payload["info"]["version"]
         if payload["info"]["name"] != "flameox" or not isinstance(value, str):
             raise ValueError("unexpected package metadata")
@@ -54,6 +55,12 @@ def latest_release_version() -> str:
 
 def prepare_updated_releases(plans: list[ClientUpdatePlan], timeout_seconds: int) -> None:
     """Verify every selected environment before publishing any client pin."""
-    verify_releases(
-        ((plan.requirement, plan.environment) for plan in plans), timeout_seconds=timeout_seconds
-    )
+    environments = []
+    for plan in plans:
+        requirement, environment = plan.setup.release_environment
+        if str(requirement) != plan.requirement or environment != plan.environment:
+            raise SetupFailure(
+                f"Edited launcher differs from the update planned for {plan.setup.path}"
+            )
+        environments.append((str(requirement), environment))
+    verify_releases(environments, timeout_seconds=timeout_seconds)

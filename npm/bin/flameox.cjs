@@ -3,6 +3,7 @@
 "use strict";
 
 const { spawn } = require("node:child_process");
+const { constants } = require("node:os");
 const packageJson = require("../package.json");
 
 const args = process.argv.slice(2);
@@ -19,10 +20,6 @@ if (command !== "setup" && command !== "update") {
   process.exit(2);
 }
 
-const environment = {
-  ...process.env,
-  FLAMEOX_NPM_BOOTSTRAP: "1",
-};
 const pythonPackage = `flameox==${packageJson.version}`;
 const executable = process.env.FLAMEOX_UV_EXECUTABLE || "uvx";
 const childArgs = [
@@ -40,7 +37,7 @@ const childArgs = [
   ...args,
 ];
 process.stderr.write("Preparing the matching ephemeral Flameox Python runtime.\n");
-const child = spawn(executable, childArgs, { env: environment, stdio: "inherit" });
+const child = spawn(executable, childArgs, { stdio: "inherit" });
 
 const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
 const signalHandlers = new Map();
@@ -71,7 +68,11 @@ child.on("error", (error) => {
 child.on("exit", (code, signal) => {
   removeSignalHandlers();
   if (signal) {
-    process.kill(process.pid, signal);
+    // Node ignores SIGPIPE and treats SIGUSR1 as a debugger request.
+    process.exitCode = 128 + constants.signals[signal];
+    if (signal !== "SIGPIPE" && signal !== "SIGUSR1") {
+      process.kill(process.pid, signal);
+    }
     return;
   }
   process.exitCode = code ?? 1;

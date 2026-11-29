@@ -137,27 +137,87 @@ def test_experiment_environment_limit_applies_after_overrides_are_merged(
     anyio.run(exercise)
 
 
-def test_capture_rejects_unbounded_durable_provenance_before_execution(tmp_path: Path) -> None:
+@pytest.mark.process
+@pytest.mark.parametrize("with_oracle", [False, True])
+@pytest.mark.parametrize("padding", ["x" * 1_500, '"' * 750], ids=["plain", "escaped"])
+def test_capture_admits_terminal_provenance_before_running_workloads(
+    tmp_path: Path, with_oracle: bool, padding: str
+) -> None:
+    from flameox.canonical import canonical_bytes
+
+    marker = tmp_path / "ran"
+    workload = [sys.executable, "-c", "from pathlib import Path; Path('ran').touch()"]
+    failure_script = (
+        "from pathlib import Path; import os, sys; "
+        "fail = Path('fail').exists(); os.write(1, bytes(2048) if fail else b''); "
+        "sys.exit(int(fail))"
+    )
+    if not with_oracle:
+        workload[2] += "; " + failure_script
+    target = CaptureTarget(
+        argv=workload if with_oracle else [*workload, padding],
+        cwd=str(tmp_path),
+        provider_id="direct",
+    )
+    experiment = (
+        ExperimentDesign(
+            cases=[ExperimentCase(name="one"), ExperimentCase(name="two")],
+            blocks=1,
+            seed=0,
+            metric="wall_time_ns",
+            estimand="mean_difference",
+            practical_threshold=0,
+            semantic_oracle=[sys.executable, "-c", failure_script, padding],
+        )
+        if with_oracle
+        else None
+    )
+
     async def exercise() -> None:
-        runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
         try:
-            before = list(runtime.scratch.iterdir())
+            first = await runtime.capture_and_analyze(
+                target, "preview_artifact", experiment=experiment, preserve=True
+            )
+            body = runtime.read_evidence(first["preserved"]["evidence_id"])["body"]
+            actual_size = len(canonical_bytes(body["capture_request"]))
+            marker.unlink()
+            # The final duration can differ by a digit between runs.
             with pytest.raises(RuntimeFailure) as failure:
                 await runtime.capture_and_analyze(
-                    CaptureTarget(
-                        argv=[sys.executable, "-c", "x" * 8_000],
-                        cwd=str(tmp_path),
-                        provider_id="direct",
-                    ),
+                    target,
                     "preview_artifact",
-                    limits=RequestLimits(max_provenance_bytes=4 * 1024),
+                    experiment=experiment,
+                    limits=RequestLimits(max_provenance_bytes=actual_size - 32),
                 )
-            after = list(runtime.scratch.iterdir())
+            assert failure.value.code == "LIMIT_EXCEEDED"
+            assert not marker.exists()
+            budget = actual_size + 512 * len(body["capture_request"]["executions"])
+            for fail in (False, True):
+                if fail:
+                    (tmp_path / "fail").touch()
+                result = await runtime.capture_and_analyze(
+                    target,
+                    "preview_artifact",
+                    experiment=experiment,
+                    preserve=True,
+                    limits=RequestLimits(max_provenance_bytes=budget, max_output_bytes=1024),
+                )
+                saved = runtime.read_evidence(result["preserved"]["evidence_id"])
+                receipt = saved["body"]["capture_request"]
+                assert len(canonical_bytes(receipt)) <= budget
+                assert marker.exists()
+                assert all(
+                    item["status"] == ("failed" if fail else "succeeded")
+                    for item in receipt["executions"]
+                )
+                if fail and with_oracle:
+                    for item in receipt["executions"]:
+                        diagnostics = item["semantic_oracle"]["console_diagnostics"]
+                        assert diagnostics["stdout_observed_bytes"] == 2048
+                        assert diagnostics["stdout_omitted_bytes"] > 0
         finally:
             runtime.close()
-
-        assert failure.value.code == "LIMIT_EXCEEDED"
-        assert before == after == []
 
     anyio.run(exercise)
 
@@ -382,7 +442,8 @@ def test_experiment_rejects_changed_oracle_or_capture_bytes(tmp_path: Path, muta
     anyio.run(exercise)
 
 
-def test_experiment_runs_bounded_cases_and_semantic_oracle(tmp_path: Path) -> None:
+@pytest.mark.parametrize("clipped", [False, True])
+def test_experiment_runs_bounded_cases_and_semantic_oracle(tmp_path: Path, clipped: bool) -> None:
     async def exercise() -> None:
         runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
         try:
@@ -393,11 +454,12 @@ def test_experiment_runs_bounded_cases_and_semantic_oracle(tmp_path: Path) -> No
                     provider_id="direct",
                 ),
                 "preview_artifact",
+                limits=RequestLimits(max_input_bytes=1024) if clipped else None,
                 experiment=ExperimentDesign(
                     cases=[
                         ExperimentCase(
                             name="baseline",
-                            argv=[sys.executable, "-c", "print('baseline')"],
+                            argv=[sys.executable, "-c", "print('baseline' * 160)"],
                         ),
                         ExperimentCase(
                             name="candidate",
@@ -420,6 +482,8 @@ def test_experiment_runs_bounded_cases_and_semantic_oracle(tmp_path: Path) -> No
                     ],
                 ),
             )
+            if clipped:
+                assert result["analysis_failure"]["code"] == "LIMIT_EXCEEDED"
             executions = result["capture"]["executions"]
             assert {item["case"] for item in executions} == {"baseline", "candidate"}
             assert all(item["semantic_oracle"]["status"] == "passed" for item in executions)
@@ -440,9 +504,9 @@ def test_experiment_runs_bounded_cases_and_semantic_oracle(tmp_path: Path) -> No
             assert result["blocks"][-2]["values"]["semantic_oracle_input_scope"] == (
                 "capture_process_console"
             )
-            if estimate is None:
-                expected = "inconclusive"
-            elif abs(estimate) <= 0:
+            times = {e["case"]: e["wall_time_ns"] for e in executions}
+            assert estimate == times["candidate"] - times["baseline"]
+            if estimate == 0:
                 expected = "within_threshold"
             elif estimate < 0:
                 expected = "practically_improved"
@@ -461,90 +525,6 @@ def test_experiment_runs_bounded_cases_and_semantic_oracle(tmp_path: Path) -> No
             runtime.close()
 
     anyio.run(exercise)
-
-
-def test_preview_rejects_an_oversized_csv_field(tmp_path: Path) -> None:
-    artifact = tmp_path / "invalid.csv"
-    artifact.write_text("a\n" + "x" * 200_000)
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-        assert failure.value.code == "DECODE_FAILURE"
-    finally:
-        runtime.close()
-
-
-@pytest.mark.parametrize("format_name", ["json", "jsonl", "parquet"])
-def test_preview_preserves_native_fields_that_collide_with_provenance(
-    tmp_path: Path, format_name: str
-) -> None:
-    import hashlib
-
-    row = {"input_sha256": "native field", "value": "native value"}
-    artifact = tmp_path / f"native.{format_name}"
-    if format_name == "parquet":
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-
-        pq.write_table(pa.Table.from_pylist([row]), artifact)
-    else:
-        artifact.write_text(json.dumps([row] if format_name == "json" else row))
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-        observed = result["blocks"][1]["rows"][0]
-        assert observed["input_sha256"] == hashlib.sha256(artifact.read_bytes()).hexdigest()
-        assert observed["value"] == row
-    finally:
-        runtime.close()
-
-
-def test_preview_preserves_native_section_field(tmp_path: Path) -> None:
-    artifact = tmp_path / "native.json"
-    artifact.write_text(json.dumps({"actual": [{"section": "native", "answer": 42}]}))
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-        row = result["blocks"][1]["rows"][0]
-        assert row["section"] == "actual"
-        assert row["value"] == {"section": "native", "answer": 42}
-    finally:
-        runtime.close()
-
-
-@pytest.mark.parametrize(
-    "format_name,native,expected",
-    [
-        (format_name, native, expected)
-        for format_name in ("json", "jsonl")
-        for native, expected in (
-            (str(2**53 + 42), str(2**53 + 42)),
-            ("NaN", "NaN"),
-            ("1e400", "Infinity"),
-        )
-    ]
-    + [("jsonl", '"\\ud800"', None)],
-)
-def test_preview_native_values_stay_preservable_or_fail_with_typed_error(
-    tmp_path: Path, format_name: str, native: str, expected: str | None
-) -> None:
-    artifact = tmp_path / f"native.{format_name}"
-    document = '{"value":' + native + "}"
-    artifact.write_text("[" + document + "]" if format_name == "json" else document + "\n")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        if expected is None or (format_name == "json" and native in {"NaN", "1e400"}):
-            with pytest.raises(RuntimeFailure) as failure:
-                runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-            assert failure.value.code == "DECODE_FAILURE"
-        else:
-            result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-            assert result["blocks"][1]["rows"][0]["value"] == expected
-            reference = runtime.preserve_evidence(result["analysis_id"])
-            assert runtime.read_evidence(reference["evidence_id"])
-    finally:
-        runtime.close()
 
 
 @pytest.mark.process

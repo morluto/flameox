@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import json
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 
-from flameox.filesystem import open_binary
+from flameox.adapters.parquet import open_parquet, parquet_rows
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 
 _OPERATION_TABLE_PREFIXES = (
@@ -24,6 +24,25 @@ _OPERATION_TABLE_PREFIXES = (
     "VULKAN",
     "DX12",
 )
+# These tables describe or link recorded operations. Their rows are not additional events.
+_OPERATION_LOOKUP_TABLES = {
+    "MPI_COMMUNICATORS",
+    "MPI_RANKS",
+    "NVTXT_META_EVENTS",
+    "NVTX_EVENTS_PAYLOAD_SCHEMAS",
+    "NVTX_PAYLOAD_ENUM_ENTRIES",
+    "NVTX_PAYLOAD_ENUMS",
+    "NVTX_PAYLOAD_SCHEMA_ENTRIES",
+    "NVTX_PAYLOAD_SCHEMA_RELATIONS",
+    "NVTX_PAYLOAD_SCHEMAS",
+    "NVTX_SCOPES",
+    "NVTX_SEMANTICS_CORRELATION",
+    "NVTX_SEMANTICS_COUNTER",
+    "OSRT_ARGUMENTS",
+    "OSRT_CALLCHAINS",
+    "OSRT_FILE_ACCESS_DESCRIPTORS",
+    "VULKAN_MEMORY_TYPES",
+}
 _ACCELERATOR_TABLE_PREFIXES = (
     "CUDA_GPU_",
     "CUDA_KERNEL",
@@ -33,13 +52,14 @@ _ACCELERATOR_TABLE_PREFIXES = (
     "CUPTI_ACTIVITY_KIND_MEMCPY",
     "CUPTI_ACTIVITY_KIND_MEMSET",
 )
-_LIFECYCLE_TABLE_PREFIXES = (
-    "PROCESS",
-    "THREAD",
-    "SESSION",
-    "TARGET",
-    "CONTEXT_SWITCH",
-)
+_LIFECYCLE_FAMILIES = ("PROCESS", "THREAD", "SESSION", "CONTEXT_SWITCH")
+_LIFECYCLE_TABLE_PREFIXES = tuple(f"{family}_" for family in _LIFECYCLE_FAMILIES)
+_LIFECYCLE_TABLES = {
+    *_LIFECYCLE_FAMILIES,
+    "TARGET_INFO_SESSION_START_TIME",
+    "SCHED_EVENTS",
+    "GPU_CONTEXT_SWITCH_EVENTS",
+}
 
 
 class NsightSystemsParquetProvider:
@@ -68,34 +88,35 @@ class NsightSystemsParquetProvider:
             ]
         elif operation == "summarize_trace_operations":
             files = [
-                file for file in files if file.stem.upper().startswith(_OPERATION_TABLE_PREFIXES)
+                file
+                for file in files
+                if (name := file.stem.upper()).startswith(_OPERATION_TABLE_PREFIXES)
+                and name not in _OPERATION_LOOKUP_TABLES
             ]
         elif operation == "summarize_trace_lifecycle":
             files = [
-                file for file in files if file.stem.upper().startswith(_LIFECYCLE_TABLE_PREFIXES)
+                file
+                for file in files
+                if (name := file.stem.upper()) in _LIFECYCLE_TABLES
+                or name.startswith(_LIFECYCLE_TABLE_PREFIXES)
             ]
         rows: list[dict[str, Any]] = []
         observed = 0
         tables: list[str] = []
         try:
             for file in files:
-                with open_binary(file) as stream:
-                    parquet = pq.ParquetFile(stream)
+                with open_parquet(file) as parquet:
                     tables.append(file.stem)
                     observed += parquet.metadata.num_rows
                     if len(rows) >= max_rows:
                         continue
-                    for batch in parquet.iter_batches(batch_size=min(256, max_rows - len(rows))):
-                        for value in batch.to_pylist():
-                            normalized = json.loads(json.dumps(value, default=str))
-                            normalized = (
-                                {"value": normalized} if "table" in normalized else normalized
-                            )
-                            rows.append({"table": file.stem, **normalized})
-                            if len(rows) >= max_rows:
-                                break
-                        if len(rows) >= max_rows:
-                            break
+                    remaining = max_rows - len(rows)
+                    for value in islice(
+                        parquet_rows(parquet, batch_size=min(256, remaining)), remaining
+                    ):
+                        normalized = json.loads(json.dumps(value, default=str))
+                        normalized = {"value": normalized} if "table" in normalized else normalized
+                        rows.append({"table": file.stem, **normalized})
         except (OSError, pa.ArrowException) as error:
             raise ProviderFailure(
                 "DECODE_FAILURE", "Nsight Systems Parquet table is invalid"
@@ -107,7 +128,10 @@ class NsightSystemsParquetProvider:
         ]
         if no_accelerator_activity:
             limitations.append("no_accelerator_activity_observed")
-        if operation in {"summarize_trace_operations", "summarize_trace_lifecycle"} and not files:
+        if (
+            operation in {"summarize_trace_operations", "summarize_trace_lifecycle"}
+            and observed == 0
+        ):
             limitations.append(f"no_{operation.removeprefix('summarize_trace_')}_activity_observed")
         metrics: dict[str, Any] = {"table_count": len(tables), "row_count": observed}
         if operation == "inspect_gpu_launches":

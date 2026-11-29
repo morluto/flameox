@@ -23,10 +23,13 @@ from pydantic import Field, field_validator, model_validator
 from flameox.command_binding import ExecutableResolver
 from flameox.console_output import (
     AsyncOutputSink,
+    ConsoleReceipt,
+    ConsoleRetention,
     DiagnosticStreams,
     OutputBudget,
     OutputLimitExceeded,
     OutputSinkFailure,
+    finish_console,
     read_bounded,
 )
 from flameox.console_output import (
@@ -35,7 +38,11 @@ from flameox.console_output import (
 from flameox.console_output import (
     OutputSink as OutputSink,
 )
-from flameox.environment_policy import is_dangerous_environment_name, is_safe_control_override
+from flameox.environment_policy import (
+    is_dangerous_environment_name,
+    is_safe_control_override,
+    is_valid_environment_entry,
+)
 from flameox.executable_models import ResolvedExecutable
 from flameox.models import ContractModel
 from flameox.process_models import (
@@ -185,8 +192,21 @@ class ExecutionRequest(ContractModel):
         return value
 
 
+class _ExecutionConsole:
+    __slots__ = ()
+    console: ConsoleReceipt
+
+    @property
+    def output_sink(self) -> OutputSink | None:
+        return self.console if isinstance(self.console, OutputSink) else None
+
+    @property
+    def diagnostic_output(self) -> DiagnosticOutput | None:
+        return self.console if isinstance(self.console, DiagnosticOutput) else None
+
+
 @dataclass(frozen=True, slots=True)
-class ExecutionOutcome:
+class ExecutionOutcome(_ExecutionConsole):
     """Settled execution; stdout/stderr are previews when output_sink is present."""
 
     process: ProcessResult
@@ -196,8 +216,7 @@ class ExecutionOutcome:
     containment: ProcessContainment
     executable_binding: ResolvedExecutable
     process_observations: tuple[ProcessObservation, ...] = ()
-    output_sink: OutputSink | None = None
-    diagnostic_output: DiagnosticOutput | None = None
+    console: ConsoleReceipt = None
 
 
 class ProcessObservation(ContractModel):
@@ -223,7 +242,7 @@ class ProcessObservation(ContractModel):
     failures: tuple[str, ...] = ()
 
 
-class ProcessExecutionError(DomainError):
+class ProcessExecutionError(_ExecutionConsole, DomainError):
     """A process failure with typed internal state and a public wire projection."""
 
     def __init__(
@@ -235,16 +254,14 @@ class ProcessExecutionError(DomainError):
         process_observations: tuple[ProcessObservation, ...],
         stdout: bytes | None = None,
         stderr: bytes | None = None,
-        output_sink: OutputSink | None = None,
-        diagnostic_output: DiagnosticOutput | None = None,
+        console: ConsoleReceipt = None,
         retryable: bool = False,
     ) -> None:
         self.process = process
         self.process_observations = process_observations
         self.stdout = stdout
         self.stderr = stderr
-        self.output_sink = output_sink
-        self.diagnostic_output = diagnostic_output
+        self.console = console
         super().__init__(
             code,
             message,
@@ -253,10 +270,12 @@ class ProcessExecutionError(DomainError):
                 "process_observations": [
                     item.model_dump(mode="json") for item in process_observations
                 ],
-                **({"output_sink": output_sink.as_details()} if output_sink is not None else {}),
                 **(
-                    {"diagnostic_output": diagnostic_output.as_details()}
-                    if diagnostic_output is not None
+                    {"output_sink": console.as_details()} if isinstance(console, OutputSink) else {}
+                ),
+                **(
+                    {"diagnostic_output": console.as_details()}
+                    if isinstance(console, DiagnosticOutput)
                     else {}
                 ),
             },
@@ -264,7 +283,7 @@ class ProcessExecutionError(DomainError):
         )
 
 
-class ProcessCancelledError(asyncio.CancelledError):
+class ProcessCancelledError(_ExecutionConsole, asyncio.CancelledError):
     """Cancellation carrying bounded evidence collected before process cleanup."""
 
     def __init__(
@@ -274,16 +293,23 @@ class ProcessCancelledError(asyncio.CancelledError):
         process_observations: tuple[ProcessObservation, ...],
         stdout: bytes,
         stderr: bytes,
-        output_sink: OutputSink | None = None,
-        diagnostic_output: DiagnosticOutput | None = None,
+        console: ConsoleReceipt = None,
     ) -> None:
         super().__init__("process execution cancelled")
         self.process = process
         self.process_observations = process_observations
         self.stdout = stdout
         self.stderr = stderr
-        self.output_sink = output_sink
-        self.diagnostic_output = diagnostic_output
+        self.console = console
+
+
+_RESOURCE_FAILURE_MESSAGES = {
+    ProcessCancellationCause.WRITABLE_SCAN_UNAVAILABLE: "Could not measure the writable roots.",
+    ProcessCancellationCause.WRITABLE_FILE_LIMIT_EXCEEDED: "Writable root exceeded its file limit.",
+    ProcessCancellationCause.STORAGE_RESERVE_EXCEEDED: "Free space fell below the storage reserve.",
+    ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED: "Runtime writable-byte policy was exceeded.",
+    ProcessCancellationCause.MEMORY_LIMIT_EXCEEDED: "Process tree exceeded the memory budget.",
+}
 
 
 _RESOURCE_FAILURE_MESSAGES = {
@@ -412,19 +438,14 @@ class SubprocessBroker:
             if policy is not None and policy.staging_root is not None
             else None
         )
-        output_sink = (
-            AsyncOutputSink(request.output_directory)
-            if request.output_directory is not None
-            else None
-        )
-        diagnostic_state = (
-            DiagnosticStreams(request.diagnostic_bytes)
-            if request.diagnostic_bytes is not None
-            else None
-        )
-        output_sink_metadata: OutputSink | None = None
+        retention: ConsoleRetention = None
+        if request.output_directory is not None:
+            retention = AsyncOutputSink(request.output_directory)
+        elif request.diagnostic_bytes is not None:
+            retention = DiagnosticStreams(request.diagnostic_bytes)
+        acquisition_timeout = asyncio.timeout_at(deadline)
         try:
-            async with asyncio.timeout_at(deadline):
+            async with acquisition_timeout:
                 await anyio.lowlevel.checkpoint_if_cancelled()
                 # Acquire the handle before request-scope cancellation can unwind.
                 # asyncio's transport startup cleanup is not level-cancellation safe.
@@ -443,52 +464,46 @@ class SubprocessBroker:
                         stderr=asyncio.subprocess.PIPE,
                         start_new_session=os.name == "posix",
                     )
-        except TimeoutError as exc:
-            if output_sink is not None:
-                output_sink.mark_incomplete()
-                output_sink_metadata = await output_sink.close()
-            cleanup_complete = True
-            if on_cleanup is not None:
-                with anyio.CancelScope(shield=True):
-                    await on_cleanup(cleanup_complete)
-            timeout_process = ProcessResult(
-                wall_time_ns=time.monotonic_ns() - started,
-                cancellation_cause=ProcessCancellationCause.TIMEOUT,
-                cleanup_complete=cleanup_complete,
-            )
-            raise ProcessExecutionError(
-                ErrorCode.EXECUTION_TIMEOUT,
-                f"Process exceeded {request.timeout_seconds} seconds.",
-                process=timeout_process,
-                process_observations=tuple(process_observations),
-                output_sink=output_sink_metadata,
-                diagnostic_output=diagnostic_state.snapshot() if diagnostic_state else None,
-                retryable=True,
-            ) from exc
-        except asyncio.CancelledError:
-            if output_sink is not None:
-                output_sink.mark_incomplete()
-                output_sink_metadata = await output_sink.close()
+        except BaseException as exc:
+            if retention is not None:
+                retention.mark_incomplete()
+            console = await finish_console(retention)
+            if not isinstance(exc, (asyncio.CancelledError, OSError)):
+                raise
             if on_cleanup is not None:
                 with anyio.CancelScope(shield=True):
                     await on_cleanup(True)
-            raise ProcessCancelledError(
-                process=ProcessResult(
-                    wall_time_ns=time.monotonic_ns() - started,
-                    cancellation_cause=ProcessCancellationCause.CALLER_CANCELLED,
-                    cleanup_complete=True,
-                ),
+            if isinstance(exc, asyncio.CancelledError):
+                cause = ProcessCancellationCause.CALLER_CANCELLED
+            elif acquisition_timeout.expired():
+                cause = ProcessCancellationCause.TIMEOUT
+            else:
+                cause = ProcessCancellationCause.PROCESS_ERROR
+            # Acquisition returned no child handle or wait status.
+            startup_result = ProcessResult(
+                wall_time_ns=time.monotonic_ns() - started,
+                cancellation_cause=cause,
+                cleanup_complete=True,
+            )
+            if isinstance(exc, asyncio.CancelledError):
+                raise ProcessCancelledError(
+                    process=startup_result,
+                    process_observations=(),
+                    stdout=b"",
+                    stderr=b"",
+                    console=console,
+                ) from None
+            timed_out = cause is ProcessCancellationCause.TIMEOUT
+            raise ProcessExecutionError(
+                ErrorCode.EXECUTION_TIMEOUT if timed_out else ErrorCode.EXECUTION_FAILURE,
+                f"Process exceeded {request.timeout_seconds} seconds."
+                if timed_out
+                else "The operating system could not start the requested process.",
+                process=startup_result,
                 process_observations=(),
-                stdout=b"",
-                stderr=b"",
-                output_sink=output_sink_metadata,
-                diagnostic_output=diagnostic_state.snapshot() if diagnostic_state else None,
-            ) from None
-        except BaseException:
-            if output_sink is not None:
-                output_sink.mark_incomplete()
-                output_sink_metadata = await output_sink.close()
-            raise
+                console=console,
+                retryable=timed_out,
+            ) from exc
         assert process.stdout is not None
         assert process.stderr is not None
 
@@ -501,7 +516,7 @@ class SubprocessBroker:
                 process.stdout,
                 output_budget,
                 output=stdout_buffer,
-                retention=diagnostic_state or output_sink,
+                retention=retention,
                 stream_name="stdout",
             )
         )
@@ -510,7 +525,7 @@ class SubprocessBroker:
                 process.stderr,
                 output_budget,
                 output=stderr_buffer,
-                retention=diagnostic_state or output_sink,
+                retention=retention,
                 stream_name="stderr",
             )
         )
@@ -579,18 +594,14 @@ class SubprocessBroker:
                 finally:
                     stop_observation.set()
                     await self._settle_readers(stdout_task, stderr_task)
-                    if diagnostic_state is not None:
-                        # A terminated request cannot claim that no inherited
-                        # writer remains, even if cleanup happened to produce
-                        # EOF while the readers were settling.
-                        diagnostic_state.mark_incomplete("stdout", "stderr")
                     self._close_async_process_transport(process)
                     resources = await self._collect_resource(resource_task)
                     await self._settle_task(stdin_task)
             partial_stdout, partial_stderr = bytes(stdout_buffer), bytes(stderr_buffer)
-            if output_sink is not None:
-                output_sink.mark_incomplete()
-                output_sink_metadata = await output_sink.close()
+            # EOF observed during cleanup cannot establish that all writers finished normally.
+            if retention is not None:
+                retention.mark_incomplete()
+            console = await finish_console(retention)
             retryable = False
             if isinstance(exc, TimeoutError):
                 cause = ProcessCancellationCause.TIMEOUT
@@ -623,6 +634,9 @@ class SubprocessBroker:
                 wall_time_ns=time.monotonic_ns() - started,
                 cancellation_cause=cause,
                 cleanup_complete=cleanup_complete,
+                observed_output_bytes=output_budget.observed_bytes
+                if cause is ProcessCancellationCause.OUTPUT_LIMIT
+                else None,
                 peak_rss_bytes=resources.peak_rss_bytes if resources is not None else None,
                 resources=resources,
                 stdout=partial_stdout.decode(errors="replace"),
@@ -634,8 +648,7 @@ class SubprocessBroker:
                     process_observations=tuple(process_observations),
                     stdout=partial_stdout,
                     stderr=partial_stderr,
-                    output_sink=output_sink_metadata,
-                    diagnostic_output=diagnostic_state.snapshot() if diagnostic_state else None,
+                    console=console,
                 ) from None
             raise ProcessExecutionError(
                 code,
@@ -644,8 +657,7 @@ class SubprocessBroker:
                 process_observations=tuple(process_observations),
                 stdout=partial_stdout,
                 stderr=partial_stderr,
-                output_sink=output_sink_metadata,
-                diagnostic_output=diagnostic_state.snapshot() if diagnostic_state else None,
+                console=console,
                 retryable=retryable,
             ) from exc
 
@@ -666,9 +678,8 @@ class SubprocessBroker:
             peak_rss_bytes=resources.peak_rss_bytes if resources is not None else None,
             resources=resources,
         )
-        if output_sink is not None:
-            output_sink_metadata = await output_sink.close()
-        if output_sink_metadata is not None and output_sink_metadata.io_error:
+        console = await finish_console(retention)
+        if isinstance(console, OutputSink) and console.io_error:
             raise ProcessExecutionError(
                 ErrorCode.EXECUTION_FAILURE,
                 "Process output could not be finalized in the request-owned sink.",
@@ -678,8 +689,7 @@ class SubprocessBroker:
                 process_observations=tuple(process_observations),
                 stdout=stdout,
                 stderr=stderr,
-                output_sink=output_sink_metadata,
-                diagnostic_output=diagnostic_state.snapshot() if diagnostic_state else None,
+                console=console,
             )
         return ExecutionOutcome(
             process=result,
@@ -697,8 +707,7 @@ class SubprocessBroker:
                 )
             ),
             process_observations=tuple(process_observations),
-            output_sink=output_sink_metadata,
-            diagnostic_output=diagnostic_state.snapshot() if diagnostic_state else None,
+            console=console,
         )
 
     async def _terminate_with_observation(
@@ -1367,9 +1376,9 @@ class SubprocessBroker:
             if is_dangerous_environment_name(name) and not is_safe_control_override(name, value):
                 raise DomainError(
                     ErrorCode.INVALID_INPUT,
-                    f"Environment override {name!r} is blocked by policy.",
+                    "An environment override name is blocked by policy.",
                 )
-            if "\x00" in name or "\x00" in value or "=" in name:
+            if not is_valid_environment_entry(name, value):
                 raise DomainError(
                     ErrorCode.INVALID_INPUT,
                     "Environment overrides contain invalid data.",
