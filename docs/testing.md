@@ -80,6 +80,11 @@ requested count. Filesystem tests exercise size changes between the descriptor c
 read, and verify that later writes leave the consumer's byte snapshot unchanged. The snapshot
 accounting checks that all retained bytes fit the admitted bundle total.
 
+The [repository read model](../tests/proofs/repository_read.smt2) distinguishes unavailable
+filesystem reads, missing evidence, and invalid saved contents. Generated inspection and replay
+calls inject read failures at the inventory, metadata, payload, and derived-data boundaries,
+then reopen the same saved evidence.
+
 ## Evidence and limits
 
 Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with

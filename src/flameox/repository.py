@@ -12,7 +12,8 @@ import shutil
 import stat
 import tempfile
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -78,6 +79,25 @@ def _manifest_integer(token: str) -> int | float:
     if math.isfinite(value) and Decimal(canonical_bytes(value).decode("ascii")) == number:
         return value
     return number
+
+
+@contextmanager
+def _verify_repository_component(invalid_message: str) -> Iterator[None]:
+    try:
+        yield
+    except (
+        FileNotFoundError,
+        NotADirectoryError,
+        DomainError,
+        RuntimeFailure,
+        ValueError,
+        RecursionError,
+    ) as error:
+        raise RepositoryError("REPOSITORY_CORRUPTION", invalid_message) from error
+    except OSError as error:
+        raise RepositoryError(
+            "REPOSITORY_IO_FAILURE", "Could not read the evidence repository."
+        ) from error
 
 
 def artifact_selector(evidence_id: str, collection: str, index: int) -> str:
@@ -422,22 +442,23 @@ class EvidenceRepository:
         return self._read_manifest(evidence_id).model_dump(mode="json", exclude_unset=True)
 
     def _require_evidence_path(self, evidence_id: str) -> Path:
-        self._validate_id(evidence_id)
-        if self._inspect_state() is _RepositoryState.UNINITIALIZED:
-            raise RepositoryError("MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist.")
-        path = self._evidence_path(evidence_id)
-        for component in (path.parent, path):
-            try:
-                mode = component.lstat().st_mode
-            except FileNotFoundError as error:
-                raise RepositoryError(
-                    "MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist."
-                ) from error
-            if not stat.S_ISDIR(mode):
-                raise RepositoryError(
-                    "REPOSITORY_CORRUPTION", "Evidence inventory path must be a directory."
-                )
-        return path
+        with _verify_repository_component("Evidence inventory path is invalid."):
+            self._validate_id(evidence_id)
+            if self._inspect_state() is _RepositoryState.UNINITIALIZED:
+                raise RepositoryError("MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist.")
+            path = self._evidence_path(evidence_id)
+            for component in (path.parent, path):
+                try:
+                    mode = component.lstat().st_mode
+                except FileNotFoundError as error:
+                    raise RepositoryError(
+                        "MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist."
+                    ) from error
+                if not stat.S_ISDIR(mode):
+                    raise RepositoryError(
+                        "REPOSITORY_CORRUPTION", "Evidence inventory path must be a directory."
+                    )
+            return path
 
     def _read_manifest(self, evidence_id: str) -> EvidenceManifest:
         return self._validate_evidence(self._require_evidence_path(evidence_id))
@@ -827,8 +848,8 @@ class EvidenceRepository:
         return Path(tempfile.mkdtemp(prefix=f"{kind}-{uuid4().hex}-", dir=root))
 
     def _read_document[M: BaseModel](self, path: Path, model: type[M]) -> M:
-        self._assert_no_symlink_path(path)
-        try:
+        with _verify_repository_component("Evidence metadata is invalid."):
+            self._assert_no_symlink_path(path)
             with (
                 BoundedFileSystem((self.root,)).open_regular(path) as descriptor,
                 os.fdopen(descriptor, "rb", closefd=False) as stream,
@@ -844,18 +865,14 @@ class EvidenceRepository:
                     "UNSUPPORTED_REPOSITORY_FORMAT", "The evidence format is unsupported."
                 )
             return model.model_validate(value)
-        except (OSError, ValueError, RecursionError, DomainError) as exc:
-            raise RepositoryError(
-                "REPOSITORY_CORRUPTION", "Evidence metadata is unreadable or invalid."
-            ) from exc
 
     def _validate_repository(self) -> None:
         self._read_document(self.root / "repository.json", RepositoryMetadata)
         self._validate_repository_layout()
 
     def _validate_artifact(self, path: Path, expected: Mapping[str, Any]) -> None:
-        self._assert_no_symlink_path(path)
-        try:
+        with _verify_repository_component("Artifact bundle is incomplete."):
+            self._assert_no_symlink_path(path)
             entries = {item.name for item in path.iterdir()}
             if entries != {"artifact.json", "payload"} or any(
                 item.is_symlink() for item in path.iterdir()
@@ -865,12 +882,6 @@ class EvidenceRepository:
                 mode="json"
             )
             digest, size = sha256_file(path / "payload", max_bytes=expected["size_bytes"])
-        except RepositoryError:
-            raise
-        except (OSError, RuntimeFailure) as exc:
-            raise RepositoryError(
-                "REPOSITORY_CORRUPTION", "Artifact bundle is incomplete."
-            ) from exc
         if metadata != expected or digest != expected["sha256"] or size != expected["size_bytes"]:
             raise RepositoryError("REPOSITORY_CORRUPTION", "Artifact bundle digest mismatch.")
 
@@ -898,14 +909,10 @@ class EvidenceRepository:
     ) -> EvidenceManifest:
         manifest = self._parse_evidence(path, expected)
         for item in manifest.body.data_files:
-            try:
+            with _verify_repository_component("Evidence data is missing or invalid."):
                 data_path = path / item.path
                 self._assert_no_symlink_path(data_path)
                 digest, size = sha256_file(data_path, max_bytes=item.size_bytes)
-            except RepositoryError:
-                raise
-            except (OSError, RuntimeFailure) as exc:
-                raise RepositoryError("REPOSITORY_CORRUPTION", "Evidence data is missing.") from exc
             if (digest, size) != (item.sha256, item.size_bytes):
                 raise RepositoryError("REPOSITORY_CORRUPTION", "Evidence data digest mismatch.")
         for artifact in manifest.body.artifacts:

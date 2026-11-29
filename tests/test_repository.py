@@ -261,6 +261,91 @@ def test_directory_preview_rejects_members_added_after_admission(
         runtime.close()
 
 
+@pytest.mark.parametrize(
+    ("surface", "component"),
+    [
+        ("inspect", "metadata"),
+        ("inspect", "manifest"),
+        ("inspect", "derived"),
+        ("replay", "inventory-entry"),
+        ("replay", "manifest"),
+        ("replay", "artifact"),
+    ],
+)
+@settings(max_examples=3, deadline=None)
+@given(
+    payload=st.binary(min_size=1, max_size=32),
+    failure_errno=st.sampled_from([errno.EIO, errno.EACCES]),
+)
+def test_repository_read_io_failure_retains_evidence_for_retry(
+    surface: str, component: str, payload: bytes, failure_errno: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        source = root / "item.txt"
+        source.write_text(payload.hex())
+        store = root / "repository"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            operation = "preview_artifact"
+            initial = runtime.analyze(operation, [PathSource(path=str(source))], {})
+            saved = runtime.preserve_evidence(initial["analysis_id"])
+            evidence_id = saved["evidence_id"]
+            manifest = runtime.read_evidence(evidence_id)
+            digest = manifest["body"]["artifacts"][0]["sha256"]
+            bundle = store / "evidence" / "sha256" / evidence_id[:2] / evidence_id
+            target = {
+                "metadata": store / "repository.json",
+                "manifest": bundle / "manifest.json",
+                "derived": bundle / manifest["body"]["data_files"][0]["path"],
+                "inventory-entry": bundle,
+                "artifact": store / "artifacts" / "sha256" / digest[:2] / digest / "payload",
+            }[component]
+            source.unlink()
+            read = BoundedFileSystem.open_regular
+            stat_entry = Path.lstat
+            injected = False
+
+            def deny() -> None:
+                nonlocal injected
+                injected = True
+                raise OSError(failure_errno, "test repository read failure")
+
+            def open_file(fs: BoundedFileSystem, path: Path, **options: Any) -> Any:
+                if path == target:
+                    deny()
+                return read(fs, path, **options)
+
+            def lstat(path: Path) -> Any:
+                if component == "inventory-entry" and path == target:
+                    deny()
+                return stat_entry(path)
+
+            def read_result() -> dict[str, Any]:
+                if surface == "inspect":
+                    return runtime.read_evidence_agent_projection(evidence_id)
+                return runtime.analyze(
+                    operation, [EvidenceSource(kind="evidence", evidence_id=evidence_id)], {}
+                )
+
+            with pytest.MonkeyPatch.context() as fault:
+                fault.setattr(BoundedFileSystem, "open_regular", open_file)
+                fault.setattr(Path, "lstat", lstat)
+                with pytest.raises(RuntimeFailure) as failure:
+                    read_result()
+                assert injected
+                assert failure.value.code == "REPOSITORY_IO_FAILURE"
+
+            assert runtime.read_evidence(evidence_id) == manifest
+            recovered = read_result()
+            if surface == "inspect":
+                assert recovered["evidence_id"] == evidence_id
+            else:
+                assert recovered["blocks"] == initial["blocks"]
+        finally:
+            runtime.close()
+
+
 def test_interrupted_evidence_publication_never_exposes_partial_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
