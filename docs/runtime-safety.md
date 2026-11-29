@@ -59,6 +59,8 @@ the capture records a failed attempt with an unreported return code and incomple
 If the output sink cannot open, the attempt never starts and has no console receipt. Earlier
 cases retain their native output. A failed oracle records its own launch error alongside the
 workload’s observed exit code.
+Capture records the launch scope for any acquired process, including a timeout or an output
+limit failure. Unacquired attempts report broker scope.
 
 No-deadline execution passes `None` to the standard
 [`asyncio.timeout_at`](https://docs.python.org/3.12/library/asyncio-task.html#asyncio.timeout_at)
@@ -102,9 +104,11 @@ then report `EXPIRED_SESSION_ANALYSIS`. Successful preservation releases capture
 bundle is published. All remaining scratch disappears at shutdown.
 
 Capture admission reserves output capacity and the exact size and file count of provider setup
-files until the request unwinds. Other captures and evidence
+files while workload and oracle processes may still write. Other captures and evidence
 materializations count that reservation even before its output exists; written bytes consume the
-reservation rather than being counted twice. When new and active reservations alone exceed a
+reservation rather than being counted twice. Finalization releases unused growth capacity after
+those processes settle. The resulting files still count toward session usage and stay pinned
+until the request releases them. When new and active reservations alone exceed a
 session ceiling, admission fails before evicting any analysis or native scratch. Active capture
 roots cannot be evicted. The capture scope releases the reservation and removes unretained scratch
 on every exit, including cancellation and progress-callback failure.
