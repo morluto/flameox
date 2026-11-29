@@ -82,6 +82,14 @@ def test_interactive_setup_reviews_changes_and_cancellation_never_prepares(
     )
     os.close(slave)
     try:
+        if redirect_stderr:
+            # This case must exit without a prompt. Drain the pipe while waiting.
+            _, diagnostic = process.communicate(timeout=30)
+            assert process.returncode == 2
+            assert b"Non-interactive setup requires" in diagnostic
+            assert not marker.exists()
+            assert not (tmp_path / ".cursor").exists()
+            return
         deadline = time.monotonic() + 10
         answered = False
         while time.monotonic() < deadline:
@@ -103,15 +111,9 @@ def test_interactive_setup_reviews_changes_and_cancellation_never_prepares(
             elif process.poll() is not None:
                 break
         process.wait(timeout=2)
-        if redirect_stderr:
-            assert process.returncode == 2
-            assert process.stderr is not None
-            assert b"Non-interactive setup requires" in process.stderr.read()
-            assert not answered
-        else:
-            assert process.returncode == 0, output.decode(errors="replace")
-            assert answered
-            assert b"cancelled" in output
+        assert process.returncode == 0, output.decode(errors="replace")
+        assert answered
+        assert b"cancelled" in output
         assert not marker.exists()
         assert not (tmp_path / ".cursor").exists()
     finally:

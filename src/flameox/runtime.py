@@ -12,11 +12,11 @@ import shutil
 import sys
 import tempfile
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from enum import Enum, auto
 from functools import partial
@@ -35,6 +35,8 @@ from flameox.adapters.text_preview import iter_text_fragments
 from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
 from flameox.capture_outcome import CaptureSucceeded, assess_capture, oracle_status
+from flameox.capture_plan import plan_capture
+from flameox.capture_provenance import artifact_rejection, limit_receipt, terminal_metadata_envelope
 from flameox.command_binding import ExecutableResolver
 from flameox.evidence_models import ConsoleDiagnostics, OutputStreams
 from flameox.executable_models import ResolvedExecutable
@@ -46,7 +48,7 @@ from flameox.execution import (
     ResourcePolicy,
     SubprocessBroker,
 )
-from flameox.experiments import capture_sequence, experiment_blocks
+from flameox.experiments import experiment_blocks
 from flameox.filesystem import open_binary
 from flameox.paths import default_data_directory
 from flameox.process_models import ProcessResult, process_exit_code, process_returncode
@@ -59,7 +61,6 @@ from flameox.providers.benchmarks import BenchmarkProvider
 from flameox.providers.capture import (
     CaptureInvocation,
     build_capture_invocation,
-    materialize_capture_support,
     resolve_capture_artifacts,
 )
 from flameox.providers.contracts import (
@@ -76,7 +77,7 @@ from flameox.providers.nsight_compute import NsightComputeProvider
 from flameox.providers.nsight_systems import NsightSystemsParquetProvider
 from flameox.providers.nvbench import NvbenchProvider
 from flameox.providers.otlp import OtlpProvider
-from flameox.providers.perf import rank_script_output
+from flameox.providers.perf import PERF_SCRIPT_FIELDS, rank_script_output
 from flameox.providers.perfetto import PerfettoProvider
 from flameox.providers.preparation import ProviderDependencies
 from flameox.providers.reliability import ReliabilityProvider
@@ -90,20 +91,17 @@ from flameox.repository import (
     RepositoryError,
 )
 from flameox.runtime_contracts import (
-    CAPTURE_PROVIDER_CONTRACTS,
     MAX_INPUTS,
     MAX_ROWS,
     OPERATION_BY_NAME,
     SEMANTIC_ORACLE_STDERR_ENV,
     SEMANTIC_ORACLE_STDOUT_ENV,
     AnalysisResult,
-    CaptureArguments,
     CaptureTarget,
     CpuHotspotArguments,
     EvidenceSource,
     ExperimentCase,
     ExperimentDesign,
-    Operation,
     PathSource,
     PreviewArguments,
     PySpyCaptureArguments,
@@ -111,9 +109,7 @@ from flameox.runtime_contracts import (
     RuntimeFailure,
     Source,
     StaticArguments,
-    StrictModel,
     WorkloadBudget,
-    compatible_capture_providers,
 )
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.scratch_usage import regular_file_sizes
@@ -150,16 +146,6 @@ class CachedAnalysis:
 
 
 @dataclass(frozen=True, slots=True)
-class ValidatedCaptureRequest:
-    spec: Operation
-    capture_arguments: CaptureArguments
-    analysis_arguments: StrictModel
-    limits: RequestLimits
-    cases: list[ExperimentCase]
-    blocks: int
-
-
-@dataclass(frozen=True, slots=True)
 class BoundCapture:
     sequence_number: int
     block: int
@@ -171,6 +157,22 @@ class BoundCapture:
     collector_binding: ResolvedExecutable
     workload_binding: ResolvedExecutable
     oracle_binding: ResolvedExecutable | None
+
+    def provenance(self, cwd: Path) -> dict[str, Any]:
+        return {
+            "case": self.case.name,
+            "block": self.block,
+            "argv": self.argv,
+            "capture_argv": list(self.invocation.argv),
+            "cwd": str(cwd),
+            "collector_executable_sha256": self.collector_binding.identity.sha256.removeprefix(
+                "sha256:"
+            ),
+            "workload_executable_sha256": self.workload_binding.identity.sha256.removeprefix(
+                "sha256:"
+            ),
+            "returncode_scope": self.invocation.returncode_scope,
+        }
 
 
 class _SessionState(Enum):
@@ -189,7 +191,7 @@ class AnalysisRuntime:
         limits: RequestLimits | None = None,
     ) -> None:
         self._session_state = _SessionState.ACTIVE
-        self.limits = limits or RequestLimits()
+        self._limits = RequestLimits.startup_snapshot(limits)
         self.session_id = f"{os.getpid()}-{secrets.token_hex(8)}"
         self._temporary = tempfile.TemporaryDirectory(prefix="flameox-session-")
         self.scratch = Path(self._temporary.name)
@@ -239,6 +241,11 @@ class AnalysisRuntime:
         self.dependencies = ProviderDependencies(
             self.broker, self.scratch, state_lock=self._request_lock
         )
+
+    @property
+    def limits(self) -> RequestLimits:
+        """Return a detached copy of this session's startup ceilings."""
+        return self._limits.model_copy(deep=True)
 
     async def run_in_request[T](self, operation: Callable[[], T]) -> T:
         """Join blocking state work before releasing its ownership to another request."""
@@ -290,22 +297,13 @@ class AnalysisRuntime:
         if cached is None:
             return None
         projections.move_to_end(key)
-        return self._copy_provider_analysis(cached[0])
+        return deepcopy(cached[0])
 
     def _cache_projection(self, key: str, analysis: ProviderAnalysis) -> None:
         projections = self.projections
-        copied = self._copy_provider_analysis(analysis)
+        copied = deepcopy(analysis)
         size = len(
-            canonical_bytes(
-                {
-                    "provider_id": copied.provider_id,
-                    "provider_version": copied.provider_version,
-                    "blocks": copied.blocks,
-                    "rows_observed": copied.rows_observed,
-                    "complete": copied.complete,
-                    "limitations": copied.limitations,
-                }
-            )
+            canonical_bytes({field.name: getattr(copied, field.name) for field in fields(copied)})
         )
         if size > MAX_SESSION_PROJECTION_BYTES:
             return
@@ -316,17 +314,6 @@ class AnalysisRuntime:
             or sum(item[1] for item in projections.values()) > MAX_SESSION_PROJECTION_BYTES
         ):
             projections.popitem(last=False)
-
-    @staticmethod
-    def _copy_provider_analysis(analysis: ProviderAnalysis) -> ProviderAnalysis:
-        return ProviderAnalysis(
-            provider_id=analysis.provider_id,
-            provider_version=analysis.provider_version,
-            blocks=deepcopy(analysis.blocks),
-            rows_observed=analysis.rows_observed,
-            complete=analysis.complete,
-            limitations=list(analysis.limitations),
-        )
 
     def _evict_oldest_analysis(self, *, protected_roots: Sequence[Path] = ()) -> bool:
         selected = next(
@@ -364,13 +351,7 @@ class AnalysisRuntime:
             elif len(relative.parts) >= 2 and relative.parts[0] == "evidence-sources":
                 capture_roots.add(self.scratch / relative.parts[0] / relative.parts[1])
         for root in capture_roots:
-            retained = any(
-                self._scratch_paths_overlap(source.path, root)
-                for analysis in self.analyses.values()
-                if analysis is not cached and analysis.preserved is None
-                for source in analysis.sources
-            )
-            if not retained and not any(
+            if not self._analysis_retains_scratch(root) and not any(
                 self._scratch_paths_overlap(path, root)
                 for path in self._protected_sources | self._capture_reservations.keys()
             ):
@@ -378,6 +359,14 @@ class AnalysisRuntime:
                 for key, path in list(self.scratch_artifacts.items()):
                     if path.is_relative_to(root):
                         del self.scratch_artifacts[key]
+
+    def _analysis_retains_scratch(self, root: Path) -> bool:
+        return any(
+            self._scratch_paths_overlap(source.path, root)
+            for cached in self.analyses.values()
+            if cached.preserved is None
+            for source in cached.sources
+        )
 
     @staticmethod
     def _remove_scratch_artifact(path: Path) -> None:
@@ -451,25 +440,29 @@ class AnalysisRuntime:
         limits: RequestLimits | None = None,
         continuation: str | None = None,
     ) -> dict[str, Any]:
+        with self._analysis_scope():
+            return self._analyze(
+                operation, sources, arguments, limits=limits, continuation=continuation
+            )
+
+    @contextmanager
+    def _analysis_scope(self) -> Iterator[None]:
         self._require_active_session()
         protected = self._protected_sources.copy()
         retained_artifacts = set(self.scratch_artifacts)
         try:
-            return self._analyze(
-                operation, sources, arguments, limits=limits, continuation=continuation
-            )
+            yield
         except BaseException:
-            for key in self.scratch_artifacts.keys() - retained_artifacts:
-                path = self.scratch_artifacts[key]
-                if not any(
-                    source.path.is_relative_to(path)
-                    for cached in self.analyses.values()
-                    for source in cached.sources
-                ):
-                    self._remove_scratch_artifact(self.scratch_artifacts.pop(key))
+            self._discard_unretained_scratch(retained_artifacts)
             raise
         finally:
             self._protected_sources = protected
+
+    def _discard_unretained_scratch(self, previous: set[tuple[str, str]]) -> None:
+        for key in self.scratch_artifacts.keys() - previous:
+            path = self.scratch_artifacts[key]
+            if not self._analysis_retains_scratch(path):
+                self._remove_scratch_artifact(self.scratch_artifacts.pop(key))
 
     def _analyze(  # noqa: C901 - validation and bounded projection remain one transaction
         self,
@@ -479,6 +472,7 @@ class AnalysisRuntime:
         *,
         limits: RequestLimits | None = None,
         continuation: str | None = None,
+        capture_request: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         spec = OPERATION_BY_NAME.get(operation)
         if spec is None:
@@ -491,7 +485,14 @@ class AnalysisRuntime:
                     "recovery": "Run `flameox mcp inspect` to select an operation.",
                 },
             )
-        spec.validate_source_count(len(sources))
+        spec.validate_source_count(
+            len(sources),
+            formats=(
+                source.format
+                for source in sources
+                if isinstance(source, PathSource) and source.format is not None
+            ),
+        )
         selected_limits = limits.lowered_against(self.limits) if limits else self.limits
         options = dict(arguments) if isinstance(arguments, Mapping) else arguments
         validated = spec.model.model_validate(options, strict=True)
@@ -571,14 +572,16 @@ class AnalysisRuntime:
             else {
                 "kind": "path",
                 "path": str(item.path),
-                "format": item.format,
+                # Generic previews can infer a native reader outside the public format enum.
+                "format": item.format if item.format in spec.formats else None,
                 "producer": item.producer,
                 "expected_sha256": item.sha256,
             }
             for requested, item in zip(sources, resolved, strict=True)
         ]
         analysis_id = hashlib.sha256(
-            self.session_id.encode() + canonical_bytes([analysis_request, replay_sources])
+            self.session_id.encode()
+            + canonical_bytes([analysis_request, replay_sources, capture_request])
         ).hexdigest()
         if cached := self.analyses.get(analysis_id):
             self.analyses.move_to_end(analysis_id)
@@ -604,6 +607,8 @@ class AnalysisRuntime:
                     selected_limits.max_rows,
                     text_fragment_chars=text_fragment_chars,
                 )
+            except DomainError as error:
+                raise RuntimeFailure(error.code.value, error.message) from error
             except (
                 ijson.JSONError,
                 csv.Error,
@@ -618,7 +623,7 @@ class AnalysisRuntime:
             if (continuation is not None or offset > 0) and offset >= observed:
                 raise RuntimeFailure("INVALID_INPUT", "Offset is beyond the available evidence")
             continuation_available = not complete
-            truncation_reason = "row_limit"
+            truncation_reason = "row_limit" if continuation_available else None
             blocks: list[dict[str, Any]] = [
                 {
                     "type": "metrics",
@@ -646,8 +651,13 @@ class AnalysisRuntime:
             observed = provider_analysis.rows_observed
             next_offset = offset + len(rows)
             continuation_available = next_offset < len(provider_rows)
-            complete = provider_analysis.complete and not continuation_available
-            truncation_reason = "row_limit" if continuation_available else "provider_limit"
+            if continuation_available:
+                truncation_reason = "row_limit"
+            elif not provider_analysis.complete:
+                truncation_reason = "provider_limit"
+            else:
+                truncation_reason = None
+            complete = truncation_reason is None and provider_analysis.source_complete
             blocks = [*provider_analysis.blocks[:-1], {"type": "table", "rows": rows}]
             provider_identity = {
                 "id": provider_analysis.provider_id,
@@ -683,15 +693,15 @@ class AnalysisRuntime:
             "limitations": limitations,
             "continuation": None,
         }
-        if not complete:
-            if continuation_available:
-                result["continuation"] = self._encode_continuation(identity, offset + len(rows))
+        if continuation_available:
+            result["continuation"] = self._encode_continuation(identity, offset + len(rows))
+        if truncation_reason is not None:
             result["truncation"] = {
                 "reason": truncation_reason,
                 "next_offset": offset + len(rows),
             }
         body = {
-            "evidence_kind": "analysis",
+            "evidence_kind": "capture" if capture_request is not None else "analysis",
             "operation": operation,
             "provider": result["provider"],
             "inputs": [
@@ -703,7 +713,7 @@ class AnalysisRuntime:
                 }
                 for item in resolved
             ],
-            "capture_request": None,
+            "capture_request": capture_request,
             "analysis_request": analysis_request,
             "episode": {"created_at": datetime.now(UTC).isoformat()},
             "coverage": result["coverage"],
@@ -809,79 +819,6 @@ class AnalysisRuntime:
             ) from error
         return identity
 
-    def _validate_capture_request(
-        self,
-        target: CaptureTarget,
-        operation: str,
-        *,
-        experiment: ExperimentDesign | None,
-        limits: RequestLimits | None,
-    ) -> ValidatedCaptureRequest:
-        selected_limits = limits.lowered_against(self.limits) if limits else self.limits
-        spec = OPERATION_BY_NAME.get(operation)
-        if spec is None:
-            raise RuntimeFailure(
-                "UNKNOWN_OPERATION",
-                f"Unknown operation: {operation}",
-                details={
-                    "requested_operation": operation,
-                    "available_operations": sorted(OPERATION_BY_NAME),
-                    "recovery": "Run `flameox mcp inspect` to select an operation.",
-                },
-            )
-        capture_arguments = self._capture_arguments(
-            target.provider_id, target.capture_arguments, operation=operation
-        )
-        analysis_arguments = spec.model.model_validate(target.analysis_arguments, strict=True)
-        output_formats = set(self._capture_output_formats(target.provider_id))
-        compatible_provider_ids = [contract.id for contract in compatible_capture_providers(spec)]
-        if target.provider_id not in compatible_provider_ids:
-            raise RuntimeFailure(
-                "UNSUPPORTED_FORMAT",
-                (f"Capture provider {target.provider_id!r} cannot feed spec {operation!r}."),
-                details={
-                    "provider_id": target.provider_id,
-                    "output_formats": sorted(output_formats),
-                    "operation": operation,
-                    "accepted_formats": list(spec.formats),
-                    "compatible_capture_providers": compatible_provider_ids,
-                },
-            )
-        if isinstance(analysis_arguments, CpuHotspotArguments):
-            analysis_arguments.validate_formats(output_formats)
-        cases = experiment.cases if experiment else [ExperimentCase(name="single")]
-        source_count = (
-            len(cases)
-            * (experiment.blocks if experiment else 1)
-            * len(CAPTURE_PROVIDER_CONTRACTS[target.provider_id].artifacts)
-        )
-        if source_count > MAX_INPUTS:
-            raise RuntimeFailure(
-                "LIMIT_EXCEEDED",
-                (
-                    f"Capture would produce {source_count} analysis sources; "
-                    f"the limit is {MAX_INPUTS}."
-                ),
-            )
-        spec.validate_source_count(source_count, formats=output_formats)
-        if experiment is not None and not spec.supports_experiments:
-            raise RuntimeFailure(
-                "INVALID_INPUT", f"{operation} does not support capture experiments."
-            )
-        return ValidatedCaptureRequest(
-            spec=spec,
-            capture_arguments=capture_arguments,
-            analysis_arguments=analysis_arguments,
-            limits=selected_limits,
-            cases=cases,
-            blocks=experiment.blocks if experiment else 1,
-        )
-
-    @staticmethod
-    def _capture_output_formats(provider_id: str) -> list[str]:
-        contract = CAPTURE_PROVIDER_CONTRACTS[provider_id]
-        return [artifact.format for artifact in contract.artifacts]
-
     async def capture_and_analyze(
         self,
         target: CaptureTarget,
@@ -937,20 +874,18 @@ class AnalysisRuntime:
         include_next_request: bool,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         self._require_active_session()
-        validated_capture = self._validate_capture_request(
-            target, operation, experiment=experiment, limits=limits
+        # The caller can keep editing its models while this request awaits progress or I/O.
+        target = CaptureTarget.model_validate(target.model_dump(mode="python"))
+        if experiment is not None:
+            experiment = ExperimentDesign.model_validate(experiment.model_dump(mode="python"))
+        plan = plan_capture(
+            target, operation, experiment=experiment, limits=limits, server_limits=self.limits
         )
-        target = target.model_copy(
-            update={
-                "analysis_arguments": validated_capture.analysis_arguments.model_dump(mode="json")
-            }
-        )
+        target = plan.target
+        selected_limits = plan.limits
+        capture_arguments = plan.capture_arguments
+        sequence = plan.sequence
         mode = "experiment" if experiment is not None else "single"
-        selected_limits = validated_capture.limits
-        capture_arguments = validated_capture.capture_arguments
-        cases = validated_capture.cases
-        blocks = validated_capture.blocks
-        sequence = capture_sequence(cases, blocks, experiment)
         total = len(sequence)
         has_oracle = experiment is not None and experiment.semantic_oracle is not None
         full_output = (
@@ -963,7 +898,6 @@ class AnalysisRuntime:
 
             def admit() -> list[BoundCapture]:
                 nonlocal diagnostic_bytes
-                pending_executions: list[dict[str, Any]] = []
                 bound_captures: list[BoundCapture] = []
                 probed_workloads: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
                 for sequence_number, block, case in sequence:
@@ -1034,43 +968,36 @@ class AnalysisRuntime:
                             oracle_binding,
                         )
                     )
-                    pending_executions.append(
-                        self._pending_capture_execution(case, block, argv, invocation.argv, cwd)
-                        | {
-                            "collector_executable_sha256": (
-                                collector_binding.identity.sha256.removeprefix("sha256:")
-                            ),
-                            "workload_executable_sha256": (
-                                workload_binding.identity.sha256.removeprefix("sha256:")
-                            ),
-                            "returncode_scope": invocation.returncode_scope,
-                            "workload_returncode": None,
-                        }
+                receipts = [
+                    item.provenance(cwd)
+                    | terminal_metadata_envelope(
+                        full_output=full_output,
+                        max_output_bytes=selected_limits.max_output_bytes,
+                        artifact_roles=[role for _, _, role in item.invocation.artifacts],
+                        workload_returncode=item.invocation.returncode_scope == "workload",
+                        oracle_argv=experiment.semantic_oracle if experiment else None,
+                        full_oracle_output=full_oracle_output,
                     )
-                self._check_capture_provenance_capacity(
-                    target=target,
-                    mode=mode,
-                    experiment=experiment,
-                    executions=pending_executions,
-                    limit=selected_limits.max_provenance_bytes,
-                )
+                    for item in bound_captures
+                ]
                 request_bytes = len(
-                    canonical_bytes(
-                        self._capture_request_body(target, mode, experiment, pending_executions)
-                    )
+                    canonical_bytes(self._capture_request_body(target, mode, experiment, receipts))
                 )
-                # JSON escaping can expand each retained byte to six bytes. Share
-                # half the remaining budget between both streams of all executions;
-                # the other half remains available for completed execution metadata.
-                diagnostic_bytes = min(
-                    4096,
-                    (selected_limits.max_provenance_bytes - request_bytes)
-                    // (24 * total * (1 + has_oracle)),
+                remaining = selected_limits.max_provenance_bytes - request_bytes
+                if remaining < 0:
+                    raise RuntimeFailure(
+                        "LIMIT_EXCEEDED", "Capture provenance exceeds max_provenance_bytes"
+                    )
+                diagnostic_streams = (
+                    2 * total * (int(not full_output) + int(has_oracle and not full_oracle_output))
+                )
+                # JSON escaping expands each retained source byte by at most six bytes.
+                diagnostic_bytes = (
+                    min(4096, remaining // (6 * diagnostic_streams)) if diagnostic_streams else 0
                 )
                 self._reserve_capture_capacity(
-                    total,
+                    bound_captures,
                     request_scratch=request_scratch,
-                    provider_id=target.provider_id,
                     full_output=full_output,
                     full_oracle_output=has_oracle and full_oracle_output,
                     limits=selected_limits,
@@ -1078,7 +1005,7 @@ class AnalysisRuntime:
                 request_scratch.mkdir()
                 for item in bound_captures:
                     item.directory.mkdir()
-                    materialize_capture_support(target.provider_id, item.directory)
+                    item.invocation.prepare_support()
                 return bound_captures
 
             bound_captures = await self.run_in_request(admit)
@@ -1089,7 +1016,7 @@ class AnalysisRuntime:
                 sequence_number, block, case = item.sequence_number, item.block, item.case
                 if progress:
                     await progress(sequence_number - 1, total, f"capture {case.name} block {block}")
-                argv, environment, directory = item.argv, item.environment, item.directory
+                environment, directory = item.environment, item.directory
                 invocation = item.invocation
                 binding = item.collector_binding
                 failure_code: str | None = None
@@ -1165,31 +1092,10 @@ class AnalysisRuntime:
                             )
                         )
                     except RuntimeFailure as error:
-                        artifact_rejections.append(
-                            {
-                                "role": role,
-                                "code": error.code,
-                                "message": (
-                                    "Capture artifact exceeds session storage bounds; "
-                                    "the case's native output bundle was discarded."
-                                    if error.code == "LIMIT_EXCEEDED"
-                                    else "Capture artifact failed validation; "
-                                    "the case's native output bundle was discarded."
-                                ),
-                            }
-                        )
+                        artifact_rejections.append(artifact_rejection(role, error.code))
                         break
                     except OSError:
-                        artifact_rejections.append(
-                            {
-                                "role": role,
-                                "code": "ARTIFACT_IO_FAILURE",
-                                "message": (
-                                    "Capture artifact could not be inspected; "
-                                    "the case's native output bundle was discarded."
-                                ),
-                            }
-                        )
+                        artifact_rejections.append(artifact_rejection(role, "ARTIFACT_IO_FAILURE"))
                         break
                     if not natives:
                         missing_artifact_roles.append(role)
@@ -1310,19 +1216,8 @@ class AnalysisRuntime:
                 )
                 executions.append(
                     {
-                        "case": case.name,
-                        "block": block,
-                        "argv": argv,
-                        "capture_argv": list(invocation.argv),
-                        "cwd": str(cwd),
+                        **item.provenance(cwd),
                         "returncode": returncode,
-                        "collector_executable_sha256": (
-                            binding.identity.sha256.removeprefix("sha256:")
-                        ),
-                        "workload_executable_sha256": (
-                            item.workload_binding.identity.sha256.removeprefix("sha256:")
-                        ),
-                        "returncode_scope": invocation.returncode_scope,
                         "workload_returncode": returncode
                         if invocation.returncode_scope == "workload"
                         else None,
@@ -1357,20 +1252,24 @@ class AnalysisRuntime:
                             "Capture produced no native artifacts for the requested analysis.",
                             details={"provider_id": target.provider_id},
                         )
-                    result = self.analyze(
-                        operation,
-                        [
-                            PathSource(
-                                path=str(item.path),
-                                format=item.format,
-                                producer=item.producer,
-                                expected_sha256=item.sha256,
-                            )
-                            for item in analysis_sources
-                        ],
-                        target.analysis_arguments,
-                        limits=selected_limits,
-                    )
+                    with self._analysis_scope():
+                        result = self._analyze(
+                            operation,
+                            [
+                                PathSource(
+                                    path=str(item.path),
+                                    format=item.format,
+                                    producer=item.producer,
+                                    expected_sha256=item.sha256,
+                                )
+                                for item in analysis_sources
+                            ],
+                            target.analysis_arguments,
+                            limits=selected_limits,
+                            capture_request=self._capture_request_body(
+                                target, mode, experiment, executions
+                            ),
+                        )
                 except RuntimeFailure as error:
                     result = self._capture_failure_result(
                         target=target,
@@ -1400,12 +1299,6 @@ class AnalysisRuntime:
                     cached.analysis_source_indices = self._captured_source_indices(
                         captured, analysis_sources
                     )
-                    cached.manifest_body["capture_request"] = {
-                        "target": target.model_dump(mode="json"),
-                        "mode": mode,
-                        "experiment": experiment.model_dump(mode="json") if experiment else None,
-                        "executions": executions,
-                    }
                     result = self._finalize_capture_result(
                         result,
                         cached,
@@ -1613,13 +1506,12 @@ class AnalysisRuntime:
         }
         if experiment is not None:
             comparison_blocks, experiment_limitations = experiment_blocks(experiment, executions)
-            result["blocks"].extend(comparison_blocks)
+            result["blocks"].extend(canonical_result_value(comparison_blocks))
             result["limitations"].extend(experiment_limitations)
         validated_result = AnalysisResult.model_validate(result).model_dump(
             mode="json", exclude_none=False
         )
         cached.result = validated_result
-        cached.manifest_body["evidence_kind"] = "capture"
         cached.manifest_body["coverage"] = self._copy_result(validated_result["coverage"])
         cached.manifest_body["limitations"] = list(validated_result["limitations"])
         return self._copy_result(validated_result)
@@ -1636,30 +1528,6 @@ class AnalysisRuntime:
             "mode": mode,
             "experiment": experiment.model_dump(mode="json") if experiment else None,
             "executions": list(executions),
-        }
-
-    @staticmethod
-    def _pending_capture_execution(
-        case: ExperimentCase,
-        block: int,
-        argv: Sequence[str],
-        capture_argv: Sequence[str],
-        cwd: Path,
-    ) -> dict[str, Any]:
-        return {
-            "case": case.name,
-            "block": block,
-            "argv": list(argv),
-            "capture_argv": list(capture_argv),
-            "cwd": str(cwd),
-            "returncode": None,
-            "status": "pending",
-            "failure_code": None,
-            "missing_artifact_roles": [],
-            "semantic_oracle": None,
-            "wall_time_ns": None,
-            "containment": "broker",
-            "limit": None,
         }
 
     def _check_capture_provenance_capacity(
@@ -1838,43 +1706,25 @@ class AnalysisRuntime:
             for analysis_source in analysis_sources
         ]
 
-    @staticmethod
-    def _capture_arguments(
-        provider_id: str, arguments: dict[str, Any], *, operation: str
-    ) -> CaptureArguments:
-        contract = CAPTURE_PROVIDER_CONTRACTS.get(provider_id)
-        if contract is None:
-            raise RuntimeFailure(
-                "UNKNOWN_OPERATION",
-                f"Unknown capture provider: {provider_id}",
-                details={
-                    "requested_provider": provider_id,
-                    "available_capture_providers": sorted(CAPTURE_PROVIDER_CONTRACTS),
-                    "recovery": (
-                        "Inspect compatible provider variants with "
-                        "`flameox mcp inspect --tool TOOL_NAME`."
-                    ),
-                },
-            )
-        return cast(
-            CaptureArguments, contract.argument_model.model_validate(arguments, strict=True)
-        )
-
     def _reserve_capture_capacity(
         self,
-        total: int,
+        captures: Sequence[BoundCapture],
         *,
         request_scratch: Path,
-        provider_id: str,
         full_output: bool,
         full_oracle_output: bool,
         limits: RequestLimits,
     ) -> None:
-        provider_files = 2 if provider_id == "coverage" else int(provider_id != "direct")
-        files_per_capture = 2 * int(full_output) + provider_files + 2 * int(full_oracle_output)
-        bounded_outputs = int(full_output) + int(provider_id != "direct") + int(full_oracle_output)
-        reserved_bytes = total * bounded_outputs * limits.max_output_bytes
-        reserved_files = total * files_per_capture
+        stream_pairs = len(captures) * (int(full_output) + int(full_oracle_output))
+        reserved_bytes = stream_pairs * limits.max_output_bytes
+        reserved_files = 2 * stream_pairs
+        for capture in captures:
+            invocation = capture.invocation
+            if invocation.artifacts:
+                reserved_bytes += limits.max_output_bytes
+                reserved_files += len(invocation.artifacts)
+            reserved_bytes += sum(len(content) for _, content in invocation.support_files)
+            reserved_files += len(invocation.support_files)
         self._prune_scratch(reserved_bytes=reserved_bytes, reserved_files=reserved_files)
         self._capture_reservations[request_scratch] = (reserved_bytes, reserved_files)
 
@@ -2011,6 +1861,7 @@ class AnalysisRuntime:
         cached = self.analyses.get(analysis_id)
         alternate = EvidenceRepository(selected, f"{self.session_id}-rescue")
         protected = self._protected_sources.copy()
+        retained_artifacts = set(self.scratch_artifacts)
         try:
             exists = os.path.lexists(selected)
             if previous_id is not None and exists:
@@ -2026,19 +1877,23 @@ class AnalysisRuntime:
                     raise RuntimeFailure(
                         "INVALID_INPUT", "Rescue destination must be a new path that does not exist"
                     )
-                if cached.preserved is not None:
-                    self._protected_sources.update(source.path for source in cached.sources)
-                    cached = replace(cached, sources=self._preserved_rescue_sources(cached))
                 durable = self._durable_analysis(cached.result)
                 if exists:
-                    evidence_id = alternate.expected_evidence_id(
-                        manifest_body=cached.manifest_body,
-                        sources=cached.sources,
-                        analysis_source_indices=cached.analysis_source_indices,
-                        analysis=durable,
+                    evidence_id = (
+                        str(cached.preserved["evidence_id"])
+                        if cached.preserved is not None
+                        else alternate.expected_evidence_id(
+                            manifest_body=cached.manifest_body,
+                            sources=cached.sources,
+                            analysis_source_indices=cached.analysis_source_indices,
+                            analysis=durable,
+                        )
                     )
                     result = self._verified_rescue(alternate, evidence_id)
                 else:
+                    if cached.preserved is not None:
+                        self._protected_sources.update(source.path for source in cached.sources)
+                        cached = replace(cached, sources=self._preserved_rescue_sources(cached))
                     result = self._publish_rescue_stage(
                         selected=selected,
                         cached=cached,
@@ -2057,6 +1912,7 @@ class AnalysisRuntime:
             ) from exc
         finally:
             self._protected_sources = protected
+            self._discard_unretained_scratch(retained_artifacts)
         if cached is not None:
             self.analyses.move_to_end(analysis_id)
         rescues[rescue_key] = result["evidence_id"]
@@ -2206,49 +2062,29 @@ class AnalysisRuntime:
         resources = process.resources
         configured: int | float | None = None
         observed: int | float | None = None
-        unit: str | None = None
-        recovery: str | None = None
         if cause.value == "timeout":
             configured = budget.timeout_seconds
             observed = process.wall_time_ns / 1_000_000_000 if process.wall_time_ns else None
-            unit = "seconds"
-            recovery = "Adjust target.budget.timeout_seconds if the workload duration is expected."
         elif cause.value == "output_limit":
             configured = limits.max_output_bytes
-            unit = "bytes"
-            recovery = (
-                "Reduce target output or raise limits.max_output_bytes within the server ceiling. "
-                "A higher server ceiling requires restart or reconnect with --limits."
-            )
+            observed = process.observed_output_bytes
         elif cause.value == "memory_limit_exceeded":
             configured = budget.max_memory_bytes
             observed = process.peak_rss_bytes
-            unit = "bytes"
-            recovery = "Adjust target.budget.max_memory_bytes only if the workload is trusted."
+        elif cause.value == "writable_file_limit_exceeded":
+            if resources is None or resources.observed_file_limit is None:
+                return None
+            configured = resources.observed_file_limit
         elif cause.value == "writable_limit_exceeded":
             configured = limits.max_output_bytes
-            if resources is not None and resources.writable_root_growth_bytes:
-                observed = sum(resources.writable_root_growth_bytes.values())
-            unit = "bytes"
-            recovery = (
-                "Reduce capture artifacts or raise limits.max_output_bytes within the server "
-                "ceiling. A higher server ceiling requires restart or reconnect with --limits."
-            )
+            if resources is not None:
+                observed = resources.triggering_writable_growth_bytes
         elif cause.value == "storage_reserve_exceeded":
             configured = MINIMUM_FREE_STORAGE_BYTES
             observed = resources.minimum_free_bytes if resources is not None else None
-            unit = "bytes_free"
-            recovery = "Free storage before retrying; do not lower the reserve blindly."
         else:
             return None
-        return {
-            "kind": cause.value,
-            "configured": configured,
-            "observed": observed,
-            "unit": unit,
-            "observation_available": observed is not None,
-            "recovery": recovery,
-        }
+        return limit_receipt(cause.value, configured, observed)
 
     @staticmethod
     def _durable_analysis(result: Mapping[str, Any]) -> dict[str, Any]:
@@ -2817,7 +2653,7 @@ class AnalysisRuntime:
             "perf", cwd=source.path.parent, environment=dict(os.environ)
         )
         provider_version = binding.identity.sha256
-        key = (source.sha256, f"perf-script:{provider_version}")
+        key = (source.sha256, f"perf-script:{PERF_SCRIPT_FIELDS}:{provider_version}")
         cached = self.scratch_artifacts.get(key)
         if cached is not None and cached.is_file():
             self.scratch_artifacts.move_to_end(key)
@@ -2826,7 +2662,14 @@ class AnalysisRuntime:
         conversion_root = self.scratch / "conversions"
         conversion_root.mkdir(exist_ok=True)
         request = ExecutionRequest(
-            argv=(str(binding.invocation_path), "script", "--input", str(source.path)),
+            argv=(
+                str(binding.invocation_path),
+                "script",
+                "--fields",
+                PERF_SCRIPT_FIELDS,
+                "--input",
+                str(source.path),
+            ),
             executable_binding=binding,
             cwd=source.path.parent,
             environment_allowlist=("PATH",),
@@ -3047,10 +2890,5 @@ class AnalysisRuntime:
                 if any(self._scratch_paths_overlap(source.path, root) for source in cached.sources):
                     del self.analyses[analysis_id]
         self._capture_reservations.pop(root, None)
-        if not any(
-            self._scratch_paths_overlap(source.path, root)
-            for cached in self.analyses.values()
-            if cached.preserved is None
-            for source in cached.sources
-        ):
+        if not self._analysis_retains_scratch(root):
             shutil.rmtree(root, ignore_errors=True)
