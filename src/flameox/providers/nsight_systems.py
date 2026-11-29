@@ -7,7 +7,7 @@ from typing import Any
 
 import pyarrow as pa
 
-from flameox.adapters.parquet import open_parquet, parquet_rows
+from flameox.adapters.parquet import open_parquet
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 
 _OPERATION_TABLE_PREFIXES = (
@@ -116,15 +116,11 @@ class NsightSystemsParquetProvider:
         tables: list[str] = []
         try:
             for file in files:
-                with open_parquet(file) as parquet:
+                remaining = max_rows - len(rows)
+                with open_parquet(file, batch_size=max(1, min(256, remaining))) as parquet:
                     tables.append(file.stem)
-                    observed += parquet.metadata.num_rows
-                    if len(rows) >= max_rows:
-                        continue
-                    remaining = max_rows - len(rows)
-                    for value in islice(
-                        parquet_rows(parquet, batch_size=min(256, remaining)), remaining
-                    ):
+                    observed += parquet.row_count
+                    for value in islice(parquet.rows, remaining):
                         normalized = json.loads(json.dumps(value, default=str))
                         normalized = {"value": normalized} if "table" in normalized else normalized
                         rows.append({"table": file.stem, **normalized})
