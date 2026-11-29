@@ -226,7 +226,8 @@ the exact `next_page.environment` needed to open its alternate evidence store. A
 sets continuation to null and reports the exact preservation or rescue rerun because its scratch is
 released at exit. Scratch can be released immediately after preserved evidence is available.
 A changed input cannot reuse a continuation. A successful preview page verifies the admitted
-bytes, including the part of a file beyond the returned rows. Parquet is read from a verified
+bytes, including the part of a file beyond the returned rows. Replacing a file after admission
+returns `MISSING_OR_CHANGED_INPUT`. Parquet is read from a verified
 private copy because its decoder seeks within the file. Preview `offset` counts logical rows: text
 lines, JSONL
 records, CSV data records, Parquet records, and projected JSON entries. JSONL and native pytest
