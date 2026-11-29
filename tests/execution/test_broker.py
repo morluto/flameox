@@ -357,105 +357,125 @@ async def test_timeout_and_output_budget_terminate_process(tmp_path: Path) -> No
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("child_rss", ["readable", "permission_denied", "process_exited"])
+@settings(max_examples=4, deadline=None)
+@given(output_bytes=st.integers(1, 8192))
 async def test_resource_policy_records_descendant_rss_disk_floor_and_root_growth(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child_rss: str
+    child_rss: str, output_bytes: int
 ) -> None:
-    output = tmp_path / "output"
-    output.mkdir()
-    root_pid: int | None = None
-    sampled = tmp_path / "sampled"
-    reads = 0
-    memory_info = psutil.Process.memory_info
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        tmp_path = Path(directory).resolve()
+        output = tmp_path / "output"
+        output.mkdir()
+        root_pid: int | None = None
+        sampled = tmp_path / "sampled"
+        reads = 0
+        memory_info = psutil.Process.memory_info
 
-    async def started(pid: int) -> None:
-        nonlocal root_pid
-        root_pid = pid
+        async def started(pid: int) -> None:
+            nonlocal root_pid
+            root_pid = pid
 
-    def read_rss(process: psutil.Process) -> Any:
-        nonlocal reads
-        if process.pid != root_pid:
-            reads += 1
-            if reads >= 2:
-                sampled.touch()
-            if child_rss == "permission_denied":
-                raise psutil.AccessDenied(process.pid)
-            if child_rss == "process_exited":
-                raise psutil.NoSuchProcess(process.pid)
-        return memory_info(process)
+        def read_rss(process: psutil.Process) -> Any:
+            nonlocal reads
+            if process.pid != root_pid:
+                reads += 1
+                if reads >= 2:
+                    sampled.touch()
+                if child_rss == "permission_denied":
+                    raise psutil.AccessDenied(process.pid)
+                if child_rss == "process_exited":
+                    raise psutil.NoSuchProcess(process.pid)
+            return memory_info(process)
 
-    monkeypatch.setattr(psutil.Process, "memory_info", read_rss)
-    child = (
-        "from pathlib import Path; import time; value = bytearray(4000000)\n"
-        "while not Path('sampled').exists(): time.sleep(0.01)"
-    )
-    code = (
-        "import pathlib, subprocess, sys; "
-        "pathlib.Path(sys.argv[1]).write_bytes(b'x' * 4096); "
-        "subprocess.run([sys.executable, '-c', sys.argv[2]], check=True)"
-    )
-    outcome = await SubprocessBroker().run(
-        request(
-            tmp_path,
-            "-c",
-            code,
-            str(output / "build.bin"),
-            child,
-            resource_policy=ResourcePolicy(
-                filesystem_path=tmp_path,
-                writable_roots=(output,),
-                minimum_free_bytes=0,
-                sampling_interval_ms=25,
+        patch.setattr(psutil.Process, "memory_info", read_rss)
+        child = (
+            "from pathlib import Path; import time; value = bytearray(4000000)\n"
+            "while not Path('sampled').exists(): time.sleep(0.01)"
+        )
+        code = (
+            "import pathlib, subprocess, sys; "
+            f"pathlib.Path(sys.argv[1]).write_bytes(b'x' * {output_bytes}); "
+            "subprocess.run([sys.executable, '-c', sys.argv[2]], check=True)"
+        )
+        outcome = await SubprocessBroker().run(
+            request(
+                tmp_path,
+                "-c",
+                code,
+                str(output / "build.bin"),
+                child,
+                resource_policy=ResourcePolicy(
+                    filesystem_path=tmp_path,
+                    writable_roots=(output,),
+                    minimum_free_bytes=0,
+                    sampling_interval_ms=25,
+                ),
             ),
-        ),
-        on_started=started,
-    )
+            on_started=started,
+        )
 
-    resources = outcome.process.resources
-    assert resources is not None
-    assert resources.minimum_free_bytes is not None
-    assert resources.peak_rss_bytes is not None
-    assert resources.peak_rss_bytes > 0
-    assert ("peak_rss_bytes" in resources.unavailable_metrics) == (child_rss == "permission_denied")
-    assert resources.peak_rss_backend == "psutil_recursive_polling"
-    assert resources.writable_root_growth_bytes[str(output)] == 4096
-    assert resources.policy_termination is None
-    assert outcome.process.peak_rss_bytes == resources.peak_rss_bytes
-    assert any(item.snapshot_phase == "post_root_exit" for item in outcome.process_observations)
+        resources = outcome.process.resources
+        assert resources is not None
+        assert resources.minimum_free_bytes is not None
+        assert resources.peak_rss_bytes is not None
+        assert resources.peak_rss_bytes > 0
+        assert ("peak_rss_bytes" in resources.unavailable_metrics) == (
+            child_rss == "permission_denied"
+        )
+        assert resources.peak_rss_backend == "psutil_recursive_polling"
+        assert resources.writable_root_growth_bytes[str(output)] == output_bytes
+        assert resources.policy_termination is None
+        assert outcome.process.peak_rss_bytes == resources.peak_rss_bytes
+        assert any(item.snapshot_phase == "post_root_exit" for item in outcome.process_observations)
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("deny_enumeration", [False, True])
-async def test_resource_policy_terminates_process_tree_above_memory_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deny_enumeration: bool
+@settings(max_examples=5, deadline=None)
+@given(budget=st.integers(2_000_000, 32_000_000))
+async def test_memory_budget_uses_readable_rss_when_enumeration_fails(
+    deny_enumeration: bool, budget: int
 ) -> None:
-    if deny_enumeration:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        if deny_enumeration:
 
-        def denied(process: psutil.Process, *, recursive: bool) -> list[psutil.Process]:
-            raise psutil.AccessDenied(process.pid)
+            def denied(process: psutil.Process, *, recursive: bool) -> list[psutil.Process]:
+                raise psutil.AccessDenied(process.pid)
 
-        monkeypatch.setattr(psutil.Process, "children", denied)
-    with pytest.raises(DomainError) as error:
-        await SubprocessBroker().run(
-            request(
-                tmp_path,
-                "-c",
-                "import time; value = bytearray(20_000_000); time.sleep(10)",
-                resource_policy=ResourcePolicy(
-                    filesystem_path=tmp_path,
-                    writable_roots=(tmp_path,),
-                    minimum_free_bytes=0,
-                    maximum_rss_bytes=1_000_000,
-                    sampling_interval_ms=25,
-                ),
+            patch.setattr(psutil.Process, "children", denied)
+
+        program = f"""
+import time
+value = bytearray({budget + 4_000_000})
+for index in range(0, len(value), 4096):
+    value[index] = 1
+time.sleep(10)
+"""
+        with pytest.raises(ProcessExecutionError) as error:
+            await SubprocessBroker().run(
+                request(
+                    root,
+                    "-c",
+                    program,
+                    resource_policy=ResourcePolicy(
+                        filesystem_path=root,
+                        minimum_free_bytes=0,
+                        maximum_rss_bytes=budget,
+                        sampling_interval_ms=25,
+                    ),
+                )
             )
-        )
 
     assert error.value.code is ErrorCode.LIMIT_EXCEEDED
-    process = error.value.details["process"]
-    assert process["cancellation_cause"] == "memory_limit_exceeded"
-    assert process["resources"]["policy_termination"] == "memory_limit_exceeded"
-    assert process["peak_rss_bytes"] == process["resources"]["peak_rss_bytes"] > 1_000_000
-    assert ("peak_rss_bytes" in process["resources"]["unavailable_metrics"]) == deny_enumeration
+    process = error.value.process
+    assert process.cancellation_cause is ProcessCancellationCause.MEMORY_LIMIT_EXCEEDED
+    resources = process.resources
+    assert resources is not None
+    assert resources.policy_termination is ProcessCancellationCause.MEMORY_LIMIT_EXCEEDED
+    assert resources.peak_rss_bytes is not None
+    assert process.peak_rss_bytes == resources.peak_rss_bytes > budget
+    assert ("peak_rss_bytes" in resources.unavailable_metrics) == deny_enumeration
 
 
 @pytest.mark.anyio
