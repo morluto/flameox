@@ -110,36 +110,6 @@ def test_rejected_coverage_preserves_native_bytes_across_retries(prefix_length: 
         finally:
             runtime.close()
 
-
-@pytest.mark.process
-@settings(max_examples=8, deadline=None)
-@given(prefix_length=st.integers(0, 1024))
-@example(prefix_length=0)
-@example(prefix_length=16)
-def test_rejected_coverage_preserves_native_bytes_across_retries(prefix_length: int) -> None:
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        artifact = root / ".coverage"
-        data = CoverageData(basename=str(artifact))
-        data.add_lines({"unit.py": {1}})
-        data.write()
-        original = artifact.read_bytes()[:prefix_length]
-        artifact.write_bytes(original)
-        runtime = AnalysisRuntime(evidence_directory=root / "store")
-        try:
-            for _ in range(2):
-                with pytest.raises(RuntimeFailure) as failure:
-                    runtime.analyze(
-                        "summarize_coverage",
-                        [PathSource(path=str(artifact), format="coverage")],
-                        {},
-                    )
-                assert artifact.read_bytes() == original
-                assert failure.value.code == "DECODE_FAILURE"
-        finally:
-            runtime.close()
-
-
 @pytest.mark.process
 @pytest.mark.parametrize("ceiling", ["bytes", "files"])
 @pytest.mark.parametrize("margin", [-1, 0, 1], ids=["below", "exact", "above"])
