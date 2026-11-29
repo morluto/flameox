@@ -8,12 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from flameox.benchmark_samples import BenchmarkSampleSum
 from flameox.canonical import canonical_identity_bytes, unique_json_object
 from flameox.filesystem import open_binary, read_regular_bytes
 from flameox.providers.benchmark_comparison import AggregateSeries, compare_series
 from flameox.providers.benchmark_scaling import scaling_projection
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
-from flameox.sample_sum import SampleSum
 
 _MAX_JSON_BYTES = 64 * 1024 * 1024
 _MAX_BENCHMARKS = 10_000
@@ -219,7 +219,7 @@ class NvbenchProvider:
                             "DECODE_FAILURE", "NVBench state identity is invalid"
                         ) from error
                     _previous_identity, total, seen = series.setdefault(key, (identity, 0, 0))
-                    subtotal = SampleSum()
+                    subtotal = BenchmarkSampleSum()
                     for row in _sidecar_rows(
                         sidecar,
                         count=count,

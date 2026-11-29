@@ -17,6 +17,9 @@ from pydantic import (
 
 from flameox.canonical import unique_json_object
 from flameox.models import ContractModel
+from flameox.sample_sum import SampleSum
+
+BenchmarkSampleSum = SampleSum
 
 MetricName = Annotated[
     str,

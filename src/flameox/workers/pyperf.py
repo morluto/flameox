@@ -13,9 +13,9 @@ from typing import Any, cast
 import pyperf
 from pydantic import JsonValue
 
+from flameox.benchmark_samples import BenchmarkSampleSum
 from flameox.filesystem import open_binary
 from flameox.runtime_errors import DomainError, ErrorCode
-from flameox.sample_sum import SampleSum
 from flameox.workers.protocol import WorkerApplication, WorkerFailureKind, run_typed_worker
 from flameox.workers.pyperf_contract import PYPERF_WORKER, PyperfWorkerRequest, PyperfWorkerResult
 
@@ -54,7 +54,7 @@ def _sample_row(
 
 @dataclass(slots=True)
 class _Series:
-    total: SampleSum = field(default_factory=SampleSum)
+    total: BenchmarkSampleSum = field(default_factory=BenchmarkSampleSum)
     count: int = 0
     positive_count: int = 0
     input_dimension: str | None = None

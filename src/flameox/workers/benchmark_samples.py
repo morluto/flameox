@@ -6,8 +6,7 @@ from typing import Any, cast
 
 from pydantic import JsonValue
 
-from flameox.benchmark_samples import BenchmarkSamplesV1, BenchmarkSeries
-from flameox.sample_sum import SampleSum
+from flameox.benchmark_samples import BenchmarkSampleSum, BenchmarkSamplesV1, BenchmarkSeries
 from flameox.workers.benchmark_samples_contract import (
     BENCHMARK_SAMPLES_WORKER,
     BenchmarkSamplesWorkerRequest,
@@ -46,7 +45,7 @@ def _series_fields(series: BenchmarkSeries, series_index: int) -> dict[str, Any]
 
 
 def _sample_totals(values: Iterable[int | float]) -> dict[str, int]:
-    sample_sum = SampleSum()
+    sample_sum = BenchmarkSampleSum()
     count = 0
     for value in values:
         sample_sum.add(value)
