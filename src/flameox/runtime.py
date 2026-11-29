@@ -194,6 +194,17 @@ class _ScratchCommitment:
     writable_root_files: int
 
 
+@dataclass(frozen=True, slots=True)
+class _CaptureGrowing:
+    size_bytes: int
+    file_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class _CaptureSettled:
+    """The root stays pinned while finalization reads its captured artifacts."""
+
+
 class _SessionState(Enum):
     ACTIVE = auto()
     CLOSING = auto()
@@ -255,7 +266,7 @@ class AnalysisRuntime:
         self.rescues: OrderedDict[tuple[str, str], RescueReceipt] = OrderedDict()
         self.scratch_artifacts: OrderedDict[tuple[str, str], Path] = OrderedDict()
         self._protected_sources: set[Path] = set()
-        self._capture_reservations: dict[Path, tuple[int, int]] = {}
+        self._active_capture_scratch: dict[Path, _CaptureGrowing | _CaptureSettled] = {}
         self._request_lock = anyio.Lock()
         self._active_preparations = 0
         self.dependencies = ProviderDependencies(
@@ -306,7 +317,7 @@ class AnalysisRuntime:
             return
         if (
             self._request_lock.statistics().locked
-            or self._capture_reservations
+            or self._active_capture_scratch
             or self._active_preparations
         ):
             raise RuntimeFailure("SESSION_BUSY", "Finish or cancel active requests before closing")
@@ -391,7 +402,7 @@ class AnalysisRuntime:
         for root in capture_roots:
             if not self._analysis_retains_scratch(root) and not any(
                 self._scratch_paths_overlap(path, root)
-                for path in self._protected_sources | self._capture_reservations.keys()
+                for path in self._protected_sources | self._active_capture_scratch.keys()
             ):
                 shutil.rmtree(root, ignore_errors=True)
                 for key, path in list(self.scratch_artifacts.items()):
@@ -430,10 +441,16 @@ class AnalysisRuntime:
         reserved_bytes: int = 0,
         reserved_files: int = 0,
     ) -> None:
-        commitments = self._capture_reservations.values()
+        growing = [
+            capture
+            for capture in self._active_capture_scratch.values()
+            if isinstance(capture, _CaptureGrowing)
+        ]
         if (
-            reserved_bytes + sum(size for size, _ in commitments) > MAX_SESSION_SCRATCH_BYTES
-            or reserved_files + sum(count for _, count in commitments) > MAX_SESSION_SCRATCH_FILES
+            reserved_bytes + sum(capture.size_bytes for capture in growing)
+            > MAX_SESSION_SCRATCH_BYTES
+            or reserved_files + sum(capture.file_count for capture in growing)
+            > MAX_SESSION_SCRATCH_FILES
         ):
             raise RuntimeFailure(
                 "LIMIT_EXCEEDED", "Reservations exceed the session scratch ceiling"
@@ -441,7 +458,7 @@ class AnalysisRuntime:
         usage = self._scratch_commitment()
         protected = (
             self._protected_sources
-            | self._capture_reservations.keys()
+            | self._active_capture_scratch.keys()
             | ({protected_root} if protected_root is not None else set())
         )
         while (
@@ -1277,6 +1294,7 @@ class AnalysisRuntime:
                     await progress(sequence_number, total, f"captured {case.name} block {block}")
 
             def finish_analysis() -> tuple[dict[str, Any], dict[str, Any] | None] | RuntimeFailure:
+                self._active_capture_scratch[request_scratch] = _CaptureSettled()
                 try:
                     if not analysis_sources:
                         raise RuntimeFailure(
@@ -1750,7 +1768,9 @@ class AnalysisRuntime:
             reserved_bytes += sum(len(content) for _, content in invocation.support_files)
             reserved_files += len(invocation.support_files)
         self._prune_scratch(reserved_bytes=reserved_bytes, reserved_files=reserved_files)
-        self._capture_reservations[request_scratch] = (reserved_bytes, reserved_files)
+        self._active_capture_scratch[request_scratch] = _CaptureGrowing(
+            reserved_bytes, reserved_files
+        )
 
     def preserve_evidence(self, analysis_id: str) -> dict[str, Any]:
         self._require_active_session()
@@ -2900,12 +2920,14 @@ class AnalysisRuntime:
                 "LIMIT_EXCEEDED", "Session scratch usage could not be measured"
             ) from error
         used_bytes, used_files = sum(sizes.values()), len(sizes)
-        for root, (reserved_bytes, reserved_files) in self._capture_reservations.items():
+        for root, capture in self._active_capture_scratch.items():
+            if isinstance(capture, _CaptureSettled):
+                continue
             if consuming_root is not None and consuming_root.is_relative_to(root):
                 continue
             allocated = [size for path, size in sizes.items() if path.is_relative_to(root)]
-            used_bytes += max(0, reserved_bytes - sum(allocated))
-            used_files += max(0, reserved_files - len(allocated))
+            used_bytes += max(0, capture.size_bytes - sum(allocated))
+            used_files += max(0, capture.file_count - len(allocated))
         root_files = (
             sum(path.is_relative_to(consuming_root) for path in sizes)
             if consuming_root is not None
@@ -2929,6 +2951,6 @@ class AnalysisRuntime:
             for analysis_id, cached in list(self.analyses.items()):
                 if any(self._scratch_paths_overlap(source.path, root) for source in cached.sources):
                     del self.analyses[analysis_id]
-        self._capture_reservations.pop(root, None)
+        self._active_capture_scratch.pop(root, None)
         if not self._analysis_retains_scratch(root):
             shutil.rmtree(root, ignore_errors=True)

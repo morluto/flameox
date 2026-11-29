@@ -91,9 +91,11 @@ then report `EXPIRED_SESSION_ANALYSIS`. Successful preservation releases capture
 bundle is published. All remaining scratch disappears at shutdown.
 
 Capture admission reserves output capacity and the exact size and file count of provider setup
-files until the request unwinds. Other captures and evidence
+files while workload and oracle processes may still write. Other captures and evidence
 materializations count that reservation even before its output exists; written bytes consume the
-reservation rather than being counted twice. When new and active reservations alone exceed a
+reservation rather than being counted twice. Finalization releases unused growth capacity after
+those processes settle. The resulting files still count toward session usage and stay pinned
+until the request releases them. When new and active reservations alone exceed a
 session ceiling, admission fails before evicting any analysis or native scratch. Active capture
 roots cannot be evicted. The capture scope releases the reservation and removes unretained scratch
 on every exit, including cancellation and progress-callback failure.
