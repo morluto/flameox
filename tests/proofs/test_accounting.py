@@ -22,6 +22,7 @@ import pytest
         ("allocation_aliases", ["unsat"] * 2),
         ("perfetto_duration", ["unsat"] * 2),
         ("sanitizer_population", ["unsat"] * 2),
+        ("worker_output_budget", ["unsat"] * 5),
         ("client_config_creation", ["sat", "unsat", "unsat", "sat"]),
     ],
 )

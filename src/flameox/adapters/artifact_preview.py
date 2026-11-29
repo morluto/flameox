@@ -5,19 +5,28 @@ from __future__ import annotations
 import csv
 import json
 from collections.abc import Iterator
-from pathlib import Path
 from typing import Any
 
 from flameox.adapters.json_preview import iter_json_rows, project_json_decimal
 from flameox.canonical import unique_json_object
 from flameox.filesystem import open_binary, open_text
-from flameox.source_files import directory_files
+from flameox.runtime_contracts import RuntimeFailure
+from flameox.source_files import NativeSource, directory_files
 
 
-def iter_preview_rows(path: Path, format_name: str) -> Iterator[dict[str, Any]]:
-    if path.is_dir():
-        for item in directory_files(path):
+def iter_preview_rows(source: NativeSource) -> Iterator[dict[str, Any]]:
+    path, format_name = source.path, source.format
+    if source.directory_file_count is not None:
+        try:
+            members = directory_files(path, max_files=source.directory_file_count)
+        except RuntimeFailure as error:
+            raise RuntimeFailure(
+                "MISSING_OR_CHANGED_INPUT", f"Directory changed before preview: {path}"
+            ) from error
+        for item in members:
             yield {"path": item.relative_to(path).as_posix(), "size_bytes": item.stat().st_size}
+    elif path.is_dir():
+        raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", f"Input changed before preview: {path}")
     elif format_name == "parquet":
         from flameox.adapters.parquet import open_parquet
 
