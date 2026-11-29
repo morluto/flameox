@@ -463,3 +463,51 @@ def test_otlp_projections_rank_the_full_native_population(
             ("span_started", "late-record"),
             ("span_event", "first-event"),
         ]
+
+
+@pytest.mark.process
+def test_otlp_operations_rank_groups_beyond_the_worker_row_limit() -> None:
+    from tempfile import TemporaryDirectory
+
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+
+    # The worker receives a row limit of 1,001; more distinct groups prove ranking precedes bounds.
+    group_count = 1_005
+    request = ExportTraceServiceRequest()
+    scope = request.resource_spans.add().scope_spans.add()
+    for index in range(group_count):
+        scope.spans.add(
+            name=f"operation-{index:04d}",
+            trace_id=b"t" * 16,
+            span_id=(index + 1).to_bytes(8),
+            start_time_unix_nano=100,
+            end_time_unix_nano=100 + 1 + index % 3,
+        )
+    scope.spans.add(
+        name="slowest-last",
+        trace_id=b"t" * 16,
+        span_id=b"z" * 8,
+        start_time_unix_nano=100,
+        end_time_unix_nano=1_000_000,
+    )
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "trace"
+        artifact.write_bytes(request.SerializeToString())
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "summarize_trace_operations",
+                [PathSource(path=str(artifact), format="otlp")],
+                {},
+                limits=RequestLimits(max_rows=2),
+            )
+        finally:
+            runtime.close()
+    metrics, table = result["blocks"]
+    assert metrics["values"]["operation_count"] == group_count + 1
+    assert metrics["values"]["span_count"] == group_count + 1
+    assert result["coverage"]["rows_observed"] == group_count + 1
+    assert result["coverage"]["rows_returned"] == 2
+    assert result["coverage"]["complete"] is False
+    assert [row["operation"] for row in table["rows"]] == ["slowest-last", "operation-0002"]
