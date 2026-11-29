@@ -549,9 +549,9 @@ def read_client_installations(
         path = client.active_config_path(root)
         original, document = _read_client_configuration(client, path)
         _, section = _registration_section(client, document, path)
-        entry = section.get("flameox")
-        if entry is None:
+        if "flameox" not in section:
             continue
+        entry = section["flameox"]
         if not isinstance(entry, MutableMapping):
             raise SetupFailure(f"Unrecognized Flameox launcher in {path}; rerun setup.")
         command_line = _entry_command(client, entry)

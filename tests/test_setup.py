@@ -542,6 +542,7 @@ def test_setup_and_update_reject_conflicting_opencode_namespaces(tmp_path: Path)
     with pytest.raises(SetupFailure, match="both"):
         read_client_installations([client], home=tmp_path)
 
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
