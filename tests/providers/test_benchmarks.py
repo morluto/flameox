@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 from collections.abc import Sequence
 from fractions import Fraction
@@ -209,17 +210,26 @@ def _write_scaling_samples(path: Path) -> None:
 @given(
     samples=st.lists(st.integers(1, 1_000_000_000), min_size=1, max_size=5),
     compressed=st.booleans(),
+    near_half=st.sampled_from([None, False, True]),
 )
-@example(samples=[10_000_000, 12_000_000], compressed=True)
-@example(samples=[10_000_000, 12_000_000], compressed=False)
+@example(samples=[10_000_000, 12_000_000], compressed=True, near_half=None)
+@example(samples=[10_000_000, 12_000_000], compressed=False, near_half=None)
+@example(samples=[42], compressed=False, near_half=True)
+@example(samples=[42], compressed=True, near_half=False)
 @settings(max_examples=5, deadline=None)
 def test_pyperf_summary_replays_native_bytes_after_restart(
-    samples: list[int], compressed: bool
+    samples: list[int], compressed: bool, near_half: bool | None
 ) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory)
         artifact = root / ("benchmark.json.gz" if compressed else "benchmark.json")
-        _write_pyperf_suite(artifact, [n / 1_000_000_000 for n in samples])
+        values = [
+            n / 10**9
+            if near_half is None
+            else math.nextafter((n + 0.5) / 10**9, math.inf if near_half else 0)
+            for n in samples
+        ]
+        _write_pyperf_suite(artifact, values)
         store = root / "store"
         runtime = AnalysisRuntime(evidence_directory=store)
         try:
@@ -243,7 +253,9 @@ def test_pyperf_summary_replays_native_bytes_after_restart(
     assert replay["blocks"] == result["blocks"]
     assert result["provider"]["id"] == "pyperf"
     assert result["blocks"][0]["values"]["measurement_count"] == len(samples)
-    assert [row["value_int"] for row in result["blocks"][1]["rows"]] == samples
+    assert [row["value_int"] for row in result["blocks"][1]["rows"]] == [
+        round(Fraction(value) * 10**9) for value in values
+    ]
 
 
 @pytest.mark.process
