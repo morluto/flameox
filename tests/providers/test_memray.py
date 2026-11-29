@@ -1,12 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import os
+import shutil
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import cast
 
 import pyarrow.parquet as pq
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
@@ -183,3 +191,71 @@ def test_memray_retained_projection_uses_its_own_bounds_and_preserves_totals(
         )
     finally:
         runtime.close()
+
+
+@pytest.fixture(scope="module")
+def native_allocator(tmp_path_factory: pytest.TempPathFactory) -> Callable[[int], int]:
+    pytest.importorskip("memray")
+    cc = shutil.which("cc")
+    if os.name != "posix" or cc is None:
+        pytest.skip("The native allocation fixture requires pthreads and a C compiler")
+    root = tmp_path_factory.mktemp("memray-allocator")
+    library = root / "allocator.so"
+    subprocess.run(
+        [
+            cc,
+            "-shared",
+            "-fPIC",
+            "-pthread",
+            str(Path(__file__).parent / "fixtures/native_allocation.c"),
+            "-o",
+            str(library),
+        ],
+        check=True,
+    )
+    allocate = ctypes.CDLL(str(library)).allocate_on_thread
+    allocate.argtypes = [ctypes.c_size_t]
+    allocate.restype = ctypes.c_void_p
+    return cast(Callable[[int], int], allocate)
+
+
+@pytest.mark.process
+@pytest.mark.requires_memray
+@settings(max_examples=5, deadline=None)
+@given(sizes=st.lists(st.integers(8_192, 131_072), min_size=1, max_size=4))
+@example(sizes=[123_456])
+def test_memray_accounts_for_selected_records_without_python_stacks(
+    native_allocator: Callable[[int], int], sizes: list[int]
+) -> None:
+    memray = pytest.importorskip("memray")
+    free = ctypes.CDLL(None).free
+    free.argtypes = [ctypes.c_void_p]
+    free.restype = None
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "native.bin"
+        with memray.Tracker(str(path)):
+            pointers = [native_allocator(size) for size in sizes]
+            retained = bytearray(16_384)
+        for pointer in pointers:
+            free(pointer)
+        assert retained
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            for operation in ("rank_allocation_hotspots", "rank_retained_memory"):
+                with memray.FileReader(str(path)) as reader:
+                    native = (
+                        reader.get_high_watermark_allocation_records()
+                        if operation == "rank_allocation_hotspots"
+                        else reader.get_leaked_allocation_records()
+                    )
+                    missing = [r.size for r in native if not r.stack_trace()]
+                assert sum(missing) >= sum(sizes)
+                result = runtime.analyze(
+                    operation, [PathSource(path=str(path), format="memray")], {}
+                )
+                assert result["coverage"]["complete"] is False
+                metrics = result["blocks"][0]["values"]
+                assert metrics["selected_bytes_without_python_stack"] == sum(missing)
+                assert metrics["selected_records_without_python_stack"] == len(missing)
+        finally:
+            runtime.close()
