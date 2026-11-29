@@ -192,18 +192,38 @@ def test_unlaunchable_or_duplicate_environment_is_rejected_during_planning(
     assert plan.path.read_text() == source
 
 
-def test_codex_toml_setup_preserves_comments_and_unrelated_settings(tmp_path: Path) -> None:
-    config = tmp_path / ".codex" / "config.toml"
-    config.parent.mkdir(parents=True)
-    config.write_text('# keep this comment\nmodel = "gpt"\n')
+@given(comment=st.text(alphabet="abc 123é", min_size=1, max_size=24))
+def test_codex_toml_setup_preserves_comments_and_unrelated_settings(comment: str) -> None:
+    with TemporaryDirectory() as directory:
+        home = Path(directory)
+        config = SetupClient.CODEX.config_path(home)
+        config.parent.mkdir(parents=True)
+        config.write_text('# keep this comment\nmodel = "gpt"\n')
+        (initial,) = plan_client_setup([SetupClient.CODEX], [], home=home)
+        apply_client_setup([initial])
+        document = tomlkit.parse(config.read_text())
+        assert document["model"] == "gpt"
+        assert document["mcp_servers"]["flameox"]["command"] == "uvx"
+        assert "# keep this comment" in config.read_text()
 
-    plan = plan_client_setup([SetupClient.CODEX], [], home=tmp_path)[0]
-    apply_client_setup([plan])
-
-    document = tomlkit.parse(config.read_text())
-    assert document["model"] == "gpt"
-    assert document["mcp_servers"]["flameox"]["command"] == "uvx"
-    assert "# keep this comment" in config.read_text()
+        args = document["mcp_servers"]["flameox"]["args"]
+        pin = f"flameox=={__version__}"
+        entries = [f'    "{value}",  # {comment}' for value in args]
+        original = (
+            "# keep this comment\nmodel = 'gpt'\n[mcp_servers.flameox]\ncommand = 'uvx'\n"
+            + "args = [\n"
+            + "\n".join(entries)
+            + "\n]\n"
+        )
+        config.write_text(original)
+        (update,) = plan_client_setup([SetupClient.CODEX], ["memray"], home=home)
+        apply_client_setup([update])
+        assert config.read_text() == original.replace(
+            f'"{pin}"', f'"flameox[memory]=={__version__}"'
+        )
+        (repeated,) = plan_client_setup([SetupClient.CODEX], ["memray"], home=home)
+        assert repeated.action == "already_current"
+        assert repeated.content == config.read_text()
 
 
 @given(
