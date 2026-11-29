@@ -115,6 +115,8 @@ provides enough metadata. Known-different identities fail validation by default.
 Each comparison row describes its baseline and candidate, with the baseline digest first for each
 differing axis. vLLM and SGLang comparisons select a named metric. Mooncake comparisons select a
 request measurement (timestamp, input length, output length, or prefix hash count).
+Mooncake summaries count every timestamp regression across the trace and report the zero-based
+line index of the first one, including when it falls beyond the requested page.
 Missing identity axes produce `partial`, not a
 claim of compatibility. Prompts, generations, endpoints, and raw model or dataset names remain
 excluded from normalized evidence. Failed or cancelled AIPerf records may omit token metrics;
