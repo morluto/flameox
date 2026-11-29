@@ -25,6 +25,10 @@ import pytest
         ("sanitizer_population", ["unsat"] * 2),
         ("worker_output_budget", ["unsat"] * 5),
         ("worker_input_rejection", ["sat", "unsat", "unsat", "sat", "unsat"]),
+        ("client_config_creation", ["sat", "unsat", "unsat", "unsat", "sat"]),
+        ("client_config_selection", ["sat", "unsat", "unsat"]),
+        ("cooperating_publication", ["sat", "unsat", "sat"]),
+        ("publication_directory", ["sat", "unsat", "unsat", "sat", "unsat"]),
     ],
 )
 def test_model_verdicts_match(problem: str, verdicts: list[str]) -> None:
