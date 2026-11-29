@@ -153,22 +153,29 @@ class IsolatedWorkerHarness:
             snapshots: dict[str, io.BytesIO] = {}
             for output in outputs:
                 snapshot = scope.enter_context(io.BytesIO())
-                with filesystem.open_regular(
-                    job_root / output.relative_path,
-                    max_bytes=output.byte_length,
-                    require_single_link=True,
-                ) as descriptor:
-                    remaining = output.byte_length
-                    digest = hashlib.sha256()
-                    while remaining and (chunk := os.read(descriptor, min(1024 * 1024, remaining))):
-                        digest.update(chunk)
-                        snapshot.write(chunk)
-                        remaining -= len(chunk)
-                    if remaining or os.read(descriptor, 1):
-                        raise DomainError(
-                            ErrorCode.MISSING_OR_CHANGED_INPUT,
-                            "Worker output size does not match its declaration.",
-                        )
+                remaining = output.byte_length
+                digest = hashlib.sha256()
+                try:
+                    with filesystem.open_regular(
+                        job_root / output.relative_path,
+                        max_bytes=output.byte_length,
+                        require_single_link=True,
+                    ) as descriptor:
+                        while remaining and (
+                            chunk := os.read(descriptor, min(1024 * 1024, remaining))
+                        ):
+                            digest.update(chunk)
+                            snapshot.write(chunk)
+                            remaining -= len(chunk)
+                        if remaining or os.read(descriptor, 1):
+                            raise DomainError(
+                                ErrorCode.MISSING_OR_CHANGED_INPUT,
+                                "Worker output size does not match its declaration.",
+                            )
+                except OSError as error:
+                    raise DomainError(
+                        ErrorCode.IO_FAILURE, "Could not read a declared worker output."
+                    ) from error
                 if sha256_id(digest.hexdigest()) != output.sha256:
                     raise DomainError(
                         ErrorCode.MISSING_OR_CHANGED_INPUT,

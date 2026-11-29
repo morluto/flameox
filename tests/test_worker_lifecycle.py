@@ -314,6 +314,57 @@ def test_verified_worker_outputs_are_bounded_and_keep_the_admitted_bytes(
             assert failure.value.code is ErrorCode.LIMIT_EXCEEDED
 
 
+@pytest.mark.parametrize("stage", ["open", "read"])
+@settings(max_examples=5)
+@given(payload=st.binary(min_size=1, max_size=128))
+def test_worker_output_storage_failure_never_reaches_consumer(stage: str, payload: bytes) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        artifact = root / "derived"
+        artifact.write_bytes(payload)
+        receipt = WorkerOutputFile(
+            role="result",
+            relative_path=artifact.name,
+            media_type="application/octet-stream",
+            byte_length=len(payload),
+            sha256="sha256:" + hashlib.sha256(payload).hexdigest(),
+        )
+        harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
+        original_open, original_read = os.open, os.read
+        identity = artifact.stat()
+
+        def open_file(
+            target: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+            flags: int,
+            mode: int = 0o777,
+            *,
+            dir_fd: int | None = None,
+        ) -> int:
+            if Path(os.fsdecode(target)).name == artifact.name:
+                raise PermissionError(errno.EACCES, "test output open failure")
+            return original_open(target, flags, mode, dir_fd=dir_fd)
+
+        def read_file(descriptor: int, count: int) -> bytes:
+            if os.path.samestat(os.fstat(descriptor), identity):
+                raise OSError(errno.EIO, "test output read failure")
+            return original_read(descriptor, count)
+
+        with pytest.MonkeyPatch.context() as patch:
+            if stage == "open":
+                patch.setattr(os, "open", open_file)
+            else:
+                patch.setattr(os, "read", read_file)
+            with (
+                pytest.raises(DomainError) as failure,
+                harness.open_verified_outputs(root, [receipt], max_bytes=len(payload)),
+            ):
+                pytest.fail("unreadable worker output reached the consumer")
+            assert failure.value.code is ErrorCode.IO_FAILURE
+
+        with harness.open_verified_outputs(root, [receipt], max_bytes=len(payload)) as files:
+            assert files[receipt.role].read() == payload
+
+
 @pytest.mark.process
 @pytest.mark.serial
 @pytest.mark.parametrize("cancelled", [False, True])

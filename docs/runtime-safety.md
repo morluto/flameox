@@ -45,7 +45,8 @@ detach or shield broker work themselves. Worker sessions retain their job direct
 child has settled, including when the owning request is cancelled or the consuming code fails.
 The worker harness has one synchronous session boundary; asynchronous requests
 enter it through the runtime's request-owned worker thread. Worker request preparation,
-response publication, and response reads report storage errors as `IO_FAILURE`.
+response publication, response reads, and reads of declared worker outputs report storage errors
+as `IO_FAILURE`.
 For worker-produced data files,
 the harness verifies bounded byte snapshots before exposing them to the provider. The provider
 reads those snapshots even if the original worker files change. Their combined declared bytes
