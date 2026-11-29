@@ -89,6 +89,7 @@ class ProcessResult(ContractModel):
     wall_time_ns: Annotated[int, Field(ge=0)] | None = None
     peak_rss_bytes: Annotated[int, Field(ge=0)] | None = None
     cancellation_cause: ProcessCancellationCause | None = None
+    observed_output_bytes: Annotated[int, Field(ge=0)] | None = None
     cleanup_complete: bool | None = None
     resources: RuntimeResourceSummary | None = None
     stdout: str | None = None

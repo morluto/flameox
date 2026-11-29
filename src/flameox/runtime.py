@@ -2220,6 +2220,7 @@ class AnalysisRuntime:
             recovery = "Adjust target.budget.timeout_seconds if the workload duration is expected."
         elif cause.value == "output_limit":
             configured = limits.max_output_bytes
+            observed = process.observed_output_bytes
             unit = "bytes"
             recovery = (
                 "Reduce target output or raise limits.max_output_bytes within the server ceiling. "

@@ -52,19 +52,22 @@ class ExitedBeforeCollectionBroker(SubprocessBroker):
 
 @pytest.mark.process
 @pytest.mark.parametrize("noisy_oracle", [False, True])
+@settings(max_examples=5, deadline=None)
+@given(stdout_bytes=st.integers(513, 1024), stderr_bytes=st.integers(512, 1024))
 def test_zero_exit_output_limit_is_preserved_as_failed_capture(
-    tmp_path: Path, noisy_oracle: bool
+    noisy_oracle: bool, stdout_bytes: int, stderr_bytes: int
 ) -> None:
-    async def exercise() -> None:
+    async def exercise(tmp_path: Path) -> None:
         runtime = AnalysisRuntime(evidence_directory=tmp_path / "evidence")
         runtime.broker = ExitedBeforeCollectionBroker()
+        noisy = f"import os; os.write(1, b'x' * {stdout_bytes}); os.write(2, b'y' * {stderr_bytes})"
         try:
             result = await runtime.capture_and_analyze(
                 CaptureTarget(
                     argv=[
                         sys.executable,
                         "-c",
-                        "print('ok')" if noisy_oracle else "import os; os.write(1, b'x' * 2048)",
+                        "print('ok')" if noisy_oracle else noisy,
                     ],
                     cwd=str(tmp_path),
                     provider_id="direct",
@@ -80,7 +83,7 @@ def test_zero_exit_output_limit_is_preserved_as_failed_capture(
                     metric="wall_time_ns",
                     estimand="median_difference",
                     practical_threshold=0,
-                    semantic_oracle=[sys.executable, "-c", "import os; os.write(1, b'x' * 2048)"],
+                    semantic_oracle=[sys.executable, "-c", noisy],
                 ),
             )
             for execution in result["capture"]["executions"]:
@@ -95,6 +98,11 @@ def test_zero_exit_output_limit_is_preserved_as_failed_capture(
                 else:
                     assert execution["failure_code"] == "LIMIT_EXCEEDED"
                     assert execution["semantic_oracle"] is None
+                failed = execution["semantic_oracle"] if noisy_oracle else execution
+                assert failed["limit"]["observed"] == stdout_bytes + stderr_bytes
+                assert failed["limit"]["observation_available"]
+                streams = failed["output_streams"]
+                assert streams["stdout_bytes"] + streams["stderr_bytes"] == 1024
             evidence_id = result["preserved"]["evidence_id"]
         finally:
             runtime.close()
@@ -106,7 +114,8 @@ def test_zero_exit_output_limit_is_preserved_as_failed_capture(
         finally:
             reopened.close()
 
-    anyio.run(exercise)
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory))
 
 
 @pytest.mark.process

@@ -124,6 +124,9 @@ empty successful evidence.
 Capture execution results identify the cancellation cause, configured threshold, available
 observation, unit, and a bounded recovery hint when the broker terminates a process for timeout,
 output, memory, writable-growth, or storage-reserve policy.
+For a full-console output limit, `observed` counts the bytes the broker read across stdout and
+stderr, including bytes beyond the retained prefix. The process may have produced more bytes
+than the broker read before its readers settled.
 
 ## Repository integrity
 

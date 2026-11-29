@@ -622,6 +622,9 @@ class SubprocessBroker:
                 wall_time_ns=time.monotonic_ns() - started,
                 cancellation_cause=cause,
                 cleanup_complete=cleanup_complete,
+                observed_output_bytes=output_budget.observed_bytes
+                if cause is ProcessCancellationCause.OUTPUT_LIMIT
+                else None,
                 peak_rss_bytes=resources.peak_rss_bytes if resources is not None else None,
                 resources=resources,
                 stdout=partial_stdout.decode(errors="replace"),

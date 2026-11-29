@@ -25,14 +25,15 @@
 (check-sat)
 (pop 1)
 
-; With an exact shared budget, accepting two chunks retains the same total for any partition.
-; The computation applies up to exhaustion, where the broker reports an output-limit failure.
+; For any prior observation, splitting the next bytes across streams preserves the retained total.
+; The first chunk that cannot be retained in full takes the observed total above the limit.
 (declare-const second Int)
 (assert (>= second 0))
-(define-fun first-take () Int (smaller chunk limit))
-(define-fun remaining () Int (- limit first-take))
+(define-fun next-seen () Int (+ seen chunk))
+(define-fun second-take () Int (smaller second (positive-part (- limit next-seen))))
 (push 1)
-(assert (or (< remaining 0)
-            (distinct (+ first-take (smaller second remaining)) (smaller (+ chunk second) limit))))
+(assert (or (distinct (+ retained-chunk second-take)
+                      (smaller (+ chunk second) (positive-part (- limit seen))))
+            (and (<= seen limit) (distinct (< retained-chunk chunk) (> next-seen limit)))))
 (check-sat)
 (pop 1)
