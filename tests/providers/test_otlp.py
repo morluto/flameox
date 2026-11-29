@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -433,13 +434,14 @@ def test_otlp_lifecycle_orders_boundary_events_in_native_order(
 @pytest.mark.process
 @pytest.mark.parametrize("operation", ["summarize_trace_operations", "summarize_trace_lifecycle"])
 @given(
-    repeated=st.sampled_from((1, 1_003)),
+    repeated=st.sampled_from((1, 2, 3, 1_003)),
     padding=st.sampled_from(("resources", "links")),
     duration=st.one_of(st.integers(1, 7), st.integers(2**53, 2**63)),
 )
 @example(repeated=1, padding="resources", duration=1)
 @example(repeated=1_003, padding="links", duration=7)
 @example(repeated=1, padding="resources", duration=2**53 + 1)
+@example(repeated=3, padding="links", duration=2**53)
 @settings(max_examples=4, deadline=None)
 def test_otlp_projections_rank_the_full_native_population(
     operation: str, repeated: int, padding: str, duration: int
@@ -453,14 +455,15 @@ def test_otlp_projections_rank_the_full_native_population(
         for _ in range(1_001):
             request.resource_spans.add()
     scope = request.resource_spans.add().scope_spans.add()
-    for index in range(repeated):
+    durations = [duration + index % 3 for index in range(repeated)]
+    for index, span_duration in enumerate(durations):
         start = 50 + index * 10
         span = scope.spans.add(
             name="repeat",
             trace_id=b"t" * 16,
             span_id=(index + 1).to_bytes(8),
             start_time_unix_nano=start,
-            end_time_unix_nano=start + duration + int(index > 0),
+            end_time_unix_nano=start + span_duration,
         )
     if padding == "links":
         for _ in range(1_001):
@@ -491,15 +494,16 @@ def test_otlp_projections_rank_the_full_native_population(
     if operation == "summarize_trace_operations":
         assert result["coverage"] == {"rows_observed": 2, "rows_returned": 2, "complete": True}
         assert metrics["values"]["span_count"] == repeated + 1
-        total = repeated * duration + repeated - 1
+        total = sum(durations)
+        mean_ns = Fraction(total, repeated)
         expected = [
             ("late-record", 1, 19_990, 19_990, 19_990),
             (
                 "repeat",
                 repeated,
                 total,
-                duration if repeated == 1 else total / repeated,
-                duration + int(repeated > 1),
+                mean_ns if mean_ns.denominator == 1 else float(mean_ns),
+                max(durations),
             ),
         ]
         for row, (name, calls, total_ns, mean, maximum) in zip(
