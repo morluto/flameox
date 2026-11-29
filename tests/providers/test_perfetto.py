@@ -161,6 +161,79 @@ def test_chrome_trace_projects_native_perfetto_evidence(tmp_path: Path) -> None:
 
 @pytest.mark.process
 @pytest.mark.optional
+@given(
+    duration_us=st.integers(1, 8_000_000_000_000_000),
+    reversed_order=st.booleans(),
+)
+@example(duration_us=6_000_000_000_000_000, reversed_order=False)
+@settings(max_examples=7, deadline=None)
+def test_call_graph_ranks_and_pages_by_exact_inclusive_duration(
+    duration_us: int, reversed_order: bool
+) -> None:
+    pytest.importorskip("perfetto")
+    if _trace_processor() is None:
+        pytest.skip("A native Trace Processor executable is required")
+
+    # Group names sort in the opposite order from their durations. Wide
+    # neighbors differ by only one microsecond and can round to the same float.
+    measurements = [
+        ("a", duration_us),
+        ("a", duration_us),
+        ("b", duration_us),
+        ("b", duration_us + 1),
+        ("c", duration_us * 2 + 1 if duration_us < 4_000_000_000_000_000 else duration_us),
+    ]
+    events = []
+    for track, (name, duration) in enumerate(measurements, 1):
+        events.extend(
+            [
+                {
+                    "name": "parent",
+                    "ph": "X",
+                    "ts": 0,
+                    "dur": duration + 10,
+                    "pid": track,
+                    "tid": track,
+                },
+                {"name": name, "ph": "X", "ts": 1, "dur": duration, "pid": track, "tid": track},
+            ]
+        )
+    if reversed_order:
+        events.reverse()
+
+    with TemporaryDirectory() as directory:
+        trace = Path(directory) / "trace.json"
+        trace.write_text(json.dumps({"traceEvents": events}))
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        rows = []
+        try:
+            operation = "inspect_trace_call_graph"
+            sources = [PathSource(path=str(trace), format="chrome-trace")]
+            limits = RequestLimits(max_rows=1)
+            continuation = None
+            for _ in range(3):
+                result = runtime.analyze(
+                    operation, sources, {}, limits=limits, continuation=continuation
+                )
+                assert result["coverage"]["rows_observed"] == 3
+                rows.extend(result["blocks"][1]["rows"])
+                continuation = result["continuation"]
+            assert continuation is None
+        finally:
+            runtime.close()
+
+    expected = []
+    for name in ("a", "b", "c"):
+        durations = [duration for label, duration in measurements if label == name]
+        expected.append((name, len(durations), 1000 * sum(durations)))
+    assert [
+        (row["child"], row["sample_count"], int(row["inclusive_duration_ns"])) for row in rows
+    ] == sorted(expected, key=lambda entry: (-entry[2], entry[0]))
+    assert all(row["parent"] == "parent" for row in rows)
+
+
+@pytest.mark.process
+@pytest.mark.optional
 @given(amount=st.integers(-(2**62), 2**62))
 @example(amount=2**62)
 @example(amount=-8)
