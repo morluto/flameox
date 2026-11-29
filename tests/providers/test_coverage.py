@@ -86,10 +86,11 @@ def test_rejected_coverage_preserves_native_bytes_across_retries(prefix_length: 
 
 @pytest.mark.process
 @pytest.mark.parametrize("ceiling", ["bytes", "files"])
+@pytest.mark.parametrize("margin", [-1, 0, 1], ids=["below", "exact", "above"])
 @settings(max_examples=4, deadline=None)
-@given(lines=st.integers(1, 8), headroom=st.integers(0, 1))
+@given(lines=st.integers(1, 8), output_bytes=st.integers(4_096, 32_768))
 def test_coverage_preflights_input_and_protocol_scratch_together(
-    ceiling: str, lines: int, headroom: int
+    ceiling: str, margin: int, lines: int, output_bytes: int
 ) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory)
@@ -99,26 +100,30 @@ def test_coverage_preflights_input_and_protocol_scratch_together(
         data.write()
         original = path.read_bytes()
         sources = [PathSource(path=str(path), format="coverage")]
-        limits = RequestLimits(max_output_bytes=16_384)
+        limits = RequestLimits(max_output_bytes=output_bytes)
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
             with pytest.MonkeyPatch.context() as patch:
                 if ceiling == "bytes":
                     patch.setattr(
-                        "flameox.runtime.MAX_SESSION_SCRATCH_BYTES", len(original) + headroom
+                        "flameox.runtime.MAX_SESSION_SCRATCH_BYTES",
+                        len(original) + 512 + output_bytes + margin,
                     )
                 else:
-                    patch.setattr("flameox.runtime.MAX_SESSION_SCRATCH_FILES", 1 + headroom)
-                patch.setattr(
-                    runtime.broker,
-                    "run_sync",
-                    lambda *_args, **_kwargs: pytest.fail("worker launched before admission"),
-                )
-                with pytest.raises(RuntimeFailure) as failure:
-                    runtime.analyze("summarize_coverage", sources, {}, limits=limits)
-                assert failure.value.code == "LIMIT_EXCEEDED"
-                assert not (runtime.scratch / "artifact-workers").exists()
-            result = runtime.analyze("summarize_coverage", sources, {}, limits=limits)
+                    patch.setattr("flameox.runtime.MAX_SESSION_SCRATCH_FILES", 3 + margin)
+
+                if margin < 0:
+                    patch.setattr(
+                        runtime.broker,
+                        "run_sync",
+                        lambda *_args, **_kwargs: pytest.fail("worker launched before admission"),
+                    )
+                    with pytest.raises(RuntimeFailure) as failure:
+                        runtime.analyze("summarize_coverage", sources, {}, limits=limits)
+                    assert failure.value.code == "LIMIT_EXCEEDED"
+                    assert not (runtime.scratch / "artifact-workers").exists()
+                    patch.undo()
+                result = runtime.analyze("summarize_coverage", sources, {}, limits=limits)
             assert result["blocks"][0]["values"]["line_count"] == lines
             assert path.read_bytes() == original
         finally:
