@@ -2655,6 +2655,16 @@ class AnalysisRuntime:
             operation, source.path, source.format, arguments, max_rows=max_rows
         )
 
+    @staticmethod
+    def _conversion_key(
+        source: NativeSource, decoder: str, limits: RequestLimits
+    ) -> tuple[str, str]:
+        # A warm session must enforce the same decoder budgets as a cold request.
+        return (
+            source.sha256,
+            f"{decoder}:{limits.timeout_seconds}:{limits.max_memory_bytes}:{limits.max_output_bytes}",
+        )
+
     def _perf_data_hotspots(
         self, source: NativeSource, limits: RequestLimits, *, max_rows: int
     ) -> ProviderAnalysis:
@@ -2662,7 +2672,9 @@ class AnalysisRuntime:
             "perf", cwd=source.path.parent, environment=dict(os.environ)
         )
         provider_version = binding.identity.sha256
-        key = (source.sha256, f"perf-script:{PERF_SCRIPT_FIELDS}:{provider_version}")
+        key = self._conversion_key(
+            source, f"perf-script:{PERF_SCRIPT_FIELDS}:{provider_version}", limits
+        )
         cached = self.scratch_artifacts.get(key)
         if cached is not None and cached.is_file():
             self.scratch_artifacts.move_to_end(key)
@@ -2735,7 +2747,7 @@ class AnalysisRuntime:
             exporter.value, cwd=source.path.parent, environment=dict(os.environ)
         )
         version = binding.identity.sha256
-        key = (source.sha256, f"{exporter.value}:{version}")
+        key = self._conversion_key(source, f"{exporter.value}:{version}", limits)
         cached = self.scratch_artifacts.get(key)
         if cached is not None:
             exported = exporter.output(cached)

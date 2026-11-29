@@ -42,6 +42,7 @@ def test_native_export_failure_discards_partial_files_and_retry_reuses_success(
         "    else:\n"
         "        output.write_text('<trace><run name=\"sample\"/></trace>')\n"
         "if mode == 'timeout': time.sleep(30)\n"
+        "if mode == 'success': print('x' * 2048)\n"
         "sys.exit(7 if mode == 'nonzero' else 0)\n"
     )
     executable.chmod(0o755)
@@ -75,5 +76,37 @@ def test_native_export_failure_discards_partial_files_and_retry_reuses_success(
         assert first["coverage"]["rows_returned"] >= 1
         assert second["coverage"]["complete"]
         assert calls.read_text().splitlines() == ["run", "run"]
+        with pytest.raises(RuntimeFailure) as constrained:
+            runtime.analyze(
+                "summarize_trace", [source], {}, limits=RequestLimits(max_output_bytes=1024)
+            )
+        assert constrained.value.code == "EXECUTION_FAILURE"
+    finally:
+        runtime.close()
+
+
+@pytest.mark.process
+def test_perf_decoder_budget_applies_after_an_unconstrained_conversion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    perf = tmp_path / "perf"
+    perf.write_text(f"#!{sys.executable}\nprint(' 1 leaf+0x0\\n' * 150)")
+    perf.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    native = tmp_path / "perf.data"
+    native.write_bytes(b"native profile")
+    sources = [PathSource(path=str(native), format="perf-data")]
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        tight = RequestLimits(max_output_bytes=1024)
+        with pytest.raises(RuntimeFailure) as cold:
+            runtime.analyze("rank_cpu_hotspots", sources, {}, limits=tight)
+        full = runtime.analyze(
+            "rank_cpu_hotspots", sources, {}, limits=RequestLimits(max_output_bytes=4096)
+        )
+        assert full["blocks"][0]["values"]["sample_count"] == 150
+        with pytest.raises(RuntimeFailure) as warm:
+            runtime.analyze("rank_cpu_hotspots", sources, {}, limits=tight)
+        assert warm.value.code == cold.value.code
     finally:
         runtime.close()
