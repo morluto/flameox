@@ -121,9 +121,10 @@ interpreter before invoking the collector; installing pytest in the server
 interpreter alone does not satisfy this requirement.
 
 `summarize_failures` scans the complete bounded pytest event artifact for aggregate outcomes, but its
-table projects only failed, errored, interrupted, and unexecuted identities. Failed collection
-reports retain their collector identity; successful collection events, passing tests, and skipped
-tests cannot consume the diagnostic row budget.
+table projects only failed, errored, interrupted, and unexecuted identities. The recorder uses
+pytest’s final selection, so deselected tests do not appear as unexecuted. Each failed collection
+report retains its collector identity and originating worker when recorded. xdist controller replays
+do not add another failure. Passing tests and skipped tests are summarized in the metrics.
 
 Native event readers bound each line before parsing: 64 KiB for pytest and 16 KiB for SDK
 observations. Observation imports share the SDK's label and value bounds: names and non-null phases

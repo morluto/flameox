@@ -231,6 +231,11 @@ class ReliabilityProvider:
                         "nodeid": str(event["nodeid"]),
                         "classification": "errored",
                         "failing_phase": "collection",
+                        **(
+                            {"worker_id": event["worker_id"]}
+                            if isinstance(event.get("worker_id"), str)
+                            else {}
+                        ),
                         "phase_outcomes": {"collection": str(event.get("outcome", "failed"))},
                     }
                 )
