@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
+import tomlkit
+
 from flameox.adapters import torch_profiler
 from flameox.runtime_contracts import (
     BenchmarkSamplesCaptureArguments,
@@ -383,22 +385,45 @@ def _coverage(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvo
             "coverage capture requires a Python interpreter followed by a script or -m",
         )
     output = request.directory / ".coverage"
-    config = request.directory / "coverage.ini"
-    options = ["--data-file", str(output), "--rcfile", str(config)]
-    if arguments.branch:
-        options.append("--branch")
-    for name, values in (
-        ("source", arguments.source),
-        ("include", arguments.include),
-        ("omit", arguments.omit),
-    ):
-        if values:
+    selectors = {
+        name: values
+        for name, values in (
+            ("source", arguments.source),
+            ("include", arguments.include),
+            ("omit", arguments.omit),
+        )
+        if values
+    }
+    options = ["--branch"] if arguments.branch else []
+    needs_array = any("," in value for values in selectors.values() for value in values)
+    if sys.platform == "win32":
+        needs_array |= any(
+            values[0].startswith("'") or values[-1].endswith("'") for values in selectors.values()
+        )
+    if needs_array:
+        # Native argv splits commas and strips surrounding quotes on Windows.
+        # TOML preserves each item, then coverage expands dollars inside it.
+        config = request.directory / "coverage.toml"
+        literal = {
+            name: [value.replace("$", "$$") for value in values]
+            for name, values in selectors.items()
+        }
+        content = tomlkit.dumps({"tool": {"coverage": {"run": literal}}}).encode("utf-8")
+    else:
+        # Python 3.10 coverage installations can read INI without an optional TOML reader.
+        config = request.directory / "coverage.ini"
+        content = b"[run]\n"
+        for name, values in selectors.items():
             options.extend((f"--{name}", ",".join(values)))
     argv = (
         request.target_argv[0],
         "-m",
         "coverage",
         "run",
+        "--data-file",
+        str(output),
+        "--rcfile",
+        str(config),
         *options,
         *request.target_argv[1:],
     )
@@ -406,7 +431,7 @@ def _coverage(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvo
         argv,
         request.environment,
         ((output, "coverage", "coverage"),),
-        support_files=((config, b"[run]\n"),),
+        support_files=((config, content),),
     )
 
 
