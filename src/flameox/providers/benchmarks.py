@@ -3,7 +3,6 @@ from __future__ import annotations
 import sys
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
-from pathlib import Path
 from typing import Any, Literal
 
 from flameox.benchmark_samples import benchmark_series_identity
@@ -11,11 +10,13 @@ from flameox.canonical import canonical_identity_bytes
 from flameox.providers.benchmark_comparison import AggregateSeries, compare_series
 from flameox.providers.benchmark_scaling import scaling_projection
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
+from flameox.source_files import NativeSource
 from flameox.workers.benchmark_samples_contract import (
     BENCHMARK_SAMPLES_WORKER,
     BenchmarkSamplesWorkerRequest,
 )
 from flameox.workers.harness import IsolatedWorkerHarness
+from flameox.workers.input_file import WorkerInputFile
 from flameox.workers.pyperf_contract import PYPERF_WORKER, PyperfWorkerRequest, PyperfWorkerResult
 
 _MAX_AGGREGATE_SERIES = 100_000
@@ -30,8 +31,7 @@ class BenchmarkProvider:
     def analyze(
         self,
         operation: str,
-        paths: Sequence[Path],
-        formats: Sequence[str],
+        sources: Sequence[NativeSource],
         arguments: Mapping[str, Any],
         *,
         max_rows: int,
@@ -39,7 +39,7 @@ class BenchmarkProvider:
         maximum_rss_bytes: int,
         maximum_output_bytes: int,
     ) -> ProviderAnalysis | None:
-        if not paths:
+        if not sources:
             return None
         if operation not in {
             "summarize_benchmarks",
@@ -47,9 +47,9 @@ class BenchmarkProvider:
             "compare_benchmarks",
         }:
             return None
-        if all(format_name == "samples" for format_name in formats):
+        if all(source.format == "samples" for source in sources):
             return self._structured_samples(
-                paths,
+                sources,
                 compare_arguments=arguments if operation == "compare_benchmarks" else None,
                 scaling_arguments=arguments if operation == "analyze_benchmark_scaling" else None,
                 max_rows=max_rows,
@@ -57,13 +57,15 @@ class BenchmarkProvider:
                 maximum_rss_bytes=maximum_rss_bytes,
                 maximum_output_bytes=maximum_output_bytes,
             )
-        if any(format_name != "pyperf" for format_name in formats):
+        if any(source.format != "pyperf" for source in sources):
             return None
         parsed = [
             self.harness.run_typed_sync(
                 PYPERF_WORKER,
                 PyperfWorkerRequest(
-                    artifact_path=str(path),
+                    source=WorkerInputFile(
+                        path=str(source.path), sha256=source.sha256, byte_length=source.size_bytes
+                    ),
                     max_rows=(
                         _MAX_AGGREGATE_SERIES
                         if operation in {"compare_benchmarks", "analyze_benchmark_scaling"}
@@ -81,7 +83,7 @@ class BenchmarkProvider:
                 maximum_rss_bytes=maximum_rss_bytes,
                 maximum_writable_growth_bytes=maximum_output_bytes,
             )
-            for path in paths
+            for source in sources
         ]
         if operation == "compare_benchmarks":
             return self._compare(parsed, arguments, max_rows=max_rows)
@@ -131,7 +133,7 @@ class BenchmarkProvider:
 
     def _structured_samples(
         self,
-        paths: Sequence[Path],
+        sources: Sequence[NativeSource],
         *,
         compare_arguments: Mapping[str, Any] | None,
         scaling_arguments: Mapping[str, Any] | None,
@@ -152,7 +154,9 @@ class BenchmarkProvider:
             self.harness.run_typed_sync(
                 BENCHMARK_SAMPLES_WORKER,
                 BenchmarkSamplesWorkerRequest(
-                    artifact_path=str(path),
+                    source=WorkerInputFile(
+                        path=str(source.path), sha256=source.sha256, byte_length=source.size_bytes
+                    ),
                     max_rows=_MAX_AGGREGATE_SERIES if projection != "samples" else max_rows,
                     projection=projection,
                     metric=(
@@ -165,7 +169,7 @@ class BenchmarkProvider:
                 maximum_rss_bytes=maximum_rss_bytes,
                 maximum_writable_growth_bytes=maximum_output_bytes,
             )
-            for path in paths
+            for source in sources
         ]
         if compare_arguments is not None:
             if any(item.truncated for item in parsed):
