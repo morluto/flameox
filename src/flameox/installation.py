@@ -21,7 +21,7 @@ from flameox.execution import (
     ProcessExecutionError,
     SubprocessBroker,
 )
-from flameox.providers.environment import SetupFailure
+from flameox.providers.environment import UVX_RELEASE_PREFIX, SetupFailure
 from flameox.runtime_errors import DomainError
 
 RELEASE_METADATA_PROBE = (
@@ -94,19 +94,11 @@ def _verify_release(
                     "authenticated package environment."
                 )
             binding = ExecutableResolver().require_host_tool(
-                "uvx", cwd=scratch, environment={**os.environ, **overrides}
+                UVX_RELEASE_PREFIX[0], cwd=scratch, environment={**os.environ, **overrides}
             )
             requested = Requirement(requirement)
             expected_version = next(iter(requested.specifier)).version
-            launcher = (
-                "uvx",
-                "--no-config",
-                "--no-sources",
-                "--python",
-                "3.12",
-                "--from",
-                requirement,
-            )
+            launcher = (*UVX_RELEASE_PREFIX, requirement)
 
             def probe(*arguments: str) -> bytes:
                 remaining = deadline - time.monotonic()

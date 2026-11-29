@@ -17,6 +17,8 @@ from flameox.providers.availability import (
     WORKLOAD_PROVIDER_GUIDANCE,
 )
 
+UVX_RELEASE_PREFIX = ("uvx", "--no-config", "--no-sources", "--python", "3.12", "--from")
+
 DEFAULT_PREPARATION_TIMEOUT_SECONDS = 1_800
 MAX_PREPARATION_TIMEOUT_SECONDS = 3_600
 
@@ -132,10 +134,8 @@ def mcp_launcher(providers: list[str]) -> tuple[str, list[str]]:
     )
     extras_suffix = f"[{','.join(extras)}]" if extras else ""
     requirement = f"flameox{extras_suffix}=={__version__}"
-    return (
-        "uvx",
-        ["--no-config", "--no-sources", "--python", "3.12", "--from", requirement, "flameox"],
-    )
+    executable, *options = UVX_RELEASE_PREFIX
+    return executable, [*options, requirement, "flameox"]
 
 
 def external_provider_requirements(providers: list[str]) -> list[ExternalRequirement]:

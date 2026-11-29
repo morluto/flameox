@@ -30,6 +30,7 @@ from flameox.providers.availability import MANAGED_PROVIDER_EXTRAS
 from flameox.providers.environment import (
     DEFAULT_PREPARATION_TIMEOUT_SECONDS,
     MAX_PREPARATION_TIMEOUT_SECONDS,
+    UVX_RELEASE_PREFIX,
     ProviderActivation,
     ProviderPreparation,
     SetupFailure,
@@ -184,13 +185,14 @@ class ClientInstallation:
         entry = document[self.client.server_section]["flameox"]
         extras = f"[{','.join(sorted(self.requirement.extras))}]" if self.requirement.extras else ""
         target = Version(version)
+        pin_index = len(UVX_RELEASE_PREFIX)
         requirement = (
-            self.command_line[6]
+            self.command_line[pin_index]
             if Version(self.version) == target
             else f"flameox{extras}=={target}"
         )
         updated = [*self.command_line]
-        updated[6] = requirement
+        updated[pin_index] = requirement
         action: Literal["update", "already_current"] = (
             "already_current" if updated == self.command_line else "update"
         )
@@ -198,7 +200,7 @@ class ClientInstallation:
             content = self.original
         elif self.client is SetupClient.CODEX:
             args = entry["args"]
-            args[5] = requirement
+            args[pin_index - 1] = requirement
             content = tomlkit.dumps(document)
         elif self.client is SetupClient.OPENCODE:
             content = update_mcp_entry(
@@ -468,14 +470,15 @@ def _installed_launcher_requirement(command_line: object, path: Path) -> Require
     message = f"Unrecognized Flameox launcher in {path}; update it manually or rerun setup."
     if not isinstance(command_line, list) or not all(isinstance(arg, str) for arg in command_line):
         raise SetupFailure(message)
-    if (
-        len(command_line) < 10
-        or command_line[0] != "uvx"
-        or command_line[1:6] != ["--no-config", "--no-sources", "--python", "3.12", "--from"]
-        or command_line[7:10] != ["flameox", "mcp", "serve"]
-    ):
+    pin_index = len(UVX_RELEASE_PREFIX)
+    if tuple(command_line[:pin_index]) != UVX_RELEASE_PREFIX:
         raise SetupFailure(message)
-    match command_line[10:]:
+    match command_line[pin_index:]:
+        case [pin, "flameox", "mcp", "serve", *options]:
+            pass
+        case _:
+            raise SetupFailure(message)
+    match options:
         case []:
             limits_json = None
         case ["--limits", value]:
@@ -492,7 +495,7 @@ def _installed_launcher_requirement(command_line: object, path: Path) -> Require
         except (ValueError, RecursionError) as error:
             raise SetupFailure(f"Invalid --limits in the Flameox launcher in {path}.") from error
     try:
-        requirement = Requirement(command_line[6])
+        requirement = Requirement(pin)
         pins = list(requirement.specifier)
         if (
             requirement.name != "flameox"
