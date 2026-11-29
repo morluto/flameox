@@ -79,6 +79,9 @@ positive input values is explicitly inconclusive rather than falling back to a g
 summary. The fit describes the measured range; it does not establish asymptotic complexity or a
 causal performance change.
 
+For pyperf, the selected axis comes from each run’s native metadata. Runs with different
+coordinates remain separate when they use the same benchmark name and loop count.
+
 Scaling uses stable positive means to avoid overflow from adding finite samples before averaging.
 It omits measurements outside its finite numeric range and reports the omission; a series without
 enough remaining points is inconclusive. Benchmark comparison returns a typed `LIMIT_EXCEEDED`
@@ -87,6 +90,8 @@ splitting one series into repeated trials with the same identity preserves its m
 Flameox benchmark exports and pyperf keep exact sums through aggregation, including byte and
 count measurements above the JSON safe-integer range. An integral mean that binary64 would round
 is returned as an exact decimal string, including for mixed integer and floating-point samples.
+Fractional per-loop byte and count measurements in pyperf exports retain their native values in
+sample rows and pooled comparisons.
 
 For a PyTorch benchmark capture, the SDK reads the same limits advertised by the capture tool.
 The host timer synchronizes the current PyTorch accelerator before each clock reading when one

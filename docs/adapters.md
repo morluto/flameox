@@ -93,7 +93,8 @@ arguments without rerunning capture.
 V8 CPU and heap hotspot rows include their extracted function, file, frame identity,
 symbolization state, and native zero-based line/column coordinates. Omitted coordinates
 use `-1` for unavailable; explicitly exported zero remains a valid first line or column.
-Frames aggregate repeated call paths from the same script. If a function, URL, line and column
+An empty function name displays as `(anonymous)` and retains its own frame identity when a
+function is literally named `(anonymous)`. Frames aggregate repeated call paths from the same script. If a function, URL, line and column
 match across different native script IDs, each script gets a separate row. A missing script ID
 at that location remains unattributed to any specific script. Script-disambiguated frame IDs
 are scoped to the artifact because a different V8 isolate can reuse a script ID. Unambiguous
@@ -298,11 +299,16 @@ With the PyTorch profiler SDK, call `session.step()` after each scheduled worklo
 Closing the context early can flush a partial native trace. Flameox retains that trace for
 inspection and reports an incomplete schedule as a workload failure. Selecting only
 `cuda_if_available` records CPU activity when CUDA is unavailable.
+If the workload and partial trace export both fail, the SDK raises the workload exception
+with a note identifying the secondary profiler failure.
 The PyTorch SDK session is active inside the `torch_profiler()` context. After exit,
 `step()` and entering a session phase raise `RuntimeError`, including after a workload exception.
 The PyTorch profiler SDK validates its environment before creating the output directory or
 entering the workload. Schedule bounds, activities and recording flags use the capture
 provider's request contract.
+
+The pyperf reader recognizes plain JSON and gzip suites from their bytes, including after
+preservation removes the original filename.
 
 Pyperf command capture preserves multiline typed argv through a metadata-safe launcher because
 pyperf rejects newline characters in its display metadata. The launcher executes the original argv
@@ -335,6 +341,7 @@ attributes use the same projection; native integer attributes retain exact value
 SARIF counts and candidate selection are independent of whether a run lists its tool driver before or after its results.
 SARIF candidate coordinates index the native result within each run. Signed invocation exit
 codes are preserved when all reported codes agree. An explicitly unsuccessful invocation or
-invalid `executionSuccessful` flag marks candidate coverage incomplete. Findings already
+invalid `executionSuccessful` flag marks candidate coverage incomplete. A malformed invocation
+collection, entry, or exit code also marks coverage incomplete and withholds the aggregate exit status. Findings already
 present in the export remain available. Compute Sanitizer marks
 coverage incomplete when host-stack frames are omitted, separately from omitted record counts.
