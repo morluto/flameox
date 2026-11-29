@@ -136,6 +136,7 @@ from flameox.source_files import (
     verify_source_identity,
 )
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
+from flameox.workers.perfetto_contract import PerfettoReader
 
 MAX_SESSION_ANALYSES = 64
 MAX_SESSION_PROJECTIONS = 16
@@ -614,9 +615,12 @@ class AnalysisRuntime:
         if isinstance(validated, CpuHotspotArguments):
             validated.validate_formats(item.format for item in resolved)
         native_decoder = self._bind_native_decoder(operation, resolved)
+        perfetto_reader = self._bind_perfetto_reader(operation, resolved)
         implementation = self._projection_runtime_identity(operation, resolved)
         if native_decoder is not None:
             implementation[native_decoder.decoder] = native_decoder.projection_identity
+        if perfetto_reader is not None:
+            implementation["perfetto"] = perfetto_reader.projection_identity
         nsight_reader = None
         if (
             len(resolved) == 1
@@ -677,6 +681,7 @@ class AnalysisRuntime:
                     max_rows=MAX_ROWS + 1,
                     limits=selected_limits,
                     native_decoder=native_decoder,
+                    perfetto_reader=perfetto_reader,
                 ),
             )
 
@@ -942,6 +947,22 @@ class AnalysisRuntime:
         )
         return BoundNativeDecoder(decoder, executable, source, search_path)
 
+    def _bind_perfetto_reader(
+        self, operation: str, sources: Sequence[NativeSource]
+    ) -> PerfettoReader | None:
+        if len(sources) != 1 or not self.perfetto.supports(operation, sources[0].format):
+            return None
+        try:
+            return self.perfetto.bind_reader()
+        except ProviderFailure as error:
+            raise RuntimeFailure(
+                error.code, error.message, details=error.details, remediation=error.remediation
+            ) from error
+        except (OSError, RuntimeError, DomainError) as error:
+            raise RuntimeFailure(
+                "UNAVAILABLE_CAPABILITY", "Could not identify the selected external trace reader"
+            ) from error
+
     def _projection_runtime_identity(
         self, operation: str, sources: Sequence[NativeSource]
     ) -> dict[str, str]:
@@ -958,29 +979,6 @@ class AnalysisRuntime:
             source.format in {"nsys-parquet", "nsys-rep"} for source in sources
         ):
             identity["nsys_table_order"] = "filename-v1"
-        try:
-            if any(
-                source.format in {"perfetto", "chrome-trace", "pytorch", "rocprof-pftrace"}
-                for source in sources
-            ) and operation in {
-                "summarize_trace",
-                "inspect_trace_call_graph",
-                "summarize_pytorch_trace",
-                "inspect_trace_window",
-            }:
-                identity["perfetto"] = self.perfetto.projection_identity()
-        except ProviderFailure as error:
-            raise RuntimeFailure(
-                error.code,
-                error.message,
-                retryable=error.retryable,
-                details=error.details,
-                remediation=error.remediation,
-            ) from error
-        except (OSError, RuntimeError, DomainError) as error:
-            raise RuntimeFailure(
-                "UNAVAILABLE_CAPABILITY", "Could not identify the selected external trace reader"
-            ) from error
         return identity
 
     async def capture_and_analyze(
@@ -2658,6 +2656,7 @@ class AnalysisRuntime:
         max_rows: int,
         limits: RequestLimits,
         native_decoder: BoundNativeDecoder | None,
+        perfetto_reader: PerfettoReader | None,
     ) -> ProviderAnalysis | None:
         try:
             if native_conversion := self._native_conversion_analysis(
@@ -2788,23 +2787,13 @@ class AnalysisRuntime:
                 maximum_output_bytes=limits.max_output_bytes,
             ):
                 return structured
-            if (
-                len(sources) != 1
-                or operation
-                not in {
-                    "summarize_trace",
-                    "inspect_trace_call_graph",
-                    "summarize_pytorch_trace",
-                    "inspect_trace_window",
-                }
-                or sources[0].format
-                not in {"perfetto", "chrome-trace", "pytorch", "rocprof-pftrace"}
-            ):
+            if perfetto_reader is None:
                 return None
             return self.perfetto.analyze(
                 operation,
                 sources[0],
                 arguments,
+                reader=perfetto_reader,
                 max_rows=max_rows,
                 timeout_seconds=limits.timeout_seconds,
                 maximum_rss_bytes=limits.max_memory_bytes,

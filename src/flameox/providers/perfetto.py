@@ -1,14 +1,10 @@
 from __future__ import annotations
 
-import hashlib
 import os
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
-from flameox.canonical import digest_model, sha256_id
 from flameox.command_binding import ExecutableResolver
-from flameox.filesystem import open_binary
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.source_files import NativeSource
 from flameox.workers.harness import IsolatedWorkerHarness
@@ -18,6 +14,7 @@ from flameox.workers.perfetto_contract import (
     PerfettoCallGraphResult,
     PerfettoExtractRequest,
     PerfettoPytorchResult,
+    PerfettoReader,
     PerfettoSlicesResult,
     PerfettoWindowRequest,
     PerfettoWindowResult,
@@ -30,11 +27,43 @@ class PerfettoProvider:
     def __init__(self, harness: IsolatedWorkerHarness) -> None:
         self.harness = harness
 
-    def projection_identity(self) -> str:
-        binary = self._binary()
-        return digest_model(
-            [str(binary), str(binary.resolve()), self._identity(binary)],
-            projection="flameox.perfetto.reader/v5",
+    @staticmethod
+    def supports(operation: str, format_name: str) -> bool:
+        return format_name in {"perfetto", "chrome-trace", "pytorch", "rocprof-pftrace"} and (
+            operation
+            in {
+                "summarize_trace",
+                "inspect_trace_call_graph",
+                "summarize_pytorch_trace",
+                "inspect_trace_window",
+            }
+        )
+
+    def bind_reader(self) -> PerfettoReader:
+        resolver = ExecutableResolver()
+        environment = dict(os.environ)
+        configured = environment.get("FLAMEOX_TRACE_PROCESSOR")
+        binding = (
+            resolver.resolve_host_tool(configured, environment=environment) if configured else None
+        )
+        binding = binding or resolver.resolve_host_tool(
+            "trace_processor_shell", environment=environment
+        )
+        binding = binding or resolver.resolve_host_tool("trace_processor", environment=environment)
+        if binding is None:
+            raise ProviderFailure(
+                "UNAVAILABLE_CAPABILITY",
+                "A local Perfetto Trace Processor executable is required.",
+                details={"missing_executable": "trace_processor_shell"},
+            )
+        search_path = (
+            environment.get("PATH")
+            if "PATH" in self.harness.runtime.child_environment_allowlist
+            else None
+        )
+        return PerfettoReader(
+            executable=binding,
+            search_path_hex=None if search_path is None else os.fsencode(search_path).hex(),
         )
 
     def analyze(
@@ -43,13 +72,13 @@ class PerfettoProvider:
         admitted: NativeSource,
         arguments: Mapping[str, Any],
         *,
+        reader: PerfettoReader,
         max_rows: int,
         timeout_seconds: float,
         maximum_rss_bytes: int,
         maximum_output_bytes: int,
     ) -> ProviderAnalysis:
-        binary = self._binary()
-        version = self._identity(binary)
+        version = reader.executable.identity.sha256
         source = WorkerInputFile(
             path=str(admitted.path), sha256=admitted.sha256, byte_length=admitted.size_bytes
         )
@@ -65,7 +94,7 @@ class PerfettoProvider:
                 PerfettoWindowRequest(
                     operation="window",
                     source=source,
-                    binary_path=str(binary),
+                    reader=reader,
                     start_ns=start_ns,
                     end_ns=end_ns,
                     limit=max_rows,
@@ -93,7 +122,7 @@ class PerfettoProvider:
             PerfettoExtractRequest(
                 operation="extract",
                 source=source,
-                binary_path=str(binary),
+                reader=reader,
                 max_rows=max_rows,
                 projection=(
                     "call_graph"
@@ -158,23 +187,3 @@ class PerfettoProvider:
         if name.startswith("ProfilerStep#"):
             return "profiler_step"
         return "runtime"
-
-    @staticmethod
-    def _binary() -> Path:
-        resolver = ExecutableResolver()
-        configured = os.environ.get("FLAMEOX_TRACE_PROCESSOR")
-        binding = resolver.resolve_host_tool(configured) if configured else None
-        binding = binding or resolver.resolve_host_tool("trace_processor_shell")
-        binding = binding or resolver.resolve_host_tool("trace_processor")
-        if binding is None:
-            raise ProviderFailure(
-                "UNAVAILABLE_CAPABILITY",
-                "A local Perfetto Trace Processor executable is required.",
-                details={"missing_executable": "trace_processor_shell"},
-            )
-        return binding.invocation_path
-
-    @staticmethod
-    def _identity(path: Path) -> str:
-        with open_binary(path.resolve(strict=True)) as stream:
-            return sha256_id(hashlib.file_digest(stream, "sha256").hexdigest())
