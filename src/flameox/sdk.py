@@ -124,11 +124,18 @@ def torch_benchmark(
     except ImportError as exc:
         raise RuntimeError("PyTorch is unavailable in the workload environment") from exc
 
-    cuda_available = torch.cuda.is_available()
-    if event_label is not None and not cuda_available:
+    if event_label is not None and not torch.cuda.is_available():
         raise RuntimeError("CUDA-event timing was requested, but CUDA is unavailable")
+    synchronize = torch.accelerator.is_available()
+
+    def host_timer() -> float:
+        if synchronize:
+            torch.accelerator.synchronize()
+        return time.perf_counter()
+
     measurement = Timer(
         stmt="operation()",
+        timer=host_timer,
         globals={"operation": operation},
         num_threads=config.num_threads,
     ).blocked_autorange(min_run_time=config.min_run_time_seconds)
@@ -137,7 +144,7 @@ def torch_benchmark(
         name=host_label.name,
         unit="ns",
         measurement_clock="host_monotonic",
-        synchronization="device_synchronize" if cuda_available else "not_required",
+        synchronization="device_synchronize" if synchronize else "not_required",
         scope="operator",
         loop_count=_timer_loop_count(measurement),
         dimensions=host_label.dimensions,

@@ -84,6 +84,9 @@ def test_sdk_applies_integral_json_benchmark_controls(samples: int, threads: int
         (host,) = json.loads(output.read_bytes())["benchmarks"]
     assert observed_threads == {threads}
     assert host["measurement_clock"] == "host_monotonic"
+    assert host["synchronization"] == (
+        "device_synchronize" if torch.accelerator.is_available() else "not_required"
+    )
     assert 1 <= len(host["samples"]) <= samples
 
 
