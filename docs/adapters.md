@@ -200,7 +200,10 @@ ignorable sample.
 The runtime projects provider blocks into the RFC 8785 JSON domain before
 bounding or preservation. Native integers outside JSON's interoperable safe
 integer range are represented as exact decimal strings; they are never rounded
-or allowed to fail later during canonicalization.
+or allowed to fail later during canonicalization. JSON and JSONL previews also use exact decimal
+strings for fractional or exponent-form numbers when a JSON float would change their value.
+Wide integral values in those forms use strings as well. Scientific notation keeps large
+exponents compact.
 
 Native inputs remain byte-for-byte unchanged. Capture outputs stay in bounded
 session scratch until explicit preservation. Large derived tables are immutable

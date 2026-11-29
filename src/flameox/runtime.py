@@ -18,6 +18,7 @@ from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from decimal import InvalidOperation
 from enum import Enum, auto
 from functools import partial
 from io import BytesIO
@@ -614,6 +615,7 @@ class AnalysisRuntime:
                 )
             except (
                 ijson.JSONError,
+                InvalidOperation,
                 csv.Error,
                 OSError,
                 ValueError,
