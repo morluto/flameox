@@ -912,13 +912,21 @@ def test_analysis_admission_distinguishes_missing_and_unreadable_scratch_files(
             runtime.close()
 
 
+@pytest.mark.parametrize("provider", ["perfetto", "nsight-compute"])
 @pytest.mark.parametrize("symlink", [False, True])
-def test_projection_cache_and_continuations_bind_nsight_reader_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, symlink: bool
+def test_projection_cache_and_continuations_bind_external_reader_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, symlink: bool
 ) -> None:
     from flameox.providers.contracts import ProviderAnalysis
+    from flameox.providers.nsight_compute import NsightComputeProvider
+    from flameox.providers.perfetto import PerfettoProvider
 
-    reader = tmp_path / "ncu_report.py"
+    if provider == "perfetto":
+        reader = tmp_path / "trace_processor_shell"
+    else:
+        reader = tmp_path / "extras" / "python" / "ncu_report.py"
+        reader.parent.mkdir(parents=True)
+        monkeypatch.setattr("flameox.providers.nsight_compute._INSTALL_ROOTS", (tmp_path,))
     reader.write_text("#!/bin/sh\n# first reader\nexit 0\n")
     reader.chmod(0o755)
     if symlink:
@@ -930,20 +938,25 @@ def test_projection_cache_and_continuations_bind_nsight_reader_identity(
             pytest.skip("Creating a symlink requires platform privileges")
     monkeypatch.setenv("PATH", str(tmp_path))
     runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    selected = runtime.nsight_compute
-    selected.interface_path = reader
-    operation = "inspect_gpu_kernel_metrics"
+    selected: PerfettoProvider | NsightComputeProvider
+    if provider == "perfetto":
+        monkeypatch.setenv("FLAMEOX_TRACE_PROCESSOR", str(reader))
+        selected = runtime.perfetto
+        operation, format_name = "summarize_trace", "chrome-trace"
+    else:
+        selected = runtime.nsight_compute
+        operation, format_name = "inspect_gpu_kernel_metrics", "nsight-compute"
     artifact = tmp_path / "input.json"
     artifact.write_text('{"traceEvents":[]}')
-    sources = [PathSource(path=str(artifact), format="nsight-compute")]
+    sources = [PathSource(path=str(artifact), format=format_name)]
     calls = 0
 
     def project(*_args: Any, **_kwargs: Any) -> ProviderAnalysis:
         nonlocal calls
         calls += 1
-        identity = selected.projection_identity()
+        identity = reader.read_text()
         return ProviderAnalysis(
-            provider_id="nsight-compute",
+            provider_id=provider,
             provider_version=identity,
             blocks=[
                 {

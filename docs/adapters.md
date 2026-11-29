@@ -179,6 +179,7 @@ per file and measurement context. An arc executed under two contexts produces tw
 their native context names. Rows from the default unnamed context use `null`. The counts cover
 the full input when only a page of rows is returned. The reader opens a verified private copy
 and the harness checks that the bytes are unchanged before admitting successful results.
+Filesystem errors while preparing or verifying the private native copy report `IO_FAILURE`.
 The Speedscope, NVBench, kernel, inference-export and reliability readers reject duplicate JSON
 members. Streaming previews, SARIF and V8 CPU profiles check each object as its member names
 arrive. These readers reject unpaired UTF-16 surrogate escapes in JSON keys and values.
@@ -358,7 +359,12 @@ System and vendor packages remain externally installed. Setup creates no
 project state and is not a prerequisite for explicit-path analysis.
 Nsight Compute capture requires both the `ncu` executable and NVIDIA's vendor-shipped
 `extras/python/ncu_report.py` reader. Flameox resolves both before workload execution and returns
-external setup guidance if the installation is incomplete.
+external setup guidance if the installation is incomplete. Capture uses the admitted reader for
+decoding and for its continuation while the session retains the capture. After restart, configure
+the same reader in the server environment to resume a preserved page.
+Both capture and direct analysis give the reader a verified private copy of the admitted report.
+The worker path carries the vendor extension inferred from the report bytes, including when a
+preserved artifact's storage path has no extension.
 
 Provider ownership is explicit during capture. py-spy executes from a verified session binding
 prepared independently with `uvx --from py-spy==0.4.2`, or from beside the server interpreter.
