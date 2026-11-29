@@ -64,6 +64,12 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+Worker output verification checks the declared-length budget at initialization, after every read,
+and at the one-byte EOF probe. The model assumes each descriptor read returns at most the
+requested count. Filesystem tests exercise size changes between the descriptor check and the first
+read. The proof covers bytes read through verification, while provider readers own later use of the
+verified file.
+
 ## Evidence and limits
 
 Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with

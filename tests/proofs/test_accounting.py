@@ -19,6 +19,7 @@ import pytest
         ("trace_window", 2),
         ("allocation_aliases", 2),
         ("sanitizer_population", 2),
+        ("worker_output_budget", 4),
     ],
 )
 def test_accounting_has_no_counterexample(problem: str, obligations: int) -> None:
