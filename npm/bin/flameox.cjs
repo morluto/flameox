@@ -3,6 +3,7 @@
 "use strict";
 
 const { spawn } = require("node:child_process");
+const { constants } = require("node:os");
 const packageJson = require("../package.json");
 
 const args = process.argv.slice(2);
@@ -71,7 +72,11 @@ child.on("error", (error) => {
 child.on("exit", (code, signal) => {
   removeSignalHandlers();
   if (signal) {
-    process.kill(process.pid, signal);
+    // Node ignores SIGPIPE and treats SIGUSR1 as a debugger request.
+    process.exitCode = 128 + constants.signals[signal];
+    if (signal !== "SIGPIPE" && signal !== "SIGUSR1") {
+      process.kill(process.pid, signal);
+    }
     return;
   }
   process.exitCode = code ?? 1;
