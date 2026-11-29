@@ -39,6 +39,37 @@ def _target(
 
 
 @pytest.mark.process
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_runtime_limits", [False, True], ids=["constructor", "readback"])
+async def test_capture_keeps_its_startup_output_ceiling(
+    tmp_path: Path, use_runtime_limits: bool
+) -> None:
+    startup = RequestLimits(max_output_bytes=1024)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "evidence", limits=startup)
+    editable = runtime.limits if use_runtime_limits else startup
+
+    async def change_limits(completed: int, total: int, message: str) -> None:
+        if completed == 0:
+            editable.max_output_bytes = 2048
+
+    try:
+        result = await runtime.capture_and_analyze(
+            _target(tmp_path, "import os; os.write(1, b'x' * 1536)"),
+            "preview_artifact",
+            progress=change_limits,
+            preserve=True,
+        )
+        execution = result["capture"]["executions"][0]
+        assert execution["failure_code"] == "LIMIT_EXCEEDED"
+        assert execution["limit"]["configured"] == 1024
+        assert execution["output_streams"]["stdout_bytes"] == 1024
+        body = runtime.read_evidence(result["preserved"]["evidence_id"])["body"]
+        assert body["analysis_request"]["limits"]["max_output_bytes"] == 1024
+    finally:
+        runtime.close()
+
+
+@pytest.mark.process
 def test_decoder_limits_do_not_bound_an_unbudgeted_workload(tmp_path: Path) -> None:
     async def exercise() -> Any:
         runtime = AnalysisRuntime(evidence_directory=tmp_path / "evidence")
