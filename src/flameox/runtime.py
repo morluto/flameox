@@ -122,7 +122,7 @@ from flameox.runtime_contracts import (
     WorkloadBudget,
 )
 from flameox.runtime_errors import DomainError, ErrorCode
-from flameox.scratch_usage import regular_file_sizes
+from flameox.scratch_usage import ScratchCommitment, ScratchReservation, scratch_commitment
 from flameox.source_files import (
     NativeMember,
     NativeSource,
@@ -202,19 +202,6 @@ class AdmittedCapture:
 
 
 @dataclass(frozen=True, slots=True)
-class _ScratchCommitment:
-    size_bytes: int
-    file_count: int
-    writable_root_files: int
-
-
-@dataclass(frozen=True, slots=True)
-class _CaptureGrowing:
-    size_bytes: int
-    file_count: int
-
-
-@dataclass(frozen=True, slots=True)
 class _CaptureSettled:
     """The root stays pinned while finalization reads its captured artifacts."""
 
@@ -280,7 +267,7 @@ class AnalysisRuntime:
         self.rescues: OrderedDict[tuple[str, str], RescueReceipt] = OrderedDict()
         self.scratch_artifacts: OrderedDict[tuple[str, str], Path] = OrderedDict()
         self._protected_sources: set[Path] = set()
-        self._active_capture_scratch: dict[Path, _CaptureGrowing | _CaptureSettled] = {}
+        self._active_capture_scratch: dict[Path, ScratchReservation | _CaptureSettled] = {}
         self._request_lock = anyio.Lock()
         self._active_preparations = 0
         self.dependencies = ProviderDependencies(
@@ -455,15 +442,11 @@ class AnalysisRuntime:
         reserved_bytes: int = 0,
         reserved_files: int = 0,
     ) -> None:
-        growing = [
-            capture
-            for capture in self._active_capture_scratch.values()
-            if isinstance(capture, _CaptureGrowing)
-        ]
+        commitments = self._pending_capture_reservations().values()
         if (
-            reserved_bytes + sum(capture.size_bytes for capture in growing)
+            reserved_bytes + sum(reservation.size_bytes for reservation in commitments)
             > MAX_SESSION_SCRATCH_BYTES
-            or reserved_files + sum(capture.file_count for capture in growing)
+            or reserved_files + sum(reservation.file_count for reservation in commitments)
             > MAX_SESSION_SCRATCH_FILES
         ):
             raise RuntimeFailure(
@@ -1786,7 +1769,7 @@ class AnalysisRuntime:
             reserved_bytes += sum(len(content) for _, content in invocation.support_files)
             reserved_files += len(invocation.support_files)
         self._prune_scratch(reserved_bytes=reserved_bytes, reserved_files=reserved_files)
-        self._active_capture_scratch[request_scratch] = _CaptureGrowing(
+        self._active_capture_scratch[request_scratch] = ScratchReservation(
             reserved_bytes, reserved_files
         )
 
@@ -3050,28 +3033,22 @@ class AnalysisRuntime:
         except (OSError, ValueError, RuntimeError) as exc:
             raise RuntimeFailure("INVALID_INPUT", "cwd must be an existing directory") from exc
 
-    def _scratch_commitment(self, *, consuming_root: Path | None = None) -> _ScratchCommitment:
+    def _pending_capture_reservations(self) -> dict[Path, ScratchReservation]:
+        return {
+            path: state
+            for path, state in self._active_capture_scratch.items()
+            if isinstance(state, ScratchReservation)
+        }
+
+    def _scratch_commitment(self, *, consuming_root: Path | None = None) -> ScratchCommitment:
         try:
-            sizes = dict(regular_file_sizes(self.scratch))
+            return scratch_commitment(
+                self.scratch, self._pending_capture_reservations(), consuming_root=consuming_root
+            )
         except OSError as error:
             raise RuntimeFailure(
                 "LIMIT_EXCEEDED", "Session scratch usage could not be measured"
             ) from error
-        used_bytes, used_files = sum(sizes.values()), len(sizes)
-        for root, capture in self._active_capture_scratch.items():
-            if isinstance(capture, _CaptureSettled):
-                continue
-            if consuming_root is not None and consuming_root.is_relative_to(root):
-                continue
-            allocated = [size for path, size in sizes.items() if path.is_relative_to(root)]
-            used_bytes += max(0, capture.size_bytes - sum(allocated))
-            used_files += max(0, capture.file_count - len(allocated))
-        root_files = (
-            sum(path.is_relative_to(consuming_root) for path in sizes)
-            if consuming_root is not None
-            else 0
-        )
-        return _ScratchCommitment(used_bytes, used_files, root_files)
 
     @asynccontextmanager
     async def _capture_scope(self) -> AsyncIterator[Path]:
