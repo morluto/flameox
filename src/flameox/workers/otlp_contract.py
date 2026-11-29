@@ -6,6 +6,7 @@ from typing import Annotated
 from pydantic import Field, JsonValue, TypeAdapter, model_validator
 
 from flameox.models import ContractModel
+from flameox.workers.input_file import WorkerInputFile
 from flameox.workers.protocol import WorkerDefinition, WorkerOperationId
 
 type OtlpRow = dict[str, JsonValue]
@@ -18,10 +19,12 @@ class OtlpOperation(StrEnum):
     LIFECYCLE = "summarize_trace_lifecycle"
 
 
+class OtlpWorkerInput(WorkerInputFile):
+    byte_length: int = Field(strict=True, ge=0, le=1024**3)
+
+
 class OtlpWorkerRequest(ContractModel):
-    artifact_path: str = Field(min_length=1, max_length=4_096)
-    artifact_size_bytes: int = Field(strict=True, ge=0, le=1024**3)
-    artifact_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    source: OtlpWorkerInput
     operation: OtlpOperation
     row_limit: Annotated[int, Field(gt=0, le=100_000_000)]
     start_ns: Annotated[int, Field(ge=0)] | None = None
