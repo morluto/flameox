@@ -69,6 +69,7 @@ def test_pytest_keeps_long_ids_and_worker_executions_distinct(
         "import pytest\n"
         "@pytest.mark.parametrize('case', ['a', 'b'], ids=['x'*4096+'a', 'x'*4096+'b'])\n"
         "def test_case(case):\n    assert case == 'a'\n"
+        "def test_deselected():\n    pass\n"
     )
 
     async def exercise() -> None:
@@ -76,7 +77,7 @@ def test_pytest_keeps_long_ids_and_worker_executions_distinct(
         try:
             result = await runtime.capture_and_analyze(
                 CaptureTarget(
-                    argv=[sys.executable, "-m", "pytest", "-q", str(test_file)]
+                    argv=[sys.executable, "-m", "pytest", "-q", "-k", "test_case", str(test_file)]
                     + (["-n", "2", "--dist", distribution] if distribution != "single" else []),
                     cwd=str(tmp_path),
                     provider_id="pytest",
@@ -214,7 +215,8 @@ def test_pytest_failure_identities_precede_large_successful_population(tmp_path:
 
 
 @pytest.mark.process
-def test_pytest_collection_failure_identity_is_reported(tmp_path: Path) -> None:
+@pytest.mark.parametrize("worker_count", [0, 2])
+def test_pytest_collection_failure_identity_is_reported(tmp_path: Path, worker_count: int) -> None:
     broken = tmp_path / "test_broken.py"
     broken.write_text("raise RuntimeError('collection failed')\n")
 
@@ -223,25 +225,37 @@ def test_pytest_collection_failure_identity_is_reported(tmp_path: Path) -> None:
         try:
             result = await runtime.capture_and_analyze(
                 CaptureTarget(
-                    argv=[sys.executable, "-m", "pytest", str(broken), "-q"],
+                    argv=[
+                        sys.executable,
+                        "-m",
+                        "pytest",
+                        str(broken),
+                        f"--rootdir={tmp_path}",
+                        "-q",
+                        *(["-n", str(worker_count)] if worker_count else []),
+                    ],
                     cwd=str(tmp_path),
                     provider_id="pytest",
                 ),
                 "summarize_failures",
             )
+            native = next(item for item in result["inputs"] if item["format"] == "pytest")
+            events = [json.loads(line) for line in Path(native["path"]).read_bytes().splitlines()]
         finally:
             runtime.close()
 
-        assert result["blocks"][0]["values"]["errored"] == 1
-        assert result["blocks"][1]["rows"] == [
-            {
-                "index": 1,
-                "nodeid": "test_broken.py",
-                "classification": "errored",
-                "failing_phase": "collection",
-                "phase_outcomes": {"collection": "failed"},
-            }
-        ]
+        workers = {"main"} if worker_count == 0 else {f"gw{i}" for i in range(worker_count)}
+        assert result["blocks"][0]["values"]["errored"] == len(workers)
+        rows = result["blocks"][1]["rows"]
+        assert len(rows) == len(workers)
+        assert {row["worker_id"] for row in rows} == workers
+        for row in rows:
+            event = events[row["index"]]
+            assert event["event"] == "collection_error" and event["worker_id"] == row["worker_id"]
+            assert event["nodeid"] == row["nodeid"] == "test_broken.py"
+            assert row["classification"] == "errored"
+            assert row["failing_phase"] == "collection"
+            assert row["phase_outcomes"] == {"collection": "failed"}
 
     anyio.run(exercise)
 

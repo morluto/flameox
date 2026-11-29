@@ -216,7 +216,8 @@ the exact `next_page.environment` needed to open its alternate evidence store. A
 sets continuation to null and reports the exact preservation or rescue rerun because its scratch is
 released at exit. Scratch can be released immediately after preserved evidence is available.
 A changed input cannot reuse a continuation. Preview `offset` counts logical rows: text lines, JSONL
-records, CSV data records, Parquet records, and projected JSON entries.
+records, CSV data records, Parquet records, and projected JSON entries. Parquet map values appear as ordered arrays of
+key/value pairs, preserving repeated keys and null values.
 Parquet times of day and timestamps stored at nanosecond precision retain all nine fractional
 digits in generic previews and Nsight table rows. A timezone-aware timestamp includes its offset.
 
@@ -396,7 +397,10 @@ the selected user configuration; they do not establish whether project or admini
 overrides that registration in a running client.
 OpenCode JSON/JSONC files retain their comments and unrelated settings while setup creates or
 updates the `mcp.flameox` entry. Ambiguous duplicate JSON or JSONC keys and configuration nesting beyond
-parser limits are rejected before provider preparation or writes.
+parser limits are rejected before provider preparation or writes. Setup and update also validate
+the saved Flameox environment during planning, including dry runs. Names must be nonempty strings
+without `=` or NUL and values must be strings without NUL. This validation reports the configuration
+path and omits the environment values.
 `--timeout-seconds` accepts 1 through 3,600 and defaults to 1,800. Resolver,
 download, and compatibility failures retain bounded local uvx stderr. Setup verifies the base
 release even without optional providers. The release probe must return the planned version and

@@ -403,6 +403,14 @@ class AnalysisRuntime:
         reserved_bytes: int = 0,
         reserved_files: int = 0,
     ) -> None:
+        commitments = self._capture_reservations.values()
+        if (
+            reserved_bytes + sum(size for size, _ in commitments) > MAX_SESSION_SCRATCH_BYTES
+            or reserved_files + sum(count for _, count in commitments) > MAX_SESSION_SCRATCH_FILES
+        ):
+            raise RuntimeFailure(
+                "LIMIT_EXCEEDED", "Reservations exceed the session scratch ceiling"
+            )
         used_bytes, used_files = self._scratch_commitment()
         protected = (
             self._protected_sources

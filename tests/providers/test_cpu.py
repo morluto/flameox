@@ -137,6 +137,32 @@ def test_pstats_rejects_invalid_measurements_before_projection(
 
 
 @pytest.mark.process
+@given(total=st.integers(0, 2**54), excess=st.integers(1, 255))
+@settings(max_examples=8, deadline=None)
+def test_pstats_rejects_primitive_calls_exceeding_total(total: int, excess: int) -> None:
+    from tempfile import TemporaryDirectory
+
+    key = ("app.py", 1, "work")
+    primitive = total + excess
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "profile.pstats"
+        source = PathSource(path=str(path), format="pstats")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            for operation, row in (
+                ("rank_cpu_hotspots", (primitive, total, 0, 0, {})),
+                ("inspect_cpu_callers", (total, total, 0, 0, {key: (total, primitive, 0, 0)})),
+            ):
+                path.write_bytes(marshal.dumps({key: row}))
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, [source], {})
+                assert failure.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
 @settings(max_examples=12, deadline=None)
 @given(
     base=st.integers(2**53, 2**60),
@@ -692,88 +718,75 @@ def test_speedscope_preserves_exact_counts_and_rejects_overflowed_totals(
         runtime.close()
 
 
-def test_rejected_input_mutation_cannot_poison_later_analysis_cache(tmp_path: Path) -> None:
-    from types import FrameType
-
-    from flameox.providers.cpu import CpuProfileProvider
-
-    artifact = tmp_path / "native.speedscope.json"
-    native: dict[str, Any] = {
-        "shared": {"frames": [{"name": "work"}]},
-        "profiles": [{"type": "sampled", "unit": "none", "samples": [[0]], "weights": [1]}],
-    }
-    original = json.dumps(native)
-    artifact.write_text(original)
-    native["profiles"][0]["weights"] = [9]
-    mutated = json.dumps(native)
-
-    def mutate_before_decode(frame: FrameType, event: str, _arg: object) -> None:
-        if event == "call" and frame.f_code is CpuProfileProvider._speedscope.__code__:
-            artifact.write_text(mutated)
-
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    previous = sys.getprofile()
-    try:
-        sys.setprofile(mutate_before_decode)
-        try:
-            with pytest.raises(RuntimeFailure) as failure:
-                runtime.analyze(
-                    "rank_cpu_hotspots", [PathSource(path=str(artifact), format="py-spy")], {}
-                )
-        finally:
-            sys.setprofile(previous)
-        assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
-        artifact.write_text(original)
-        result = runtime.analyze(
-            "rank_cpu_hotspots", [PathSource(path=str(artifact), format="py-spy")], {}
-        )
-        assert result["blocks"][1]["rows"][0]["self_weight"] == 1
-    finally:
-        sys.setprofile(previous)
-        runtime.close()
-
-
-@pytest.mark.parametrize("operation", ["rank_cpu_hotspots", "inspect_cpu_callers"])
-def test_profile_removed_after_admission_has_a_typed_runtime_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+@pytest.mark.parametrize(
+    ("operation", "weight_field"),
+    [("rank_cpu_hotspots", "self_weight"), ("inspect_cpu_callers", "weight")],
+)
+@pytest.mark.parametrize(
+    ("change", "error_code"),
+    [("remove", "DECODE_FAILURE"), ("replace", "MISSING_OR_CHANGED_INPUT")],
+)
+@given(weight=st.integers(1, 2**32))
+@settings(max_examples=8, deadline=None)
+def test_cpu_analysis_rejects_input_changes_and_retries_from_the_admitted_bytes(
+    operation: str, weight_field: str, change: str, error_code: str, weight: int
 ) -> None:
     from collections.abc import Mapping
+    from tempfile import TemporaryDirectory
 
     from flameox.providers.contracts import ProviderAnalysis
 
-    artifact = tmp_path / "profile.json"
-    artifact.write_text(
-        json.dumps(
+    def profile(sample_weight: int) -> str:
+        return json.dumps(
             {
-                "shared": {"frames": [{"name": "work"}]},
-                "profiles": [{"type": "sampled", "unit": "none", "samples": [[0]], "weights": [1]}],
+                "shared": {"frames": [{"name": "root"}, {"name": "leaf"}]},
+                "profiles": [
+                    {
+                        "type": "sampled",
+                        "unit": "none",
+                        "samples": [[0, 1]],
+                        "weights": [sample_weight],
+                    }
+                ],
             }
         )
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    original = runtime.cpu_profiles.analyze
 
-    def removed(
-        operation: str,
-        path: Path,
-        format_name: str,
-        arguments: Mapping[str, Any],
-        *,
-        max_rows: int,
-    ) -> ProviderAnalysis | None:
-        path.unlink()
-        return original(operation, path, format_name, arguments, max_rows=max_rows)
-
-    try:
+    with TemporaryDirectory() as directory:
+        artifact = Path(directory) / "profile.json"
         sources = [PathSource(path=str(artifact), format="py-spy")]
-        assert runtime.analyze(operation, sources, {})["coverage"]["complete"] is True
-        artifact.write_text(artifact.read_text() + "\n")
-        monkeypatch.setattr(runtime.cpu_profiles, "analyze", removed)
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(operation, sources, {})
-        assert failure.value.code == "DECODE_FAILURE"
-    finally:
-        runtime.close()
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        decode = runtime.cpu_profiles.analyze
+
+        def change_then_decode(
+            operation: str,
+            path: Path,
+            format_name: str,
+            arguments: Mapping[str, Any],
+            *,
+            max_rows: int,
+        ) -> ProviderAnalysis | None:
+            if change == "remove":
+                path.unlink()
+            else:
+                path.write_text(profile(weight + 1))
+            return decode(operation, path, format_name, arguments, max_rows=max_rows)
+
+        try:
+            artifact.write_text(profile(weight + 2))
+            assert runtime.analyze(operation, sources, {})["coverage"]["complete"]
+            admitted = profile(weight)
+            artifact.write_text(admitted)
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime.cpu_profiles, "analyze", change_then_decode)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, sources, {})
+            assert failure.value.code == error_code
+
+            artifact.write_text(admitted)
+            retry = runtime.analyze(operation, sources, {})
+            assert retry["blocks"][1]["rows"][0][weight_field] == weight
+        finally:
+            runtime.close()
 
 
 @given(
