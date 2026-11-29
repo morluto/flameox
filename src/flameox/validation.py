@@ -17,7 +17,11 @@ def validation_failure(error: ValidationError) -> dict[str, Any]:
     accepted: list[str] | None = None
     if isinstance(expected, str):
         accepted = re.findall(r"'([^']*)'", expected) or [expected]
-    message = str(issue["msg"])
+    message = (
+        "Value must be one of the advertised tags."
+        if issue["type"] == "union_tag_invalid"
+        else str(issue["msg"])
+    )
     marker = "accepted values: "
     if accepted is None and marker in message:
         accepted = [item.strip() for item in message.split(marker, 1)[1].split(",")]
