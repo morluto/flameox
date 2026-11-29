@@ -30,18 +30,28 @@ def _install_metadata(root: Path, name: str, version: str | None, fields: list[s
     (info / "METADATA").write_text("\n".join([*headers, *fields, ""]))
 
 
-@pytest.mark.parametrize("advertised", [True, False])
 @pytest.mark.parametrize(
-    ("version", "release_matches"), [("1.2.3.0", True), ("0", False), (None, False)]
+    ("version", "advertised", "dependency", "expected"),
+    [
+        ("1.2.3.0", True, "1.0", ProviderActivation.READY),
+        ("1.2.3.0", True, "0.1", ProviderActivation.RESTART_REQUIRED),
+        ("1.2.3.0", True, None, ProviderActivation.RESTART_REQUIRED),
+        ("1.2.3.0", False, None, ProviderActivation.UNKNOWN),
+        ("1.2.3.0", False, "1.0", ProviderActivation.UNKNOWN),
+        ("0", True, "1.0", ProviderActivation.UNKNOWN),
+        (None, True, "1.0", ProviderActivation.UNKNOWN),
+        ("0", False, "1.0", ProviderActivation.UNKNOWN),
+        ("0", True, None, ProviderActivation.UNKNOWN),
+        (None, True, None, ProviderActivation.UNKNOWN),
+    ],
 )
-@pytest.mark.parametrize("dependency", [None, "0.1", "1.0"])
 def test_active_environment_requires_the_release_extra_and_matching_dependencies(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    advertised: bool,
     version: str | None,
-    release_matches: bool,
+    advertised: bool,
     dependency: str | None,
+    expected: ProviderActivation,
 ) -> None:
     fields = ["Requires-Dist: flameox-test-dep>=1"]
     if advertised:
@@ -51,11 +61,6 @@ def test_active_environment_requires_the_release_extra_and_matching_dependencies
     if dependency:
         _install_metadata(tmp_path, "flameox_test_dep", dependency, [])
     monkeypatch.syspath_prepend(str(tmp_path))
-    expected = (
-        "unknown"
-        if not (release_matches and advertised)
-        else ("ready" if dependency == "1.0" else "restart_required")
-    )
     assert active_provider_status(["memray"]) == expected
 
 
@@ -92,39 +97,79 @@ def test_active_dependencies_distinguish_invalid_metadata_from_a_known_mismatch(
 @pytest.mark.e2e
 @pytest.mark.process
 @pytest.mark.skipif(os.name == "nt", reason="POSIX launcher fixture")
-def test_stdio_returns_conditional_reconnect_for_an_unadvertised_extra(tmp_path: Path) -> None:
-    _install_metadata(tmp_path, "flameox", __version__, ["Requires-Dist: anyio"])
+@pytest.mark.parametrize(
+    ("advertises_extra", "initial_status", "necessity"),
+    [(True, "restart_required", "required"), (False, "unknown", "conditional")],
+)
+def test_stdio_reconnect_preserves_server_limits_and_activates_prepared_dependencies(
+    tmp_path: Path, advertises_extra: bool, initial_status: str, necessity: str
+) -> None:
+    initial, prepared = tmp_path / "initial", tmp_path / "prepared"
+    initial.mkdir()
+    prepared.mkdir()
+    requirements = ["Provides-Extra: memory", "Requires-Dist: flameox-reconnect-dep>=1"]
+    _install_metadata(initial, "flameox", __version__, requirements if advertises_extra else [])
+    _install_metadata(prepared, "flameox", __version__, requirements)
+    _install_metadata(prepared, "flameox_reconnect_dep", "1", [])
+    artifact = tmp_path / "rows.json"
+    artifact.write_text("[1, 2, 3]")
+    limits = {"max_rows": 2, "max_input_files": 7, "max_output_bytes": 32 * 1024**2}
+    cli = Path(sys.executable).with_name("flameox")
     uvx = tmp_path / "uvx"
     uvx.write_text(
-        f"#!{sys.executable}\nimport sys\n"
-        f"assert 'flameox[memory]=={__version__}' in sys.argv and sys.argv[-1] == '--version'\n"
-        f"print('v{__version__}')\n"
+        f"#!{sys.executable}\nimport os, sys\n"
+        f"assert 'flameox[memory]=={__version__}' in sys.argv\n"
+        "if 'serve' in sys.argv:\n"
+        f"    os.environ['PYTHONPATH'] = {str(prepared)!r}\n"
+        "    args = sys.argv[sys.argv.index('flameox') + 1:]\n"
+        f"    os.execv({str(cli)!r}, ['flameox', *args])\n"
+        "assert sys.argv[-1] == '--version'\n"
+        f"print({__version__!r})\n"
     )
     uvx.chmod(0o755)
 
     async def exercise() -> None:
         params = StdioServerParameters(
-            command=sys.executable,
-            args=["-m", "flameox", "mcp", "serve"],
+            command=str(cli),
+            args=["mcp", "serve", "--limits", json.dumps(limits)],
             cwd=tmp_path,
             env={
                 "PATH": str(tmp_path) + os.pathsep + os.environ.get("PATH", ""),
-                "PYTHONPATH": str(tmp_path),
+                "PYTHONPATH": str(initial),
                 "FLAMEOX_DATA_DIR": str(tmp_path / "store"),
             },
         )
         async with stdio_client(params) as streams, ClientSession(*streams) as session:
             await session.initialize()
-            await session.list_tools()
+            preview_args = {"sources": [{"path": str(artifact)}]}
+            first = await session.call_tool("preview_artifact", preview_args)
+            assert not first.is_error
+            previous_limits = first.structured_content["next_page"]["arguments"]["limits"]
+            assert limits.items() <= previous_limits.items()
             result = await session.call_tool("prepare_providers", {"provider_ids": ["memray"]})
             await session.validate_tool_result("prepare_providers", result)
             assert not result.is_error
             value = result.structured_content
-            assert value["activation_status"] == "unknown"
+            assert value["activation_status"] == initial_status
             action = value["next_action"]
             assert action["kind"] == "reconnect_mcp"
-            assert action["necessity"] == "conditional"
+            assert action["necessity"] == necessity
             assert action["launcher"] == value["launcher"]
+
+        launcher = action["launcher"]
+        reconnected = StdioServerParameters(
+            command=launcher["command"], args=launcher["args"], env=params.env, cwd=params.cwd
+        )
+        async with stdio_client(reconnected) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            ready = await session.call_tool("prepare_providers", {"provider_ids": ["memray"]})
+            await session.validate_tool_result("prepare_providers", ready)
+            assert ready.structured_content["activation_status"] == "ready"
+            assert ready.structured_content["next_action"] is None
+            resumed = await session.call_tool("preview_artifact", preview_args)
+            await session.validate_tool_result("preview_artifact", resumed)
+            assert resumed.structured_content["blocks"] == first.structured_content["blocks"]
+            assert resumed.structured_content["next_page"]["arguments"]["limits"] == previous_limits
 
     anyio.run(exercise)
 
@@ -279,6 +324,7 @@ def test_prepare_activates_verified_collector_for_the_live_session_and_reuses_it
     ("provider", "failure"),
     [
         ("py-spy", "deep_receipt"),
+        ("py-spy", "duplicate_version"),
         ("py-spy", "collector_version"),
         ("py-spy", "adjacent_version"),
         ("memray", "server_version"),
@@ -297,7 +343,16 @@ def test_preparation_rejects_unverified_native_responses_without_activation(
     collector = server / "py-spy" if failure == "adjacent_version" else tmp_path / "collector"
     collector.write_text(f"#!{interpreter}\nimport sys\nsys.stdout.buffer.write(b'\\xff')\n")
     collector.chmod(0o755)
-    if failure == "server_version":
+    if failure == "duplicate_version":
+        collector.write_text(f"#!{interpreter}\nprint('py-spy {PY_SPY_VERSION}')\n")
+        payload = (
+            '{"version":"0","version":'
+            + json.dumps(PY_SPY_VERSION)
+            + ',"executable":'
+            + json.dumps(str(collector))
+            + "}"
+        ).encode()
+    elif failure == "server_version":
         payload = b"\xff"
     elif failure == "other_release":
         payload = b"999!0"

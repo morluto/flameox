@@ -12,10 +12,11 @@ import pytest
 @pytest.mark.parametrize(
     ("problem", "obligations"),
     [
-        ("accounting", 4),
+        ("accounting", 5),
         ("request_limits", 1),
         ("query_pagination", 2),
         ("trace_window", 2),
+        ("allocation_aliases", 2),
         ("sanitizer_population", 2),
     ],
 )

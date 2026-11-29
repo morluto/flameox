@@ -192,18 +192,38 @@ def test_unlaunchable_or_duplicate_environment_is_rejected_during_planning(
     assert plan.path.read_text() == source
 
 
-def test_codex_toml_setup_preserves_comments_and_unrelated_settings(tmp_path: Path) -> None:
-    config = tmp_path / ".codex" / "config.toml"
-    config.parent.mkdir(parents=True)
-    config.write_text('# keep this comment\nmodel = "gpt"\n')
+@given(comment=st.text(alphabet="abc 123é", min_size=1, max_size=24))
+def test_codex_toml_setup_preserves_comments_and_unrelated_settings(comment: str) -> None:
+    with TemporaryDirectory() as directory:
+        home = Path(directory)
+        config = SetupClient.CODEX.config_path(home)
+        config.parent.mkdir(parents=True)
+        config.write_text('# keep this comment\nmodel = "gpt"\n')
+        (initial,) = plan_client_setup([SetupClient.CODEX], [], home=home)
+        apply_client_setup([initial])
+        document = tomlkit.parse(config.read_text())
+        assert document["model"] == "gpt"
+        assert document["mcp_servers"]["flameox"]["command"] == "uvx"
+        assert "# keep this comment" in config.read_text()
 
-    plan = plan_client_setup([SetupClient.CODEX], [], home=tmp_path)[0]
-    apply_client_setup([plan])
-
-    document = tomlkit.parse(config.read_text())
-    assert document["model"] == "gpt"
-    assert document["mcp_servers"]["flameox"]["command"] == "uvx"
-    assert "# keep this comment" in config.read_text()
+        args = document["mcp_servers"]["flameox"]["args"]
+        pin = f"flameox=={__version__}"
+        entries = [f'    "{value}",  # {comment}' for value in args]
+        original = (
+            "# keep this comment\nmodel = 'gpt'\n[mcp_servers.flameox]\ncommand = 'uvx'\n"
+            + "args = [\n"
+            + "\n".join(entries)
+            + "\n]\n"
+        )
+        config.write_text(original)
+        (update,) = plan_client_setup([SetupClient.CODEX], ["memray"], home=home)
+        apply_client_setup([update])
+        assert config.read_text() == original.replace(
+            f'"{pin}"', f'"flameox[memory]=={__version__}"'
+        )
+        (repeated,) = plan_client_setup([SetupClient.CODEX], ["memray"], home=home)
+        assert repeated.action == "already_current"
+        assert repeated.content == config.read_text()
 
 
 @given(
@@ -357,6 +377,7 @@ def test_preparation_rejects_provider_drift_before_verifying_or_writing(
     assert not plans[0].path.exists()
 
 
+@pytest.mark.parametrize("native", [False, True])
 @settings(max_examples=25, deadline=None)
 @given(
     st.lists(
@@ -364,22 +385,227 @@ def test_preparation_rejects_provider_drift_before_verifying_or_writing(
     )
 )
 @example(["\ufeff"])
-def test_opencode_changing_provider_only_edits_the_pin(parts: list[str]) -> None:
+def test_opencode_changing_provider_only_edits_the_pin(native: bool, parts: list[str]) -> None:
     trivia = "".join(parts)
     client = SetupClient.OPENCODE
     with TemporaryDirectory() as directory:
         home = Path(directory)
         (plan,) = plan_client_setup([client], [], home=home)
+        original = plan.content
+        if native:
+            launcher = json.loads(original)["mcp"]["flameox"]
+            del launcher["enabled"]
+            original = json.dumps({"mcp": {"servers": {"flameox": launcher}}})
         source = (
-            plan.content.replace('"mcp":', f'"mcp"{trivia}:{trivia}')
+            original.replace('"mcp":', f'"mcp"{trivia}:{trivia}')
             .replace('"command":', f"command{trivia}:")
             .replace('"uvx"', trivia + "'uvx'")
             .replace('"--from"', "'--from'" + trivia)
             .replace("true", "true" + trivia)
         )
-        assert json5.loads(source) == json5.loads(plan.content)
+        assert json5.loads(source) == json5.loads(original)
         plan.path.parent.mkdir(parents=True)
         plan.path.write_bytes(source.encode())
         apply_client_setup(plan_client_setup([client], ["memray"], home=home))
         expected = source.replace(f"flameox=={__version__}", f"flameox[memory]=={__version__}")
         assert plan.path.read_bytes() == expected.encode()
+
+
+@pytest.mark.parametrize("current_first", [True, False])
+def test_shared_configuration_can_keep_one_registration_and_add_another(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current_first: bool
+) -> None:
+    shared = tmp_path / ".claude.json"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(shared))
+    apply_client_setup(plan_client_setup([SetupClient.CLAUDE], [], home=tmp_path))
+    clients = [SetupClient.CLAUDE, SetupClient.OPENCODE]
+    if not current_first:
+        clients.reverse()
+    result = apply_client_setup(plan_client_setup(clients, [], home=tmp_path))
+    assert {item.client: item.action for item in result} == {
+        SetupClient.CLAUDE: "already_current",
+        SetupClient.OPENCODE: "created",
+    }
+    published = shared.read_bytes()
+    assert all(
+        plan.action == "already_current" for plan in plan_client_setup(clients, [], home=tmp_path)
+    )
+    assert shared.read_bytes() == published
+
+
+def test_identical_setup_requests_publish_one_registration_for_both(tmp_path: Path) -> None:
+    clients = [SetupClient.CURSOR, SetupClient.CURSOR]
+    plans = plan_client_setup(clients, [], home=tmp_path)
+    assert [plan.action for plan in plans] == ["create", "create"]
+
+    results = apply_client_setup(plans)
+
+    assert [(item.client, item.action) for item in results] == [(SetupClient.CURSOR, "created")] * 2
+    (current,) = plan_client_setup([SetupClient.CURSOR], [], home=tmp_path)
+    assert current.action == "already_current"
+
+
+def test_hard_linked_configurations_publish_each_clients_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(tmp_path))
+    clients = [SetupClient.CURSOR, SetupClient.OPENCODE]
+    cursor, opencode = (client.config_path(tmp_path) for client in clients)
+    cursor.parent.mkdir()
+    cursor.write_text('{"theme":"dark"}\n')
+    opencode.hardlink_to(cursor)
+
+    results = apply_client_setup(plan_client_setup(clients, [], home=tmp_path))
+
+    assert [item.action for item in results] == ["created", "created"]
+    for path, section in ((cursor, "mcpServers"), (opencode, "mcp")):
+        document = json.loads(path.read_bytes())
+        assert set(document) == {"theme", section}
+        assert document["theme"] == "dark"
+        assert "flameox" in document[section]
+    assert not cursor.samefile(opencode)
+
+
+def test_missing_case_variant_registrations_follow_the_host_filesystem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared = tmp_path / ".claude.json"
+    other = tmp_path / ".CLAUDE.JSON"
+    shared.touch()
+    aliases = other.exists()
+    shared.unlink()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(other))
+    clients = [SetupClient.CLAUDE, SetupClient.OPENCODE]
+    if aliases and sys.platform != "darwin":
+        pytest.skip("Filesystem has no supported read-only case-sensitivity query")
+    if aliases:
+        with pytest.raises(SetupFailure, match="distinct configuration files"):
+            plan_client_setup(clients, [], home=tmp_path)
+        assert not shared.exists()
+    else:
+        apply_client_setup(plan_client_setup(clients, [], home=tmp_path))
+        assert set(json.loads(shared.read_bytes())) == {"mcpServers"}
+        assert set(json.loads(other.read_bytes())) == {"mcp"}
+
+
+@pytest.mark.parametrize("activation", ["", ", disabled: false", ", disabled: true"])
+def test_opencode_native_registration_is_updated_in_place(tmp_path: Path, activation: str) -> None:
+    client = SetupClient.OPENCODE
+    initial = plan_client_setup([client], [], home=tmp_path)[0]
+    argv = json.loads(initial.content)["mcp"]["flameox"]["command"]
+    source = (
+        "{mcp:{servers:{ /* edits belong inside this table */ flameox:{type:'local',command:"
+        + json.dumps(argv)
+        + activation
+        + "}, other:{type:'local',command:['other']}}}}"
+    )
+    initial.path.parent.mkdir(parents=True)
+    initial.path.write_text(source)
+    (installed,) = read_client_installations([client], home=tmp_path)
+    assert installed.plan_update("9.8.7").setup.content == source.replace(
+        f"flameox=={__version__}", "flameox==9.8.7"
+    )
+    (setup,) = plan_client_setup([client], [], home=tmp_path)
+    assert setup.content == source.replace("disabled: true", "disabled: false")
+    assert setup.release_environment[0].name == "flameox"
+
+
+@pytest.mark.parametrize("namespace", ["servers: {}", "servers: {type:'local',command:['peer']}"])
+def test_opencode_setup_adds_server_in_the_selected_namespace(
+    tmp_path: Path, namespace: str
+) -> None:
+    client = SetupClient.OPENCODE
+    path = client.config_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text("{mcp:{" + namespace + "}}")
+    (setup,) = plan_client_setup([client], [], home=tmp_path)
+    section = json5.loads(setup.content)["mcp"]
+    if namespace == "servers: {}":
+        assert set(section) == {"servers"}
+        assert section["servers"]["flameox"]["type"] == "local"
+    else:
+        assert section["flameox"]["type"] == "local"
+        assert section["servers"]["command"] == ["peer"]
+
+
+def test_setup_and_update_reject_conflicting_opencode_namespaces(tmp_path: Path) -> None:
+    client = SetupClient.OPENCODE
+    path = client.config_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text("{mcp:{flameox:{},servers:{flameox:{}}}}")
+    with pytest.raises(SetupFailure, match="both"):
+        plan_client_setup([client], [], home=tmp_path)
+    with pytest.raises(SetupFailure, match="both"):
+        read_client_installations([client], home=tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("url", '"https://example.invalid/service"'),
+        ("http_headers", '{Authorization="private-value"}'),
+        ("env_http_headers", '{Authorization="AUTH_TOKEN"}'),
+        ("bearer_token_env_var", '"AUTH_TOKEN"'),
+        ("bearer_token", '"private-value"'),
+        ("oauth_resource", '"https://example.invalid/resource"'),
+    ],
+)
+def test_codex_remote_settings_never_become_a_mixed_stdio_registration(
+    tmp_path: Path, field: str, value: str
+) -> None:
+    client = SetupClient.CODEX
+    (plan,) = plan_client_setup([client], [], home=tmp_path)
+    plan.path.parent.mkdir(parents=True)
+    # An existing stdio command matching the desired pin must not bypass this check.
+    for config in ("[mcp_servers.flameox]\n", plan.content):
+        source = config + f"{field} = {value}\n"
+        plan.path.write_text(source)
+        with pytest.raises(SetupFailure, match="HTTP") as setup:
+            plan_client_setup([client], [], home=tmp_path)
+        with pytest.raises(SetupFailure, match="HTTP") as update:
+            read_client_installations([client], home=tmp_path)
+        assert "private-value" not in str(setup.value) + str(update.value)
+        assert plan.path.read_text() == source
+
+
+@pytest.mark.parametrize(
+    ("client", "remote"),
+    [
+        (SetupClient.CLAUDE, {"type": "http", "url": "https://private.invalid/"}),
+        (SetupClient.CLAUDE, {"type": "sse", "url": "https://private.invalid/"}),
+        (SetupClient.GEMINI, {"url": "https://private.invalid/"}),
+        (SetupClient.GEMINI, {"httpUrl": "https://private.invalid/"}),
+        (SetupClient.GEMINI, {"type": "http", "url": "https://private.invalid/"}),
+        (SetupClient.GEMINI, {"type": "sse", "url": "https://private.invalid/"}),
+    ],
+)
+def test_native_remote_selection_is_checked_even_with_a_matching_local_pin(
+    tmp_path: Path, client: SetupClient, remote: dict[str, str]
+) -> None:
+    (plan,) = plan_client_setup([client], [], home=tmp_path)
+    local = json.loads(plan.content)[client.server_section]["flameox"]
+    plan.path.parent.mkdir(exist_ok=True, parents=True)
+    for registration in (remote, local | remote):
+        source = json.dumps({client.server_section: {"flameox": registration}})
+        plan.path.write_text(source)
+        with pytest.raises(SetupFailure, match="transport") as setup:
+            plan_client_setup([client], [], home=tmp_path)
+        with pytest.raises(SetupFailure, match="transport") as update:
+            read_client_installations([client], home=tmp_path)
+        assert "private.invalid" not in str(setup.value) + str(update.value)
+        assert plan.path.read_text() == source
+
+
+def test_claude_stdio_registration_can_keep_unrelated_url_metadata(tmp_path: Path) -> None:
+    client = SetupClient.CLAUDE
+    (plan,) = plan_client_setup([client], [], home=tmp_path)
+    document = json.loads(plan.content)
+    document["mcpServers"]["flameox"].update(type="stdio", url="https://example.invalid/")
+    document["mcpServers"]["elsewhere"] = {"type": "sse", "url": "https://remote.invalid/"}
+    plan.path.write_text(json.dumps(document))
+    assert plan_client_setup([client], [], home=tmp_path)[0].action == "already_current"
+    assert len(read_client_installations([client], home=tmp_path)) == 1

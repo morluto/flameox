@@ -18,6 +18,7 @@ from flameox.benchmark_samples import (
     BenchmarkSeries,
     BenchmarkSeriesLabel,
 )
+from flameox.canonical import unique_json_object
 from flameox.observations import (
     MAX_OBSERVATION_EVENT_BYTES,
     bounded_observation_value,
@@ -33,8 +34,6 @@ _PHASE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     default=None,
 )
 _WRITE_LOCK = threading.Lock()
-_TORCH_PROFILER_CONFIG = "FLAMEOX_TORCH_PROFILER_CONFIG"
-_TORCH_PROFILER_OUTPUT_ROOT = "FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT"
 _TORCH_BENCHMARK_CONFIG = "FLAMEOX_TORCH_BENCHMARK_CONFIG"
 _TORCH_BENCHMARK_OUTPUT = "FLAMEOX_BENCHMARK_OUTPUT"
 
@@ -124,11 +123,18 @@ def torch_benchmark(
     except ImportError as exc:
         raise RuntimeError("PyTorch is unavailable in the workload environment") from exc
 
-    cuda_available = torch.cuda.is_available()
-    if event_label is not None and not cuda_available:
+    if event_label is not None and not torch.cuda.is_available():
         raise RuntimeError("CUDA-event timing was requested, but CUDA is unavailable")
+    synchronize = torch.accelerator.is_available()
+
+    def host_timer() -> float:
+        if synchronize:
+            torch.accelerator.synchronize()
+        return time.perf_counter()
+
     measurement = Timer(
         stmt="operation()",
+        timer=host_timer,
         globals={"operation": operation},
         num_threads=config.num_threads,
     ).blocked_autorange(min_run_time=config.min_run_time_seconds)
@@ -137,7 +143,7 @@ def torch_benchmark(
         name=host_label.name,
         unit="ns",
         measurement_clock="host_monotonic",
-        synchronization="device_synchronize" if cuda_available else "not_required",
+        synchronization="device_synchronize" if synchronize else "not_required",
         scope="operator",
         loop_count=_timer_loop_count(measurement),
         dimensions=host_label.dimensions,
@@ -177,8 +183,10 @@ def _torch_benchmark_config() -> TorchBenchmarkRuntimeArguments:
     if raw is None:
         raise RuntimeError("torch_benchmark() requires Flameox benchmark capture configuration")
     try:
-        return TorchBenchmarkRuntimeArguments.model_validate(json.loads(raw), strict=True)
-    except ValueError as exc:
+        return TorchBenchmarkRuntimeArguments.model_validate(
+            json.loads(raw, object_pairs_hook=unique_json_object), strict=True
+        )
+    except (ValueError, RecursionError) as exc:
         raise RuntimeError("Flameox torch.benchmark configuration is invalid") from exc
 
 
@@ -266,9 +274,7 @@ def _append_torch_benchmark_document(
     with _benchmark_output_lock(output):
         if output.exists():
             try:
-                existing = BenchmarkSamplesV1.model_validate_json(
-                    output.read_text(encoding="utf-8")
-                )
+                existing = BenchmarkSamplesV1.read_file(output)
             except (OSError, UnicodeDecodeError, ValueError) as exc:
                 raise RuntimeError(
                     "Flameox benchmark output is not a valid benchmark document"
@@ -298,16 +304,25 @@ class TorchProfilerSession:
     """Narrow scheduled-profiler handle exposed to an approved workload."""
 
     def __init__(self, profile: Any, torch: Any) -> None:
-        self._profile = profile
+        self._profile: Any | None = profile
         self._torch = torch
+
+    def _close(self) -> None:
+        self._profile = None
+
+    def _active_profile(self) -> Any:
+        if self._profile is None:
+            raise RuntimeError("torch profiler session is closed")
+        return self._profile
 
     def step(self) -> None:
         """Advance one declared workload step in the configured schedule."""
-        self._profile.step()
+        self._active_profile().step()
 
     @contextmanager
     def phase(self, name: str) -> Iterator[None]:
         """Emit both a semantic phase and a trace-visible record-function range."""
+        self._active_profile()
         with ExitStack() as stack:
             stack.enter_context(phase(name))
             stack.enter_context(self._torch.profiler.record_function(f"flameox.phase:{name}"))
@@ -317,27 +332,17 @@ class TorchProfilerSession:
 @contextmanager
 def torch_profiler() -> Iterator[TorchProfilerSession]:
     """Run the scheduled profiler configuration bound into the live capture request."""
-    raw_config = os.environ.get(_TORCH_PROFILER_CONFIG)
-    output_root_value = os.environ.get(_TORCH_PROFILER_OUTPUT_ROOT)
+    from flameox.adapters import torch_profiler as config_adapter
+
+    raw_config = os.environ.get(config_adapter.CONFIG_ENV)
+    output_root_value = os.environ.get(config_adapter.OUTPUT_ROOT_ENV)
     if raw_config is None or output_root_value is None:
         raise RuntimeError("torch_profiler() requires Flameox profiler capture configuration")
     try:
-        config = json.loads(raw_config)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError("invalid Flameox torch.profiler configuration") from exc
-    if not isinstance(config, dict) or config.get("mode") != "sdk":
-        raise RuntimeError("Flameox torch.profiler SDK configuration is invalid")
-    schedule = config.get("schedule")
-    activities = config.get("activities")
-    cycle_count = schedule.get("repeat") if isinstance(schedule, dict) else None
-    if (
-        not isinstance(schedule, dict)
-        or not isinstance(activities, list)
-        or not isinstance(cycle_count, int)
-        or isinstance(cycle_count, bool)
-        or cycle_count < 1
-    ):
-        raise RuntimeError("Flameox torch.profiler SDK configuration is incomplete")
+        config, cycle_count = config_adapter.decode_config(raw_config)
+    except (ValueError, RecursionError) as exc:
+        raise RuntimeError("Flameox torch.profiler SDK configuration is invalid") from exc
+    activities = config.activities
     try:
         import torch
     except ImportError as exc:
@@ -372,23 +377,37 @@ def torch_profiler() -> Iterator[TorchProfilerSession]:
     profile = torch.profiler.profile(
         activities=selected_activities,
         schedule=torch.profiler.schedule(
-            wait=schedule["wait"],
-            warmup=schedule["warmup"],
-            active=schedule["active"],
-            repeat=schedule["repeat"],
-            skip_first=schedule["skip_first"],
+            wait=config.wait,
+            warmup=config.warmup,
+            active=config.active,
+            repeat=cycle_count,
+            skip_first=config.skip_first,
         ),
         on_trace_ready=export_trace,
-        record_shapes=config["record_shapes"],
-        profile_memory=config["profile_memory"],
-        with_stack=config["with_stack"],
-        with_flops=config["with_flops"],
-        with_modules=config["with_modules"],
+        record_shapes=config.record_shapes,
+        profile_memory=config.profile_memory,
+        with_stack=config.with_stack,
+        with_flops=config.with_flops,
+        with_modules=config.with_modules,
     )
-    with profile:
-        yield TorchProfilerSession(profile, torch)
-        # PyTorch can also export an unfinished recording when the context closes.
-        completed_cycles = cycle
+    with ExitStack() as cleanup:
+        cleanup.enter_context(profile)
+        session = TorchProfilerSession(profile, torch)
+        try:
+            try:
+                yield session
+                # PyTorch can also export an unfinished recording when the context closes.
+                completed_cycles = cycle
+            finally:
+                session._close()
+        except BaseException as error:
+            try:
+                cleanup.__exit__(type(error), error, error.__traceback__)
+            except BaseException as close_error:
+                error.add_note(
+                    f"Flameox profiler cleanup also failed ({type(close_error).__name__})."
+                )
+            raise
     if completed_cycles != cycle_count:
         raise RuntimeError(
             f"torch.profiler completed {completed_cycles} of {cycle_count} requested trace cycles. "

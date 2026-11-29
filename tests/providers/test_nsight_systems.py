@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
@@ -82,17 +82,36 @@ def test_nsight_systems_projects_native_uint64_identifiers_losslessly(
     assert preserved["evidence_id"]
 
 
-def test_nsight_systems_cuda_api_only_is_negative_accelerator_evidence(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "device_table",
+    [
+        None,
+        "CUPTI_ACTIVITY_KIND_GRAPH_TRACE",
+        "CUPTI_ACTIVITY_KIND_MEM_DECOMPRESS",
+        "CUPTI_ACTIVITY_KIND_GRAPH_HOST_NODE_AND_HOST_LAUNCH",
+    ],
+)
+def test_nsight_graph_activity_is_separate_from_host_callbacks(
+    tmp_path: Path, device_table: str | None
+) -> None:
     parquetdir = tmp_path / "report.parquetdir"
     parquetdir.mkdir()
     for table in (
         "CUDA_API_TRACE",
+        "CUDA_GRAPH_EVENTS",
+        "CUPTI_ACTIVITY_KIND_GRAPH_TRACE_METADATA",
+        "CUDA_HOST_CALLBACK",
         "CUPTI_ACTIVITY_KIND_RUNTIME",
         "CUPTI_ACTIVITY_KIND_DRIVER",
     ):
         pq.write_table(
             pa.table({"name": ["cudaGetDeviceCount"]}),
             parquetdir / f"{table}.parquet",
+        )
+    if device_table:
+        pq.write_table(
+            pa.table({"deviceId": [0], "start": [3], "end": [8]}),
+            parquetdir / f"{device_table}.parquet",
         )
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
@@ -105,12 +124,14 @@ def test_nsight_systems_cuda_api_only_is_negative_accelerator_evidence(tmp_path:
         runtime.close()
 
     assert result["blocks"][0]["values"] == {
-        "table_count": 0,
-        "row_count": 0,
-        "accelerator_activity_observed": False,
+        "table_count": int(device_table is not None),
+        "row_count": int(device_table is not None),
+        "accelerator_activity_observed": device_table is not None,
     }
-    assert result["blocks"][1]["rows"] == []
-    assert "no_accelerator_activity_observed" in result["limitations"]
+    assert [row["table"] for row in result["blocks"][1]["rows"]] == (
+        [device_table] if device_table else []
+    )
+    assert ("no_accelerator_activity_observed" in result["limitations"]) == (device_table is None)
 
 
 def test_nsight_native_cuda_tables_separate_host_operations_from_device_activity(
@@ -169,47 +190,74 @@ def test_nsight_native_cuda_tables_separate_host_operations_from_device_activity
     assert bounded["blocks"][1]["rows"][0]["table"] == "CUPTI_ACTIVITY_KIND_KERNEL"
 
 
+@given(
+    metadata=st.dictionaries(
+        st.sampled_from(
+            ("MPI_RANKS", "OSRT_CALLCHAINS", "NVTX_PAYLOAD_SCHEMA_ENTRIES", "VULKAN_MEMORY_TYPES")
+        ),
+        st.integers(1, 3),
+        min_size=1,
+    ),
+    operations=st.dictionaries(
+        st.sampled_from(
+            ("MPI_P2P_EVENTS", "OSRT_API", "CUDA_API_TRACE", "NVTX_EVENTS", "VULKAN_API")
+        ),
+        st.integers(0, 3),
+    ),
+    max_rows=st.integers(1, 5),
+    lifecycle_count=st.integers(0, 1),
+)
+@example(metadata={"MPI_RANKS": 1}, operations={"MPI_P2P_EVENTS": 0}, max_rows=1, lifecycle_count=0)
+@settings(max_examples=24, deadline=None)
 def test_nsight_systems_trace_projections_select_semantic_table_families(
-    tmp_path: Path,
+    metadata: dict[str, int], operations: dict[str, int], max_rows: int, lifecycle_count: int
 ) -> None:
-    parquetdir = tmp_path / "report.parquetdir"
-    parquetdir.mkdir()
-    pq.write_table(
-        pa.table({"name": ["cudaLaunchKernel"], "duration_ns": [10]}),
-        parquetdir / "CUDA_API_TRACE.parquet",
-    )
-    pq.write_table(
-        pa.table({"name": ["poll"], "duration_ns": [5]}),
-        parquetdir / "OSRT_API.parquet",
-    )
-    pq.write_table(
-        pa.table({"process_id": [7], "event": ["started"]}),
-        parquetdir / "PROCESS_LIFECYCLE.parquet",
-    )
-    pq.write_table(
-        pa.table({"kernel": ["ignored"]}),
-        parquetdir / "CUDA_GPU_KERN_SUM.parquet",
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    source = [PathSource(path=str(parquetdir), format="nsys-parquet")]
-    try:
-        summary = runtime.analyze("summarize_trace", source, {})
-        operations = runtime.analyze("summarize_trace_operations", source, {})
-        lifecycle = runtime.analyze("summarize_trace_lifecycle", source, {})
-    finally:
-        runtime.close()
-
-    assert {row["table"] for row in summary["blocks"][1]["rows"]} == {
-        "CUDA_API_TRACE",
-        "CUDA_GPU_KERN_SUM",
-        "OSRT_API",
-        "PROCESS_LIFECYCLE",
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        export = root / "report.parquetdir"
+        export.mkdir()
+        populations = {
+            **metadata,
+            **operations,
+            "PROCESS_LIFECYCLE": lifecycle_count,
+            "CUDA_GPU_KERN_SUM": 1,
+        }
+        for name, count in populations.items():
+            pq.write_table(
+                pa.table({"id": pa.array(range(count), pa.int64())}), export / f"{name}.parquet"
+            )
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        source = [PathSource(path=str(export), format="nsys-parquet")]
+        try:
+            full = runtime.analyze("summarize_trace", source, {})
+            result = runtime.analyze(
+                "summarize_trace_operations", source, {}, limits=RequestLimits(max_rows=max_rows)
+            )
+            lifecycle = runtime.analyze("summarize_trace_lifecycle", source, {})
+        finally:
+            runtime.close()
+    assert full["blocks"][0]["values"] == {
+        "row_count": sum(populations.values()),
+        "table_count": len(populations),
     }
-    assert {row["table"] for row in operations["blocks"][1]["rows"]} == {
-        "CUDA_API_TRACE",
-        "OSRT_API",
+    assert {r["table"] for r in full["blocks"][1]["rows"]} == {
+        name for name, count in populations.items() if count
     }
-    assert {row["table"] for row in lifecycle["blocks"][1]["rows"]} == {"PROCESS_LIFECYCLE"}
+    events = [
+        {"table": name, "id": i} for name, count in sorted(operations.items()) for i in range(count)
+    ]
+    assert result["blocks"][0]["values"] == {
+        "operation_row_count": len(events),
+        "row_count": len(events),
+        "table_count": len(operations),
+    }
+    assert result["blocks"][1]["rows"] == events[:max_rows]
+    assert result["coverage"]["complete"] == (len(events) <= max_rows)
+    assert ("no_operations_activity_observed" in result["limitations"]) == (not events)
+    assert [row["table"] for row in lifecycle["blocks"][1]["rows"]] == [
+        "PROCESS_LIFECYCLE"
+    ] * lifecycle_count
+    assert ("no_lifecycle_activity_observed" in lifecycle["limitations"]) == (lifecycle_count == 0)
 
 
 @pytest.mark.golden

@@ -63,10 +63,8 @@ class NvbenchProvider:
                 [
                     {
                         **identity,
-                        "is_warmup": False,
-                        "value_int": None,
-                        "value_float": None,
-                        "sample_sum": float(total),
+                        "sample_sum": total.numerator,
+                        "sample_sum_denominator": total.denominator,
                         "sample_count": count,
                     }
                     for bundle in parsed
@@ -143,6 +141,7 @@ class NvbenchProvider:
         if primary.stat().st_size > _MAX_JSON_BYTES:
             raise ProviderFailure("LIMIT_EXCEEDED", "NVBench JSON exceeds 64 MiB")
         try:
+            # Duplicate members would let parsers disagree about the declared sidecar or samples.
             document = json.loads(
                 read_regular_bytes(primary, max_bytes=_MAX_JSON_BYTES),
                 object_pairs_hook=unique_json_object,
@@ -153,7 +152,14 @@ class NvbenchProvider:
         meta = _object(root.get("meta", {}), "NVBench metadata")
         versions = _object(meta.get("version", {}), "NVBench versions")
         json_version = _object(versions.get("json"), "NVBench JSON version")
-        if json_version.get("major") != 1:
+        major = json_version.get("major")
+        if (
+            isinstance(major, bool)
+            or not isinstance(major, (int, float))
+            or (isinstance(major, float) and not major.is_integer())
+        ):
+            raise ProviderFailure("DECODE_FAILURE", "NVBench JSON schema major must be an integer")
+        if major != 1:
             raise ProviderFailure(
                 "UNSUPPORTED_FORMAT", "Only NVBench JSON schema major 1 is supported"
             )
@@ -163,9 +169,7 @@ class NvbenchProvider:
             provider_version = ".".join(
                 str(native_version.get(name, 0)) for name in ("major", "minor", "patch")
             )
-        benchmarks = root.get("benchmarks")
-        if not isinstance(benchmarks, list) or len(benchmarks) > _MAX_BENCHMARKS:
-            raise ProviderFailure("LIMIT_EXCEEDED", "NVBench benchmark count is invalid")
+        benchmarks = _array(root.get("benchmarks"), "benchmarks", maximum=_MAX_BENCHMARKS)
         rows: list[dict[str, Any]] = []
         series: AggregateSeries = {}
         benchmark_names: set[str] = set()
@@ -174,19 +178,18 @@ class NvbenchProvider:
         for benchmark_value in benchmarks:
             benchmark = _object(benchmark_value, "NVBench benchmark")
             benchmark_name = _text(benchmark.get("name"), "NVBench benchmark name")
-            states = benchmark.get("states", [])
-            if not isinstance(states, list):
-                raise ProviderFailure("DECODE_FAILURE", "NVBench states must be an array")
+            states = _array(benchmark.get("states", []), "states")
             state_count += len(states)
             if state_count > _MAX_STATES:
                 raise ProviderFailure("LIMIT_EXCEEDED", "NVBench state count exceeds the limit")
             for state_value in states:
                 state = _object(state_value, "NVBench state")
-                if state.get("is_skipped") is True:
+                skipped = state.get("is_skipped", False)
+                if not isinstance(skipped, bool):
+                    raise ProviderFailure("DECODE_FAILURE", "NVBench is_skipped must be boolean")
+                if skipped:
                     continue
-                summaries = state.get("summaries", [])
-                if not isinstance(summaries, list) or len(summaries) > _MAX_SUMMARIES:
-                    raise ProviderFailure("LIMIT_EXCEEDED", "NVBench summary count is invalid")
+                summaries = _array(state.get("summaries", []), "summaries", maximum=_MAX_SUMMARIES)
                 for summary_value in summaries:
                     summary = _object(summary_value, "NVBench summary")
                     hint = summary.get("hint")
@@ -250,20 +253,20 @@ def _sidecar_reference(summary: Mapping[str, Any]) -> tuple[str, int]:
     data = summary.get("data")
     if not isinstance(data, list) or len(data) > 100:
         raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar metadata is invalid")
-    values: dict[str, Any] = {}
-    types: dict[str, Any] = {}
+    fields: dict[str, tuple[Any, Any]] = {}
     for datum_value in data:
         datum = _object(datum_value, "NVBench summary datum")
         name = datum.get("name")
-        if isinstance(name, str):
-            values[name] = datum.get("value")
-            types[name] = datum.get("type")
-    filename = values.get("filename")
-    raw_count = values.get("size")
-    if types.get("filename") != "string" or not isinstance(filename, str) or not filename:
+        if name in ("filename", "size"):
+            if name in fields:
+                raise ProviderFailure("DECODE_FAILURE", f"Duplicate NVBench sidecar {name}")
+            fields[name] = datum.get("type"), datum.get("value")
+    filename_type, filename = fields.get("filename", (None, None))
+    size_type, raw_count = fields.get("size", (None, None))
+    if filename_type != "string" or not isinstance(filename, str) or not filename:
         raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar filename is invalid")
     if (
-        types.get("size") != "int64"
+        size_type != "int64"
         or not isinstance(raw_count, str)
         or not raw_count.isascii()
         or not raw_count.isdigit()
@@ -354,6 +357,14 @@ def _state_dimensions(state: Mapping[str, Any]) -> dict[str, Any]:
     if parsed_name:
         dimensions.pop("state")
     return dimensions
+
+
+def _array(value: object, name: str, *, maximum: int | None = None) -> list[Any]:
+    if not isinstance(value, list):
+        raise ProviderFailure("DECODE_FAILURE", f"NVBench {name} must be an array")
+    if maximum is not None and len(value) > maximum:
+        raise ProviderFailure("LIMIT_EXCEEDED", f"NVBench {name} exceed the limit")
+    return value
 
 
 def _object(value: object, subject: str) -> dict[str, Any]:
