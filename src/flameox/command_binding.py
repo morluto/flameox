@@ -38,19 +38,18 @@ class ExecutableResolver:
             invocation_path = invocation_path.absolute()
             origin = ExecutableResolutionOrigin.EXPLICIT_PATH
         else:
-            search_path, entries = _normalized_search_path(request.environment.get("PATH"), cwd)
-            located = shutil.which(request.token, path=search_path)
-            if located is None:
+            for entry in _search_directories(request.environment.get("PATH"), cwd):
+                located = shutil.which(str(entry / request.token))
+                if located is not None:
+                    invocation_path = Path(located)
+                    matched_path_entry = entry
+                    break
+            else:
                 raise DomainError(
                     ErrorCode.UNAVAILABLE_CAPABILITY,
                     f"Executable {request.token!r} was not found in the request PATH.",
                     details={"executable": request.token},
                 )
-            invocation_path = Path(located).absolute()
-            matched_path_entry = next(
-                (entry for entry in entries if invocation_path.parent == entry),
-                invocation_path.parent,
-            )
             origin = ExecutableResolutionOrigin.PATH_SEARCH
 
         try:
@@ -190,17 +189,13 @@ class ExecutableResolver:
         )
 
 
-def _normalized_search_path(value: str | None, cwd: Path) -> tuple[str, tuple[Path, ...]]:
+def _search_directories(value: str | None, cwd: Path) -> tuple[Path, ...]:
     if value is None:
         raise DomainError(
             ErrorCode.UNAVAILABLE_CAPABILITY,
             "A bare executable name requires PATH in the request environment.",
         )
-    entries = tuple(
-        (cwd if not item else (Path(item) if Path(item).is_absolute() else cwd / item)).absolute()
-        for item in value.split(os.pathsep)
-    )
-    return os.pathsep.join(str(item) for item in entries), entries
+    return tuple((cwd / item).absolute() for item in value.split(os.pathsep))
 
 
 def _sha256(path: Path) -> str:
