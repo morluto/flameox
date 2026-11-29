@@ -57,6 +57,7 @@ It assumes each descriptor read returns at most the requested byte count. Genera
 reader tests confirm that replacing a payload and restoring it before the final runtime check
 cannot produce a successful result for the replacement.
 
+The Perfetto duration model proves integer carry bounds and ordering for the three-part sums.
 
 The Perfetto allocation proof checks the empty aggregate and each additional slice argument.
 Given SQL integer extrema that ignore nulls, the projection reports a byte count exactly when
