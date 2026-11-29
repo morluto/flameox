@@ -343,38 +343,83 @@ def test_cpu_profile_rejects_samples_for_unknown_nodes(tmp_path: Path) -> None:
 
 
 @pytest.mark.process
-def test_heap_sample_count_aggregates_records_for_repeated_frame_identity(
-    tmp_path: Path,
+@pytest.mark.parametrize("kind", ["cpu", "heap"])
+@given(
+    script_ids=st.lists(st.integers(1, 999), min_size=2, max_size=2, unique=True),
+    samples=st.lists(st.integers(2, 5), min_size=1, max_size=12),
+    sizes=st.lists(st.integers(1, 1024), min_size=4, max_size=4),
+)
+@settings(max_examples=6, deadline=None)
+def test_v8_assigns_repeated_locations_to_their_native_scripts(
+    kind: str, script_ids: list[int], samples: list[int], sizes: list[int]
 ) -> None:
-    frame = {"functionName": "allocate", "url": "app.js", "lineNumber": 3, "columnNumber": 2}
-    profile = tmp_path / "memory.heapprofile"
-    profile.write_text(
-        json.dumps(
-            {
-                "head": {
-                    "callFrame": {"functionName": "root", "url": "app.js"},
-                    "selfSize": 0,
-                    "id": 1,
-                    "children": [
-                        {"callFrame": frame, "selfSize": 64, "id": 2, "children": []},
-                        {"callFrame": frame, "selfSize": 128, "id": 3, "children": []},
-                    ],
-                },
-                "samples": [{"size": 64, "nodeId": node} for node in [2, 2, 3, 3, 3]],
-            }
-        )
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        result = runtime.analyze("rank_allocation_hotspots", [PathSource(path=str(profile))], {})
-    finally:
-        runtime.close()
+    from tempfile import TemporaryDirectory
 
-    allocation = next(row for row in result["blocks"][1]["rows"] if row["function"] == "allocate")
-    assert allocation["sample_count"] == 5
-    assert allocation["self_value"] == 192
-    assert (allocation["line"], allocation["column"]) == (3, 2)
-    assert result["blocks"][0]["values"]["sample_count"] == 5
+    # Two call paths use the first script, one uses the second, and one has no ID.
+    scripts = [str(script_ids[0]), str(script_ids[0]), str(script_ids[1]), None]
+    locations = [
+        {
+            "id": node,
+            "callFrame": {
+                "functionName": "work",
+                "url": "app.js",
+                "lineNumber": 3,
+                "columnNumber": 2,
+                **({"scriptId": script} if script is not None else {}),
+            },
+            "children": [],
+            "selfSize": size,
+        }
+        for node, (script, size) in enumerate(zip(scripts, sizes, strict=True), start=2)
+    ]
+    expected = {}
+    for script in set(scripts):
+        ids = [node for node, assigned in enumerate(scripts, start=2) if assigned == script]
+        count = sum(samples.count(node) for node in ids)
+        value = count if kind == "cpu" else sum(sizes[node - 2] for node in ids)
+        expected[f"v8-script:{script}" if script else None] = (count, value)
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = []
+        for capture in (1, 2):
+            root_node = {
+                "id": 1,
+                "callFrame": {"functionName": "root", "url": "app.js", "scriptId": str(capture)},
+                "selfSize": 0,
+            }
+            if kind == "cpu":
+                body = {
+                    "nodes": [{**root_node, "children": [2, 3, 4, 5]}, *locations],
+                    "samples": samples,
+                }
+                operation, suffix = "rank_cpu_hotspots", "cpuprofile"
+            else:
+                body = {
+                    "head": {**root_node, "children": locations},
+                    "samples": [{"size": 64, "nodeId": node} for node in samples],
+                }
+                operation, suffix = "rank_allocation_hotspots", "heapprofile"
+            path = root / f"{capture}.{suffix}"
+            path.write_text(json.dumps(body))
+            sources.append(PathSource(path=str(path)))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(operation, sources, {})
+        finally:
+            runtime.close()
+    rows = result["blocks"][1]["rows"]
+    assert result["blocks"][0]["values"]["sample_count"] == 2 * len(samples)
+    assert len({row["frame_id"] for row in rows if row["function"] == "root"}) == 1
+    work = [row for row in rows if row["function"] == "work"]
+    assert len({row["frame_id"] for row in work}) == len(work) == 6
+    for artifact in {row["artifact_id"] for row in work}:
+        assert {
+            row["module"]: (row["sample_count"], row["self_value"])
+            for row in work
+            if row["artifact_id"] == artifact
+        } == expected
+    assert all((row["line"], row["column"]) == (3, 2) for row in work)
 
 
 @pytest.mark.process
