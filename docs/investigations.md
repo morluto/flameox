@@ -106,7 +106,11 @@ they remain in native evidence and do not split otherwise compatible series.
 Inference exports expose digest-only workload and system identities when their native format
 provides enough metadata. Known-different identities fail validation by default. A caller may set
 `allow_heterogeneous=true` for an explicitly exploratory ratio; the result labels that comparison
-`heterogeneous` and retains the differing axes. Missing identity axes produce `partial`, not a
+`heterogeneous` and retains the differing axes. The metrics block describes the complete input set.
+Each comparison row describes its baseline and candidate, with the baseline digest first for each
+differing axis. vLLM and SGLang comparisons select a named metric. Mooncake comparisons select a
+request measurement (timestamp, input length, output length, or prefix hash count).
+Missing identity axes produce `partial`, not a
 claim of compatibility. Prompts, generations, endpoints, and raw model or dataset names remain
 excluded from normalized evidence. Failed or cancelled AIPerf records may omit token metrics;
 unknown token totals remain null, and incomplete token populations do not establish a workload
