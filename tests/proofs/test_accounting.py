@@ -27,6 +27,7 @@ import pytest
         ("worker_output_budget", ["unsat"] * 5),
         ("worker_input_rejection", ["sat", "unsat", "unsat", "sat", "unsat"]),
         ("native_decoder_invocation", ["sat", "sat", "unsat", "unsat", "unsat", "sat"]),
+        ("conversion_pagination", ["sat", "sat", "unsat", "unsat", "sat"]),
     ],
 )
 def test_model_verdicts_match(problem: str, verdicts: list[str]) -> None:

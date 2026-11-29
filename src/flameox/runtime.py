@@ -58,7 +58,7 @@ from flameox.execution import (
 )
 from flameox.experiments import experiment_blocks
 from flameox.filesystem import open_binary, resolve_directory
-from flameox.pagination import analysis_continuation, analysis_offset
+from flameox.pagination import analysis_continuation, analysis_position
 from flameox.paths import default_data_directory
 from flameox.process_models import ProcessResult, process_exit_code
 from flameox.providers.aiperf import AIPerfProvider
@@ -148,6 +148,12 @@ _EXPIRED_ANALYSIS_REMEDIATION = (
     "analysis or capture from its source artifacts. The analysis_id alone cannot recover "
     "expired session data.",
 )
+
+
+def _projection_bytes(analysis: ProviderAnalysis) -> bytes:
+    return canonical_bytes(
+        {field.name: getattr(analysis, field.name) for field in fields(analysis)}
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -376,9 +382,7 @@ class AnalysisRuntime:
     def _cache_projection(self, key: str, analysis: ProviderAnalysis) -> None:
         projections = self.projections
         copied = deepcopy(analysis)
-        size = len(
-            canonical_bytes({field.name: getattr(copied, field.name) for field in fields(copied)})
-        )
+        size = len(_projection_bytes(copied))
         if size > MAX_SESSION_PROJECTION_BYTES:
             return
         projections[key] = (copied, size)
@@ -665,7 +669,10 @@ class AnalysisRuntime:
                 "projection_implementation": {**implementation, "candidate_population": population},
             }
         default_offset = validated.offset if isinstance(validated, PreviewArguments) else 0
-        offset = analysis_offset(continuation, identity, default_offset)
+        position = analysis_position(
+            continuation, identity, default_offset, bind_projection=native_decoder is not None
+        )
+        offset = position.offset
         analysis_request = {**identity, "offset": offset}
         replay_sources = [
             requested.model_dump(mode="json", exclude_none=True)
@@ -680,9 +687,11 @@ class AnalysisRuntime:
             }
             for requested, item in zip(sources, resolved, strict=True)
         ]
+        analysis_key: list[object] = [analysis_request, replay_sources, capture_request]
+        if position.projection_digest is not None:
+            analysis_key.append(position.projection_digest)
         analysis_id = hashlib.sha256(
-            self.session_id.encode()
-            + canonical_bytes([analysis_request, replay_sources, capture_request])
+            self.session_id.encode() + canonical_bytes(analysis_key)
         ).hexdigest()
         if cached := self.analyses.get(analysis_id):
             self.analyses.move_to_end(analysis_id)
@@ -694,6 +703,7 @@ class AnalysisRuntime:
                 "UNSUPPORTED_FORMAT",
                 f"No typed {operation} provider accepts the supplied inputs",
             )
+        projection_digest = None
         if provider_analysis is None:
             try:
                 rows, observed, complete = self._read_rows(
@@ -739,14 +749,17 @@ class AnalysisRuntime:
             provider_rows = provider_analysis.blocks[-1]["rows"]
             if not isinstance(provider_rows, list):
                 raise RuntimeFailure("DECODE_FAILURE", "Provider table block is invalid")
-            if continuation is not None and offset >= len(provider_rows):
-                raise RuntimeFailure(
-                    "INVALID_INPUT", "Continuation offset is beyond the available evidence"
-                )
             rows = provider_rows[offset : offset + selected_limits.max_rows]
             observed = provider_analysis.rows_observed
             next_offset = offset + len(rows)
             continuation_available = next_offset < len(provider_rows)
+            if native_decoder is not None and (continuation_available or continuation is not None):
+                projection_digest = hashlib.sha256(_projection_bytes(provider_analysis)).hexdigest()
+                position.verify_projection(projection_digest)
+            if continuation is not None and offset >= len(provider_rows):
+                raise RuntimeFailure(
+                    "INVALID_INPUT", "Continuation offset is beyond the available evidence"
+                )
             if continuation_available:
                 truncation_reason = "row_limit"
             elif not provider_analysis.complete:
@@ -778,7 +791,9 @@ class AnalysisRuntime:
             "continuation": None,
         }
         if continuation_available:
-            result["continuation"] = analysis_continuation(identity, offset + len(rows))
+            result["continuation"] = analysis_continuation(
+                identity, offset + len(rows), projection_digest=projection_digest
+            )
         if truncation_reason is not None:
             result["truncation"] = {
                 "reason": truncation_reason,
