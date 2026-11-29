@@ -22,6 +22,7 @@ from flameox.canonical import canonical_bytes
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     CaptureTarget,
+    EvidenceSource,
     ExperimentCase,
     ExperimentDesign,
     PathSource,
@@ -365,6 +366,59 @@ def _rehash_bundle(bundle: Path, manifest: dict[str, Any]) -> Path:
     bundle.rename(destination)
     (destination / "manifest.json").write_bytes(canonical_bytes(manifest))
     return destination
+
+
+@pytest.mark.process
+@pytest.mark.parametrize(
+    "recorded_cwd", ["/recording/work", r"C:\recording\work", r"\\server\share\recording"]
+)
+def test_capture_replay_accepts_working_directories_from_the_recording_host(
+    tmp_path: Path, recorded_cwd: str
+) -> None:
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+
+    async def capture() -> str:
+        result = await runtime.capture_and_analyze(
+            CaptureTarget(
+                argv=[sys.executable, "-c", "print('done')"],
+                cwd=str(tmp_path),
+                provider_id="direct",
+            ),
+            "preview_artifact",
+            preserve=True,
+        )
+        return str(result["preserved"]["evidence_id"])
+
+    try:
+        evidence_id = anyio.run(capture)
+    finally:
+        runtime.close()
+    store = tmp_path / "store"
+    bundle = store / "evidence" / "sha256" / evidence_id[:2] / evidence_id
+    manifest = json.loads((bundle / "manifest.json").read_bytes())
+    capture_request = manifest["body"]["capture_request"]
+    capture_request["target"]["cwd"] = recorded_cwd
+    capture_request["executions"][0]["cwd"] = recorded_cwd
+    changed = _rehash_bundle(bundle, manifest)
+    runtime = AnalysisRuntime(evidence_directory=store)
+    try:
+        assert (
+            runtime.read_evidence(changed.name)["body"]["capture_request"]["target"]["cwd"]
+            == recorded_cwd
+        )
+        refs = runtime.read_evidence_agent_projection(changed.name)["analysis_sources"]
+        replay = runtime.analyze(
+            "preview_artifact", [EvidenceSource.model_validate(ref) for ref in refs], {}
+        )
+        assert replay["blocks"][1]["rows"][0]["text"] == "done"
+        for invalid in ("relative", "C:relative", "/bad\x00name"):
+            capture_request["executions"][0]["cwd"] = invalid
+            changed = _rehash_bundle(changed, manifest)
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.read_evidence(changed.name)
+            assert failure.value.code == "REPOSITORY_CORRUPTION"
+    finally:
+        runtime.close()
 
 
 @pytest.mark.process

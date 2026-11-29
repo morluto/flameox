@@ -61,6 +61,9 @@ The first explicit preservation creates exactly:
 to a project path and is not mutable lifecycle state. The default follows the platform user-data
 location; `FLAMEOX_DATA_DIR` overrides it. Flameox never creates or edits project Git files.
 
+Stored capture working directories retain the recording host’s POSIX or Windows spelling.
+Reading and replaying preserved inputs does not require that directory to exist on the reader.
+
 ## Identities
 
 Artifact identity is the lowercase SHA-256 of native bytes. An artifact bundle
