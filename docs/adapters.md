@@ -242,6 +242,8 @@ An NVBench directory contains exactly one root regular file with a case-insensit
 `.json` extension. Nested files and empty directories do not select the report.
 NVBench reads schema major 1 and accepts a boolean skip marker on each state. Malformed
 collection types are decode failures, and oversized collections report the applicable limit.
+The root report and each referenced sidecar are read from the admitted directory inventory.
+The reader checks each member's byte length and digest before decoding it.
 NVBench reads exact coordinate strings and their native types from `axis_values`. Its display
 label can round floats and print powers of two as exponents. The `axis_types` dimension keeps
 identically spelled values of different native types distinct. Axes named `device`,

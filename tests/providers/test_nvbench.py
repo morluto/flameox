@@ -5,6 +5,7 @@ import shutil
 import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import pytest
 from hypothesis import given, settings
@@ -672,3 +673,56 @@ def test_nvbench_pooled_mean_is_independent_of_sidecar_sample_order(tmp_path: Pa
     row = result["blocks"][-1]["rows"][0]
     assert row["baseline_mean"] == row["candidate_mean"] == (2**54 + 4) / 5
     assert row["ratio"] == 1.0
+
+
+@pytest.mark.parametrize("member_name", ["results.json", "results.json-bin/0.bin"])
+@settings(max_examples=8, deadline=None)
+@given(sample=st.integers(1, 2**20))
+def test_nvbench_decodes_only_admitted_bundle_members(member_name: str, sample: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = _bundle(root / "bundle", [float(sample)])
+        member = path / member_name
+        original = member.read_bytes()
+        revised = (
+            original.replace(b"cub.scan", b"cub.sort")
+            if member_name.endswith(".json")
+            else struct.pack("<f", sample + 1)
+        )
+        assert len(revised) == len(original) and revised != original
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        analyze = runtime.nvbench.analyze
+
+        def read_during_revision(*args: Any, **kwargs: Any) -> Any:
+            member.write_bytes(revised)
+            try:
+                return analyze(*args, **kwargs)
+            finally:
+                member.write_bytes(original)
+
+        source = PathSource(path=str(path), format="nvbench")
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime.nvbench, "analyze", read_during_revision)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("summarize_benchmarks", [source], {})
+            assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+
+            for payload, benchmark, value in (
+                (original, "cub.scan.sample_times", sample),
+                (
+                    revised,
+                    "cub.sort.sample_times"
+                    if member_name.endswith(".json")
+                    else "cub.scan.sample_times",
+                    sample if member_name.endswith(".json") else sample + 1,
+                ),
+            ):
+                member.write_bytes(payload)
+                result = runtime.analyze("summarize_benchmarks", [source], {})
+                [row] = result["blocks"][1]["rows"]
+                assert row["benchmark"] == benchmark
+                assert row["value_float"] == value
+                assert member.read_bytes() == payload
+        finally:
+            runtime.close()

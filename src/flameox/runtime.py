@@ -125,9 +125,10 @@ from flameox.runtime_contracts import (
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.scratch_usage import regular_file_sizes
 from flameox.source_files import (
+    NativeMember,
     NativeSource,
     copy_verified_file,
-    hash_path,
+    hash_path_members,
     sha256_file,
     verify_source_identity,
 )
@@ -2295,14 +2296,14 @@ class AnalysisRuntime:
                     raise RuntimeFailure(
                         "MISSING_OR_CHANGED_INPUT", f"Source could not be resolved: {source.path}"
                     ) from exc
-                digest, size, directory_count = hash_path(
+                digest, size, members = hash_path_members(
                     path,
                     expected_sha256=source.expected_sha256,
                     max_bytes=limits.max_input_bytes - total_size,
                     max_files=limits.max_input_files - total_files,
                 )
                 total_size += size
-                total_files += 1 if directory_count is None else directory_count
+                total_files += 1 if members is None else len(members)
                 if source.expected_sha256 and digest != source.expected_sha256:
                     raise RuntimeFailure(
                         "MISSING_OR_CHANGED_INPUT", f"SHA-256 mismatch: {source.path}"
@@ -2315,7 +2316,8 @@ class AnalysisRuntime:
                         source.format or self._sniff(path),
                         source.producer,
                         "input" if len(sources) == 1 else f"input-{source_index + 1:04d}",
-                        directory_file_count=directory_count,
+                        directory_file_count=None if members is None else len(members),
+                        directory_members=members,
                     )
                 )
         # Admit the entire request before allocating any bundle. Pin every source so
@@ -2398,12 +2400,16 @@ class AnalysisRuntime:
         key = (selection.evidence_id, f"evidence:{selection.source.role}")
         source = selection.source
         try:
-            if not destination.exists():
-                self._stage_evidence_bundle(selection, destination)
-            elif not self._matches_bundle(destination, selection):
-                raise self._repository_failure(
-                    RepositoryError("REPOSITORY_CORRUPTION", "Evidence materialization is invalid.")
-                )
+            if destination.exists():
+                members = self._matching_bundle_members(destination, selection)
+                if members is None:
+                    raise self._repository_failure(
+                        RepositoryError(
+                            "REPOSITORY_CORRUPTION", "Evidence materialization is invalid."
+                        )
+                    )
+            else:
+                members = self._stage_evidence_bundle(selection, destination)
         except OSError as error:
             raise RuntimeFailure(
                 "IO_FAILURE", "Could not materialize the preserved directory in session scratch."
@@ -2417,10 +2423,13 @@ class AnalysisRuntime:
             source.format,
             source.producer,
             source.role,
-            directory_file_count=len(selection.members),
+            directory_file_count=len(members),
+            directory_members=members,
         )
 
-    def _stage_evidence_bundle(self, selection: EvidenceSelection, destination: Path) -> None:
+    def _stage_evidence_bundle(
+        self, selection: EvidenceSelection, destination: Path
+    ) -> tuple[NativeMember, ...]:
         destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(
             prefix=f"{destination.name}.partial-", dir=destination.parent
@@ -2437,16 +2446,20 @@ class AnalysisRuntime:
                         RepositoryError("REPOSITORY_CORRUPTION", error.message)
                     ) from error
             # A volume can silently coalesce distinct directory names.
-            if not self._matches_bundle(stage, selection):
+            members = self._matching_bundle_members(stage, selection)
+            if members is None:
                 raise RuntimeFailure(
                     "IO_FAILURE", "Scratch cannot represent the preserved directory layout."
                 )
             stage.rename(destination)
+            return members
 
-    def _matches_bundle(self, path: Path, selection: EvidenceSelection) -> bool:
+    def _matching_bundle_members(
+        self, path: Path, selection: EvidenceSelection
+    ) -> tuple[NativeMember, ...] | None:
         source = selection.source
         try:
-            identity = hash_path(
+            digest, size, members = hash_path_members(
                 path,
                 max_bytes=source.size_bytes,
                 max_files=len(selection.members),
@@ -2456,7 +2469,13 @@ class AnalysisRuntime:
             raise self._repository_failure(
                 RepositoryError("REPOSITORY_CORRUPTION", "Evidence materialization is invalid.")
             ) from error
-        return identity == (source.sha256, source.size_bytes, len(selection.members))
+        if (
+            (digest, size) == (source.sha256, source.size_bytes)
+            and members is not None
+            and len(members) == len(selection.members)
+        ):
+            return members
+        return None
 
     def _read_rows(
         self,

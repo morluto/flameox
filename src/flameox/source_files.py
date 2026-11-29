@@ -20,6 +20,29 @@ class InvalidDirectoryMember(RuntimeFailure):
 
 
 @dataclass(frozen=True, slots=True)
+class NativeMember:
+    relative_path: str
+    sha256: str
+    size_bytes: int
+
+    def read_verified(self, root: Path) -> bytes:
+        """Read a bounded snapshot of this admitted directory member."""
+        try:
+            payload = BoundedFileSystem((root,)).read_bytes(
+                root / self.relative_path, max_bytes=self.size_bytes
+            )
+        except (DomainError, OSError) as error:
+            raise RuntimeFailure(
+                "MISSING_OR_CHANGED_INPUT", f"Could not read admitted member: {self.relative_path}"
+            ) from error
+        if len(payload) != self.size_bytes or hashlib.sha256(payload).hexdigest() != self.sha256:
+            raise RuntimeFailure(
+                "MISSING_OR_CHANGED_INPUT", f"Native member changed: {self.relative_path}"
+            )
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
 class NativeSource:
     path: Path
     sha256: str
@@ -28,10 +51,11 @@ class NativeSource:
     producer: str | None
     role: str
     directory_file_count: int | None = None
+    directory_members: tuple[NativeMember, ...] | None = None
 
     @property
     def is_directory(self) -> bool:
-        return self.directory_file_count is not None
+        return self.directory_file_count is not None or self.directory_members is not None
 
     def public(self) -> dict[str, Any]:
         return {
@@ -152,6 +176,20 @@ def hash_path(
     expected_sha256: str | None = None,
 ) -> tuple[str, int, int | None]:
     """Return the digest, size, and directory member count (None for a regular file)."""
+    digest, size, members = hash_path_members(
+        path, max_bytes=max_bytes, max_files=max_files, expected_sha256=expected_sha256
+    )
+    return digest, size, None if members is None else len(members)
+
+
+def hash_path_members(
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+    max_files: int | None = None,
+    expected_sha256: str | None = None,
+) -> tuple[str, int, tuple[NativeMember, ...] | None]:
+    """Return the digest, size, and admitted member identities (None for a regular file)."""
     if path.is_file():
         if max_files is not None and max_files < 1:
             raise RuntimeFailure("LIMIT_EXCEEDED", "Input exceeds max_input_files")
@@ -159,16 +197,20 @@ def hash_path(
         return digest, size, None
     if not path.is_dir():
         raise RuntimeFailure("INVALID_INPUT", f"Source is not a regular file or directory: {path}")
-    members: list[tuple[str, str]] = []
+    members: list[NativeMember] = []
     size = 0
     files = directory_files(path, max_files=max_files)
     for item in files:
         digest, item_size = sha256_file(
             item, max_bytes=None if max_bytes is None else max_bytes - size
         )
-        members.append((item.relative_to(path).as_posix(), digest))
+        members.append(NativeMember(item.relative_to(path).as_posix(), digest, item_size))
         size += item_size
-    return bundle_digest(members, expected=expected_sha256), size, len(files)
+    digest = bundle_digest(
+        ((member.relative_path, member.sha256) for member in members),
+        expected=expected_sha256,
+    )
+    return digest, size, tuple(members)
 
 
 def verify_source_identity(source: NativeSource) -> None:

@@ -12,11 +12,10 @@ from typing import Any, cast
 
 from flameox.benchmark_samples import BenchmarkSampleSum
 from flameox.canonical import canonical_identity_bytes, unique_json_object
-from flameox.filesystem import open_binary, read_regular_bytes
 from flameox.providers.benchmark_comparison import AggregateSeries, compare_series
 from flameox.providers.benchmark_scaling import scaling_projection
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
-from flameox.source_files import NativeSource
+from flameox.source_files import NativeMember, NativeSource
 
 _MAX_JSON_BYTES = 64 * 1024 * 1024
 _MAX_BENCHMARKS = 10_000
@@ -59,8 +58,7 @@ class NvbenchProvider:
         if not sources or any(source.format != "nvbench" for source in sources):
             return None
         parsed = [
-            self._read_bundle(source.path, operation=operation, max_rows=max_rows)
-            for source in sources
+            self._read_bundle(source, operation=operation, max_rows=max_rows) for source in sources
         ]
         if operation == "compare_benchmarks":
             return compare_series(
@@ -121,25 +119,30 @@ class NvbenchProvider:
 
     @staticmethod
     def _read_bundle(  # noqa: C901 - bounded traversal mirrors the NVBench document hierarchy
-        path: Path, *, operation: str, max_rows: int | None
+        source: NativeSource, *, operation: str, max_rows: int | None
     ) -> _NvbenchBundle:
-        if not path.is_dir():
+        if source.directory_members is None:
             raise ProviderFailure(
                 "UNSUPPORTED_FORMAT",
                 "NVBench evidence must be the explicit JSON-bin directory so sidecars are bound.",
             )
-        json_files = [item for item in path.glob("*.json", case_sensitive=False) if item.is_file()]
+        members = {member.relative_path: member for member in source.directory_members}
+        json_files = [
+            member
+            for name, member in members.items()
+            if "/" not in name and name.lower().endswith(".json")
+        ]
         if len(json_files) != 1:
             raise ProviderFailure(
                 "UNSUPPORTED_FORMAT", "NVBench directory must contain exactly one root JSON file"
             )
         primary = json_files[0]
-        if primary.stat().st_size > _MAX_JSON_BYTES:
+        if primary.size_bytes > _MAX_JSON_BYTES:
             raise ProviderFailure("LIMIT_EXCEEDED", "NVBench JSON exceeds 64 MiB")
         try:
             # Duplicate members would let parsers disagree about the declared sidecar or samples.
             document = json.loads(
-                read_regular_bytes(primary, max_bytes=_MAX_JSON_BYTES),
+                primary.read_verified(source.path),
                 object_pairs_hook=unique_json_object,
             )
         except (OSError, ValueError, RecursionError) as error:
@@ -200,7 +203,7 @@ class NvbenchProvider:
                     if hint not in _HINTS:
                         continue
                     filename, count = _sidecar_reference(summary)
-                    sidecar = _contained_sidecar(path, filename)
+                    sidecar = _admitted_sidecar(members, filename)
                     unit = _HINTS[hint][0]
                     series_name = _HINTS[hint][1]
                     metric_name = f"{benchmark_name}.{series_name}"
@@ -219,7 +222,7 @@ class NvbenchProvider:
                     _previous_identity, total, seen = series.setdefault(key, (identity, 0, 0))
                     sample_counts[key] += count
                     subtotal = BenchmarkSampleSum()
-                    for index, value in enumerate(_sidecar_values(sidecar, count)):
+                    for index, value in enumerate(_sidecar_values(source.path, sidecar, count)):
                         measurement_count += 1
                         if operation != "analyze_benchmark_scaling" or value > 0:
                             subtotal.add(value)
@@ -279,38 +282,23 @@ def _sidecar_reference(summary: Mapping[str, Any]) -> tuple[str, int]:
     return filename, int(digits)
 
 
-def _contained_sidecar(root: Path, relative: str) -> Path:
-    value = Path(relative)
-    if value.is_absolute() or ".." in value.parts:
+def _admitted_sidecar(members: Mapping[str, NativeMember], relative: str) -> NativeMember:
+    path = Path(relative)
+    if path.anchor or ".." in path.parts:
         raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar path escapes its bundle")
-    candidate = root / value
-    if candidate.is_symlink():
-        raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar cannot be a symlink")
-    try:
-        resolved = candidate.resolve(strict=True)
-        resolved.relative_to(root.resolve())
-    except (OSError, ValueError) as error:
-        raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar is missing or external") from error
-    if not resolved.is_file():
-        raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar is not a regular file")
-    return resolved
+    member = members.get(path.as_posix())
+    if member is None:
+        raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar is absent from its bundle")
+    return member
 
 
-def _sidecar_values(path: Path, count: int) -> Iterator[float]:
-    expected_bytes = count * 4
-    if path.stat().st_size != expected_bytes:
+def _sidecar_values(root: Path, member: NativeMember, count: int) -> Iterator[float]:
+    if member.size_bytes != count * 4:
         raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar size contradicts its metadata")
-    with open_binary(path) as stream:
-        for _ in range(count):
-            raw = stream.read(4)
-            if len(raw) != 4:
-                raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar ended early")
-            value = struct.unpack("<f", raw)[0]
-            if not math.isfinite(value):
-                raise ProviderFailure(
-                    "DECODE_FAILURE", "NVBench sidecar contains a non-finite value"
-                )
-            yield value
+    for (value,) in struct.iter_unpack("<f", member.read_verified(root)):
+        if not math.isfinite(value):
+            raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar contains a non-finite value")
+        yield value
 
 
 def _state_dimensions(state: Mapping[str, Any]) -> dict[str, Any]:
