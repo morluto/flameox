@@ -658,15 +658,22 @@ def test_pytest_retries_preserve_attempts_and_classify_the_terminal_attempt(
         st.tuples(
             st.sampled_from(["setup", "teardown"]),
             st.sampled_from(["passed", "failed", "xfailed", "skipped", "observed", "incomplete"]),
+            st.one_of(st.none(), st.integers(0, 50)),
         ),
         min_size=1,
         max_size=4,
-    )
+    ),
+    nodeid=st.one_of(st.none(), st.text(alphabet="abc", max_size=3), st.integers(0, 2)),
 )
-@example(reports=[("teardown", "observed"), ("setup", "passed")])
-@example(reports=[("setup", "observed")])
-def test_fixture_import_accepts_ordered_partial_invocations(reports: list[tuple[str, str]]) -> None:
-    phases = [phase for phase, _ in reports]
+@example(reports=[("teardown", "observed", 0), ("setup", "passed", 0)], nodeid=None)
+@example(reports=[("setup", "observed", None)], nodeid="case")
+@example(reports=[("teardown", "incomplete", 42)], nodeid=None)
+@example(reports=[("setup", "passed", 0)], nodeid=1)
+def test_fixture_import_accepts_ordered_partial_invocations(
+    reports: list[tuple[str, str, int | None]],
+    nodeid: str | int | None,
+) -> None:
+    phases = [phase for phase, _, _ in reports]
     valid = phases in (["setup"], ["teardown"], ["setup", "teardown"]) and all(
         outcome
         in (
@@ -674,26 +681,31 @@ def test_fixture_import_accepts_ordered_partial_invocations(reports: list[tuple[
             if phase == "setup"
             else {"observed", "incomplete"}
         )
-        for phase, outcome in reports
+        and (outcome != "incomplete" or duration is None)
+        for phase, outcome, duration in reports
     )
     events = [
         {
             "event": "fixture_phase",
             "fixture": "db",
+            "nodeid": nodeid,
             "scope": "function",
             "worker_id": "gw0",
             "invocation_id": "gw0:1",
             "phase": phase,
             "outcome": outcome,
-            "duration_ns": None if outcome == "incomplete" else 1,
+            "duration_ns": duration,
         }
-        for phase, outcome in reports
+        for phase, outcome, duration in reports
     ]
-    if valid:
+    if valid and (nodeid is None or isinstance(nodeid, str)):
         result = _analyze_pytest_events("inspect_pytest_fixtures", events)
         invocation = result["blocks"][1]["rows"][1]
+        assert invocation["known_work_ns"] == sum(duration or 0 for _, _, duration in reports)
         assert invocation["complete"] == (
-            phases == ["setup", "teardown"] and reports[-1][1] == "observed"
+            phases == ["setup", "teardown"]
+            and reports[-1][1] == "observed"
+            and all(duration is not None for _, _, duration in reports)
         )
     else:
         with pytest.raises(RuntimeFailure) as failure:
