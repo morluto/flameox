@@ -200,7 +200,8 @@ Nsight Systems CUDA runtime, driver, and synchronization tables feed `summarize_
 MPI rank and communicator mappings, OS runtime callchains and arguments, NVTX schema and scope
 metadata, and Vulkan memory type entries remain available in `summarize_trace`. They do not
 contribute to operation counts. An empty event table contributes zero observed events.
-`inspect_gpu_launches` selects device kernel and memory activity; CUDA API calls and profiler overhead
+`inspect_gpu_launches` includes device-side graph execution, host-launch device records,
+kernels, memory transfers, and memory decompression; CUDA API calls and profiler overhead
 cannot establish that a GPU launch occurred. The native `CUPTI_ACTIVITY_KIND_*` table family
 contains both host and device evidence and must not be selected as one accelerator population.
 Lifecycle rows include session start, thread scheduling, and GPU context switches. Device inventory,
@@ -343,5 +344,5 @@ SARIF candidate coordinates index the native result within each run. Signed invo
 codes are preserved when all reported codes agree. An explicitly unsuccessful invocation or
 invalid `executionSuccessful` flag marks candidate coverage incomplete. A malformed invocation
 collection, entry, or exit code also marks coverage incomplete and withholds the aggregate exit status. Findings already
-present in the export remain available. Compute Sanitizer marks
+present in the export remain available. Compute Sanitizer counts direct `record` children of `ComputeSanitizerOutput` and reports misplaced nested records as a limitation. It marks
 coverage incomplete when host-stack frames are omitted, separately from omitted record counts.
