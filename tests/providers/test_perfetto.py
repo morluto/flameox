@@ -738,6 +738,8 @@ def test_trace_processor_keeps_startup_stderr_in_the_local_exception_chain() -> 
         assert str(captured).count("x") <= 2000
 
 
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Exercises POSIX process sessions")
 def test_trace_processor_launches_and_answers_a_native_query() -> None:
     pytest.importorskip("perfetto")
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
