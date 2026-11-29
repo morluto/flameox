@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from pathlib import Path
 from time import monotonic
 from typing import Any, Literal, cast
 
@@ -41,12 +40,9 @@ class StructuredWorkerProviders:
         maximum_output_bytes: int,
     ) -> ProviderAnalysis | None:
         if len(sources) == 1:
-            source = sources[0]
             return self._analyze_source(
                 operation,
-                source.path,
-                source.sha256,
-                source.format,
+                sources[0],
                 arguments,
                 max_rows=max_rows,
                 timeout_seconds=timeout_seconds,
@@ -71,9 +67,7 @@ class StructuredWorkerProviders:
                 raise ProviderFailure("LIMIT_EXCEEDED", "V8 profile analysis exceeded its timeout.")
             analysis = self._analyze_source(
                 operation,
-                source.path,
-                source.sha256,
-                source.format,
+                source,
                 arguments,
                 max_rows=max_rows,
                 timeout_seconds=remaining_seconds,
@@ -114,9 +108,7 @@ class StructuredWorkerProviders:
     def _analyze_source(
         self,
         operation: str,
-        path: Path,
-        input_sha256: str,
-        format_name: str,
+        source: NativeSource,
         arguments: dict[str, object],
         *,
         max_rows: int,
@@ -124,7 +116,7 @@ class StructuredWorkerProviders:
         maximum_rss_bytes: int,
         maximum_output_bytes: int,
     ) -> ProviderAnalysis | None:
-        if operation in {"rank_cpu_hotspots", "inspect_cpu_callers"} and format_name == "pstats":
+        if operation in {"rank_cpu_hotspots", "inspect_cpu_callers"} and source.format == "pstats":
             metric = str(arguments.get("metric") or "self_time_seconds")
             pstats_result = self.harness.run_typed_sync(
                 PSTATS_WORKER,
@@ -137,7 +129,7 @@ class StructuredWorkerProviders:
                         else None
                     ),
                     direction=cast(Any, arguments.get("direction", "both")),
-                    artifact_path=str(path),
+                    artifact_path=str(source.path),
                     max_rows=max_rows,
                 ),
                 timeout_seconds=timeout_seconds,
@@ -172,17 +164,19 @@ class StructuredWorkerProviders:
                 complete=not pstats_result.truncated,
                 limitations=list(pstats_result.limitations),
             )
-        if (operation, format_name) in {
+        if (operation, source.format) in {
             ("rank_cpu_hotspots", "cpuprofile"),
             ("rank_allocation_hotspots", "heapprofile"),
         }:
-            profile_kind: Literal["cpu", "heap"] = "cpu" if format_name == "cpuprofile" else "heap"
+            profile_kind: Literal["cpu", "heap"] = (
+                "cpu" if source.format == "cpuprofile" else "heap"
+            )
             result = self.harness.run_typed_sync(
                 V8_PROFILE_WORKER,
                 V8ProfileRequest(
                     profile_kind=profile_kind,
-                    artifact_path=str(path),
-                    artifact_id=input_sha256,
+                    artifact_path=str(source.path),
+                    artifact_id=source.sha256,
                     max_nodes=_V8_MAX_NODES,
                     max_samples=_V8_MAX_SAMPLES,
                     max_rows=max_rows,
@@ -214,11 +208,11 @@ class StructuredWorkerProviders:
                 and (profile_kind == "cpu" or result.unresolved_sample_count == 0),
                 limitations=list(result.limitations),
             )
-        if operation == "inspect_sanitizer_failures" and format_name == "compute-sanitizer":
+        if operation == "inspect_sanitizer_failures" and source.format == "compute-sanitizer":
             sanitizer_result = self.harness.run_typed_sync(
                 COMPUTE_SANITIZER_WORKER,
                 ComputeSanitizerWorkerRequest(
-                    artifact_path=str(path),
+                    artifact_path=str(source.path),
                     max_records=max_rows,
                     max_frames=max_rows,
                 ),
