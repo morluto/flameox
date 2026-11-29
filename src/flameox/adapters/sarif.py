@@ -12,7 +12,7 @@ from urllib.parse import unquote, urlsplit
 
 from ijson import JSONError
 
-from flameox.adapters.json_events import JsonLocation, parse_json_events
+from flameox.adapters.json_events import DuplicateJsonKeyError, JsonLocation, parse_json_events
 from flameox.filesystem import open_binary
 
 DEFAULT_EXCLUDE_PATHS = (
@@ -122,6 +122,10 @@ class _Result:
     field_errors: set[str] = field(default_factory=set)
 
 
+class _SarifStructureError(ValueError):
+    """Report structure failed a check with a fixed diagnostic."""
+
+
 class _Excluded(Enum):
     BY_PATH = auto()
 
@@ -226,7 +230,9 @@ def _stream_document(path: Path, normalization: _Normalization) -> tuple[_Docume
                         normalization.add(run, run.current_result)
                         run.current_result = None
             if not document.runs_seen:
-                raise ValueError("SARIF runs array is missing")
+                raise _SarifStructureError("SARIF runs array is missing")
+    except (DuplicateJsonKeyError, _SarifStructureError) as error:
+        parse_error = str(error)
     except OSError:
         parse_error = "the report could not be read"
     except (JSONError, InvalidOperation, ValueError):
@@ -250,7 +256,7 @@ def _consume_document_event(
         return True
     if prefix in {("runs",), ("runs", None, "results")}:
         if event not in {"start_array", "end_array"}:
-            raise ValueError("SARIF runs and results must be arrays")
+            raise _SarifStructureError("SARIF runs and results must be arrays")
         if prefix == ("runs",) and event == "start_array":
             document.runs_seen = True
     if prefix in {("runs", None), _RESULT_PREFIX} and event not in {
@@ -258,7 +264,7 @@ def _consume_document_event(
         "end_map",
         "map_key",
     }:
-        raise ValueError("SARIF run and result entries must be objects")
+        raise _SarifStructureError("SARIF run and result entries must be objects")
     if prefix == ("version",):
         document.version = value if event == "string" and isinstance(value, str) else None
         return True
