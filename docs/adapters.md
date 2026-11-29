@@ -51,6 +51,8 @@ artifact's analysis directory remains the default; use an explicit root for repl
 paths and file URIs accept percent escapes for literal percent signs, question marks, and number
 signs in filenames. Malformed escapes and query or fragment delimiters invalidate that candidate.
 
+ROCprof capture enables kernel dispatch tracing by default. Disabling it requires enabling another trace domain.
+
 The registry covers CPU profiles, memory profiles, benchmarks, inference
 exports, execution traces, GPU launches and kernel metrics, correctness and
 sanitizer failures, coverage, static candidates, and bounded generic previews.
