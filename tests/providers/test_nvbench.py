@@ -22,6 +22,7 @@ def _bundle(
     samples: list[float],
     *,
     elements: int = 65_536,
+    axis_values: list[dict[str, str]] | None = None,
     state_name: str | None = None,
     type_config_index: int | None = None,
 ) -> Path:
@@ -46,6 +47,7 @@ def _bundle(
                                 "name": state_name
                                 if state_name is not None
                                 else f"elements={elements}",
+                                **({"axis_values": axis_values} if axis_values is not None else {}),
                                 "device": 0,
                                 "type_config_index": type_config_index,
                                 "is_skipped": False,
@@ -228,20 +230,23 @@ def test_nvbench_comparison_and_scaling_retain_partly_decoded_native_labels(
     assert all(row["status"] == "inconclusive" for row in rows)
 
 
-def test_nvbench_scaling_uses_numeric_state_dimensions(tmp_path: Path) -> None:
-    sources = [
-        PathSource(
-            path=str(
-                _bundle(
-                    tmp_path / f"size-{elements}",
-                    ([0.0, -1.0] if elements == 10 else []) + [duration],
-                    elements=elements,
-                )
-            ),
-            format="nvbench",
+@pytest.mark.parametrize("native_axes", [False, True], ids=["label-only", "native-axes"])
+def test_nvbench_scaling_uses_numeric_state_dimensions(tmp_path: Path, native_axes: bool) -> None:
+    sources = []
+    for exponent in (6, 7, 8):
+        elements = 2**exponent
+        axes = [
+            {"name": "elements", "type": "int64", "value": str(elements)},
+            {"name": "mode", "type": "string", "value": "copy, set=1"},
+        ]
+        path = _bundle(
+            tmp_path / f"size-{elements}",
+            ([0.0, -1.0] if exponent == 6 else []) + [float(elements**2)],
+            elements=elements,
+            state_name=f"Device=0 elements=2^{exponent} mode=copy, set=1" if native_axes else None,
+            axis_values=axes if native_axes else None,
         )
-        for elements, duration in ((10, 1.0), (20, 4.0), (40, 16.0))
-    ]
+        sources.append(PathSource(path=str(path), format="nvbench"))
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
         result = runtime.analyze(
@@ -252,10 +257,120 @@ def test_nvbench_scaling_uses_numeric_state_dimensions(tmp_path: Path) -> None:
     finally:
         runtime.close()
 
-    row = result["blocks"][1]["rows"][0]
+    [row] = result["blocks"][1]["rows"]
     assert row["status"] == "estimated"
+    assert any(item.startswith("2 measurement(s) lacked") for item in result["limitations"])
     assert row["point_count"] == 3
     assert row["exponent"] == pytest.approx(2.0)
+    if native_axes:
+        assert row["dimensions"]["mode"] == "copy, set=1"
+
+
+@pytest.mark.parametrize("change", ["order", "value", "type"])
+@settings(max_examples=7, deadline=None)
+@given(
+    digits=st.integers(1, 2_000),
+    reserved=st.sampled_from(["device", "type_config_index", "axis_types"]),
+    prefixes=st.integers(1, 6),
+)
+def test_nvbench_comparison_uses_typed_axes_even_when_labels_coincide(
+    change: str, digits: int, reserved: str, prefixes: int
+) -> None:
+    value = f"1.{digits:06d}"
+    prefixed = "axis." * prefixes + reserved
+    baseline_axes = [
+        {"name": reserved, "type": "float64", "value": value},
+        {"name": prefixed, "type": "string", "value": "x"},
+    ]
+    candidate = dict(baseline_axes[0])
+    if change == "value":
+        candidate["value"] = f"1.{digits + 1:06d}"
+    if change == "type":
+        candidate["type"] = "string"
+    candidate_axes = [baseline_axes[1], candidate]
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = [
+            PathSource(
+                path=str(
+                    _bundle(
+                        root / str(index),
+                        [1.0],
+                        state_name=(
+                            "reordered display label"
+                            if index == 1 and change == "order"
+                            else "same display label"
+                        ),
+                        axis_values=axes,
+                    )
+                ),
+                format="nvbench",
+            )
+            for index, axes in enumerate([baseline_axes, candidate_axes])
+        ]
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze("compare_benchmarks", sources, {})
+        finally:
+            runtime.close()
+    assert result["blocks"][0]["values"]["compatible_metric_count"] == int(change == "order")
+    if change == "order":
+        [row] = result["blocks"][1]["rows"]
+        dimensions = row["dimensions"]
+        assert dimensions["device"] == 0
+        assert dimensions["type_config_index"] is None
+        assert dimensions[f"axis.{reserved}"] == value
+        assert dimensions[f"axis.{prefixed}"] == "x"
+        assert dimensions["axis_types"] == {
+            f"axis.{reserved}": "float64",
+            f"axis.{prefixed}": "string",
+        }
+
+
+def test_nvbench_explicitly_empty_axes_ignore_different_display_labels(tmp_path: Path) -> None:
+    baseline = _bundle(tmp_path / "baseline", [2.0], state_name="elements=4", axis_values=[])
+    candidate = _bundle(tmp_path / "candidate", [1.0], state_name="elements=8", axis_values=[])
+    report = candidate / "results.json"
+    document = json.loads(report.read_text())
+    document["benchmarks"][0]["states"][0]["axis_values"] = None
+    report.write_text(json.dumps(document))
+
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        result = runtime.analyze(
+            "compare_benchmarks",
+            [PathSource(path=str(path), format="nvbench") for path in (baseline, candidate)],
+            {},
+        )
+    finally:
+        runtime.close()
+    [row] = result["blocks"][1]["rows"]
+    assert row["dimensions"] == {"device": 0, "type_config_index": None}
+    assert row["ratio"] == 0.5
+
+
+@pytest.mark.parametrize(
+    "axes",
+    [
+        [{"name": "N", "type": "int64", "value": "9223372036854775808"}],
+        [{"name": "N", "type": "float64", "value": "1e999"}],
+        [{"name": "N", "type": "string", "value": "a"}] * 2,
+    ],
+)
+def test_nvbench_rejects_invalid_native_coordinates(
+    tmp_path: Path, axes: list[dict[str, str]]
+) -> None:
+    bundle = _bundle(tmp_path / "bundle", [1.0], axis_values=axes)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze(
+                "summarize_benchmarks", [PathSource(path=str(bundle), format="nvbench")], {}
+            )
+        assert failure.value.code == "DECODE_FAILURE"
+    finally:
+        runtime.close()
 
 
 def test_nvbench_rejects_unbound_sidecars_and_nonfinite_samples(tmp_path: Path) -> None:

@@ -73,3 +73,21 @@
                              (+ replacements (ite replacement 1 0)))))
 (check-sat)
 (pop 1)
+
+; Two partitions of the same scaling coordinate may contain different counts of
+; positive measurements. Only positive measurements at an eligible coordinate fit.
+(declare-const eligible-axis Bool)
+(declare-const native-a Int)
+(declare-const native-b Int)
+(declare-const positive-a Int)
+(declare-const positive-b Int)
+(define-fun omitted ((native Int) (positive Int)) Int
+  (- native (ite eligible-axis positive 0)))
+(push 1)
+(assert (and (<= 0 positive-a native-a) (<= 0 positive-b native-b)))
+(define-fun omitted-split () Int (+ (omitted native-a positive-a) (omitted native-b positive-b)))
+(assert (or (< omitted-split 0)
+            (> omitted-split (+ native-a native-b))
+            (distinct omitted-split (omitted (+ native-a native-b) (+ positive-a positive-b)))))
+(check-sat)
+(pop 1)
