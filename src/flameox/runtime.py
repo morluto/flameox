@@ -95,8 +95,10 @@ from flameox.providers.structured_workers import StructuredWorkerProviders
 from flameox.providers.trace_export import NSYS_OPERATIONS, TraceExport
 from flameox.providers.xctrace import XctraceProvider
 from flameox.repository import (
+    EvidencePublication,
     EvidenceRepository,
     EvidenceSelection,
+    PublishedEvidenceSyncError,
     RepositoryError,
     evidence_source,
 )
@@ -155,6 +157,11 @@ class RescueReceipt:
     continuation: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class _PreservationAwaitingSync:
+    evidence_id: str
+
+
 @dataclass(slots=True)
 class CachedAnalysis:
     result: dict[str, Any]
@@ -162,7 +169,13 @@ class CachedAnalysis:
     manifest_body: dict[str, Any]
     replay_sources: list[dict[str, Any]]
     analysis_source_indices: list[int] | None = None
-    preserved: dict[str, Any] | None = None
+    preservation: EvidencePublication | _PreservationAwaitingSync | None = None
+
+    @property
+    def preserved(self) -> EvidencePublication | None:
+        if isinstance(self.preservation, EvidencePublication):
+            return self.preservation
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1799,37 +1812,39 @@ class AnalysisRuntime:
                 "The session analysis is missing or expired",
                 remediation=_EXPIRED_ANALYSIS_REMEDIATION,
             )
-        if cached.preserved is not None:
-            try:
-                self.repository.read(str(cached.preserved["evidence_id"]))
-            except RepositoryError as exc:
-                if exc.code != "MISSING_EVIDENCE":
-                    raise self._repository_failure(exc) from exc
-                cached.preserved = None
-            except OSError as exc:
-                raise RuntimeFailure(
-                    "REPOSITORY_IO_FAILURE", "Preserved evidence could not be validated."
-                ) from exc
-            else:
-                self.analyses.move_to_end(analysis_id)
-                return dict(cached.preserved)
-        if cached.preserved is None:
-            try:
-                cached.preserved = self.repository.preserve(
+        state = cached.preservation
+        try:
+            if state is not None:
+                try:
+                    if isinstance(state, _PreservationAwaitingSync):
+                        state = self.repository.complete_preservation(state.evidence_id)
+                    else:
+                        self.repository.read(state.evidence_id)
+                except RepositoryError as exc:
+                    if exc.code != "MISSING_EVIDENCE":
+                        raise
+                    cached.preservation = state = None
+            if state is None:
+                state = self.repository.preserve(
                     manifest_body=cached.manifest_body,
                     sources=cached.sources,
                     analysis_source_indices=cached.analysis_source_indices,
                     analysis=self._durable_analysis(cached.result),
                 )
-                self._release_analysis_scratch(cached)
-            except RepositoryError as exc:
-                raise self._repository_failure(exc) from exc
-            except OSError as exc:
-                raise RuntimeFailure(
-                    "REPOSITORY_IO_FAILURE", "Evidence could not be preserved."
-                ) from exc
+        except PublishedEvidenceSyncError as exc:
+            cached.preservation = _PreservationAwaitingSync(exc.evidence_id)
+            raise self._repository_failure(exc) from exc
+        except RepositoryError as exc:
+            raise self._repository_failure(exc) from exc
+        except OSError as exc:
+            raise RuntimeFailure(
+                "REPOSITORY_IO_FAILURE", "Evidence could not be preserved."
+            ) from exc
+        if cached.preserved is None:
+            cached.preservation = state
+            self._release_analysis_scratch(cached)
         self.analyses.move_to_end(analysis_id)
-        return dict(cached.preserved)
+        return {"evidence_id": state.evidence_id, "artifact_count": state.artifact_count}
 
     def preserve_evidence_page(
         self, analysis_id: str
@@ -1879,8 +1894,8 @@ class AnalysisRuntime:
         preserved = cached.preserved
         if preserved_sources is not None:
             sources = preserved_sources
-        elif isinstance(preserved, Mapping):
-            projection = self.read_evidence_agent_projection(str(preserved["evidence_id"]))
+        elif preserved is not None:
+            projection = self.read_evidence_agent_projection(preserved.evidence_id)
             sources = projection["analysis_sources"]
         else:
             sources = cached.replay_sources
@@ -1959,7 +1974,7 @@ class AnalysisRuntime:
                 durable = self._durable_analysis(cached.result)
                 if exists:
                     evidence_id = (
-                        str(cached.preserved["evidence_id"])
+                        cached.preserved.evidence_id
                         if cached.preserved is not None
                         else alternate.expected_evidence_id(
                             manifest_body=cached.manifest_body,
@@ -2014,7 +2029,7 @@ class AnalysisRuntime:
     def _preserved_rescue_sources(self, cached: CachedAnalysis) -> list[NativeSource]:
         """Recover publication sources without imposing analysis-reader cardinality or limits."""
         assert cached.preserved is not None
-        evidence_id = str(cached.preserved["evidence_id"])
+        evidence_id = cached.preserved.evidence_id
         try:
             selections = self.repository.recover_sources(evidence_id)
             needed: dict[Path, EvidenceSelection] = {}
@@ -2105,7 +2120,7 @@ class AnalysisRuntime:
                 analysis_source_indices=cached.analysis_source_indices,
                 analysis=durable,
             )
-            if previous_id is not None and rescued["evidence_id"] != previous_id:
+            if previous_id is not None and rescued.evidence_id != previous_id:
                 raise RuntimeFailure(
                     "EXPIRED_SESSION_ANALYSIS",
                     "The original rescued analysis episode is no longer available.",
@@ -2114,7 +2129,7 @@ class AnalysisRuntime:
             stage.rename(selected)
             fsync_directory(selected.parent)
             alternate = EvidenceRepository(selected, f"{self.session_id}-rescue")
-            return self._verified_rescue(alternate, str(rescued["evidence_id"]))
+            return self._verified_rescue(alternate, rescued.evidence_id)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
 

@@ -69,6 +69,22 @@ class RepositoryError(RuntimeError):
         self.message = message
 
 
+@dataclass(frozen=True, slots=True)
+class EvidencePublication:
+    evidence_id: str
+    artifact_count: int
+
+
+class PublishedEvidenceSyncError(RepositoryError):
+    """The verified evidence directory is visible and still requires a parent sync."""
+
+    def __init__(self, evidence_id: str) -> None:
+        super().__init__(
+            "REPOSITORY_IO_FAILURE", "The published evidence directory could not sync."
+        )
+        self.evidence_id = evidence_id
+
+
 def _manifest_integer(token: str) -> int | float:
     number = int(token)
     if abs(number) <= MAX_SAFE_JSON_INTEGER:
@@ -214,7 +230,7 @@ class EvidenceRepository:
         sources: Sequence[NativeSource],
         analysis_source_indices: Sequence[int] | None,
         analysis: Mapping[str, Any],
-    ) -> dict[str, Any]:
+    ) -> EvidencePublication:
         artifacts, _layout, artifact_refs, analysis_bytes, manifest = self._publication_plan(
             manifest_body, sources, analysis_source_indices, analysis
         )
@@ -240,11 +256,21 @@ class EvidenceRepository:
             finally:
                 if stage.exists():
                     shutil.rmtree(stage)
-        fsync_directory(destination.parent, missing_ok=False)
-        return {
-            "evidence_id": evidence_id,
-            "artifact_count": len(artifact_refs),
-        }
+        self._sync_evidence_entry(destination)
+        return EvidencePublication(evidence_id, len(artifact_refs))
+
+    def complete_preservation(self, evidence_id: str) -> EvidencePublication:
+        path = self._require_evidence_path(evidence_id)
+        manifest = self._validate_evidence(path)
+        self._sync_evidence_entry(path)
+        return EvidencePublication(evidence_id, len(manifest.body.artifacts))
+
+    @staticmethod
+    def _sync_evidence_entry(path: Path) -> None:
+        try:
+            fsync_directory(path.parent, missing_ok=False)
+        except OSError as error:
+            raise PublishedEvidenceSyncError(path.name) from error
 
     def expected_evidence_id(
         self,
