@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum, auto
@@ -33,7 +34,6 @@ _RESULT_PREFIX: JsonLocation = ("runs", None, "results", None)
 _LOCATION_PREFIX = (*_RESULT_PREFIX, "locations", None)
 _MAX_IDENTIFIER_LENGTH = 1_024
 _MAX_MESSAGE_LENGTH = 16_384
-_MAX_DEFERRED_RESULTS = 1_000
 _MAX_ANALYZERS = 16
 _MAX_ANALYZER_FIELD_LENGTH = 256
 
@@ -81,12 +81,19 @@ class SarifParseResult:
 
 
 @dataclass(slots=True)
+class _Results:
+    candidates: list[SarifCandidate] = field(default_factory=list)
+    excluded_count: int = 0
+    omitted_count: int = 0
+    invalid_reasons: Counter[str] = field(default_factory=Counter)
+
+
+@dataclass(slots=True)
 class _Run:
     result_count: int = 0
     name: str | None = None
     version: str | None = None
-    pending_results: list[_Result] = field(default_factory=list)
-    pending_omitted_count: int = 0
+    results: _Results = field(default_factory=_Results)
     analyzer_field_truncated: bool = False
 
 
@@ -147,68 +154,24 @@ class _Normalization:
     exclude_paths: tuple[str, ...]
     default_exclude_paths: tuple[str, ...]
     maximum_candidates: int
-    candidates: list[SarifCandidate] = field(default_factory=list)
-    excluded_count: int = 0
-    invalid_count: int = 0
-    omitted_count: int = 0
-    deferred_omitted_count: int = 0
-    invalid_reasons: dict[str, int] = field(default_factory=dict)
+    results: _Results = field(default_factory=_Results)
 
-    def add(self, raw: _Result, analyzer: _Run | None) -> None:
+    def add(self, run: _Run, raw: _Result) -> None:
         candidate = _normalize_result(
             raw,
-            analyzer=analyzer,
             source_root=self.source_root,
             include_paths=self.include_paths,
             exclude_paths=self.exclude_paths,
             default_exclude_paths=self.default_exclude_paths,
         )
         if candidate is _Excluded.BY_PATH:
-            self.excluded_count += 1
-            return
-        if isinstance(candidate, str):
-            self._invalid(candidate)
-            return
-        if len(self.candidates) >= self.maximum_candidates:
-            self.omitted_count += 1
-            return
-        self.candidates.append(candidate)
-
-    def _invalid(self, reason: str) -> None:
-        self.invalid_count += 1
-        self.invalid_reasons[reason] = self.invalid_reasons.get(reason, 0) + 1
-
-    def incomplete(self) -> None:
-        self._invalid("the result did not finish before parsing stopped")
-
-    def unknown_run(self) -> None:
-        self._invalid("the result has no SARIF run identity")
-
-    def defer(self, run: _Run, raw: _Result) -> None:
-        if len(run.pending_results) >= _MAX_DEFERRED_RESULTS:
-            run.pending_omitted_count += 1
-            return
-        run.pending_results.append(raw)
-
-    def flush(self, run: _Run) -> None:
-        for raw in run.pending_results:
-            self.add(raw, run)
-        run.pending_results.clear()
-        self.deferred_omitted_count += run.pending_omitted_count
-        run.pending_omitted_count = 0
-
-    def finish_run(self, run: _Run) -> None:
-        if run.name is not None:
-            self.flush(run)
-            return
-        for _ in run.pending_results:
-            self._invalid("the run has no SARIF tool driver identity")
-        if run.pending_omitted_count:
-            self.invalid_count += run.pending_omitted_count
-            self.invalid_reasons["the run has no SARIF tool driver identity"] = (
-                self.invalid_reasons.get("the run has no SARIF tool driver identity", 0)
-                + run.pending_omitted_count
-            )
+            run.results.excluded_count += 1
+        elif isinstance(candidate, str):
+            run.results.invalid_reasons[candidate] += 1
+        elif len(self.results.candidates) + len(run.results.candidates) >= self.maximum_candidates:
+            run.results.omitted_count += 1
+        else:
+            run.results.candidates.append(candidate)
 
 
 def parse_sarif(
@@ -253,12 +216,8 @@ def _stream_document(path: Path, normalization: _Normalization) -> tuple[_Docume
                     _consume_result_event(document.current_result, prefix, event, value)
                     if prefix == _RESULT_PREFIX and event == "end_map":
                         run = document.current_run
-                        if run is None:
-                            normalization.unknown_run()
-                        elif run.name is None:
-                            normalization.defer(run, document.current_result)
-                        else:
-                            normalization.add(document.current_result, run)
+                        assert run is not None
+                        normalization.add(run, document.current_result)
                         document.current_result = None
             if not document.runs_seen:
                 raise ValueError("SARIF runs array is missing")
@@ -303,10 +262,7 @@ def _consume_document_event(
         _finish_run(document, normalization)
         return True
     if prefix == ("runs", None, "tool", "driver", "name"):
-        run = document.current_run
-        _set_run_text(run, "name", event, value)
-        if run is not None and run.name is not None:
-            normalization.flush(run)
+        _set_run_text(document.current_run, "name", event, value)
         return True
     if prefix == ("runs", None, "tool", "driver", "version"):
         _set_run_text(document.current_run, "version", event, value)
@@ -344,14 +300,22 @@ def _finish_run(document: _Document, normalization: _Normalization) -> None:
     run = document.current_run
     if run is None:
         return
-    normalization.finish_run(run)
+    results = normalization.results
     if run.name is not None:
+        results.candidates.extend(run.results.candidates)
+        results.invalid_reasons.update(run.results.invalid_reasons)
+        results.omitted_count += run.results.omitted_count
+        results.excluded_count += run.results.excluded_count
         if len(document.analyzers) < _MAX_ANALYZERS:
             document.analyzers.append(SarifAnalyzer(name=run.name, version=run.version))
         else:
             document.analyzers_omitted_count += 1
         if run.analyzer_field_truncated:
             document.analyzer_truncation_count += 1
+    else:
+        completed = run.result_count - int(document.current_result is not None)
+        if completed:
+            results.invalid_reasons["the run has no SARIF tool driver identity"] += completed
     document.current_run = None
 
 
@@ -383,20 +347,16 @@ def _normalize_document(
         limitations.append(f"SARIF parsing stopped before the document ended: {parse_error}")
     elif document.root is not _RootPhase.CLOSED:
         limitations.append("SARIF parsing stopped before the document ended.")
+    results = normalization.results
     if document.current_result is not None:
-        normalization.incomplete()
+        results.invalid_reasons["the result did not finish before parsing stopped"] += 1
 
-    for reason, count in sorted(normalization.invalid_reasons.items()):
+    for reason, count in sorted(results.invalid_reasons.items()):
         limitations.append(f"{count} SARIF result(s) were not normalized: {reason}.")
-    if normalization.omitted_count:
+    if results.omitted_count:
         limitations.append(
-            f"{normalization.omitted_count} SARIF result(s) exceeded the configured "
+            f"{results.omitted_count} SARIF result(s) exceeded the configured "
             "normalized-evidence limit."
-        )
-    if normalization.deferred_omitted_count:
-        limitations.append(
-            f"{normalization.deferred_omitted_count} SARIF result(s) preceded tool identity and "
-            f"exceeded the {_MAX_DEFERRED_RESULTS}-result streaming buffer."
         )
     if document.analyzers_omitted_count:
         limitations.append(
@@ -426,15 +386,15 @@ def _normalize_document(
             and document.unsuccessful_invocations == 0
             and not document.invalid_invocation_status
         ),
-        candidates=tuple(normalization.candidates),
+        candidates=tuple(results.candidates),
         analyzers=tuple(document.analyzers),
         exit_status=exit_status,
         coverage=SarifCoverage(
             result_count=document.result_count,
-            normalized_count=len(normalization.candidates),
-            excluded_count=normalization.excluded_count,
-            invalid_count=normalization.invalid_count,
-            omitted_count=(normalization.omitted_count + normalization.deferred_omitted_count),
+            normalized_count=len(results.candidates),
+            excluded_count=results.excluded_count,
+            invalid_count=results.invalid_reasons.total(),
+            omitted_count=results.omitted_count,
         ),
         limitations=tuple(limitations),
     )
@@ -574,14 +534,11 @@ def _confidence(value: object) -> float | None:
 def _normalize_result(
     raw: _Result,
     *,
-    analyzer: _Run | None,
     source_root: Path,
     include_paths: tuple[str, ...],
     exclude_paths: tuple[str, ...],
     default_exclude_paths: tuple[str, ...],
 ) -> SarifCandidate | str | _Excluded:
-    if analyzer is None or analyzer.name is None:
-        return "the run has no SARIF tool driver identity"
     if raw.field_errors:
         return "; ".join(sorted(raw.field_errors))
     message = raw.message_text or raw.message_markdown
