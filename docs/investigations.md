@@ -86,6 +86,10 @@ when aggregate totals or derived ratios exceed the finite numeric range. Integer
 Flameox benchmark exports and pyperf keep exact sums through aggregation, including byte and
 count measurements above the JSON safe-integer range.
 
+For a PyTorch benchmark capture, the SDK reads the same limits advertised by the capture tool.
+Integral JSON numbers such as `2.0` are valid sample and thread counts. Enabling CUDA-event
+timing adds a device series alongside the host series.
+
 Comparison and scaling aggregate native samples into per-series summaries inside their
 bounded readers. The sample population may therefore exceed the result-row page size without being
 silently clipped. The independent native sample and semantic-series safety ceilings still apply.
