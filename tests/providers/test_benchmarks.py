@@ -94,17 +94,24 @@ def test_ambiguous_benchmark_measurements_fail_import(member: str, value: int) -
         ("scope", "process", "thread"),
         ("phase", "startup", "steady_state"),
         ("loop_count", 1, 2),
+        ("intra_op_threads", 1, 2),
+        ("intra_op_threads", None, 1),
         ("worker_id", "worker-a", "worker-b"),
         ("variant_id", "variant-a", "variant-b"),
     ],
 )
 def test_benchmark_comparison_and_scaling_keep_semantic_axes_distinct(
-    tmp_path: Path, axis: str, baseline_value: str | int, candidate_value: str | int
+    tmp_path: Path, axis: str, baseline_value: str | int | None, candidate_value: str | int
 ) -> None:
     baseline = tmp_path / "baseline.samples.json"
     candidate = tmp_path / "candidate.samples.json"
     _write_benchmark_samples(
-        baseline, [100], series_fields={axis: baseline_value, "dimensions": {"elements": "10"}}
+        baseline,
+        [100],
+        series_fields={
+            **({axis: baseline_value} if baseline_value is not None else {}),
+            "dimensions": {"elements": "10"},
+        },
     )
     _write_benchmark_samples(
         candidate, [400], series_fields={axis: candidate_value, "dimensions": {"elements": "10"}}
@@ -133,7 +140,7 @@ def test_benchmark_comparison_and_scaling_keep_semantic_axes_distinct(
     assert compared["blocks"][0]["values"]["unmatched_identity_count"] == 2
     assert compared["blocks"][1]["rows"] == []
     rows = scaled["blocks"][1]["rows"]
-    assert {row[axis] for row in rows} == {baseline_value, candidate_value}
+    assert {row.get(axis) for row in rows} == {baseline_value, candidate_value}
     assert all(row["status"] == "inconclusive" and row["point_count"] == 1 for row in rows)
 
 

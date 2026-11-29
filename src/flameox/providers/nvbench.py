@@ -130,7 +130,7 @@ class NvbenchProvider:
         json_files = [
             member
             for name, member in members.items()
-            if "/" not in name and Path(name).match("*.json")
+            if "/" not in name and name.lower().endswith(".json")
         ]
         if len(json_files) != 1:
             raise ProviderFailure(
