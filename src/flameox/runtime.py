@@ -37,7 +37,12 @@ from flameox.capture_outcome import CaptureSucceeded, assess_capture, oracle_sta
 from flameox.capture_plan import plan_capture
 from flameox.capture_provenance import artifact_rejection, limit_receipt, terminal_metadata_envelope
 from flameox.command_binding import ExecutableResolver
-from flameox.evidence_models import ConsoleDiagnostics, OutputStreams
+from flameox.evidence_models import (
+    MAX_CAPTURE_DIAGNOSTIC_BYTES,
+    ConsoleDiagnostics,
+    OutputStreams,
+    capture_role_prefix,
+)
 from flameox.executable_models import ResolvedExecutable
 from flameox.execution import (
     ExecutionOutcome,
@@ -994,7 +999,9 @@ class AnalysisRuntime:
                 )
                 # JSON escaping expands each retained source byte by at most six bytes.
                 diagnostic_bytes = (
-                    min(4096, remaining // (6 * diagnostic_streams)) if diagnostic_streams else 0
+                    min(MAX_CAPTURE_DIAGNOSTIC_BYTES, remaining // (6 * diagnostic_streams))
+                    if diagnostic_streams
+                    else 0
                 )
                 self._reserve_capture_capacity(
                     bound_captures,
@@ -1015,6 +1022,7 @@ class AnalysisRuntime:
             executions: list[dict[str, Any]] = []
             for item in bound_captures:
                 sequence_number, block, case = item.sequence_number, item.block, item.case
+                role_prefix = capture_role_prefix(sequence_number)
                 if progress:
                     await progress(sequence_number - 1, total, f"capture {case.name} block {block}")
                 environment, directory = item.environment, item.directory
@@ -1070,7 +1078,7 @@ class AnalysisRuntime:
                             self._capture_console_output,
                             receipt,
                             provider_id=target.provider_id,
-                            role_prefix=f"capture-{sequence_number:04d}/",
+                            role_prefix=role_prefix,
                         )
                     )
                 captured.extend(output_sources)
@@ -1118,7 +1126,7 @@ class AnalysisRuntime:
                             native.size_bytes,
                             native.format,
                             native.producer,
-                            f"capture-{sequence_number:04d}/{native.role}",
+                            role_prefix + native.role,
                         )
                         captured.append(captured_native)
                         analysis_sources.append(captured_native)
@@ -1189,7 +1197,7 @@ class AnalysisRuntime:
                                 self._capture_console_output,
                                 oracle_receipt,
                                 provider_id=target.provider_id,
-                                role_prefix=f"capture-{sequence_number:04d}/oracle_",
+                                role_prefix=role_prefix + "oracle_",
                             )
                         )
                         captured.extend(oracle_sources)
