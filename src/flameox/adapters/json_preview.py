@@ -4,13 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from decimal import Decimal
-from pathlib import Path
 from typing import Any, BinaryIO
 
 from ijson.common import ObjectBuilder
 
 from flameox.adapters.json_events import checked_json_events
-from flameox.filesystem import open_binary
 from flameox.runtime_contracts import MAX_SAFE_JSON_INTEGER
 
 type Event = tuple[str, Any]
@@ -59,31 +57,30 @@ def _preview_events(stream: BinaryIO) -> Iterator[Event]:
         yield event, value
 
 
-def iter_json_rows(path: Path) -> Iterator[dict[str, Any]]:
+def iter_json_rows(stream: BinaryIO) -> Iterator[dict[str, Any]]:
     """Stream array elements, object sections, or a scalar root in document order."""
-    with open_binary(path) as stream:
-        events = _preview_events(stream)
-        first = next(events)
-        if first[0] == "start_array":
-            yield from _array_rows(events)
-        elif first[0] == "start_map":
-            for event, key in events:
-                if event == "end_map":
-                    break
-                first = next(events)
-                if first[0] == "start_array":
-                    for row in _array_rows(events):
-                        if "section" in row:
-                            row = {"value": row}
-                        yield {"section": key, **row}
-                elif first[0] == "start_map":
-                    for _ in _value_events(events, first):
-                        pass
-                    yield {"key": key, "value_type": "object"}
-                else:
-                    yield {"key": key, "value": first[1]}
-        else:
-            yield {"value": first[1]}
-        # Drive the parser through EOF so trailing garbage cannot look complete.
-        for _ in events:
-            raise ValueError("Unexpected trailing JSON value")
+    events = _preview_events(stream)
+    first = next(events)
+    if first[0] == "start_array":
+        yield from _array_rows(events)
+    elif first[0] == "start_map":
+        for event, key in events:
+            if event == "end_map":
+                break
+            first = next(events)
+            if first[0] == "start_array":
+                for row in _array_rows(events):
+                    if "section" in row:
+                        row = {"value": row}
+                    yield {"section": key, **row}
+            elif first[0] == "start_map":
+                for _ in _value_events(events, first):
+                    pass
+                yield {"key": key, "value_type": "object"}
+            else:
+                yield {"key": key, "value": first[1]}
+    else:
+        yield {"value": first[1]}
+    # Drive the parser through EOF so trailing garbage cannot look complete.
+    for _ in events:
+        raise ValueError("Unexpected trailing JSON value")

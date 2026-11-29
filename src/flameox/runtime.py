@@ -12,7 +12,7 @@ import tempfile
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
@@ -30,7 +30,6 @@ from packaging.version import InvalidVersion, Version
 
 from flameox import __version__
 from flameox.adapters.artifact_preview import iter_preview_rows
-from flameox.adapters.text_preview import iter_text_fragments
 from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
 from flameox.capture_outcome import (
@@ -128,6 +127,7 @@ from flameox.source_files import (
     NativeMember,
     NativeSource,
     copy_verified_file,
+    directory_files,
     hash_path_members,
     sha256_file,
     verify_source_identity,
@@ -2497,6 +2497,55 @@ class AnalysisRuntime:
             return members
         return None
 
+    @contextmanager
+    def _preview_rows(
+        self, source: NativeSource, *, text_fragment_chars: int | None
+    ) -> Iterator[Iterator[dict[str, Any]]]:
+        if source.directory_members is not None:
+            yield (
+                {"path": member.relative_path, "size_bytes": member.size_bytes}
+                for member in source.directory_members
+            )
+        elif source.directory_file_count is not None:
+            try:
+                members = directory_files(source.path, max_files=source.directory_file_count)
+            except RuntimeFailure as error:
+                raise RuntimeFailure(
+                    "MISSING_OR_CHANGED_INPUT",
+                    f"Directory changed before preview: {source.path}",
+                ) from error
+            yield (
+                {
+                    "path": item.relative_to(source.path).as_posix(),
+                    "size_bytes": item.stat().st_size,
+                }
+                for item in members
+            )
+        elif source.path.is_dir():
+            raise RuntimeFailure(
+                "MISSING_OR_CHANGED_INPUT", f"Input changed before preview: {source.path}"
+            )
+        elif source.format == "parquet":
+            from flameox.adapters.parquet import open_parquet
+
+            # The Arrow reader seeks, so give it a verified private snapshot.
+            self._prune_scratch(reserved_bytes=source.size_bytes, reserved_files=1)
+            with tempfile.TemporaryDirectory(prefix="parquet-preview-", dir=self.scratch) as job:
+                snapshot = Path(job) / "input.parquet"
+                copy_verified_file(source, snapshot)
+                with open_parquet(snapshot, batch_size=256) as parquet:
+                    yield parquet.rows
+        else:
+            with (
+                source.open_verified() as stream,
+                closing(
+                    iter_preview_rows(
+                        stream, source.format, text_fragment_chars=text_fragment_chars
+                    )
+                ) as rows,
+            ):
+                yield rows
+
     def _read_rows(
         self,
         sources: list[NativeSource],
@@ -2508,20 +2557,16 @@ class AnalysisRuntime:
         rows: list[dict[str, Any]] = []
         observed = 0
         for source in sources:
-            source_rows = (
-                iter_text_fragments(source.path, text_fragment_chars)
-                if text_fragment_chars is not None
-                else iter_preview_rows(source)
-            )
-            for row in source_rows:
-                if observed >= offset and len(rows) < limit:
-                    normalized = canonical_result_value(row)
-                    if "input_sha256" in normalized:
-                        normalized = {"value": normalized}
-                    rows.append({**normalized, "input_sha256": source.sha256})
-                observed += 1
-                if observed >= offset + limit + 1:
-                    return rows, observed, False
+            with self._preview_rows(source, text_fragment_chars=text_fragment_chars) as source_rows:
+                for row in source_rows:
+                    if observed >= offset and len(rows) < limit:
+                        normalized = canonical_result_value(row)
+                        if "input_sha256" in normalized:
+                            normalized = {"value": normalized}
+                        rows.append({**normalized, "input_sha256": source.sha256})
+                    observed += 1
+                    if observed >= offset + limit + 1:
+                        return rows, observed, False
         return rows, observed, True
 
     def _provider_analysis(
