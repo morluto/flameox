@@ -137,6 +137,32 @@ def test_pstats_rejects_invalid_measurements_before_projection(
 
 
 @pytest.mark.process
+@given(total=st.integers(0, 2**54), excess=st.integers(1, 255))
+@settings(max_examples=8, deadline=None)
+def test_pstats_rejects_primitive_calls_exceeding_total(total: int, excess: int) -> None:
+    from tempfile import TemporaryDirectory
+
+    key = ("app.py", 1, "work")
+    primitive = total + excess
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "profile.pstats"
+        source = PathSource(path=str(path), format="pstats")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            for operation, row in (
+                ("rank_cpu_hotspots", (primitive, total, 0, 0, {})),
+                ("inspect_cpu_callers", (total, total, 0, 0, {key: (total, primitive, 0, 0)})),
+            ):
+                path.write_bytes(marshal.dumps({key: row}))
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, [source], {})
+                assert failure.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
 @settings(max_examples=12, deadline=None)
 @given(
     base=st.integers(2**53, 2**60),

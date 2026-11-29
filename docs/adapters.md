@@ -73,6 +73,11 @@ generations, error text, endpoints, tools, payloads, and prefix-hash values.
 
 Pstats ranks integer call counts at native precision. On recursive cProfile edges, total calls
 include every invocation and primitive calls exclude recursive re-entry.
+V8 CPU profiles must form a single connected call tree. The reader identifies its root from
+child references, so the node array can be reordered. For pstats function and cProfile edge
+measurements, primitive calls are a subset of total calls. An inconsistent pair invalidates the
+profile before ranking or caller filtering.
+
 CPU hotspot metric selection applies only to pstats. Node, py-spy, and perf
 captures reject an explicit metric before running the workload; omit it to use
 the native fixed weight. Saved artifacts can be reanalyzed with corrected
