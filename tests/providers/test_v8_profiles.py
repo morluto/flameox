@@ -648,6 +648,15 @@ def test_native_v8_tree_attributes_each_sample_to_its_call_path(
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
             result = runtime.analyze("rank_cpu_hotspots", [PathSource(path=str(path))], {})
+            detached = {"id": node_count + 1, "callFrame": {"functionName": "detached"}}
+            path.write_text(
+                json.dumps({"samples": [i + 1 for i in samples], "nodes": [*nodes, detached]})
+            )
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze(
+                    "rank_cpu_hotspots", [PathSource(path=str(path), format="cpuprofile")], {}
+                )
+            assert failure.value.code == "DECODE_FAILURE"
         finally:
             runtime.close()
     assert result["blocks"][0]["values"]["sample_count"] == len(samples)
