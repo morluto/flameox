@@ -11,6 +11,16 @@ from typing import BinaryIO
 from flameox.filesystem import open_binary
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 
+# Request the offset explicitly. It delimits the symbol even when its name ends in
+# "+0x..." or " (inlined)". DSO names have no escaping in the default text format.
+PERF_SCRIPT_FIELDS = "event,ip,sym,symoff"
+_CALLCHAIN_FRAME = re.compile(
+    r"(?:0x)?[0-9a-fA-F]+ "
+    r"(?:(?P<symbol>.+)\+0x[0-9a-fA-F]+(?:/0x[0-9a-fA-F]+)?"
+    r"|(?P<unresolved>\[(?:unknown|(?:0x)?[0-9a-fA-F]+)\]|\(cookie\)))"
+    r"(?: \(inlined\))?"
+)
+
 _MAX_FRAMES = 100_000
 _MAX_LINE_BYTES = 256 * 1024
 
@@ -48,24 +58,19 @@ def _collapsed_leaves(stream: BinaryIO) -> Iterator[tuple[str, int]]:
 def _script_leaves(stream: BinaryIO) -> Iterator[tuple[str, int]]:
     leaf = None
     for raw in _lines(stream):
-        if not raw.strip() or not raw[0].isspace():
+        line = raw.strip()
+        if not line or line.endswith(":"):
             if leaf is not None:
                 yield leaf, 1
                 leaf = None
             continue
-        frame, separator, dso = raw.strip().rpartition(" (")
-        address, space, symbol = frame.partition(" ")
-        if (
-            not separator
-            or not dso.endswith(")")
-            or not space
-            or not re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", address)
-        ):
+        frame = _CALLCHAIN_FRAME.fullmatch(line)
+        if not raw[0].isspace() or frame is None:
             raise ProviderFailure(
                 "DECODE_FAILURE", "perf script returned an unsupported callchain frame"
             )
         if leaf is None:
-            leaf = re.sub(r"\+0x[0-9a-fA-F]+(?:/0x[0-9a-fA-F]+)?$", "", symbol) or "[unknown]"
+            leaf = frame["symbol"] or frame["unresolved"]
     if leaf is not None:
         yield leaf, 1
 

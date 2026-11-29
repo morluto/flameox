@@ -76,7 +76,7 @@ from flameox.providers.nsight_compute import NsightComputeProvider
 from flameox.providers.nsight_systems import NsightSystemsParquetProvider
 from flameox.providers.nvbench import NvbenchProvider
 from flameox.providers.otlp import OtlpProvider
-from flameox.providers.perf import rank_script_output
+from flameox.providers.perf import PERF_SCRIPT_FIELDS, rank_script_output
 from flameox.providers.perfetto import PerfettoProvider
 from flameox.providers.preparation import ProviderDependencies
 from flameox.providers.reliability import ReliabilityProvider
@@ -2822,7 +2822,7 @@ class AnalysisRuntime:
             "perf", cwd=source.path.parent, environment=dict(os.environ)
         )
         provider_version = binding.identity.sha256
-        key = (source.sha256, f"perf-script:{provider_version}")
+        key = (source.sha256, f"perf-script:{PERF_SCRIPT_FIELDS}:{provider_version}")
         cached = self.scratch_artifacts.get(key)
         if cached is not None and cached.is_file():
             self.scratch_artifacts.move_to_end(key)
@@ -2831,7 +2831,14 @@ class AnalysisRuntime:
         conversion_root = self.scratch / "conversions"
         conversion_root.mkdir(exist_ok=True)
         request = ExecutionRequest(
-            argv=(str(binding.invocation_path), "script", "--input", str(source.path)),
+            argv=(
+                str(binding.invocation_path),
+                "script",
+                "--fields",
+                PERF_SCRIPT_FIELDS,
+                "--input",
+                str(source.path),
+            ),
             executable_binding=binding,
             cwd=source.path.parent,
             environment_allowlist=("PATH",),
