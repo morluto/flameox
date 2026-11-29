@@ -442,7 +442,8 @@ def test_experiment_rejects_changed_oracle_or_capture_bytes(tmp_path: Path, muta
     anyio.run(exercise)
 
 
-def test_experiment_runs_bounded_cases_and_semantic_oracle(tmp_path: Path) -> None:
+@pytest.mark.parametrize("clipped", [False, True])
+def test_experiment_runs_bounded_cases_and_semantic_oracle(tmp_path: Path, clipped: bool) -> None:
     async def exercise() -> None:
         runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
         try:
@@ -453,11 +454,12 @@ def test_experiment_runs_bounded_cases_and_semantic_oracle(tmp_path: Path) -> No
                     provider_id="direct",
                 ),
                 "preview_artifact",
+                limits=RequestLimits(max_input_bytes=1024) if clipped else None,
                 experiment=ExperimentDesign(
                     cases=[
                         ExperimentCase(
                             name="baseline",
-                            argv=[sys.executable, "-c", "print('baseline')"],
+                            argv=[sys.executable, "-c", "print('baseline' * 160)"],
                         ),
                         ExperimentCase(
                             name="candidate",
@@ -480,6 +482,8 @@ def test_experiment_runs_bounded_cases_and_semantic_oracle(tmp_path: Path) -> No
                     ],
                 ),
             )
+            if clipped:
+                assert result["analysis_failure"]["code"] == "LIMIT_EXCEEDED"
             executions = result["capture"]["executions"]
             assert {item["case"] for item in executions} == {"baseline", "candidate"}
             assert all(item["semantic_oracle"]["status"] == "passed" for item in executions)
@@ -500,9 +504,9 @@ def test_experiment_runs_bounded_cases_and_semantic_oracle(tmp_path: Path) -> No
             assert result["blocks"][-2]["values"]["semantic_oracle_input_scope"] == (
                 "capture_process_console"
             )
-            if estimate is None:
-                expected = "inconclusive"
-            elif abs(estimate) <= 0:
+            times = {e["case"]: e["wall_time_ns"] for e in executions}
+            assert estimate == times["candidate"] - times["baseline"]
+            if estimate == 0:
                 expected = "within_threshold"
             elif estimate < 0:
                 expected = "practically_improved"

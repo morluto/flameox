@@ -7,7 +7,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from flameox.canonical import digest_model
+from flameox.canonical import canonical_identity_bytes, digest_model
 from flameox.filesystem import open_binary
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.providers.inference_comparison import compare_inference_metric
@@ -91,7 +91,8 @@ class AIPerfProvider:
                 for row in rows
             ]
             identity["workload"] = digest_model(
-                workload, projection="flameox.inference.workload/v1"
+                sorted(workload, key=canonical_identity_bytes),
+                projection="flameox.inference.workload/v2",
             )
         return ProviderAnalysis(
             provider_id="aiperf",
