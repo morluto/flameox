@@ -23,6 +23,7 @@ from flameox.runtime_contracts import (
     ExperimentDesign,
     RequestLimits,
     WorkloadBudget,
+    RuntimeFailure,
 )
 
 
@@ -268,6 +269,15 @@ def test_zero_exit_output_limit_is_preserved_as_failed_capture(
             ):
                 with pytest.raises(ValidationError):
                     CaptureRequest.model_validate(request | mutation)
+            if noisy_oracle:
+                path = next((tmp_path / "evidence" / "evidence").rglob("manifest.json"))
+                stored_bytes = path.read_bytes()
+                original = b'"practical_threshold":1000000000000000100'
+                assert original in stored_bytes
+                path.write_bytes(stored_bytes.replace(original, original[:-1] + b"1"))
+                with pytest.raises(RuntimeFailure) as failure:
+                    reopened.read_evidence(evidence_id)
+                assert failure.value.code == "REPOSITORY_CORRUPTION"
         finally:
             reopened.close()
 

@@ -250,8 +250,13 @@ class AnalysisRuntime:
         self._protected_sources: set[Path] = set()
         self._capture_reservations: dict[Path, tuple[int, int]] = {}
         self._request_lock = anyio.Lock()
+        self._active_preparations = 0
         self.dependencies = ProviderDependencies(
-            self.broker, self.scratch, limits=self.limits, state_lock=self._request_lock
+            self.broker,
+            self.scratch,
+            limits=self.limits,
+            state_lock=self._request_lock,
+            preparation_scope=self._prepare_in_session,
         )
 
     @property
@@ -278,11 +283,25 @@ class AnalysisRuntime:
             group.start_soon(execute)
         return result.result()
 
+    @contextmanager
+    def _prepare_in_session(self) -> Iterator[None]:
+        """Keep scratch alive while installers run outside the request lock."""
+        self._require_active_session()
+        self._active_preparations += 1
+        try:
+            yield
+        finally:
+            self._active_preparations -= 1
+
     def close(self) -> None:
         """Expire the session after its requests settle. A failed cleanup can be retried."""
         if self._session_state is _SessionState.CLOSED:
             return
-        if self._request_lock.statistics().locked or self._capture_reservations:
+        if (
+            self._request_lock.statistics().locked
+            or self._capture_reservations
+            or self._active_preparations
+        ):
             raise RuntimeFailure("SESSION_BUSY", "Finish or cancel active requests before closing")
         self._session_state = _SessionState.CLOSING
         self.analyses.clear()
@@ -2346,39 +2365,20 @@ class AnalysisRuntime:
     def _materialize_evidence_bundle(self, selection: EvidenceSelection) -> NativeSource:
         destination = self._evidence_destination(selection)
         key = (selection.evidence_id, f"evidence:{selection.source.role}")
-        if not destination.exists():
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            stage = Path(
-                tempfile.mkdtemp(prefix=f"{destination.name}.partial-", dir=destination.parent)
-            )
-            try:
-                for relative, artifact in selection.members:
-                    assert relative is not None
-                    target = stage / relative
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    try:
-                        copy_verified_file(artifact, target)
-                    except RuntimeFailure as error:
-                        raise self._repository_failure(
-                            RepositoryError("REPOSITORY_CORRUPTION", error.message)
-                        ) from error
-                stage.rename(destination)
-            finally:
-                if stage.exists():
-                    shutil.rmtree(stage)
-        self.scratch_artifacts[key] = destination
-        self.scratch_artifacts.move_to_end(key)
         source = selection.source
         try:
-            digest, size, _ = hash_path(
-                destination, max_bytes=source.size_bytes, max_files=len(selection.members)
-            )
-            if (digest, size) != (source.sha256, source.size_bytes):
-                raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", "Evidence materialization changed")
-        except (OSError, RuntimeFailure) as error:
-            raise self._repository_failure(
-                RepositoryError("REPOSITORY_CORRUPTION", "Evidence materialization is invalid.")
+            if not destination.exists():
+                self._stage_evidence_bundle(selection, destination)
+            elif not self._matches_bundle(destination, selection):
+                raise self._repository_failure(
+                    RepositoryError("REPOSITORY_CORRUPTION", "Evidence materialization is invalid.")
+                )
+        except OSError as error:
+            raise RuntimeFailure(
+                "IO_FAILURE", "Could not materialize the preserved directory in session scratch."
             ) from error
+        self.scratch_artifacts[key] = destination
+        self.scratch_artifacts.move_to_end(key)
         return NativeSource(
             destination,
             source.sha256,
@@ -2387,6 +2387,41 @@ class AnalysisRuntime:
             source.producer,
             source.role,
         )
+
+    def _stage_evidence_bundle(self, selection: EvidenceSelection, destination: Path) -> None:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(
+            prefix=f"{destination.name}.partial-", dir=destination.parent
+        ) as directory:
+            stage = Path(directory)
+            for relative, artifact in selection.members:
+                assert relative is not None
+                target = stage / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    copy_verified_file(artifact, target)
+                except RuntimeFailure as error:
+                    raise self._repository_failure(
+                        RepositoryError("REPOSITORY_CORRUPTION", error.message)
+                    ) from error
+            # A volume can silently coalesce distinct directory names.
+            if not self._matches_bundle(stage, selection):
+                raise RuntimeFailure(
+                    "IO_FAILURE", "Scratch cannot represent the preserved directory layout."
+                )
+            stage.rename(destination)
+
+    def _matches_bundle(self, path: Path, selection: EvidenceSelection) -> bool:
+        source = selection.source
+        try:
+            identity = hash_path(
+                path, max_bytes=source.size_bytes, max_files=len(selection.members)
+            )
+        except RuntimeFailure as error:
+            raise self._repository_failure(
+                RepositoryError("REPOSITORY_CORRUPTION", "Evidence materialization is invalid.")
+            ) from error
+        return identity == (source.sha256, source.size_bytes, len(selection.members))
 
     def _read_rows(
         self,
@@ -2664,6 +2699,16 @@ class AnalysisRuntime:
             operation, source.path, source.format, arguments, max_rows=max_rows
         )
 
+    @staticmethod
+    def _conversion_key(
+        source: NativeSource, decoder: str, limits: RequestLimits
+    ) -> tuple[str, str]:
+        # A warm session must enforce the same decoder budgets as a cold request.
+        return (
+            source.sha256,
+            f"{decoder}:{limits.timeout_seconds}:{limits.max_memory_bytes}:{limits.max_output_bytes}",
+        )
+
     def _perf_data_hotspots(
         self, source: NativeSource, limits: RequestLimits, *, max_rows: int
     ) -> ProviderAnalysis:
@@ -2671,7 +2716,9 @@ class AnalysisRuntime:
             "perf", cwd=source.path.parent, environment=dict(os.environ)
         )
         provider_version = binding.identity.sha256
-        key = (source.sha256, f"perf-script:{PERF_SCRIPT_FIELDS}:{provider_version}")
+        key = self._conversion_key(
+            source, f"perf-script:{PERF_SCRIPT_FIELDS}:{provider_version}", limits
+        )
         cached = self.scratch_artifacts.get(key)
         if cached is not None and cached.is_file():
             self.scratch_artifacts.move_to_end(key)
@@ -2744,7 +2791,7 @@ class AnalysisRuntime:
             exporter.value, cwd=source.path.parent, environment=dict(os.environ)
         )
         version = binding.identity.sha256
-        key = (source.sha256, f"{exporter.value}:{version}")
+        key = self._conversion_key(source, f"{exporter.value}:{version}", limits)
         cached = self.scratch_artifacts.get(key)
         if cached is not None:
             exported = exporter.output(cached)

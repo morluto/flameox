@@ -124,7 +124,7 @@ class WorkerApplication[RequestT, ResponseT]:
     handler: Callable[[RequestT, Path], ResponseT]
     invalid_failure: WorkerFailureKind
     invalid_message: str
-    caught: tuple[type[BaseException], ...]
+    caught: tuple[type[Exception], ...]
 
 
 def worker_failure_error_code(kind: WorkerFailureKind) -> ErrorCode:
@@ -156,47 +156,51 @@ def run_typed_worker[RequestT, ResponseT](
         return 2
     if envelope.implementation != application.definition.implementation:
         return 2
+    outgoing = _execute_request(application, envelope, arguments.request.parent)
+    _write_typed_response(arguments.response, outgoing)
+    return int(isinstance(outgoing, WorkerFailed))
+
+
+def _execute_request[RequestT, ResponseT](
+    application: WorkerApplication[RequestT, ResponseT], envelope: WorkerRequestEnvelope, root: Path
+) -> TypedWorkerResponse:
+    def failed(kind: WorkerFailureKind, message: str) -> WorkerFailed:
+        return WorkerFailed(
+            request_id=envelope.request_id,
+            operation=envelope.operation,
+            implementation=envelope.implementation,
+            failure=TypedWorkerFailure(kind=kind, message=_bounded_message(message)),
+        )
+
     try:
         request = application.definition.request.validate_python(envelope.payload)
-        response = application.handler(request, arguments.request.parent)
-        validated = application.definition.response.validate_python(response)
-        response_payload = cast(
-            JsonValue,
-            application.definition.response.dump_python(validated, mode="json"),
+    except ValidationError:
+        return failed(
+            WorkerFailureKind.INVALID_REQUEST, "Payload does not match the worker request"
         )
-        outgoing: TypedWorkerResponse = WorkerSucceeded(
-            request_id=envelope.request_id,
-            operation=envelope.operation,
-            implementation=envelope.implementation,
-            payload=response_payload,
-        )
-        exit_code = 0
+
+    decoder_errors: tuple[type[Exception], ...] = (ValidationError, *application.caught)
+    try:
+        response = application.handler(request, root)
     except DomainError as exc:
-        outgoing = WorkerFailed(
+        return failed(_failure_kind(exc.code), exc.message)
+    except decoder_errors as exc:
+        return failed(
+            application.invalid_failure, f"{application.invalid_message}: {type(exc).__name__}"
+        )
+
+    try:
+        validated = application.definition.response.validate_python(response)
+        return WorkerSucceeded(
             request_id=envelope.request_id,
             operation=envelope.operation,
             implementation=envelope.implementation,
-            failure=TypedWorkerFailure(
-                kind=_failure_kind(exc.code),
-                message=_bounded_message(exc.message),
+            payload=cast(
+                JsonValue, application.definition.response.dump_python(validated, mode="json")
             ),
         )
-        exit_code = 1
-    except Exception as exc:
-        if not isinstance(exc, (ValidationError, *application.caught)):
-            raise
-        outgoing = WorkerFailed(
-            request_id=envelope.request_id,
-            operation=envelope.operation,
-            implementation=envelope.implementation,
-            failure=TypedWorkerFailure(
-                kind=application.invalid_failure,
-                message=_bounded_message(f"{application.invalid_message}: {type(exc).__name__}"),
-            ),
-        )
-        exit_code = 1
-    _write_typed_response(arguments.response, outgoing)
-    return exit_code
+    except ValueError:
+        return failed(WorkerFailureKind.OUTPUT_INVALID, "Result does not match the worker response")
 
 
 def _failure_kind(code: ErrorCode) -> WorkerFailureKind:

@@ -79,6 +79,9 @@ positive input values is explicitly inconclusive rather than falling back to a g
 summary. The fit describes the measured range; it does not establish asymptotic complexity or a
 causal performance change.
 
+For pyperf, the selected axis comes from each run’s native metadata. Runs with different
+coordinates remain separate when they use the same benchmark name and loop count.
+
 Scaling uses stable positive means to avoid overflow from adding finite samples before averaging.
 It omits measurements outside its finite numeric range and reports the omission; a series without
 enough remaining points is inconclusive. Benchmark comparison returns a typed `LIMIT_EXCEEDED`
@@ -88,6 +91,8 @@ Flameox benchmark exports and pyperf keep exact sums through aggregation, includ
 count measurements above the JSON safe-integer range.
 
 For a PyTorch benchmark capture, the SDK reads the same limits advertised by the capture tool.
+The host timer synchronizes the current PyTorch accelerator before each clock reading when one
+is available. The series records this as `device_synchronize`, including on MPS.
 Integral JSON numbers such as `2.0` are valid sample and thread counts. Enabling CUDA-event
 timing adds a device series alongside the host series.
 
