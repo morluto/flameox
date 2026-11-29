@@ -148,6 +148,11 @@ Memray attributes selected allocation records to their recorded Python frames. S
 without a Python stack contribute to native byte totals and mark frame attribution incomplete.
 The metrics report both the number of these records and their bytes for the requested ranking.
 
+For coverage.py, `line_count` and `arc_count` count distinct line and branch-arc observations
+per file and measurement context. An arc executed under two contexts produces two rows carrying
+their native context names. Rows from the default unnamed context use `null`. The counts cover
+the full input when only a page of rows is returned.
+
 ## Input and output ownership
 
 Handlers receive resolved paths, exact digests, explicit format/producer hints,
