@@ -132,6 +132,8 @@ class _Document:
     analyzers_omitted_count: int = 0
     analyzer_truncation_count: int = 0
     exit_codes: set[int] = field(default_factory=set)
+    unsuccessful_invocations: int = 0
+    invalid_invocation_status: bool = False
 
 
 @dataclass(slots=True)
@@ -305,15 +307,8 @@ def _consume_document_event(
     if prefix == ("runs", None, "tool", "driver", "version"):
         _set_run_text(document.current_run, "version", event, value)
         return True
-    if prefix == ("runs", None, "invocations", None, "exitCode"):
-        exit_code = _integer(value) if event == "number" else None
-        if (
-            exit_code is not None
-            and exit_code >= 0
-            and document.current_run is not None
-            and len(document.exit_codes) < 2
-        ):
-            document.exit_codes.add(exit_code)
+    if prefix[:-1] == ("runs", None, "invocations", None):
+        _observe_invocation_field(document, prefix[-1], event, value)
         return True
     if prefix == _RESULT_PREFIX and event == "start_map":
         assert document.current_run is not None
@@ -325,6 +320,20 @@ def _consume_document_event(
         document.current_run.result_count += 1
         return True
     return False
+
+
+def _observe_invocation_field(
+    document: _Document, name: str | None, event: str, value: object
+) -> None:
+    if name == "executionSuccessful":
+        if event != "boolean":
+            document.invalid_invocation_status = True
+        elif value is False:
+            document.unsuccessful_invocations += 1
+    elif name == "exitCode" and event == "number" and len(document.exit_codes) < 2:
+        code = _integer(value)
+        if code is not None:
+            document.exit_codes.add(code)
 
 
 def _finish_run(document: _Document, normalization: _Normalization) -> None:
@@ -396,11 +405,23 @@ def _normalize_document(
             f"fields truncated to {_MAX_ANALYZER_FIELD_LENGTH} characters."
         )
     exit_status = next(iter(document.exit_codes)) if len(document.exit_codes) == 1 else None
+    if document.unsuccessful_invocations:
+        limitations.append(
+            f"{document.unsuccessful_invocations} SARIF invocation(s) reported unsuccessful "
+            "execution."
+        )
+    if document.invalid_invocation_status:
+        limitations.append("SARIF invocation executionSuccessful must be a boolean.")
     if len(document.exit_codes) > 1:
         limitations.append("SARIF runs reported multiple analyzer exit statuses.")
     return SarifParseResult(
         supported=True,
-        complete=parse_error is None and document.root is _RootPhase.CLOSED,
+        complete=(
+            parse_error is None
+            and document.root is _RootPhase.CLOSED
+            and document.unsuccessful_invocations == 0
+            and not document.invalid_invocation_status
+        ),
         candidates=tuple(normalization.candidates),
         analyzers=tuple(document.analyzers),
         exit_status=exit_status,

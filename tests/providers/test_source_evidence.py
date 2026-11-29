@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
@@ -437,3 +438,46 @@ def test_streaming_locations_keep_literal_keys_and_array_edges_distinct(
     encoded = json.dumps(document).encode()
     assert list(json_items(BytesIO(encoded), (*location, None))) == items
     assert list(json_items(BytesIO(encoded), (keys[-1] + ".item", None))) == [False, "other"]
+
+
+@given(
+    outcomes=st.lists(st.tuples(st.booleans(), st.integers(-128, 127)), min_size=1, max_size=5),
+    has_finding=st.booleans(),
+)
+@example(outcomes=[(False, -9)], has_finding=False)
+@example(outcomes=[(True, -9)], has_finding=True)
+@example(outcomes=[("true", 0)], has_finding=True)
+@example(outcomes=[(False, 0), (True, 1)], has_finding=True)
+@settings(max_examples=25, deadline=None)
+def test_sarif_preserves_signed_status_and_failed_invocation_evidence(
+    outcomes: list[tuple[bool | str, int]], has_finding: bool
+) -> None:
+    finding = {
+        "message": {"text": "candidate"},
+        "locations": [{"physicalLocation": {"artifactLocation": {"uri": "app.py"}}}],
+    }
+    runs = [
+        {
+            "tool": {"driver": {"name": "scanner"}},
+            "invocations": [{"executionSuccessful": success, "exitCode": code}],
+            "results": [finding] if has_finding else [],
+        }
+        for success, code in outcomes
+    ]
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / "invocations.sarif"
+        source.write_text(json.dumps({"version": "2.1.0", "runs": runs}))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "inspect_performance_candidates", [PathSource(path=str(source))], {}
+            )
+        finally:
+            runtime.close()
+    codes = {code for _, code in outcomes}
+    assert result["blocks"][0]["values"]["exit_status"] == (
+        codes.pop() if len(codes) == 1 else None
+    )
+    assert len(result["blocks"][1]["rows"]) == (len(runs) if has_finding else 0)
+    assert result["coverage"]["complete"] is all(success is True for success, _ in outcomes)
