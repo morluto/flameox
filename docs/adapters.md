@@ -169,6 +169,11 @@ Trace windows include instants at the start and exclude instants at the end. Pos
 spans and slices match when their intervals overlap. Perfetto counts matching rows before paging.
 For PyTorch, `source_slice_count` counts all positive-duration slices and `pytorch_event_count`
 counts the subset matching the PyTorch selection.
+Trace and PyTorch slice rows report `input_shapes_status`. With `text`, `input_shapes`
+contains the exported string. With `indexed_only`, Perfetto exposes dimensions but drops
+empty arrays, so full argument shapes and scalar positions require the native trace.
+With `unavailable`, Perfetto exposes no shape values. This includes both absent arguments
+and arrays made up entirely of empty arrays.
 
 Nsight Systems CUDA runtime, driver, and synchronization tables feed `summarize_trace_operations`.
 `inspect_gpu_launches` selects device kernel and memory activity; CUDA API calls and profiler overhead

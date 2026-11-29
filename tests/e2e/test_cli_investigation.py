@@ -19,6 +19,8 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import stdio_client
 from mcp_types import TextContent
 
+from flameox.repository import EvidenceRepository
+
 pytestmark = [pytest.mark.e2e, pytest.mark.process]
 
 
@@ -654,6 +656,13 @@ def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(
                 "inspect_evidence", {"evidence_id": payload["preserved"]["evidence_id"]}
             )
             assert inspected.structured_content is not None
+            source = inspected.structured_content["analysis_sources"][0]
+            native = EvidenceRepository(store, "reader").select_source(
+                source["evidence_id"], selector=source["artifact_selector"]
+            )
+            trace = json.loads(native.members[0][1].path.read_bytes())
+            mm = next(event for event in trace["traceEvents"] if event["name"] == "aten::mm")
+            assert mm["args"]["Input Dims"] == [[64, 64], [64, 64]]
             for tool in (
                 "summarize_trace",
                 "inspect_trace_call_graph",
@@ -670,6 +679,13 @@ def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(
                 assert replayed.structured_content["blocks"][1]["rows"]
                 if tool == "summarize_pytorch_trace":
                     assert replayed.structured_content["blocks"] == payload["blocks"]
+                    multiply = next(
+                        row
+                        for row in replayed.structured_content["blocks"][1]["rows"]
+                        if row["name"] == "aten::mm"
+                    )
+                    assert multiply["input_shapes"] is None
+                    assert multiply["input_shapes_status"] == "indexed_only"
                 assert marker.read_text() == "run\n"
 
     anyio.run(exercise)
