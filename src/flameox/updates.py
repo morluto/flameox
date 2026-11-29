@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from urllib.error import URLError
+from http.client import HTTPException
 from urllib.request import Request, urlopen
 
 from packaging.version import InvalidVersion, Version
@@ -45,7 +45,7 @@ def latest_release_version() -> str:
         if Version(version).is_prerelease or Version(version).is_devrelease:
             raise ValueError("latest release is not stable")
         return version
-    except (OSError, URLError, ValueError, KeyError, TypeError, RecursionError) as error:
+    except (OSError, HTTPException, ValueError, KeyError, TypeError, RecursionError) as error:
         raise SetupFailure(
             f"Could not check the latest Flameox release on PyPI: {error}. "
             "Retry, or select a release with --version."

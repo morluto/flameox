@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import io
 import json
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.error import URLError
 
 import json5
 import pytest
@@ -258,15 +259,36 @@ def test_release_check_validates_pypi_response(
             latest_release_version()
 
 
-def test_release_check_reports_offline_failure_without_changing_configuration(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "wire",
+    [b"", b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n{"info":'],
+    ids=["closed-before-headers", "closed-during-chunk"],
+)
+def test_update_reports_interrupted_release_lookup_before_changing_configuration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wire: bytes
 ) -> None:
-    def offline(*_args: object, **_kwargs: object) -> None:
-        raise URLError("offline")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    (config,) = apply_client_setup(plan_client_setup([SetupClient.CURSOR], []))
+    original = config.path.read_bytes()
 
-    monkeypatch.setattr("flameox.updates.urlopen", offline)
-    with pytest.raises(SetupFailure, match="--version"):
-        latest_release_version()
+    class InterruptedResponse(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.wfile.write(wire)
+
+    with HTTPServer(("127.0.0.1", 0), InterruptedResponse) as server, ThreadPoolExecutor() as pool:
+        server.timeout = 3
+        monkeypatch.setattr(
+            "flameox.updates.LATEST_RELEASE_URL", f"http://127.0.0.1:{server.server_port}/"
+        )
+        request = pool.submit(server.handle_request)
+        result = CliRunner().invoke(app, ["update", "--client", "cursor"])
+        request.result(timeout=3)
+
+    assert result.exit_code == 2, result.exception
+    assert "Could not check the latest Flameox release" in result.output
+    assert "--version" in result.output
+    assert config.path.read_bytes() == original
 
 
 @pytest.mark.parametrize("client", [SetupClient.CODEX, SetupClient.OPENCODE])
