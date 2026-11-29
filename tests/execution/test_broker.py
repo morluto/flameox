@@ -269,36 +269,40 @@ async def test_scope_cancellation_across_transport_acquisition(
     )
     loop = asyncio.get_running_loop()
     connect_pipe = loop.connect_read_pipe
-    with anyio.fail_after(8), anyio.CancelScope() as scope:
+    receipt: ProcessCancelledError | None = None
+    try:
+        with anyio.fail_after(8), anyio.CancelScope() as scope:
 
-        async def cancel_at_pipe_handoff[P: asyncio.BaseProtocol](
-            factory: Callable[[], P], pipe: object
-        ) -> tuple[asyncio.ReadTransport, P]:
-            # The OS child is running while the broker still awaits its Process handle.
-            await wait_for_pid_file(child_pid)
-            scope.cancel()
-            return await connect_pipe(factory, pipe)
+            async def cancel_at_pipe_handoff[P: asyncio.BaseProtocol](
+                factory: Callable[[], P], pipe: object
+            ) -> tuple[asyncio.ReadTransport, P]:
+                # The OS child is running while the broker still awaits its Process handle.
+                await wait_for_pid_file(child_pid)
+                scope.cancel()
+                return await connect_pipe(factory, pipe)
 
-        monkeypatch.setattr(loop, "connect_read_pipe", cancel_at_pipe_handoff)
-        if before_launch:
-            scope.cancel()
-        try:
-            with pytest.raises(ProcessCancelledError) as cancelled:
-                await SubprocessBroker().run(request(tmp_path, "-c", program, timeout_seconds=None))
-            result = cancelled.value.process
-            assert result.cancellation_cause is ProcessCancellationCause.CALLER_CANCELLED
-            assert result.cleanup_complete is True
+            monkeypatch.setattr(loop, "connect_read_pipe", cancel_at_pipe_handoff)
             if before_launch:
-                assert result.termination.kind == "unreported"
-                assert not root_pid.exists() and not child_pid.exists()
-            else:
-                assert result.termination.kind == "signalled"
-                assert not process_is_alive(int(root_pid.read_text()))
-                assert not process_is_alive(int(child_pid.read_text()))
-        finally:
-            for path in (root_pid, child_pid):
-                if path.exists() and process_is_alive(pid := int(path.read_text())):
-                    os.kill(pid, signal.SIGKILL)
+                scope.cancel()
+            try:
+                await SubprocessBroker().run(request(tmp_path, "-c", program, timeout_seconds=None))
+            except ProcessCancelledError as error:
+                receipt = error
+        assert receipt is not None, "broker cancellation must report the process outcome"
+        result = receipt.process
+        assert result.cancellation_cause is ProcessCancellationCause.CALLER_CANCELLED
+        assert result.cleanup_complete is True
+        if before_launch:
+            assert result.termination.kind == "unreported"
+            assert not root_pid.exists() and not child_pid.exists()
+        else:
+            assert result.termination.kind == "signalled"
+            assert not process_is_alive(int(root_pid.read_text()))
+            assert not process_is_alive(int(child_pid.read_text()))
+    finally:
+        for path in (root_pid, child_pid):
+            if path.exists() and process_is_alive(pid := int(path.read_text())):
+                os.kill(pid, signal.SIGKILL)
 
 
 @pytest.mark.anyio
