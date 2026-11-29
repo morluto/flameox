@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import anyio
 import pytest
@@ -609,6 +610,79 @@ def test_rescue_retry_requires_the_original_publication_episode(tmp_path: Path) 
         )
     finally:
         runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("plain_first", [False, True])
+def test_capture_and_plain_analysis_own_their_evidence(tmp_path: Path, plain_first: bool) -> None:
+    store = tmp_path / "store"
+    source_path = tmp_path / "captured-path"
+    workload = (
+        "import os; from pathlib import Path; from flameox.sdk import observe; "
+        "Path('captured-path').write_text(os.environ['FLAMEOX_OBSERVATIONS_PATH']); "
+        "observe('request.completed', status='ok')"
+    )
+
+    async def exercise() -> dict[str, str]:
+        runtime = AnalysisRuntime(evidence_directory=store)
+        early_plain_ref: str | None = None
+
+        def analyze_native() -> dict[str, Any]:
+            return runtime.analyze(
+                "summarize_failures",
+                [
+                    PathSource(
+                        path=source_path.read_text(), format="observations", producer="observations"
+                    )
+                ],
+                {},
+            )
+
+        async def progress(current: int, total: int, _message: str) -> None:
+            nonlocal early_plain_ref
+            if plain_first and current == total:
+                plain = analyze_native()
+                early_plain_ref = runtime.preserve_evidence(plain["analysis_id"])["evidence_id"]
+
+        try:
+            capture = await runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=[sys.executable, "-c", workload],
+                    cwd=str(tmp_path),
+                    provider_id="observations",
+                ),
+                "summarize_failures",
+                progress=progress,
+            )
+            plain = analyze_native()
+            assert plain["analysis_id"] != capture["analysis_id"]
+            assert plain["capture"] is None
+            assert capture["capture"]["executions"][0]["workload_returncode"] == 0
+            assert plain["blocks"] == capture["blocks"]
+            capture_ref = runtime.preserve_evidence(capture["analysis_id"])["evidence_id"]
+            plain_ref = runtime.preserve_evidence(plain["analysis_id"])["evidence_id"]
+            if plain_first:
+                assert early_plain_ref == plain_ref
+            return {"capture": capture_ref, "analysis": plain_ref}
+        finally:
+            runtime.close()
+
+    refs = anyio.run(exercise)
+    assert refs["analysis"] != refs["capture"]
+    replay = AnalysisRuntime(evidence_directory=store)
+    try:
+        for kind, evidence_id in refs.items():
+            projection = replay.read_evidence_agent_projection(evidence_id)
+            assert projection["body"]["evidence_kind"] == kind
+            assert (projection["body"]["capture_request"] is not None) == (kind == "capture")
+            result = replay.analyze(
+                "summarize_failures",
+                [EvidenceSource.model_validate(item) for item in projection["analysis_sources"]],
+                {},
+            )
+            assert result["capture"] is None
+    finally:
+        replay.close()
 
 
 @pytest.mark.parametrize("format_name", ["pytest", "observations"])
