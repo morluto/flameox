@@ -793,3 +793,66 @@ def test_trace_processor_launches_and_answers_a_native_query() -> None:
             assert result["blocks"][1]["rows"] == []
         finally:
             runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Exercises POSIX process sessions")
+def test_trace_processor_query_succeeds_when_the_decoder_writes_large_stderr() -> None:
+    pytest.importorskip("perfetto")
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        executable = root / "trace_processor"
+        executable.write_text(
+            "\n".join(
+                (
+                    f"#!{sys.executable}",
+                    "import os",
+                    "import sys",
+                    "from http.server import BaseHTTPRequestHandler, HTTPServer",
+                    "import psutil",
+                    "from perfetto.trace_processor.platform import PlatformDelegate",
+                    "from perfetto.trace_processor.protos import ProtoFactory",
+                    "parent = psutil.Process(os.getppid())",
+                    "assert 'flameox.workers.perfetto' in parent.cmdline()",
+                    "PROTOS = ProtoFactory(PlatformDelegate())",
+                    "class Handler(BaseHTTPRequestHandler):",
+                    "    def log_message(self, *_args: object) -> None:",
+                    "        return",
+                    "    def _reply(self, payload: bytes) -> None:",
+                    "        self.send_response(200)",
+                    "        self.send_header('Content-Length', str(len(payload)))",
+                    "        self.end_headers()",
+                    "        self.wfile.write(payload)",
+                    "    def do_POST(self) -> None:",
+                    "        length = int(self.headers.get('Content-Length', '0'))",
+                    "        self.rfile.read(length)",
+                    "        if self.path == '/query':",
+                    "            result = PROTOS.QueryResult()",
+                    "            result.batch.add().is_last_batch = True",
+                    "        else:",
+                    "            result = PROTOS.AppendTraceDataResult()",
+                    "        self._reply(result.SerializeToString())",
+                    "    def do_GET(self) -> None:",
+                    "        self._reply(b'')",
+                    "server = HTTPServer(('127.0.0.1', 0), Handler)",
+                    "sys.stderr.write('y' * (1024 * 1024))",
+                    "sys.stderr.flush()",
+                    "server.serve_forever()",
+                    "",
+                )
+            )
+        )
+        executable.chmod(0o755)
+        patch.setenv("FLAMEOX_TRACE_PROCESSOR", str(executable))
+        artifact = root / "trace.json"
+        artifact.write_text('{"traceEvents":[]}')
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "summarize_trace",
+                [PathSource(path=str(artifact), format="chrome-trace")],
+                {},
+            )
+            assert result["blocks"][1]["rows"] == []
+        finally:
+            runtime.close()
