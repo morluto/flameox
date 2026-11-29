@@ -665,3 +665,77 @@ def test_budget_counts_only_owned_regular_files(tmp_path: Path, layout: str) -> 
     assert summary is not None
     assert summary.writable_root_growth_bytes == {str(output): expected}
     assert summary.staging_growth_bytes == (0 if layout == "same" else 41)
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX process groups and reparenting")
+@settings(max_examples=4, deadline=None)
+@given(exit_code=st.integers(0, 15))
+async def test_cancellation_settles_a_reparented_group_member(exit_code: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        pid_path = root / "reparented.pid"
+        program = """
+import os, signal, sys, time
+from pathlib import Path
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(int(sys.argv[1])))
+Path('ready').touch()
+while not Path('launch').exists():
+    time.sleep(.005)
+
+parent = os.fork()
+if parent == 0:
+    reaper = os.getpid()
+    child = os.fork()
+    if child == 0:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        with open(os.devnull, 'wb') as sink:
+            os.dup2(sink.fileno(), 1)
+            os.dup2(sink.fileno(), 2)
+        while os.getppid() == reaper:
+            time.sleep(.005)
+        Path('reparented.pid').write_text(str(os.getpid()))
+        time.sleep(20)
+        os._exit(0)
+    os._exit(0)
+os.waitpid(parent, 0)
+time.sleep(20)
+"""
+        execution = request(
+            root,
+            "-c",
+            program,
+            str(exit_code),
+            timeout_seconds=None,
+            resource_policy=ResourcePolicy(
+                filesystem_path=root, minimum_free_bytes=0, sampling_interval_ms=10_000
+            ),
+        )
+        try:
+            with anyio.fail_after(8), anyio.CancelScope() as scope:
+
+                async def request_cancellation() -> None:
+                    while not (root / "ready").exists():
+                        await anyio.sleep(0.005)
+                    # The first process sample runs while the root waits for this marker.
+                    await anyio.sleep(0.1)
+                    (root / "launch").touch()
+                    await wait_for_pid_file(pid_path)
+                    scope.cancel()
+
+                async with anyio.create_task_group() as group:
+                    group.start_soon(request_cancellation)
+                    with pytest.raises(ProcessCancelledError) as cancelled:
+                        await SubprocessBroker().run(execution)
+            child = int(pid_path.read_text())
+            assert cancelled.value.process.termination == ExitedProcessTermination(
+                exit_code=exit_code
+            )
+            assert cancelled.value.process.cleanup_complete
+            assert not process_is_alive(child)
+        finally:
+            if pid_path.exists() and process_is_alive(child := int(pid_path.read_text())):
+                process = psutil.Process(child)
+                if program in process.cmdline():
+                    process.kill()

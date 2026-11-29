@@ -1139,32 +1139,22 @@ class SubprocessBroker:
         for descendant in descendants:
             with suppress(psutil.Error):
                 descendant.terminate()
-        if process.returncode is not None:
-            if os.name == "posix":
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-            return await self._finish_descendant_cleanup(descendants)
-        try:
-            if os.name == "posix":
-                os.killpg(process.pid, signal.SIGTERM)
-            else:
-                process.terminate()
-        except ProcessLookupError:
-            await self._wait_root_exit(process)
-            return await self._finish_descendant_cleanup(descendants)
-        try:
-            async with asyncio.timeout(request.graceful_shutdown_seconds):
-                await self._wait_root_exit(process)
-                return await self._finish_descendant_cleanup(descendants)
-        except TimeoutError:
-            pass
-        try:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                if os.name == "posix":
+                    os.killpg(process.pid, signal.SIGTERM)
+                else:
+                    process.terminate()
+            with suppress(TimeoutError):
+                async with asyncio.timeout(request.graceful_shutdown_seconds):
+                    await self._wait_root_exit(process)
+
+        # The root's graceful exit leaves reparented members in the owned group.
+        with suppress(ProcessLookupError):
             if os.name == "posix":
                 os.killpg(process.pid, signal.SIGKILL)
-            else:
+            elif process.returncode is None:
                 process.kill()
-        except ProcessLookupError:
-            pass
         await self._wait_root_exit(process)
         return await self._finish_descendant_cleanup(descendants)
 
