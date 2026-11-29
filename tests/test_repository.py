@@ -1122,3 +1122,53 @@ def test_published_inventory_and_session_handles_have_independent_lifetimes(
                         assert [item["sha256"] for item in body["artifacts"]] == [digest]
         finally:
             runtime.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses native symlink and parent traversal")
+@pytest.mark.parametrize("prefix", ["symlink", "missing", "regular-file"])
+def test_configured_store_uses_native_parent_traversal_at_first_use(
+    tmp_path: Path, prefix: str
+) -> None:
+    lexical = tmp_path / "lexical"
+    lexical.mkdir()
+    physical = tmp_path / "physical"
+    child = physical / "child"
+    child.mkdir(parents=True)
+    entry = lexical / "entry"
+    if prefix == "symlink":
+        entry.symlink_to(child, target_is_directory=True)
+    elif prefix == "regular-file":
+        entry.write_text("not a directory")
+    configured = entry / ".." / "new" / "store"
+    expected = physical / "new" / "store"
+    artifact = tmp_path / "native.txt"
+    artifact.write_text("native bytes\n")
+    runtime = AnalysisRuntime(evidence_directory=configured)
+    try:
+        page = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
+        assert not (physical / "new").exists()
+        if prefix != "symlink":
+            with pytest.raises(RuntimeFailure) as error:
+                runtime.preserve_evidence(page["analysis_id"])
+            assert error.value.code == "REPOSITORY_IO_FAILURE"
+            assert not (physical / "new").exists()
+            assert not (lexical / "new").exists()
+            return
+
+        preserved = runtime.preserve_evidence(page["analysis_id"])
+        assert (expected / "repository.json").is_file()
+        assert not (lexical / "new").exists()
+    finally:
+        runtime.close()
+
+    artifact.unlink()
+    reopened = AnalysisRuntime(evidence_directory=expected)
+    try:
+        replay = reopened.analyze(
+            "preview_artifact",
+            [EvidenceSource(kind="evidence", evidence_id=preserved["evidence_id"])],
+            {},
+        )
+        assert replay["blocks"] == page["blocks"]
+    finally:
+        reopened.close()
