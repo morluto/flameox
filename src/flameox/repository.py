@@ -263,6 +263,23 @@ class EvidenceRepository:
         return artifacts, layout, artifact_refs, analysis_bytes, manifest
 
     @staticmethod
+    def _publication_files(source: NativeSource) -> list[Path]:
+        if source.path.is_dir() != source.is_directory:
+            raise RepositoryError(
+                "MISSING_OR_CHANGED_INPUT", "Input kind changed before preservation."
+            )
+        if source.directory_file_count is None:
+            return [source.path]
+        try:
+            return directory_files(source.path, max_files=source.directory_file_count)
+        except RuntimeFailure as error:
+            if error.code != "LIMIT_EXCEEDED":
+                raise
+            raise RepositoryError(
+                "MISSING_OR_CHANGED_INPUT", "Directory grew beyond its admitted file count."
+            ) from error
+
+    @staticmethod
     def _publication_layout(
         sources: Sequence[NativeSource],
         body: Mapping[str, Any],
@@ -270,12 +287,8 @@ class EvidenceRepository:
     ) -> tuple[list[NativeSource], SourceLayout]:
         groups: list[list[tuple[str | None, NativeSource]]] = []
         for source in sources:
-            if source.path.is_dir() != source.is_directory:
-                raise RepositoryError(
-                    "MISSING_OR_CHANGED_INPUT", "Input kind changed before preservation."
-                )
+            files = EvidenceRepository._publication_files(source)
             is_directory = source.is_directory
-            files = directory_files(source.path) if is_directory else [source.path]
             members = []
             remaining = source.size_bytes
             for path in files:

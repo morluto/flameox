@@ -16,6 +16,7 @@ from hypothesis import strategies as st
 
 from flameox.adapters.artifact_preview import iter_preview_rows
 from flameox.canonical import canonical_bytes
+from flameox.filesystem import BoundedFileSystem
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     PathSource,
@@ -167,6 +168,58 @@ def test_preservation_rejects_input_mutation(tmp_path: Path) -> None:
         assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
     finally:
         runtime.close()
+
+
+@settings(max_examples=12, deadline=None)
+@given(admitted=st.integers(0, 4), added=st.integers(1, 4))
+def test_directory_growth_is_rejected_before_publication_reads_members(
+    admitted: int, added: int
+) -> None:
+    with TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        bundle, store, rescue = root / "input", root / "store", root / "rescue"
+        bundle.mkdir()
+        for index in range(admitted):
+            (bundle / f"original-{index}").touch()
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            analysis = runtime.analyze(
+                "preview_artifact",
+                [PathSource(path=str(bundle))],
+                {},
+                limits=RequestLimits(max_input_files=max(1, admitted)),
+            )
+            handle = analysis["analysis_id"]
+            extras = [bundle / f"extra-{index}" for index in range(added)]
+            for path in extras:
+                path.touch()
+
+            open_descriptor = BoundedFileSystem.open_descriptor
+
+            def guard_member_reads(filesystem: BoundedFileSystem, path: Path) -> int:
+                assert path.parent != bundle.resolve(), "read a member of the changed directory"
+                return open_descriptor(filesystem, path)
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(BoundedFileSystem, "open_descriptor", guard_member_reads)
+                with pytest.raises(RuntimeFailure) as preserve_failure:
+                    runtime.preserve_evidence(handle)
+                with pytest.raises(RuntimeFailure) as rescue_failure:
+                    runtime.rescue_evidence(handle, str(rescue))
+            assert (
+                preserve_failure.value.code
+                == rescue_failure.value.code
+                == "MISSING_OR_CHANGED_INPUT"
+            )
+            assert not store.exists() and not rescue.exists()
+            for path in extras:
+                path.unlink()
+            rescued = runtime.rescue_evidence(handle, str(rescue))
+            preserved = runtime.preserve_evidence(handle)
+            assert rescued["evidence_id"] == preserved["evidence_id"]
+            assert preserved["artifact_count"] == admitted
+        finally:
+            runtime.close()
 
 
 def test_corrupt_manifest_and_missing_data_are_not_returned(tmp_path: Path) -> None:
