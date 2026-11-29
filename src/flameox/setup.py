@@ -140,7 +140,10 @@ class ClientSetupPlan:
     @property
     def release_environment(self) -> tuple[Requirement, dict[str, str]]:
         document = _parse_client_configuration(self.client, self.path, self.content)
-        entry = document[self.client.server_section]["flameox"]
+        section = document.get(self.client.server_section)
+        entry = section.get("flameox") if isinstance(section, MutableMapping) else None
+        if not isinstance(entry, MutableMapping):
+            raise SetupFailure(f"Missing Flameox registration in {self.path}")
         command = _entry_command(self.client, entry)
         return _installed_launcher_requirement(command, self.path), _client_environment(
             self.client, self.path, entry
