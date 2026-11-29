@@ -27,7 +27,8 @@ format beside that destination, publishes it with a filesystem rename, and retur
 `FLAMEOX_DATA_DIR` restart/reconnect handoff. It does not repair or modify the configured repository,
 change the active runtime store, release the session handle, or make the alternate store available to
 the active server. Repeating the same rescue request during the live session validates the published
-evidence and returns the original handoff. If the directory has moved, retrying can republish
+evidence and returns the original handoff, including its next page while the rescue receipt is
+retained, even after eviction of the original analysis. If the directory has moved, retrying can republish
 the same immutable episode while its inputs and analysis are still available. Publication follows ordinary
 local filesystem path semantics; Flameox does not impose a workspace or repository-root policy on
 the selected parent.
