@@ -389,6 +389,7 @@ Analysis options include `--evidence`, `--arguments`, `--continuation`, `--limit
 `--preserve` or `--rescue-to`. Capture requires `--provider` and accepts `--operation`, `--cwd`,
 `--capture-arguments`, `--analysis-arguments`, `--console-output`, `--workload-budget`,
 `--experiment`, `--limits`, and either `--preserve` or `--rescue-to`.
+Every object in a JSON option must have unique member names, including nested experiment cases.
 
 `--limits` validates the existing `RequestLimits` JSON contract and sets startup
 bounds for analysis and storage in that invocation. Its `timeout_seconds` and
