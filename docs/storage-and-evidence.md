@@ -61,7 +61,11 @@ The first explicit preservation creates exactly:
 
 `repository.json` contains only `format_version` and `created_at`. It does not bind the repository
 to a project path and is not mutable lifecycle state. The default follows the platform user-data
-location; `FLAMEOX_DATA_DIR` overrides it. Flameox never creates or edits project Git files.
+location. Empty or relative platform data directories fall back to the user profile.
+`FLAMEOX_DATA_DIR` overrides the platform default. Flameox never creates or edits project Git files.
+
+Stored capture working directories retain the recording host’s POSIX or Windows spelling.
+Reading and replaying preserved inputs does not require that directory to exist on the reader.
 
 ## Identities
 
@@ -87,7 +91,8 @@ both logical and expanded artifact roles. If either collides, it assigns determi
 `source-NNNN/` namespaces to the source groups together. Relative paths are explicit layout fields,
 not parsed from newly published roles. Analysis inputs retain their original roles and identities.
 
-Evidence identity is SHA-256 of the RFC 8785 canonical manifest body. The body
+Evidence identity is SHA-256 of the RFC 8785 canonical manifest body. Readers verify the stored
+body and its validated projection against that identity, including the JSON types of nested fields. The body
 contains operation/provider identity, input digests, effective capture and
 analysis requests, the evidence-episode timestamp, data-file digests, coverage,
 and limitations. Process-local handles such as `analysis_id` and continuation
