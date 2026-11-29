@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import errno
 import hashlib
 import json
@@ -15,6 +14,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -23,6 +23,9 @@ from pydantic import BaseModel
 
 from flameox.canonical import canonical_bytes, unique_json_object
 from flameox.evidence_models import (
+    ANALYSIS_DATA_PATH,
+    EVIDENCE_MEDIA_TYPE,
+    REPOSITORY_FORMAT,
     AnalysisRequest,
     ArtifactMetadata,
     CaptureExecution,
@@ -32,8 +35,9 @@ from flameox.evidence_models import (
     SourceLayout,
     VersionHeader,
 )
-from flameox.evidence_query import EvidenceQueryFilters
+from flameox.evidence_query import EvidenceQueryFilters, creation_bounds_reversed
 from flameox.filesystem import BoundedFileSystem
+from flameox.pagination import decode_page_token, encode_page_token, page_offset
 from flameox.runtime_contracts import LOWERCASE_SHA256_PATTERN, RuntimeFailure
 from flameox.runtime_errors import DomainError
 from flameox.source_files import (
@@ -43,9 +47,6 @@ from flameox.source_files import (
     directory_files,
     sha256_file,
 )
-
-REPOSITORY_FORMAT = "4"
-EVIDENCE_MEDIA_TYPE = "application/vnd.flameox.evidence+json;version=4"
 
 
 class RepositoryError(RuntimeError):
@@ -85,6 +86,23 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+# Children present during first-use initialization, before repository.json is published.
+# Independent publishers can have active work in their own staging directories.
+_INITIAL_DIRECTORIES: dict[str, tuple[str, ...] | None] = {
+    "": ("artifacts", "evidence", ".staging"),
+    "artifacts": ("sha256",),
+    "artifacts/sha256": (),
+    "evidence": ("sha256",),
+    "evidence/sha256": (),
+    ".staging": None,
+}
+
+
+class _RepositoryState(Enum):
+    UNINITIALIZED = auto()
+    READY = auto()
+
+
 class EvidenceRepository:
     """Content-addressed repository with no mutable catalog or control plane."""
 
@@ -97,61 +115,49 @@ class EvidenceRepository:
         return (self.root / "repository.json").is_file()
 
     def _metadata_missing_is_corruption(self) -> bool:
-        if not self.root.exists():
-            return False
-        if self.root.is_symlink() or not self.root.is_dir():
+        if self.root.is_symlink():
             return True
-        for relative in ("artifacts/sha256", "evidence/sha256"):
-            path = self.root / relative
-            if path.exists() and any(path.iterdir()):
+        for relative, allowed in _INITIAL_DIRECTORIES.items():
+            if allowed is None:
+                continue
+            try:
+                with os.scandir(self.root / relative) as entries:
+                    if any(
+                        entry.name not in allowed or not entry.is_dir(follow_symlinks=False)
+                        for entry in entries
+                    ):
+                        return True
+            except FileNotFoundError:
+                if not relative:
+                    return False
+            except NotADirectoryError:
                 return True
-        return any(
-            child.name not in {"artifacts", "evidence", ".staging"} for child in self.root.iterdir()
-        )
-
-    def _require_metadata_or_absent(self) -> bool:
-        if self.exists:
-            return True
-        if self._metadata_missing_is_corruption():
-            if self.exists:
-                return True
-            raise RepositoryError(
-                "REPOSITORY_CORRUPTION",
-                "repository.json is missing from an existing evidence repository.",
-            )
         return False
 
+    def _inspect_state(self) -> _RepositoryState:
+        if not self.exists:
+            if not self._metadata_missing_is_corruption():
+                return _RepositoryState.UNINITIALIZED
+            # A concurrent initializer can publish metadata during the directory scan.
+            if not self.exists:
+                raise RepositoryError(
+                    "REPOSITORY_CORRUPTION",
+                    "repository.json is missing from an existing evidence repository.",
+                )
+        self._validate_repository()
+        return _RepositoryState.READY
+
     def initialize(self) -> None:
-        directories = [
-            self.root / relative
-            for relative in (
-                "",
-                "artifacts",
-                "artifacts/sha256",
-                "evidence",
-                "evidence/sha256",
-                ".staging",
-                f".staging/{self.session_id}",
-            )
-        ]
+        directories = [self.root / relative for relative in _INITIAL_DIRECTORIES]
+        directories.append(self.root / ".staging" / self.session_id)
         for path in directories:
             self._assert_no_symlink_path(path)
             if os.path.lexists(path) and not path.is_dir():
                 raise RepositoryError(
                     "REPOSITORY_CORRUPTION", "Repository paths must be directories."
                 )
-        metadata_path = self.root / "repository.json"
-        if metadata_path.is_file():
-            self._validate_repository()
+        if self._inspect_state() is _RepositoryState.READY:
             return
-        if self._metadata_missing_is_corruption():
-            if metadata_path.is_file():
-                self._validate_repository()
-                return
-            raise RepositoryError(
-                "REPOSITORY_CORRUPTION",
-                "repository.json is missing from an existing evidence repository.",
-            )
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         for path in directories:
             self._assert_no_symlink_path(path)
@@ -162,7 +168,7 @@ class EvidenceRepository:
             "created_at": datetime.now(UTC).isoformat(),
         }
         try:
-            self._write_file(metadata_path, canonical_bytes(metadata))
+            self._write_file(self.root / "repository.json", canonical_bytes(metadata))
         except FileExistsError:
             self._validate_repository()
         _fsync_directory(self.root)
@@ -191,7 +197,7 @@ class EvidenceRepository:
             stage = self._new_stage("evidence")
             try:
                 (stage / "data").mkdir()
-                self._write_file(stage / "data" / "analysis.json", analysis_bytes)
+                self._write_file(stage / ANALYSIS_DATA_PATH, analysis_bytes)
                 _fsync_directory(stage / "data")
                 self._write_file(stage / "manifest.json", canonical_bytes(manifest))
                 self._validate_evidence(stage, expected=manifest)
@@ -248,7 +254,7 @@ class EvidenceRepository:
         body["source_layout"] = layout.model_dump(mode="json")
         body["data_files"] = [
             {
-                "path": "data/analysis.json",
+                "path": ANALYSIS_DATA_PATH,
                 "sha256": hashlib.sha256(analysis_bytes).hexdigest(),
                 "size_bytes": len(analysis_bytes),
                 "media_type": EVIDENCE_MEDIA_TYPE,
@@ -369,9 +375,8 @@ class EvidenceRepository:
 
     def _require_evidence_path(self, evidence_id: str) -> Path:
         self._validate_id(evidence_id)
-        if not self._require_metadata_or_absent():
+        if self._inspect_state() is _RepositoryState.UNINITIALIZED:
             raise RepositoryError("MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist.")
-        self._validate_repository()
         path = self._evidence_path(evidence_id)
         if not path.is_dir():
             raise RepositoryError("MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist.")
@@ -383,7 +388,15 @@ class EvidenceRepository:
     def select_source(self, evidence_id: str, *, selector: str | None) -> EvidenceSelection:
         """Resolve validated metadata without reading payloads before runtime admission."""
         manifest = self._parse_evidence(self._require_evidence_path(evidence_id))
-        logical = manifest.body.source_layout.sources
+        layout = manifest.body.source_layout
+        if selector is None:
+            if len(layout.analysis_sources) != 1:
+                raise RepositoryError(
+                    "INVALID_INPUT",
+                    "A selector is required unless evidence has one analysis source.",
+                )
+            return self._source_selection(manifest, layout.sources[layout.analysis_sources[0]])
+
         files = [
             LogicalSource(
                 role=item.role,
@@ -397,30 +410,15 @@ class EvidenceRepository:
             )
             for index, item in enumerate(manifest.body.artifacts)
         ]
-        selected = None
-        if selector is not None:
-            selected = next(
-                (
-                    item
-                    for collection, items in (("artifact", files), ("logical", logical))
-                    for index, item in enumerate(items)
-                    if artifact_selector(evidence_id, collection, index) == selector
-                ),
-                None,
-            )
-        else:
-            candidates = [
+        selected = next(
+            (
                 item
-                for item in logical
-                if not item.role.endswith(
-                    ("/stdout", "/stderr", "/oracle_stdout", "/oracle_stderr")
-                )
-            ]
-            if len(candidates) != 1:
-                raise RepositoryError(
-                    "INVALID_INPUT", "A selector is required for multiple logical sources."
-                )
-            selected = candidates[0]
+                for collection, items in (("artifact", files), ("logical", layout.sources))
+                for index, item in enumerate(items)
+                if artifact_selector(evidence_id, collection, index) == selector
+            ),
+            None,
+        )
         if selected is None:
             raise RepositoryError("MISSING_EVIDENCE", "The requested evidence source is absent.")
         return self._source_selection(manifest, selected)
@@ -623,13 +621,9 @@ class EvidenceRepository:
         for name, bound in (("created_after", created_after), ("created_before", created_before)):
             if bound is not None and (not isinstance(bound, datetime) or bound.utcoffset() is None):
                 raise RepositoryError("INVALID_INPUT", f"{name} must include a timezone")
-        if (
-            created_after is not None
-            and created_before is not None
-            and created_after > created_before
-        ):
+        if creation_bounds_reversed(created_after, created_before):
             raise RepositoryError("INVALID_INPUT", "created_after must not exceed created_before")
-        if not self._require_metadata_or_absent():
+        if self._inspect_state() is _RepositoryState.UNINITIALIZED:
             if cursor is not None:
                 raise RepositoryError(
                     "INVALID_INPUT", "Repository query continuation has no inventory."
@@ -642,7 +636,6 @@ class EvidenceRepository:
                 "inventory_size": 0,
                 "match_status": "no_matches",
             }
-        self._validate_repository()
         evidence_root = self.root / "evidence" / "sha256"
         inventory = sorted(self._validate_inventory_layout(evidence_root))
         inventory_ids = [path.parent.name for path in inventory]
@@ -672,7 +665,9 @@ class EvidenceRepository:
                 break
             matches.append(self._summary(manifest))
         continuation = (
-            self._encode_cursor(inventory_digest, query_digest, next_offset)
+            encode_page_token(
+                {"inventory": inventory_digest, "query": query_digest, "offset": next_offset}
+            )
             if next_offset is not None
             else None
         )
@@ -850,14 +845,8 @@ class EvidenceRepository:
         return manifest
 
     def _validate_repository_layout(self) -> None:
-        for path in (
-            self.root,
-            self.root / "artifacts",
-            self.root / "artifacts" / "sha256",
-            self.root / "evidence",
-            self.root / "evidence" / "sha256",
-            self.root / ".staging",
-        ):
+        for relative in _INITIAL_DIRECTORIES:
+            path = self.root / relative
             self._assert_no_symlink_path(path)
             if not path.is_dir():
                 raise RepositoryError(
@@ -928,29 +917,18 @@ class EvidenceRepository:
         }
 
     @staticmethod
-    def _encode_cursor(inventory_digest: str, query_digest: str, offset: int) -> str:
-        value = canonical_bytes(
-            {"inventory": inventory_digest, "query": query_digest, "offset": offset}
-        )
-        return base64.urlsafe_b64encode(value).decode().rstrip("=")
-
-    @staticmethod
     def _decode_cursor(cursor: str | None, inventory_digest: str, query_digest: str) -> int:
         if cursor is None:
             return 0
         try:
-            padding = "=" * (-len(cursor) % 4)
-            value = json.loads(base64.urlsafe_b64decode(cursor + padding))
+            value = decode_page_token(cursor)
             if value["inventory"] != inventory_digest:
                 raise RepositoryError("INVALID_INPUT", "Repository query continuation is stale.")
             if value["query"] != query_digest:
                 raise RepositoryError(
                     "INVALID_INPUT", "Repository query continuation does not match its filters."
                 )
-            offset = value["offset"]
-            if type(offset) is not int or offset < 0:
-                raise ValueError
-            return offset
+            return page_offset(value["offset"])
         except RepositoryError:
             raise
         except (ValueError, TypeError, KeyError, RecursionError) as exc:

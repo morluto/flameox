@@ -11,6 +11,7 @@ from flameox.runtime_contracts import (
     EvidenceSource,
     PathSource,
     RequestLimits,
+    RuntimeFailure,
 )
 
 
@@ -52,7 +53,7 @@ def _write_otlp_trace(
 @pytest.mark.process
 def test_otlp_partial_rows_continue_without_repository_state(tmp_path: Path) -> None:
     trace = tmp_path / "trace.otlp"
-    _write_otlp_trace(trace)
+    _write_otlp_trace(trace, include_event=True)
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
         first = runtime.analyze(
@@ -72,8 +73,12 @@ def test_otlp_partial_rows_continue_without_repository_state(tmp_path: Path) -> 
         runtime.close()
 
     assert first["provider"]["id"] == "otlp"
-    assert first["coverage"] == {"rows_returned": 3, "rows_observed": 5, "complete": False}
-    assert [row["name"] for row in second["blocks"][1]["rows"]] == ["span-2", "span-3"]
+    assert first["coverage"] == {"rows_returned": 3, "rows_observed": 6, "complete": False}
+    assert [(row["table"], row["name"]) for row in second["blocks"][1]["rows"]] == [
+        ("spans", "span-2"),
+        ("spans", "span-3"),
+        ("events", "checkpoint"),
+    ]
     assert second["coverage"]["complete"] is True
     assert not (tmp_path / ".flameox").exists()
 
@@ -161,40 +166,6 @@ def test_otlp_window_filters_before_applying_the_normalization_row_limit(tmp_pat
     assert [row["name"] for row in result["blocks"][1]["rows"] if row["table"] == "spans"] == [
         "matching-span"
     ]
-
-
-@pytest.mark.process
-def test_otlp_operation_and_lifecycle_projections_are_semantically_distinct(
-    tmp_path: Path,
-) -> None:
-    trace = tmp_path / "trace.otlp"
-    _write_otlp_trace(trace, include_event=True)
-    source = [PathSource(path=str(trace), format="otlp")]
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        summary = runtime.analyze("summarize_trace", source, {})
-        operations = runtime.analyze("summarize_trace_operations", source, {})
-        lifecycle = runtime.analyze("summarize_trace_lifecycle", source, {})
-    finally:
-        runtime.close()
-
-    assert {row["table"] for row in summary["blocks"][1]["rows"]} >= {"spans", "events"}
-    assert [row["operation"] for row in operations["blocks"][1]["rows"]] == [
-        "span-1",
-        "span-2",
-        "span-3",
-    ]
-    assert all("total_duration_ns" in row for row in operations["blocks"][1]["rows"])
-    transitions = lifecycle["blocks"][1]["rows"]
-    assert {row["transition"] for row in transitions} == {
-        "span_started",
-        "span_event",
-        "span_ended",
-    }
-    assert (
-        next(row for row in transitions if row["transition"] == "span_event")["operation"]
-        == "checkpoint"
-    )
 
 
 @pytest.mark.process
@@ -320,30 +291,45 @@ def test_native_otlp_window_returns_exactly_overlapping_spans(
 
 
 @pytest.mark.process
-@given(trace_id=st.binary(min_size=16, max_size=16), span_ids=st.binary(min_size=16, max_size=16))
+@given(
+    trace_ids=st.lists(
+        st.binary(min_size=16, max_size=16).filter(any), min_size=2, max_size=2, unique=True
+    ),
+    span_ids=st.lists(
+        st.binary(min_size=8, max_size=8).filter(any), min_size=3, max_size=3, unique=True
+    ),
+)
 @settings(max_examples=10, deadline=None)
 def test_native_json_and_protobuf_preserve_the_same_otlp_identities(
-    trace_id: bytes, span_ids: bytes
+    trace_ids: list[bytes], span_ids: list[bytes]
 ) -> None:
+    import base64
     import json
     from tempfile import TemporaryDirectory
 
     from google.protobuf.json_format import MessageToDict, MessageToJson
     from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
+    trace_id, linked_trace_id = trace_ids
+    span_id, parent_id, linked_span_id = span_ids
     request = ExportTraceServiceRequest()
-    span = request.resource_spans.add().scope_spans.add().spans.add()
-    span.trace_id = trace_id
-    span.span_id, span.parent_span_id = span_ids[:8], span_ids[8:]
-    link = span.links.add(trace_id=trace_id[::-1], span_id=span.parent_span_id)
+    scope = request.resource_spans.add().scope_spans.add()
+    span = scope.spans.add(
+        trace_id=trace_id,
+        span_id=span_id,
+        parent_span_id=parent_id,
+        start_time_unix_nano=1,
+        end_time_unix_nano=2,
+    )
+    span.links.add(trace_id=linked_trace_id, span_id=linked_span_id)
     span.attributes.add(key="traceId").value.bytes_value = trace_id
     document = MessageToDict(request)
     json_span = document["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
     json_span.update(
         traceId=trace_id.hex().upper(),
-        spanId=span.span_id.hex(),
-        parentSpanId=span.parent_span_id.hex().upper(),
-        links=[{"traceId": link.trace_id.hex(), "spanId": link.span_id.hex().upper()}],
+        spanId=span_id.hex(),
+        parentSpanId=parent_id.hex().upper(),
+        links=[{"traceId": linked_trace_id.hex(), "spanId": linked_span_id.hex().upper()}],
     )
 
     with TemporaryDirectory() as directory:
@@ -351,16 +337,35 @@ def test_native_json_and_protobuf_preserve_the_same_otlp_identities(
         path = root / "trace"
         source = PathSource(path=str(path), format="otlp")
         runtime = AnalysisRuntime(evidence_directory=root / "store")
+        projections = []
         try:
-            path.write_bytes(request.SerializeToString())
-            expected = runtime.analyze("summarize_trace", [source], {})
-            for payload in (json.dumps(document), MessageToJson(request)):
-                path.write_text(payload)
+            for payload in (
+                request.SerializeToString(),
+                json.dumps(document).encode(),
+                MessageToJson(request).encode(),
+            ):
+                path.write_bytes(payload)
                 observed = runtime.analyze("summarize_trace", [source], {})
-                assert observed["blocks"] == expected["blocks"]
-                assert observed["limitations"] == expected["limitations"]
+                assert observed["limitations"] == []
+                projections.append(observed["blocks"])
         finally:
             runtime.close()
+
+    protobuf, native_json, proto_json = projections
+    assert protobuf == native_json == proto_json
+    rows = protobuf[1]["rows"]
+    (span_row,) = [row for row in rows if row["table"] == "spans"]
+    (link_row,) = [row for row in rows if row["table"] == "links"]
+    for row in (span_row, link_row):
+        assert (row["trace_id"], row["span_id"]) == (trace_id.hex(), span_id.hex())
+    assert span_row["parent_span_id"] == parent_id.hex()
+    assert (link_row["linked_trace_id"], link_row["linked_span_id"]) == (
+        linked_trace_id.hex(),
+        linked_span_id.hex(),
+    )
+    assert json.loads(span_row["attributes_json"]) == {
+        "traceId": {"type": "bytes", "base64": base64.b64encode(trace_id).decode("ascii")}
+    }
 
 
 @pytest.mark.process
@@ -417,3 +422,151 @@ def test_otlp_lifecycle_orders_boundary_events_in_native_order(
             ),
             ("span_ended", span.name),
         ]
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("operation", ["summarize_trace_operations", "summarize_trace_lifecycle"])
+@given(
+    repeated=st.sampled_from((1, 1_003)),
+    padding=st.sampled_from(("resources", "links")),
+    duration=st.integers(1, 7),
+)
+@example(repeated=1, padding="resources", duration=1)
+@example(repeated=1_003, padding="links", duration=7)
+@settings(max_examples=4, deadline=None)
+def test_otlp_projections_rank_the_full_native_population(
+    operation: str, repeated: int, padding: str, duration: int
+) -> None:
+    from tempfile import TemporaryDirectory
+
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+
+    request = ExportTraceServiceRequest()
+    if padding == "resources":
+        for _ in range(1_001):
+            request.resource_spans.add()
+    scope = request.resource_spans.add().scope_spans.add()
+    for index in range(repeated):
+        start = 50 + index * 10
+        span = scope.spans.add(
+            name="repeat",
+            trace_id=b"t" * 16,
+            span_id=(index + 1).to_bytes(8),
+            start_time_unix_nano=start,
+            end_time_unix_nano=start + duration,
+        )
+    if padding == "links":
+        for _ in range(1_001):
+            span.links.add(trace_id=b"l" * 16, span_id=b"s" * 8)
+    last = scope.spans.add(
+        name="late-record",
+        trace_id=b"t" * 16,
+        span_id=b"z" * 8,
+        start_time_unix_nano=10,
+        end_time_unix_nano=20_000,
+    )
+    last.events.add(name="first-event", time_unix_nano=11)
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "trace"
+        artifact.write_bytes(request.SerializeToString())
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                operation,
+                [PathSource(path=str(artifact), format="otlp")],
+                {},
+                limits=RequestLimits(max_rows=2),
+            )
+        finally:
+            runtime.close()
+    metrics, table = result["blocks"]
+    if operation == "summarize_trace_operations":
+        assert result["coverage"] == {"rows_observed": 2, "rows_returned": 2, "complete": True}
+        assert metrics["values"]["span_count"] == repeated + 1
+        assert [
+            (row["operation"], row["call_count"], row["total_duration_ns"]) for row in table["rows"]
+        ] == [("late-record", 1, 19_990), ("repeat", repeated, repeated * duration)]
+    else:
+        assert result["coverage"] == {
+            "rows_observed": 2 * (repeated + 1) + 1,
+            "rows_returned": 2,
+            "complete": False,
+        }
+        assert metrics["values"]["event_count"] == 1
+        assert [(row["transition"], row["operation"]) for row in table["rows"]] == [
+            ("span_started", "late-record"),
+            ("span_event", "first-event"),
+        ]
+
+
+@pytest.mark.process
+def test_otlp_operations_rank_groups_beyond_the_worker_row_limit() -> None:
+    from tempfile import TemporaryDirectory
+
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+
+    # The worker receives a row limit of 1,001; more distinct groups prove ranking precedes bounds.
+    group_count = 1_005
+    request = ExportTraceServiceRequest()
+    scope = request.resource_spans.add().scope_spans.add()
+    for index in range(group_count):
+        scope.spans.add(
+            name=f"operation-{index:04d}",
+            trace_id=b"t" * 16,
+            span_id=(index + 1).to_bytes(8),
+            start_time_unix_nano=100,
+            end_time_unix_nano=100 + 1 + index % 3,
+        )
+    scope.spans.add(
+        name="slowest-last",
+        trace_id=b"t" * 16,
+        span_id=b"z" * 8,
+        start_time_unix_nano=100,
+        end_time_unix_nano=1_000_000,
+    )
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "trace"
+        artifact.write_bytes(request.SerializeToString())
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "summarize_trace_operations",
+                [PathSource(path=str(artifact), format="otlp")],
+                {},
+                limits=RequestLimits(max_rows=2),
+            )
+        finally:
+            runtime.close()
+    metrics, table = result["blocks"]
+    assert metrics["values"]["operation_count"] == group_count + 1
+    assert metrics["values"]["span_count"] == group_count + 1
+    assert result["coverage"]["rows_observed"] == group_count + 1
+    assert result["coverage"]["rows_returned"] == 2
+    assert result["coverage"]["complete"] is False
+    assert [row["operation"] for row in table["rows"]] == ["slowest-last", "operation-0002"]
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_otlp_json_rejects_duplicate_members(tmp_path: Path, duplicate: bool) -> None:
+    pytest.importorskip("opentelemetry.proto")
+    names = '"name":"declared","name":"override"' if duplicate else '"name":"declared"'
+    span = (
+        f'{{"traceId":"{"ab" * 16}","spanId":"{"cd" * 8}",{names},'
+        '"startTimeUnixNano":"1","endTimeUnixNano":"5"}'
+    )
+    path = tmp_path / "trace.json"
+    path.write_text(f'{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{span}]}}]}}]}}')
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        sources = [PathSource(path=str(path), format="otlp")]
+        if duplicate:
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze("summarize_trace_operations", sources, {})
+            assert failure.value.code == "DECODE_FAILURE"
+        else:
+            result = runtime.analyze("summarize_trace_operations", sources, {})
+            assert [row["operation"] for row in result["blocks"][1]["rows"]] == ["declared"]
+    finally:
+        runtime.close()

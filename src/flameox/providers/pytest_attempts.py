@@ -3,31 +3,31 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, field
 from typing import Any
 
-from flameox.providers.contracts import ProviderFailure
-
-_PHASES = ("setup", "call", "teardown")
 _FAILURES = {"failed", "rerun"}
 
 
-@dataclass
 class TestAttempts:
-    first_index: int
-    attempts: list[dict[str, str]] = field(default_factory=list)
+    """A repeated or earlier phase starts a new attempt for this worker and test."""
+
+    phase_order = ("setup", "call", "teardown")
+
+    def __init__(self, first_index: int, phase: str, outcome: str) -> None:
+        self.first_index = first_index
+        self._reports = [(phase, outcome)]
+        self._attempt_start = 0
+        self.retry_count = 0
 
     def observe(self, phase: str, outcome: str) -> None:
-        if phase not in _PHASES:
-            raise ProviderFailure("DECODE_FAILURE", "Test phase is invalid")
-        if not self.attempts or _PHASES.index(phase) <= _PHASES.index(
-            next(reversed(self.attempts[-1]))
-        ):
-            self.attempts.append({})
-        self.attempts[-1][phase] = outcome
+        active_phase, _ = self._reports[-1]
+        if self.phase_order.index(phase) <= self.phase_order.index(active_phase):
+            self._attempt_start = len(self._reports)
+            self.retry_count += 1
+        self._reports.append((phase, outcome))
 
     def outcome_row(self, nodeid: str) -> dict[str, Any]:
-        final = self.attempts[-1]
+        final = dict(self._reports[self._attempt_start :])
         failing_phase = next(
             (phase for phase in ("setup", "teardown", "call") if final.get(phase) in _FAILURES),
             None,
@@ -38,12 +38,7 @@ class TestAttempts:
             classification = "skipped"
         elif final.get("call") == "passed":
             failing_phase = next(
-                (
-                    phase
-                    for attempt in self.attempts[:-1]
-                    for phase, outcome in attempt.items()
-                    if outcome in _FAILURES
-                ),
+                (phase for phase, outcome in self._reports if outcome in _FAILURES),
                 None,
             )
             classification = "flaky" if failing_phase is not None else "passed"
@@ -57,10 +52,9 @@ class TestAttempts:
             "failing_phase": failing_phase,
             "phase_outcomes": final,
         }
-        if len(self.attempts) > 1:
+        if self.retry_count:
             history: dict[str, list[str]] = defaultdict(list)
-            for attempt in self.attempts:
-                for phase, outcome in attempt.items():
-                    history[phase].append(outcome)
+            for phase, outcome in self._reports:
+                history[phase].append(outcome)
             row["phase_attempts"] = dict(history)
         return row
