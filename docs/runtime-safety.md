@@ -59,6 +59,8 @@ the capture records a failed attempt with an unreported return code and incomple
 If the output sink cannot open, the attempt never starts and has no console receipt. Earlier
 cases retain their native output. A failed oracle records its own launch error alongside the
 workload’s observed exit code.
+Capture records the launch scope for any acquired process, including a timeout or an output
+limit failure. Unacquired attempts report broker scope.
 
 No-deadline execution passes `None` to the standard
 [`asyncio.timeout_at`](https://docs.python.org/3.12/library/asyncio-task.html#asyncio.timeout_at)
