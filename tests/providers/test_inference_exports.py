@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import sys
 from fractions import Fraction
 from pathlib import Path
@@ -830,15 +831,8 @@ def test_aiperf_analysis_reports_missing_optional_package_as_unavailable(
     assert "uv sync --extra inference" in failure.value.message
 
 
-@pytest.mark.optional
-@pytest.mark.process
-@pytest.mark.parametrize("mode", ["exact", "scaled_overflow", "giant_tokens", "giant_duration"])
-def test_aiperf_export_is_projected_without_prompts_or_repository(
-    tmp_path: Path, mode: str
-) -> None:
-    pytest.importorskip("aiperf")
-    export = tmp_path / "profile_export.jsonl"
-    payload: dict[str, Any] = {
+def _aiperf_record() -> dict[str, Any]:
+    return {
         "metadata": {
             "session_num": 7,
             "x_request_id": "request-7",
@@ -860,6 +854,55 @@ def test_aiperf_export_is_projected_without_prompts_or_repository(
         "error": None,
         "raw_prompt": "must never leave the isolated reader",
     }
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@settings(max_examples=4, deadline=None)
+@given(whole=st.integers(0, 1_000_000), unit=st.sampled_from(["us", "µs", "ms", "s"]))
+@example(whole=100_004, unit="us")
+def test_aiperf_unit_conversion_rounds_once_to_nearest_nanosecond(whole: int, unit: str) -> None:
+    pytest.importorskip("aiperf")
+    factor = {"us": 1000, "µs": 1000, "ms": 10**6, "s": 10**9}[unit]
+    midpoint = (whole + 0.5) / factor
+    values = [math.nextafter(midpoint, 0), midpoint, math.nextafter(midpoint, math.inf)]
+    records = []
+    for value in values:
+        record = _aiperf_record()
+        record["metrics"].update(
+            request_latency={"value": value, "unit": unit},
+            time_to_first_token={"value": 0, "unit": "ns"},
+            output_sequence_length={"value": 2, "unit": "tokens"},
+        )
+        records.append(json.dumps(record))
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "requests.jsonl"
+        path.write_text("\n".join(records))
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            page = runtime.analyze(
+                "summarize_inference", [PathSource(path=str(path), format="aiperf")], {}
+            )
+        finally:
+            runtime.close()
+    for row, value in zip(page["blocks"][1]["rows"], values, strict=True):
+        observed = row["latency_ns"]
+        error = abs(Fraction(value) * factor - observed)
+        assert error <= Fraction(1, 2)
+        if error == Fraction(1, 2):
+            assert observed % 2 == 0
+        assert row["tpot_ns"] == observed
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@pytest.mark.parametrize("mode", ["exact", "scaled_overflow", "giant_tokens", "giant_duration"])
+def test_aiperf_export_is_projected_without_prompts_or_repository(
+    tmp_path: Path, mode: str
+) -> None:
+    pytest.importorskip("aiperf")
+    export = tmp_path / "profile_export.jsonl"
+    payload = _aiperf_record()
     metrics = payload["metrics"]
     if mode == "exact":
         metrics["input_sequence_length"]["value"] = 2**53 + 1
