@@ -49,6 +49,8 @@ normalized against that root without reading source contents. Outside-root paths
 traversal, remote URIs and unsupported URI bases remain rejected. If omitted, the
 artifact's analysis directory remains the default; use an explicit root for replay.
 
+ROCprof capture enables kernel dispatch tracing by default. Disabling it requires enabling another trace domain.
+
 The registry covers CPU profiles, memory profiles, benchmarks, inference
 exports, execution traces, GPU launches and kernel metrics, correctness and
 sanitizer failures, coverage, static candidates, and bounded generic previews.
