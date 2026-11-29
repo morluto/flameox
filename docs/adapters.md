@@ -190,7 +190,8 @@ describe that same projected population. A bounded prefix of unrelated native ro
 that the requested activity is absent. OTLP time windows apply their span predicate before resource
 and scope rows consume the normalization budget; only owning context for retained spans is emitted.
 OTLP operation summaries group all timed spans by operation, kind, and status before ranking
-by total duration. Lifecycle summaries count all transitions and return the earliest transitions
+by total duration. Integral mean durations retain exact nanoseconds, including values above the
+JSON safe-integer range. Fractional means use floating point. Lifecycle summaries count all transitions and return the earliest transitions
 across the trace. Resource, scope, and link rows consume only the inventory projection's row
 budget. The native OTLP decoder and both summaries still run within worker resource limits.
 Trace windows include instants at the start and exclude instants at the end. Positive-duration
