@@ -894,3 +894,63 @@ def test_v8_workers_reject_a_profile_changed_after_admission(
             assert failure.value.message == "The worker input changed after admission."
         finally:
             runtime.close()
+
+
+@pytest.mark.parametrize("profile_kind", ["cpu", "heap"])
+def test_v8_parser_rejects_a_same_length_revision_between_passes(
+    profile_kind: Literal["cpu", "heap"], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+
+    from flameox.workers.input_file import open_verified_worker_input
+    from flameox.workers.v8_profiles import _parse_cpu, _parse_heap
+
+    def profile(name: str) -> bytes:
+        node = {
+            "id": 1,
+            "callFrame": {"functionName": name},
+            "selfSize": 1,
+            "children": [],
+        }
+        if profile_kind == "cpu":
+            return json.dumps({"nodes": [node], "samples": [1]}).encode()
+        return json.dumps({"head": node, "samples": [{"nodeId": 1, "size": 1}]}).encode()
+
+    admitted = profile("root")
+    revised = profile("leaf")
+    assert len(admitted) == len(revised) and admitted != revised
+    path = tmp_path / ("profile.cpuprofile" if profile_kind == "cpu" else "profile.heapprofile")
+    path.write_bytes(admitted)
+    request = V8ProfileRequest(
+        profile_kind=profile_kind,
+        source=WorkerInputFile(
+            path=str(path),
+            sha256=hashlib.sha256(admitted).hexdigest(),
+            byte_length=len(admitted),
+        ),
+        max_nodes=8,
+        max_samples=8,
+        max_rows=8,
+    )
+    original = open_verified_worker_input
+    opens = 0
+
+    @contextmanager
+    def rewrite_after_first_pass(source: WorkerInputFile) -> Any:
+        nonlocal opens
+        opens += 1
+        with original(source) as stream:
+            yield stream
+        if opens == 1:
+            path.write_bytes(revised)
+
+    monkeypatch.setattr(
+        "flameox.workers.v8_profiles.open_verified_worker_input",
+        rewrite_after_first_pass,
+    )
+    parse = _parse_cpu if profile_kind == "cpu" else _parse_heap
+    with pytest.raises(DomainError) as failure:
+        parse(request)
+    assert failure.value.code == ErrorCode.MISSING_OR_CHANGED_INPUT
+    assert failure.value.message == "The worker input changed after admission."
+    assert opens >= 2
