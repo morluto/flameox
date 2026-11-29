@@ -18,37 +18,32 @@ class TestAttempts:
         self._reports: list[tuple[str, str]] = []
         self._attempt_start = 0
         self.retry_count = 0
-        self._awaiting_parent_call = False
 
-    def observe(self, phase: str, outcome: str, *, subtest: bool) -> None:
-        if self._awaiting_parent_call and phase == "call":
-            # Native subreports arrive before the enclosing call report. A failed
-            # subtest survives even when pytest reports a passed parent call.
-            previous = self._reports[-1][1]
-            if outcome == "rerun" or (
-                previous != "failed" and (not subtest or outcome == "failed")
-            ):
-                self._reports[-1] = (phase, outcome)
-        else:
-            if self._reports and self.phase_order.index(phase) <= self.phase_order.index(
-                self._reports[-1][0]
-            ):
-                self._attempt_start = len(self._reports)
-                self.retry_count += 1
-            # Successful subreports alone do not establish that the call finished.
-            self._reports.append(
-                (phase, "incomplete" if subtest and outcome != "failed" else outcome)
-            )
-        self._awaiting_parent_call = subtest
+    def unfinished_subtest(self, outcome: str) -> None:
+        self._reports.append(("subtest", outcome))
+
+    def observe(self, phase: str, outcome: str) -> None:
+        if self._reports and self.phase_order.index(phase) <= self.phase_order.index(
+            self._reports[-1][0]
+        ):
+            self._attempt_start = len(self._reports)
+            self.retry_count += 1
+        self._reports.append((phase, outcome))
 
     def outcome_row(self, nodeid: str) -> dict[str, Any]:
         final = dict(self._reports[self._attempt_start :])
         failing_phase = next(
-            (phase for phase in ("setup", "teardown", "call") if final.get(phase) in _FAILURES),
+            (
+                phase
+                for phase in ("setup", "teardown", "call", "subtest")
+                if final.get(phase) in _FAILURES
+            ),
             None,
         )
         if failing_phase is not None:
-            classification = "failed" if failing_phase == "call" else "errored"
+            classification = "failed" if failing_phase in ("call", "subtest") else "errored"
+        elif final.get("subtest") == "incomplete":
+            classification = "errored"
         elif "skipped" in final.values():
             classification = "skipped"
         elif final.get("call") == "passed":

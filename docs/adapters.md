@@ -133,7 +133,7 @@ pytest’s final selection, so deselected tests do not appear as unexecuted. Eac
 report retains its collector identity and originating worker when recorded. xdist controller replays
 do not add another failure. Both pytest projections reject malformed collection or test-phase
 identities. Test phases must identify setup, call, or teardown and report passed, failed, skipped,
-or rerun. Subtest reports belong to the enclosing call on the same worker. A failed subtest makes that call fail even if the enclosing report passes. Captures made before subtest reports were labeled retain their original phase interpretation. Older records may omit the worker ID. Passing tests and skipped tests are summarized in the metrics.
+or rerun. Subtest reports belong to the next enclosing phase for the same test and worker. A failed subtest makes that phase fail even if pytest reports it as passed. If recording ends before the enclosing report, the summary keeps the subtest failure or marks the phase incomplete. Captures made before subtest reports were labeled retain their original phase interpretation. Older records may omit the worker ID. Passing tests and skipped tests are summarized in the metrics.
 
 Native event readers bound each line before parsing: 64 KiB for pytest and 16 KiB for SDK
 observations. Observation imports share the SDK's label and value bounds: names and non-null phases
