@@ -394,7 +394,7 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
                         "capture_and_summarize_benchmarks",
                         {
                             "target": {
-                                "argv": [sys.executable, "-c", "pass"],
+                                "argv": [sys.executable, "-c", command, str(marker), "0"],
                                 "cwd": str(tmp_path),
                             },
                             "provider": {"kind": "pyperf", "name": name},
