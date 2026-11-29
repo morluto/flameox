@@ -103,42 +103,66 @@ def test_profile_capture_still_rejects_experiments_before_execution(
     assert not marker.exists()
 
 
+@pytest.mark.process
+@pytest.mark.parametrize("merged_entries", [31, 32, 33])
+@settings(max_examples=4, deadline=None)
+@given(base_entries=st.integers(8, 25), overridden_entries=st.integers(1, 5))
 def test_experiment_environment_limit_applies_after_overrides_are_merged(
-    tmp_path: Path,
+    merged_entries: int, base_entries: int, overridden_entries: int
 ) -> None:
-    async def exercise() -> None:
-        runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-        try:
-            with pytest.raises(RuntimeFailure) as failure:
-                await runtime.capture_and_analyze(
-                    CaptureTarget(
-                        argv=[sys.executable, "-c", "pass"],
-                        cwd=str(tmp_path),
-                        provider_id="direct",
-                        environment={f"TARGET_{index}": "value" for index in range(32)},
-                    ),
-                    "preview_artifact",
-                    experiment=ExperimentDesign(
-                        cases=[
-                            ExperimentCase(
-                                name="baseline",
-                                environment={f"CASE_{index}": "value" for index in range(32)},
-                            ),
-                            ExperimentCase(name="candidate"),
-                        ],
-                        blocks=1,
-                        seed=1,
-                        metric="wall_time_ns",
-                        estimand="median_difference",
-                        practical_threshold=0,
-                    ),
-                )
-        finally:
-            runtime.close()
+    base = {f"CAPTURE_TEST_{index}": "target" for index in range(base_entries)}
+    case = {f"CAPTURE_TEST_{index}": "case" for index in range(overridden_entries)}
+    case.update({f"CAPTURE_TEST_{index}": "new" for index in range(base_entries, merged_entries)})
+    assert len(base.keys() | case.keys()) == merged_entries
 
-        assert failure.value.code == "INVALID_INPUT"
+    with TemporaryDirectory() as temp:
+        root = Path(temp)
+        marker = root / "executed"
+        target = CaptureTarget(
+            argv=[
+                sys.executable,
+                "-c",
+                "import os\nfrom pathlib import Path\n"
+                "with Path('executed').open('a') as marker:\n"
+                "    print(os.environ['CAPTURE_TEST_0'], file=marker)\n"
+                "print('result')",
+            ],
+            cwd=str(root),
+            provider_id="direct",
+            environment=base,
+        )
+        design = ExperimentDesign(
+            cases=[
+                ExperimentCase(name="baseline"),
+                ExperimentCase(name="candidate", environment=case),
+            ],
+            blocks=1,
+            seed=1,
+            metric="wall_time_ns",
+            estimand="median_difference",
+            practical_threshold=0,
+        )
 
-    anyio.run(exercise)
+        async def exercise() -> None:
+            runtime = AnalysisRuntime(evidence_directory=root / "store")
+            try:
+                if merged_entries > 32:
+                    with pytest.raises(RuntimeFailure) as failure:
+                        await runtime.capture_and_analyze(
+                            target, "preview_artifact", experiment=design
+                        )
+                    assert failure.value.code == "INVALID_INPUT"
+                    assert not marker.exists()
+                else:
+                    result = await runtime.capture_and_analyze(
+                        target, "preview_artifact", experiment=design
+                    )
+                    assert result["capture"]["outcome"]["succeeded_count"] == 2
+                    assert sorted(marker.read_text().splitlines()) == ["case", "target"]
+            finally:
+                runtime.close()
+
+        anyio.run(exercise)
 
 
 @pytest.mark.process
