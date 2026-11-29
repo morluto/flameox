@@ -12,6 +12,7 @@ from flameox.workers.benchmark_samples_contract import (
     BenchmarkSamplesWorkerRequest,
     BenchmarkSamplesWorkerResult,
 )
+from flameox.workers.input_file import open_verified_worker_input
 from flameox.workers.protocol import WorkerApplication, WorkerFailureKind, run_typed_worker
 
 
@@ -69,7 +70,9 @@ def _sample_totals(values: Sequence[int | float], *, positive_only: bool) -> dic
 def _handle(
     request: BenchmarkSamplesWorkerRequest, _job_root: Path
 ) -> BenchmarkSamplesWorkerResult:
-    payload = BenchmarkSamplesV1.read_file(Path(request.artifact_path))
+    with open_verified_worker_input(request.source) as stream:
+        text = stream.read().decode("utf-8")
+    payload = BenchmarkSamplesV1.decode(text)
     rows: list[dict[str, Any]] = []
     measurement_count = 0
     warmup_count = 0

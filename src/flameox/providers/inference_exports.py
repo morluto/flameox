@@ -22,6 +22,7 @@ from flameox.canonical import digest_model, sha256_id, unique_json_object
 from flameox.filesystem import open_binary, read_regular_bytes
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.providers.inference_comparison import compare_inference_metric, field_identities
+from flameox.source_files import NativeSource
 
 _VLLM_MAX_BYTES = 16 * 1024 * 1024
 _SGLANG_MAX_BYTES = 1024 * 1024
@@ -162,8 +163,7 @@ class InferenceExportProvider:
     def analyze(
         self,
         operation: str,
-        paths: Sequence[Path],
-        formats: Sequence[str],
+        sources: Sequence[NativeSource],
         arguments: Mapping[str, Any],
         *,
         max_rows: int,
@@ -173,34 +173,34 @@ class InferenceExportProvider:
             "sglang-benchmark": "sglang.request_throughput",
             "mooncake-trace": "input_length",
         }
-        if operation not in {"summarize_inference", "compare_inference"} or not formats:
+        if operation not in {"summarize_inference", "compare_inference"} or not sources:
             return None
-        if any(format_name not in default_metrics for format_name in formats):
+        if any(source.format not in default_metrics for source in sources):
             return None
         if operation == "summarize_inference":
-            if len(paths) != 1:
+            if len(sources) != 1:
                 raise ProviderFailure("INVALID_INPUT", "summarize_inference accepts one input")
-            return self._summary(paths[0], formats[0], max_rows=max_rows)
-        if len(set(formats)) != 1:
+            return self._summary(sources[0], max_rows=max_rows)
+        if any(source.format != sources[0].format for source in sources):
             raise ProviderFailure(
                 "INVALID_INPUT", "compare_inference requires one compatible export format"
             )
-        analyses = [self._summary(path, formats[0], max_rows=max_rows) for path in paths]
+        analyses = [self._summary(source, max_rows=max_rows) for source in sources]
         return compare_inference_metric(
             analyses,
             arguments,
-            metric=str(arguments.get("metric") or default_metrics[formats[0]]),
+            metric=str(arguments.get("metric") or default_metrics[sources[0].format]),
             metric_values=self._values,
             max_rows=max_rows,
             measurement_scope="Comparisons use arithmetic means of prompt-free normalized metrics.",
         )
 
-    def _summary(self, path: Path, format_name: str, *, max_rows: int) -> ProviderAnalysis:
-        if format_name == "vllm-benchmark":
-            return self._vllm(path, max_rows=max_rows)
-        if format_name == "sglang-benchmark":
-            return self._sglang(path, max_rows=max_rows)
-        return self._mooncake(path, max_rows=max_rows)
+    def _summary(self, source: NativeSource, *, max_rows: int) -> ProviderAnalysis:
+        if source.format == "vllm-benchmark":
+            return self._vllm(source.path, max_rows=max_rows)
+        if source.format == "sglang-benchmark":
+            return self._sglang(source.path, max_rows=max_rows)
+        return self._mooncake(source.path, max_rows=max_rows)
 
     @staticmethod
     def _load_json_object(path: Path, *, maximum_bytes: int, label: str) -> dict[str, Any]:
