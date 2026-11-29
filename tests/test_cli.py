@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -17,6 +18,25 @@ pytestmark = pytest.mark.integration
 @pytest.fixture(autouse=True)
 def isolated_data_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FLAMEOX_DATA_DIR", str(tmp_path / "flameox-data"))
+
+
+@pytest.mark.parametrize("setting", ["", "relative/path", "absolute"])
+def test_platform_data_root_resolves_outside_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    from flameox.paths import default_data_directory
+
+    monkeypatch.delenv("FLAMEOX_DATA_DIR", raising=False)
+    home = Path.home()
+    if os.name == "nt":
+        variable, fallback = "LOCALAPPDATA", home / "AppData" / "Local"
+    else:
+        monkeypatch.setattr(sys, "platform", "linux")
+        variable, fallback = "XDG_DATA_HOME", home / ".local" / "share"
+    monkeypatch.chdir(tmp_path)
+    selected = tmp_path / "chosen"
+    monkeypatch.setenv(variable, str(selected) if setting == "absolute" else setting)
+    assert default_data_directory() == (selected if setting == "absolute" else fallback) / "flameox"
 
 
 def test_mcp_inspect_exposes_flat_named_tool_discovery() -> None:

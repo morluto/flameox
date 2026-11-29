@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
-from statistics import mean
 from typing import Any, cast
 
 from pydantic import JsonValue
@@ -44,24 +44,17 @@ def _series_fields(series: BenchmarkSeries, series_index: int) -> dict[str, Any]
     }
 
 
-def _comparison_totals(series: BenchmarkSeries) -> dict[str, Any]:
+def _sample_totals(values: Iterable[int | float]) -> dict[str, int]:
     sample_sum = BenchmarkSampleSum()
-    for value in series.samples:
+    count = 0
+    for value in values:
         sample_sum.add(value)
+        count += 1
     total = sample_sum.total()
-    fields = {"sample_sum": total.numerator, "sample_count": len(series.samples)}
+    fields = {"sample_sum": total.numerator, "sample_count": count}
     if not isinstance(total, int):
         fields["sample_sum_denominator"] = total.denominator
     return fields
-
-
-def _scaling_totals(series: BenchmarkSeries) -> dict[str, Any]:
-    positive_samples = [value for value in series.samples if value > 0]
-    try:
-        positive_mean = mean(positive_samples) if positive_samples else None
-    except OverflowError:
-        positive_mean = None
-    return {"positive_sample_count": len(positive_samples), "positive_sample_mean": positive_mean}
 
 
 def _handle(
@@ -87,11 +80,10 @@ def _handle(
             measurement_count += len(series.samples)
             warmup_count += len(series.warmups)
             if request.metric in {None, series.name} and len(rows) < request.max_rows:
-                totals = (
-                    _comparison_totals(series)
-                    if request.projection == "comparison"
-                    else _scaling_totals(series)
-                )
+                samples: Iterable[int | float] = series.samples
+                if request.projection == "scaling":
+                    samples = (value for value in series.samples if value > 0)
+                totals = _sample_totals(samples)
                 rows.append({**fields, **totals})
             continue
         for is_warmup, values in ((True, series.warmups), (False, series.samples)):

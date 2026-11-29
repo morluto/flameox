@@ -27,6 +27,7 @@ from flameox.environment_policy import is_valid_environment_entry
 from flameox.execution import ExecutionRequest, SubprocessBroker
 from flameox.filesystem import BoundedFileSystem
 from flameox.installation import verify_releases
+from flameox.paths import absolute_environment_directory
 from flameox.providers.availability import MANAGED_PROVIDER_EXTRAS
 from flameox.providers.environment import (
     DEFAULT_PREPARATION_TIMEOUT_SECONDS,
@@ -76,7 +77,7 @@ class SetupClient(StrEnum):
         gemini_home = Path(os.environ.get("GEMINI_CLI_HOME") or home)
         opencode_home = Path(
             os.environ.get("OPENCODE_CONFIG_DIR")
-            or Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "opencode"
+            or absolute_environment_directory("XDG_CONFIG_HOME", home / ".config") / "opencode"
         )
         return {
             SetupClient.CLAUDE: claude_home / ".claude.json",
@@ -326,7 +327,34 @@ def _parse_client_configuration(
         raise SetupFailure(
             f"{client.display_name} configuration must contain a JSON object: {path}"
         )
+    section = document.get(client.server_section)
+    if isinstance(section, MutableMapping):
+        entry = section.get("flameox")
+        if isinstance(entry, MutableMapping) and _uses_remote_transport(client, entry):
+            raise SetupFailure(
+                f"The {client.display_name} Flameox registration contains HTTP transport settings "
+                f"in {path}. "
+                "Move or remove that registration before configuring the local stdio launcher."
+            )
     return document
+
+
+def _uses_remote_transport(client: SetupClient, entry: MutableMapping[str, Any]) -> bool:
+    if client is SetupClient.CODEX:
+        return not {
+            "url",
+            "http_headers",
+            "env_http_headers",
+            "bearer_token",
+            "bearer_token_env_var",
+            "oauth_resource",
+        }.isdisjoint(entry)
+    if client is SetupClient.GEMINI and ("url" in entry or "httpUrl" in entry):
+        return True
+    return client in (SetupClient.CLAUDE, SetupClient.GEMINI) and entry.get("type") in (
+        "http",
+        "sse",
+    )
 
 
 def _environment_text(value: str) -> str:
@@ -409,8 +437,15 @@ def _codex_plan(
     if not isinstance(entry, MutableMapping):
         entry = tomlkit.inline_table() if isinstance(servers, InlineTable) else tomlkit.table()
         servers["flameox"] = entry
-    entry["command"] = command
-    entry["args"] = args
+    if entry.get("command") != command:
+        entry["command"] = command
+    existing_args = entry.get("args")
+    if isinstance(existing_args, list) and len(existing_args) == len(args):
+        for index, value in enumerate(args):
+            if existing_args[index] != value:
+                existing_args[index] = value
+    else:
+        entry["args"] = args
     return source, tomlkit.dumps(document), action
 
 
@@ -494,9 +529,9 @@ def read_client_installations(
             raise SetupFailure(
                 f"{client.display_name} configuration {section_name!r} must be a table."
             )
-        entry = section.get("flameox")
-        if entry is None:
+        if "flameox" not in section:
             continue
+        entry = section["flameox"]
         if not isinstance(entry, MutableMapping):
             raise SetupFailure(f"Unrecognized Flameox launcher in {path}; rerun setup.")
         command_line = _entry_command(client, entry)
