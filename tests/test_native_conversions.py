@@ -112,7 +112,9 @@ def test_native_export_failure_discards_partial_files_and_retry_reuses_success(
 
 @pytest.mark.process
 @pytest.mark.skipif(os.name != "posix", reason="Uses a local converter executable")
-@pytest.mark.parametrize("stage", ["free-space", "directory", "verify-file", "verify-tree"])
+@pytest.mark.parametrize(
+    "stage", ["free-space", "directory", "copy-source", "verify-file", "verify-tree"]
+)
 @settings(max_examples=3, deadline=None)
 @given(
     payload=st.binary(min_size=1, max_size=32), reason=st.sampled_from([errno.EIO, errno.EACCES])
@@ -166,9 +168,16 @@ else:
         def is_staged(path: Path) -> bool:
             return any(parent.name.startswith("native-input-") for parent in path.parents)
 
+        source_opens = 0
+
         def open_file(
             fs: BoundedFileSystem, path: Path, **kwargs: Any
         ) -> AbstractContextManager[int]:
+            nonlocal source_opens
+            if stage == "copy-source" and path.resolve() == native.resolve():
+                source_opens += 1
+                if source_opens > 1:
+                    raise fault
             if stage == "verify-file" and is_staged(path):
                 raise fault
             return open_regular(fs, path, **kwargs)
