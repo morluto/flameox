@@ -31,6 +31,7 @@ from flameox.workers.protocol import (
     WorkerOutputFile,
     WorkerRequestEnvelope,
     WorkerSucceeded,
+    decode_worker_envelope,
     worker_failure_error_code,
 )
 
@@ -251,8 +252,8 @@ class IsolatedWorkerHarness:
                 max_bytes=self.runtime.max_response_bytes,
                 require_single_link=True,
             )
-            envelope = TYPED_WORKER_RESPONSE.validate_json(raw)
-        except (OSError, ValidationError, ValueError) as exc:
+            envelope = decode_worker_envelope(raw, TYPED_WORKER_RESPONSE.validate_json)
+        except (OSError, ValueError, RecursionError) as exc:
             raise DomainError(
                 ErrorCode.DECODE_FAILURE,
                 f"{definition.name} worker response violates the transport contract.",

@@ -1,21 +1,56 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import subprocess
 import sys
 from contextlib import ExitStack, closing
+from multiprocessing.synchronize import Event
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from flameox.adapters.torch_profiler import decode_config, encode_config
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import PathSource, RuntimeFailure
-from flameox.sdk import observe, phase
+from flameox.runtime_contracts import PathSource, RuntimeFailure, TorchProfilerCaptureArguments
+from flameox.sdk import observe, phase, torch_profiler
+
+
+def _append_series(
+    output: str,
+    name: str,
+    paused: Event | None,
+    release: Event | None,
+) -> None:
+    from flameox import sdk
+    from flameox.atomic import atomic_write_json
+    from flameox.benchmark_samples import BenchmarkSeries
+
+    def pause_before_replacement(path: Path, payload: object) -> None:
+        if paused is not None and release is not None:
+            paused.set()
+            assert release.wait(timeout=30)
+        atomic_write_json(path, payload)
+
+    with patch("flameox.sdk.atomic_write_json", pause_before_replacement):
+        sdk._append_torch_benchmark_document(
+            Path(output),
+            producer_version="test",
+            benchmarks=(
+                BenchmarkSeries(
+                    name=name,
+                    unit="ns",
+                    measurement_clock="host_monotonic",
+                    synchronization="not_required",
+                    samples=(1,),
+                ),
+            ),
+        )
 
 
 @pytest.mark.e2e
@@ -24,7 +59,7 @@ def test_capture_analyzes_real_sdk_observations(tmp_path: Path) -> None:
     executable = str(Path(sys.executable).with_name("flameox"))
     environment = {**os.environ, "FLAMEOX_DATA_DIR": str(tmp_path / "evidence")}
     script = (
-        "from flameox.sdk import observe, phase\n"
+        "from flameox.sdk import observe, phase, torch_profiler\n"
         "with phase('compile'):\n"
         "    observe('compiled', duration_ns=12)\n"
         "observe('finished')\n"
@@ -86,6 +121,91 @@ def _read_observation_values(path: Path) -> list[object]:
         return [row["values"] for row in result["blocks"][1]["rows"]]
 
 
+# Envelope accepted by the workload SDK before the provider and SDK shared a model.
+_LEGACY_PROFILER_CONFIG = (
+    '{"mode":"sdk","activities":["cpu"],'
+    '"schedule":{"wait":0,"warmup":0,"active":1,"skip_first":0,"repeat":2},'
+    '"record_shapes":false,"profile_memory":false,"with_stack":false,'
+    '"with_flops":false,"with_modules":false}'
+)
+
+
+@st.composite
+def _invalid_profiler_setting(draw: st.DrawFn) -> str:
+    config = json.loads(_LEGACY_PROFILER_CONFIG)
+    if draw(st.booleans()):
+        field = draw(st.sampled_from(("wait", "warmup", "active", "skip_first")))
+        config["schedule"][field] = draw(st.integers(-1000, -1))
+    else:
+        field = draw(
+            st.sampled_from(
+                ("record_shapes", "profile_memory", "with_stack", "with_flops", "with_modules")
+            )
+        )
+        config[field] = draw(st.sampled_from(("false", 0, 1)))
+    return json.dumps(config)
+
+
+@settings(max_examples=16, deadline=None)
+@given(raw=_invalid_profiler_setting())
+@example(raw=_LEGACY_PROFILER_CONFIG.replace('["cpu"]', '["cpu","unknown"]'))
+@example(raw=_LEGACY_PROFILER_CONFIG.replace('"wait":0', '"wait":true'))
+@example(raw=_LEGACY_PROFILER_CONFIG.replace('"wait":0,', ""))
+@example(raw=_LEGACY_PROFILER_CONFIG.replace('"schedule":{"wait":0,', '"wait":0,"schedule":{'))
+@example(raw=_LEGACY_PROFILER_CONFIG.replace('"mode":"sdk"', '"mode":"sdk","mode":"sdk"'))
+@example(raw=_LEGACY_PROFILER_CONFIG.replace('"mode":"sdk"', '"mode":"sdk","unknown":false'))
+def test_invalid_profiler_settings_fail_before_creating_output_or_entering_workload(
+    raw: str,
+) -> None:
+    with TemporaryDirectory() as directory:
+        output = Path(directory) / "trace"
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "FLAMEOX_TORCH_PROFILER_CONFIG": raw,
+                    "FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT": str(output),
+                },
+            ),
+            pytest.raises(RuntimeError, match="configuration is invalid"),
+            torch_profiler(),
+        ):
+            pytest.fail("invalid profiler configuration entered the workload")
+        assert not output.exists()
+
+
+def test_provider_profiler_envelope_round_trips_through_the_existing_sdk_format() -> None:
+    args = TorchProfilerCaptureArguments(activities=["cpu"], warmup=0)
+    expected = json.loads(_LEGACY_PROFILER_CONFIG)
+    expected["schedule"]["repeat"] = 1
+    encoded = encode_config(args)
+    assert json.loads(encoded) == expected
+    assert decode_config(encoded) == (args, 1)
+
+
+@pytest.mark.optional
+@pytest.mark.requires_torch
+def test_legacy_profiler_envelope_records_each_requested_cycle(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    with (
+        patch.dict(
+            os.environ,
+            FLAMEOX_TORCH_PROFILER_CONFIG=_LEGACY_PROFILER_CONFIG,
+            FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT=str(tmp_path),
+        ),
+        torch_profiler() as session,
+    ):
+        for _ in range(2):
+            torch.ones(3).sum()
+            session.step()
+    traces = sorted(tmp_path.iterdir())
+    assert [p.name for p in traces] == [
+        "torch-trace-cycle-0000.json",
+        "torch-trace-cycle-0001.json",
+    ]
+    assert all(json.loads(p.read_bytes())["traceEvents"] for p in traces)
+
+
 @pytest.mark.parametrize(
     "invalid_field",
     [
@@ -95,6 +215,8 @@ def _read_observation_values(path: Path) -> list[object]:
         {"values": {"x": float("nan")}},
         {"values": {"x": "\ud800"}},
         {"values": {"\ud800": "x"}},
+        {"values": {"x": [0] * 257}},
+        {"values": {"x": [[[[[[[[[0]]]]]]]]]}},
         {"values": {"x": "x" * (16 * 1024)}},
     ],
     ids=[
@@ -104,6 +226,8 @@ def _read_observation_values(path: Path) -> list[object]:
         "nan",
         "invalid-text",
         "invalid-key",
+        "wide-array",
+        "deep-array",
         "large-line",
     ],
 )
@@ -202,3 +326,115 @@ def test_nested_observations_restore_the_enclosing_phase(
         *(("flameox.phase.end", name) for name in reversed(names) if not fail_close),
         ("outside", None),
     ]
+
+
+@pytest.mark.process
+def test_benchmark_publication_waits_for_a_paused_writer(tmp_path: Path) -> None:
+    output = tmp_path / "samples.json"
+    context = multiprocessing.get_context("spawn")
+    paused, release = context.Event(), context.Event()
+    first = context.Process(target=_append_series, args=(str(output), "first", paused, release))
+    second = context.Process(target=_append_series, args=(str(output), "second", None, None))
+    try:
+        first.start()
+        assert paused.wait(timeout=30)
+        second.start()
+        # The second writer must not read or publish while the first holds the document.
+        second.join(timeout=2)
+        assert second.is_alive()
+        assert not output.exists()
+        release.set()
+        for writer in (first, second):
+            writer.join(timeout=30)
+            assert writer.exitcode == 0
+    finally:
+        release.set()
+        for writer in (first, second):
+            if writer.is_alive():
+                writer.kill()
+                writer.join()
+    names = [item["name"] for item in json.loads(output.read_bytes())["benchmarks"]]
+    assert names == ["first", "second"]
+
+
+@pytest.mark.optional
+@pytest.mark.requires_torch
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_profiler_handle_expires_on_context_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt: bool
+) -> None:
+    from flameox.sdk import torch_profiler
+
+    observations = tmp_path / "observations.jsonl"
+    monkeypatch.setenv("FLAMEOX_OBSERVATIONS_PATH", str(observations))
+    monkeypatch.setenv("FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT", str(tmp_path))
+    monkeypatch.setenv(
+        "FLAMEOX_TORCH_PROFILER_CONFIG",
+        json.dumps(
+            {
+                "mode": "sdk",
+                "activities": ["cpu"],
+                "schedule": {"wait": 0, "warmup": 0, "active": 1, "repeat": 1, "skip_first": 0},
+                "record_shapes": False,
+                "profile_memory": False,
+                "with_stack": False,
+                "with_flops": False,
+                "with_modules": False,
+            }
+        ),
+    )
+
+    with ExitStack() as workload:
+        if interrupt:
+            workload.enter_context(pytest.raises(ArithmeticError))
+        with torch_profiler() as session:
+            with session.phase("during"):
+                pass
+            late_phase = session.phase("after")
+            session.step()
+            if interrupt:
+                raise ArithmeticError
+
+    before = observations.read_bytes()
+    assert b"during" in before
+    with pytest.raises(RuntimeError, match="session is closed"), late_phase:
+        pass
+    with pytest.raises(RuntimeError, match="session is closed"):
+        session.step()
+    assert observations.read_bytes() == before
+
+
+@pytest.mark.integration
+@pytest.mark.optional
+@pytest.mark.requires_torch
+@pytest.mark.serial
+def test_workload_exception_preserves_its_partial_cpu_trace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    monkeypatch.setenv("FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT", str(tmp_path))
+    monkeypatch.setenv(
+        "FLAMEOX_TORCH_PROFILER_CONFIG",
+        json.dumps(
+            {
+                "mode": "sdk",
+                "activities": ["cpu"],
+                "schedule": {"wait": 0, "warmup": 1, "active": 3, "repeat": 1, "skip_first": 0},
+                "record_shapes": False,
+                "profile_memory": False,
+                "with_stack": False,
+                "with_flops": False,
+                "with_modules": False,
+            }
+        ),
+    )
+    failure = LookupError("workload stopped during recording")
+    with pytest.raises(LookupError) as caught, torch_profiler() as session:
+        session.step()
+        with session.phase("interrupted"):
+            torch.ones(1)
+            raise failure
+
+    assert caught.value is failure
+    trace = json.loads((tmp_path / "torch-trace-cycle-0000.json").read_bytes())
+    assert any(event.get("name") == "flameox.phase:interrupted" for event in trace["traceEvents"])

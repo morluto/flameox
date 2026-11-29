@@ -7,7 +7,7 @@ import os
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Literal
 
@@ -85,11 +85,12 @@ class OutputSinkFailure(Exception):
 
 @dataclass(slots=True)
 class OutputBudget:
-    remaining: int
+    limit: int
+    observed_bytes: int = field(default=0, init=False)
 
     def take(self, requested: int) -> int:
-        retained = min(requested, self.remaining)
-        self.remaining -= retained
+        retained = min(requested, max(0, self.limit - self.observed_bytes))
+        self.observed_bytes += requested
         return retained
 
 
@@ -107,8 +108,8 @@ class DiagnosticStreams:
     def finish(self, stream: StreamName, complete: bool) -> None:
         self.complete[stream] = self.complete[stream] or complete
 
-    def mark_incomplete(self, *streams: StreamName) -> None:
-        for stream in streams:
+    def mark_incomplete(self) -> None:
+        for stream in self.complete:
             self.complete[stream] = False
 
     def snapshot(self) -> DiagnosticOutput:
@@ -217,13 +218,25 @@ class AsyncOutputSink:
         return result
 
 
+type ConsoleRetention = AsyncOutputSink | DiagnosticStreams | None
+type ConsoleReceipt = OutputSink | DiagnosticOutput | None
+
+
+async def finish_console(retention: ConsoleRetention) -> ConsoleReceipt:
+    if isinstance(retention, AsyncOutputSink):
+        return await retention.close()
+    if isinstance(retention, DiagnosticStreams):
+        return retention.snapshot()
+    return None
+
+
 async def read_bounded(
     reader: asyncio.StreamReader,
     budget: OutputBudget,
     *,
     output: bytearray,
     stream_name: StreamName,
-    retention: AsyncOutputSink | DiagnosticStreams | None,
+    retention: ConsoleRetention,
 ) -> bytes:
     complete = False
     try:
