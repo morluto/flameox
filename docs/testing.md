@@ -103,6 +103,6 @@ Other proof gaps include resource-baseline races and unavailable metrics. Vendor
 permissions, and other platforms require matching host workflows. A skipped provider test is
 not provider verification.
 
-Legacy Parquet INT96 timestamp decoding can wrap dates outside the signed 64-bit nanosecond
-range before the preview sees the Arrow values. The zoned timestamp properties exercise native
-INT64 nanoseconds. They do not establish INT96 range fidelity.
+Parquet INT96 range checks compare native second and nanosecond decodes. A writer that
+already encoded the wrong instant consistently at both resolutions cannot be diagnosed by
+this check. The original artifact remains available for inspection.
