@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import ClassVar, Literal
 
-from flameox.execution import ExecutionOutcome, ProcessExecutionError
+from flameox.execution import ExecutionOutcome, ProcessContainment, ProcessExecutionError
 from flameox.process_models import ProcessResult, process_returncode
 from flameox.runtime_contracts import RuntimeFailure
 from flameox.runtime_errors import DomainError
@@ -40,9 +40,8 @@ class CaptureProcessAttempt:
 
     @property
     def containment(self) -> str:
-        if isinstance(self.outcome, ExecutionOutcome):
-            return self.outcome.containment.value
-        return "broker"
+        receipt = self.receipt
+        return receipt.containment.value if receipt is not None else ProcessContainment.BROKER.value
 
 
 class CaptureFailureReason(StrEnum):
