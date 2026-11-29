@@ -23,7 +23,7 @@ def test_v8_unrepresentable_native_number_reports_input_failure(
     profile = (
         {"nodes": [], "samples": []}
         if kind == "cpu"
-        else {"head": {"id": 1, "callFrame": {}, "children": []}, "samples": []}
+        else {"head": {"id": 1, "callFrame": {}, "children": [], "selfSize": 0}, "samples": []}
     )
     suffix = "cpuprofile" if kind == "cpu" else "heapprofile"
     operation = "rank_cpu_hotspots" if kind == "cpu" else "rank_allocation_hotspots"
