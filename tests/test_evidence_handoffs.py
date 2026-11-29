@@ -3,13 +3,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import anyio
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from mcp import Client
 
@@ -27,54 +29,81 @@ from flameox.runtime_contracts import (
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("members", [[], ["foo", "foo:bar"], ["credentials.json"]])
+@settings(max_examples=10, deadline=None)
+@given(
+    st.dictionaries(
+        st.sampled_from(("private-foo", "private-foo:bar", "private-credentials.json")),
+        st.text(alphabet="abc123", max_size=12),
+    )
+)
+@example({})
+@example({"private-foo": "one", "private-foo:bar": "two", "private-credentials.json": "one"})
 def test_directory_handoff_preserves_empty_bundles_and_exact_members(
-    tmp_path: Path, members: list[str]
+    members: dict[str, str],
 ) -> None:
-    bundle = tmp_path / "bundle"
-    bundle.mkdir()
-    for name in members:
-        (bundle / name).write_text(name + "\n")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        result = runtime.analyze("preview_artifact", [PathSource(path=str(bundle))], {})
-        ref = runtime.preserve_evidence(result["analysis_id"])
-        runtime.close()
-        runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-        projection = runtime.read_evidence_agent_projection(ref["evidence_id"])
-        assert len(projection["analysis_sources"]) == 1
-        sources = [EvidenceSource.model_validate(item) for item in projection["analysis_sources"]]
-        restored = runtime.analyze("preview_artifact", sources, {})
-        assert restored["inputs"][0]["sha256"] == result["inputs"][0]["sha256"]
-        for artifact in projection["body"]["artifacts"]:
-            selected = runtime.analyze(
-                "preview_artifact", [EvidenceSource.model_validate(artifact["source"])], {}
-            )
-            assert selected["inputs"][0]["sha256"] == artifact["sha256"]
-            selected_ref = runtime.preserve_evidence(selected["analysis_id"])
-            selected_projection = runtime.read_evidence_agent_projection(
-                selected_ref["evidence_id"]
-            )
-            assert len(selected_projection["analysis_sources"]) == 1
-            again = runtime.analyze(
-                "preview_artifact",
-                [EvidenceSource.model_validate(selected_projection["analysis_sources"][0])],
-                {},
-            )
-            assert again["inputs"][0]["sha256"] == artifact["sha256"]
-            assert artifact["source"]["artifact_selector"] not in {
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        bundle = root / "private-bundle"
+        bundle.mkdir()
+        store = root / "store"
+        contents = {name: (text + "\n").encode() for name, text in members.items()}
+        for name, payload in contents.items():
+            (bundle / name).write_bytes(payload)
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            first = runtime.analyze("preview_artifact", [PathSource(path=str(bundle))], {})
+            evidence_id = runtime.preserve_evidence(first["analysis_id"])["evidence_id"]
+        finally:
+            runtime.close()
+        shutil.rmtree(bundle)
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            projection = runtime.read_evidence_agent_projection(evidence_id)
+            assert "private-" not in json.dumps(projection)
+            (logical,) = projection["analysis_sources"]
+            sources = [EvidenceSource.model_validate(logical)]
+            if not members:
+                sources.append(EvidenceSource(kind="evidence", evidence_id=evidence_id))
+            bundle_digest = first["inputs"][0]["sha256"]
+            for source in sources:
+                replay = runtime.analyze("preview_artifact", [source], {})
+                assert replay["inputs"][0]["sha256"] == bundle_digest
+                assert replay["blocks"][1]["rows"] == [
+                    {"path": name, "size_bytes": len(contents[name]), "input_sha256": bundle_digest}
+                    for name in sorted(members)
+                ]
+
+            digests = {
+                name: hashlib.sha256(payload).hexdigest() for name, payload in contents.items()
+            }
+            artifacts = projection["body"]["artifacts"]
+            assert sorted(item["sha256"] for item in artifacts) == sorted(digests.values())
+            selectors = {item["source"]["artifact_selector"] for item in artifacts}
+            assert len(selectors) == len(members)
+            guessed_roles = {
                 hashlib.sha256(f"input:{name}".encode()).hexdigest() for name in members
             }
-        if not members:
-            assert projection["body"]["artifacts"] == []
-            default = runtime.analyze(
-                "preview_artifact",
-                [EvidenceSource(kind="evidence", evidence_id=ref["evidence_id"])],
-                {},
-            )
-            assert default["inputs"][0]["sha256"] == result["inputs"][0]["sha256"]
-    finally:
-        runtime.close()
+            assert selectors.isdisjoint(guessed_roles)
+            text_by_digest = {digest: members[name] for name, digest in digests.items()}
+            for item in artifacts:
+                digest = item["sha256"]
+                selected = runtime.analyze(
+                    "preview_artifact", [EvidenceSource.model_validate(item["source"])], {}
+                )
+                preserved = runtime.preserve_evidence(selected["analysis_id"])
+                (again,) = runtime.read_evidence_agent_projection(preserved["evidence_id"])[
+                    "analysis_sources"
+                ]
+                restored = runtime.analyze(
+                    "preview_artifact", [EvidenceSource.model_validate(again)], {}
+                )
+                for result in (selected, restored):
+                    assert result["inputs"][0]["sha256"] == digest
+                    assert result["blocks"][1]["rows"] == [
+                        {"line": 1, "text": text_by_digest[digest], "input_sha256": digest}
+                    ]
+        finally:
+            runtime.close()
 
 
 @pytest.mark.process
@@ -418,32 +447,6 @@ def test_mcp_collector_failure_retains_profile_and_unknown_workload_status(
 
 
 @pytest.mark.integration
-def test_directory_sources_round_trip_without_revealing_member_names(tmp_path: Path) -> None:
-    bundle = tmp_path / "private-bundle"
-    bundle.mkdir()
-    (bundle / "private-member.txt").write_text("one")
-    (bundle / "other.txt").write_text("two")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        first = runtime.analyze(
-            "preview_artifact", [PathSource(path=str(bundle), format="text")], {}
-        )
-        preserved = runtime.preserve_evidence(first["analysis_id"])
-        resource = runtime.read_evidence_agent_projection(preserved["evidence_id"])
-        assert "private-member" not in json.dumps(resource)
-        assert "private-bundle" not in json.dumps(resource)
-        assert len(resource["analysis_sources"]) == 1
-        page = runtime.analyze(
-            "preview_artifact",
-            [EvidenceSource.model_validate(item) for item in resource["analysis_sources"]],
-            {},
-        )
-        assert page["blocks"][1]["rows"] == first["blocks"][1]["rows"]
-    finally:
-        runtime.close()
-
-
-@pytest.mark.integration
 @pytest.mark.parametrize("content", ["[]", "\n[]", "{}", '\n{"key": 1}', "[", "\n[{]"])
 def test_preview_json_empty_object_and_malformed_boundaries(tmp_path: Path, content: str) -> None:
     artifact = tmp_path / "input.json"
@@ -507,7 +510,6 @@ def test_rescue_store_survives_session_cleanup(tmp_path: Path, alias: bool) -> N
 def test_preserved_pages_reconstruct_exact_native_numbers(
     numbers: list[int], page_size: int, format_name: str
 ) -> None:
-    from tempfile import TemporaryDirectory
 
     with TemporaryDirectory() as directory:
         root = Path(directory)
