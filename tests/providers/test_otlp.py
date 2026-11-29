@@ -22,6 +22,7 @@ def _write_otlp_trace(
     timestamp_offset: int = 0,
     json_encoding: bool = False,
     duration_ns: int = 10,
+    malformed_window_start: int | None = None,
 ) -> None:
     from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
         ExportTraceServiceRequest,
@@ -42,6 +43,17 @@ def _write_otlp_trace(
             event = span.events.add()
             event.name = "checkpoint"
             event.time_unix_nano = timestamp_offset + start + 5
+    if malformed_window_start is not None:
+        bad_scope = request.resource_spans.add().scope_spans.add()
+        for index, start in enumerate((0, malformed_window_start + 2), 1):
+            span = bad_scope.spans.add(
+                name="invalid-window-span",
+                trace_id=b"r" * 16,
+                span_id=index.to_bytes(8),
+                start_time_unix_nano=start,
+                end_time_unix_nano=malformed_window_start + 1,
+            )
+            span.events.add(name="invalid-window-event", time_unix_nano=malformed_window_start)
     if json_encoding:
         from google.protobuf.json_format import MessageToJson  # type: ignore[import-untyped]
 
@@ -263,7 +275,11 @@ def test_native_otlp_window_returns_exactly_overlapping_spans(
         root = Path(directory)
         artifact = root / "trace"
         _write_otlp_trace(
-            artifact, timestamp_offset=origin, json_encoding=use_json, duration_ns=duration
+            artifact,
+            timestamp_offset=origin,
+            json_encoding=use_json,
+            duration_ns=duration,
+            malformed_window_start=origin + start,
         )
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
@@ -284,10 +300,14 @@ def test_native_otlp_window_returns_exactly_overlapping_spans(
         )
     ]
     rows = result["blocks"][1]["rows"]
+    assert all(row.get("resource_ordinal", 0) == 0 for row in rows)
+    assert all(row.get("source_ordinal", 0) < 3 for row in rows)
     assert (
         sorted(int(row["start_time_unix_nano"]) for row in rows if row["table"] == "spans")
         == expected
     )
+    assert result["blocks"][0]["values"]["spans_without_valid_interval"] == 2
+    assert not result["coverage"]["complete"]
 
 
 @pytest.mark.process

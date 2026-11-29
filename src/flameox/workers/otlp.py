@@ -57,6 +57,8 @@ def _inventory(
             diagnostics.messages.add("otlp_row_limit_exceeded")
             break
         tables[table].append({"table": table, **row})
+    if malformed := diagnostics.spans_without_valid_interval:
+        diagnostics.messages.add(f"Skipped {malformed} span(s) without a valid time interval.")
     return OtlpWorkerResult(
         rows=tuple(row for rows in tables.values() for row in rows),
         metrics=OtlpInventoryCounts(
@@ -66,6 +68,9 @@ def _inventory(
             events_count=counts["events"],
             links_count=counts["links"],
             counts_are_lower_bounds=observed > request.row_limit,
+            spans_without_valid_interval=diagnostics.spans_without_valid_interval
+            if request.operation is OtlpOperation.WINDOW
+            else None,
         ),
         limitations=tuple(sorted(diagnostics.messages)),
     )

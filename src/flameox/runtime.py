@@ -809,6 +809,10 @@ class AnalysisRuntime:
         self, operation: str, sources: Sequence[NativeSource]
     ) -> dict[str, str]:
         identity = {"flameox": __version__}
+        if operation == "inspect_trace_window" and any(
+            source.format == "otlp" for source in sources
+        ):
+            identity["otlp_window"] = "valid-interval-v1"
         required_tools: list[tuple[str, NativeSource]] = []
         for source in sources:
             if source.format == "perf-data" and operation in {
