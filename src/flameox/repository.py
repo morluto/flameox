@@ -296,11 +296,14 @@ class EvidenceRepository:
         try:
             return directory_files(source.path, max_files=source.directory_file_count)
         except RuntimeFailure as error:
-            if error.code != "LIMIT_EXCEEDED":
+            if error.code not in {"INVALID_INPUT", "LIMIT_EXCEEDED"}:
                 raise
-            raise RepositoryError(
-                "MISSING_OR_CHANGED_INPUT", "Directory grew beyond its admitted file count."
-            ) from error
+            message = (
+                "Directory grew beyond its admitted file count."
+                if error.code == "LIMIT_EXCEEDED"
+                else "Directory members changed or could not be reverified before preservation."
+            )
+            raise RepositoryError("MISSING_OR_CHANGED_INPUT", message) from error
 
     @staticmethod
     def _publication_layout(
@@ -650,12 +653,15 @@ class EvidenceRepository:
             ("operation", operation),
             ("provider_id", provider_id),
         ):
-            if text is not None and not isinstance(text, str):
+            if text is None:
+                continue
+            if not isinstance(text, str):
                 raise RepositoryError("INVALID_INPUT", f"{name} must be a string")
-        if input_sha256 is not None and (
-            not isinstance(input_sha256, str)
-            or re.fullmatch(LOWERCASE_SHA256_PATTERN, input_sha256) is None
-        ):
+            try:
+                text.encode("utf-8")
+            except UnicodeEncodeError as error:
+                raise RepositoryError("INVALID_INPUT", f"{name} must be valid UTF-8") from error
+        if input_sha256 is not None and not _is_digest(input_sha256):
             raise RepositoryError(
                 "INVALID_INPUT", "input_sha256 must be a lowercase SHA-256 digest"
             )
@@ -989,7 +995,7 @@ class EvidenceRepository:
 
     @staticmethod
     def _validate_id(value: str) -> None:
-        if len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
+        if not _is_digest(value):
             raise RepositoryError(
                 "INVALID_INPUT", "evidence_id must be a lowercase SHA-256 digest."
             )
@@ -1018,8 +1024,4 @@ def _empty_digest() -> str:
 
 
 def _is_digest(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and len(value) == 64
-        and all(character in "0123456789abcdef" for character in value)
-    )
+    return isinstance(value, str) and re.fullmatch(LOWERCASE_SHA256_PATTERN, value) is not None
