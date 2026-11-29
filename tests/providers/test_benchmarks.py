@@ -705,55 +705,71 @@ def test_native_benchmark_mean_and_ratio_preserve_integral_means(
 
 
 @pytest.mark.process
+@settings(max_examples=5, deadline=None)
+@given(bits=st.integers(55, 250), gap=st.integers(1, 3))
+@example(bits=53, gap=1)
 def test_scaling_distinguishes_wide_input_coordinates_that_have_the_same_log(
-    tmp_path: Path,
+    bits: int, gap: int
 ) -> None:
-    paths = [tmp_path / f"{index}.json" for index in range(2)]
-    for index, path in enumerate(paths):
-        _write_benchmark_samples(
-            path, [10 + index], series_fields={"dimensions": {"N": str(2**53 + index)}}
-        )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        result = runtime.analyze(
-            "analyze_benchmark_scaling",
-            [PathSource(path=str(path), format="samples") for path in paths],
-            {"input_dimension": "N"},
-        )
-    finally:
-        runtime.close()
-    row = result["blocks"][1]["rows"][0]
+    minimum = 1 << bits
+    maximum = minimum + gap
+    # These distinct native axes land in the same binary64 bin before taking logs.
+    assert float(minimum) == float(maximum)
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        paths = [root / "baseline.json", root / "candidate.json"]
+        for index, (path, axis) in enumerate(zip(paths, (minimum, maximum), strict=True)):
+            _write_benchmark_samples(
+                path, [10 + index], series_fields={"dimensions": {"N": str(axis)}}
+            )
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "analyze_benchmark_scaling",
+                [PathSource(path=str(path), format="samples") for path in paths],
+                {"input_dimension": "N"},
+            )
+        finally:
+            runtime.close()
+    (row,) = result["blocks"][1]["rows"]
     assert row["point_count"] == 2
-    assert (int(row["input_min"]), int(row["input_max"])) == (2**53, 2**53 + 1)
+    assert (int(row["input_min"]), int(row["input_max"])) == (minimum, maximum)
     assert row["status"] == "inconclusive" and "separation" in row["reason"]
     assert all("No benchmark series had two distinct" not in item for item in result["limitations"])
 
 
 @pytest.mark.process
+@settings(max_examples=5, deadline=None)
+@given(exponent=st.integers(309, 425), offset=st.integers(0, 31))
+@example(exponent=400, offset=0)
 def test_benchmark_aggregates_report_inconclusive_or_limit_for_exact_large_integers(
-    tmp_path: Path,
+    exponent: int, offset: int
 ) -> None:
-    artifact = tmp_path / "large.samples.json"
-    _write_scaling_samples(artifact)
-    document = json.loads(artifact.read_text())
-    for benchmark in document["benchmarks"]:
-        benchmark["samples"] = [10**400]
-    artifact.write_text(json.dumps(document))
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    source = PathSource(path=str(artifact), format="samples")
-    try:
-        scaling = runtime.analyze(
-            "analyze_benchmark_scaling", [source], {"input_dimension": "elements"}
-        )
-        assert scaling["blocks"][1]["rows"][0]["status"] == "inconclusive"
-        assert any("3 pooled coordinate mean(s)" in value for value in scaling["limitations"])
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze("compare_benchmarks", [source, source], {"metric": "operation"})
-        assert failure.value.code == "LIMIT_EXCEEDED"
-        assert "finite numeric range" in failure.value.message
-        assert not (tmp_path / ".flameox").exists()
-    finally:
-        runtime.close()
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "large.samples.json"
+        _write_scaling_samples(artifact)
+        document = json.loads(artifact.read_text())
+        for benchmark in document["benchmarks"]:
+            benchmark["samples"] = [10**exponent + offset]
+        artifact.write_text(json.dumps(document))
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        source = PathSource(path=str(artifact), format="samples")
+        try:
+            scaling = runtime.analyze(
+                "analyze_benchmark_scaling", [source], {"input_dimension": "elements"}
+            )
+            (row,) = scaling["blocks"][1]["rows"]
+            assert row["status"] == "inconclusive" and row["point_count"] == 0
+            assert any("3 pooled coordinate mean(s)" in value for value in scaling["limitations"])
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze("compare_benchmarks", [source, source], {"metric": "operation"})
+            assert failure.value.code == "LIMIT_EXCEEDED"
+            assert "finite numeric range" in failure.value.message
+            assert not store.exists()
+        finally:
+            runtime.close()
 
 
 @pytest.mark.process

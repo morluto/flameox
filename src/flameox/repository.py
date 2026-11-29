@@ -42,8 +42,10 @@ from flameox.evidence_models import (
 from flameox.evidence_query import EvidenceQueryFilters, creation_bounds_reversed
 from flameox.filesystem import BoundedFileSystem
 from flameox.pagination import decode_page_token, encode_page_token, page_offset
+from flameox.paths import resolve_parent_traversal
 from flameox.runtime_contracts import (
     LOWERCASE_SHA256_PATTERN,
+    MAX_INPUTS,
     MAX_SAFE_JSON_INTEGER,
     RuntimeFailure,
 )
@@ -121,6 +123,18 @@ class EvidenceRepository:
     def __init__(self, root: Path, session_id: str) -> None:
         self.root = root.expanduser().absolute()
         self.session_id = session_id
+        self._traversal_failure: OSError | ValueError | RuntimeError | None = None
+        try:
+            self.root = resolve_parent_traversal(self.root)
+        except (OSError, ValueError, RuntimeError) as error:
+            # Session-only analysis can still run and rescue to a different store.
+            self._traversal_failure = error
+
+    def _require_resolved_root(self) -> None:
+        if self._traversal_failure is not None:
+            raise RepositoryError(
+                "REPOSITORY_IO_FAILURE", "Evidence directory parent traversal is unavailable."
+            ) from self._traversal_failure
 
     @property
     def exists(self) -> bool:
@@ -147,6 +161,7 @@ class EvidenceRepository:
         return False
 
     def _inspect_state(self) -> _RepositoryState:
+        self._require_resolved_root()
         if not self.exists:
             if not self._metadata_missing_is_corruption():
                 return _RepositoryState.UNINITIALIZED
@@ -331,9 +346,12 @@ class EvidenceRepository:
                 )
             digest = (
                 bundle_digest(
-                    (relative, member.sha256)
-                    for relative, member in members
-                    if relative is not None
+                    (
+                        (relative, member.sha256)
+                        for relative, member in members
+                        if relative is not None
+                    ),
+                    expected=source.sha256,
                 )
                 if is_directory
                 else members[0][1].sha256
@@ -549,13 +567,15 @@ class EvidenceRepository:
             "offset": analysis.offset,
             "failure": {"code": analysis.failure.code} if analysis.failure is not None else None,
         }
+        indices = body.source_layout.analysis_sources
         return {
             "format_version": manifest.format_version,
             "evidence_id": manifest.evidence_id,
             "analysis_sources": [
-                evidence_source(evidence_id, "logical", index)
-                for index in body.source_layout.analysis_sources
-            ],
+                evidence_source(evidence_id, "logical", index) for index in indices
+            ]
+            if len(indices) <= MAX_INPUTS
+            else [],
             "logical_sources": [
                 {"sha256": item.sha256, "size_bytes": item.size_bytes, "format": item.format}
                 | {"source": evidence_source(evidence_id, "logical", index)}
@@ -935,6 +955,7 @@ class EvidenceRepository:
         return manifests
 
     def _assert_no_symlink_path(self, path: Path) -> None:
+        self._require_resolved_root()
         try:
             relative = path.relative_to(self.root)
         except ValueError as exc:
