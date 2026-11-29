@@ -45,7 +45,7 @@ test(
       fs.writeFileSync(
         uvx,
         `#!${process.execPath}\n` +
-          "process.stdout.write(JSON.stringify({args:process.argv.slice(2),bootstrap:process.env.FLAMEOX_NPM_BOOTSTRAP}));process.exitCode=Number(process.env.CHILD_STATUS);\n",
+          "process.stdout.write(JSON.stringify(process.argv.slice(2)));process.exitCode=Number(process.env.CHILD_STATUS);\n",
         { mode: 0o700 },
       );
       for (const command of ["setup", "update"]) {
@@ -59,19 +59,27 @@ test(
             env: { ...process.env, FLAMEOX_UV_EXECUTABLE: uvx, CHILD_STATUS: String(code) },
           });
           assert.equal(result.status, code, result.stderr);
-          const forwarded = JSON.parse(result.stdout);
-          const pin = forwarded.args.indexOf("--from");
+          const argv = JSON.parse(result.stdout);
+          const pin = argv.indexOf("--from");
           assert.notEqual(pin, -1);
-          assert.deepEqual(forwarded.args.slice(pin + 1), [
+          const options = argv.slice(0, pin);
+          assert.ok(options.includes("--no-config"));
+          assert.ok(options.includes("--no-sources"));
+          for (const [option, value] of [
+            ["--python", "3.12"],
+            ["--refresh-package", "flameox"],
+            ["--prerelease", "allow"],
+          ]) {
+            const index = options.indexOf(option);
+            assert.notEqual(index, -1);
+            assert.equal(options[index + 1], value);
+          }
+          assert.deepEqual(argv.slice(pin + 1), [
             `flameox==${packageJson.version}`,
             "flameox",
             command,
             ...suffix,
           ]);
-          const refresh = forwarded.args.indexOf("--refresh-package");
-          assert.notEqual(refresh, -1);
-          assert.equal(forwarded.args[refresh + 1], "flameox");
-          assert.equal(forwarded.bootstrap, "1");
         }
       }
     } finally {
