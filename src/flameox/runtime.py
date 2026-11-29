@@ -1401,7 +1401,14 @@ class AnalysisRuntime:
             ("stdout", sink.stdout_path, sink.stdout_bytes),
             ("stderr", sink.stderr_path, sink.stderr_bytes),
         ):
-            digest, size = sha256_file(path)
+            try:
+                digest, size = sha256_file(path, max_bytes=expected_size)
+            except RuntimeFailure as error:
+                if error.code != "LIMIT_EXCEEDED":
+                    raise
+                raise RuntimeFailure(
+                    "MISSING_OR_CHANGED_INPUT", "Captured output changed after broker settlement."
+                ) from error
             if size != expected_size:
                 raise RuntimeFailure(
                     "MISSING_OR_CHANGED_INPUT", "Captured output changed after broker settlement."
