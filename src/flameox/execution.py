@@ -427,8 +427,9 @@ class SubprocessBroker:
             else None
         )
         output_sink_metadata: OutputSink | None = None
+        acquisition_timeout = asyncio.timeout_at(deadline)
         try:
-            async with asyncio.timeout_at(deadline):
+            async with acquisition_timeout:
                 await anyio.lowlevel.checkpoint_if_cancelled()
                 # Acquire the handle before request-scope cancellation can unwind.
                 # asyncio's transport startup cleanup is not level-cancellation safe.
@@ -447,52 +448,49 @@ class SubprocessBroker:
                         stderr=asyncio.subprocess.PIPE,
                         start_new_session=os.name == "posix",
                     )
-        except TimeoutError as exc:
+        except BaseException as exc:
             if output_sink is not None:
                 output_sink.mark_incomplete()
                 output_sink_metadata = await output_sink.close()
-            cleanup_complete = True
-            if on_cleanup is not None:
-                with anyio.CancelScope(shield=True):
-                    await on_cleanup(cleanup_complete)
-            timeout_process = ProcessResult(
-                wall_time_ns=time.monotonic_ns() - started,
-                cancellation_cause=ProcessCancellationCause.TIMEOUT,
-                cleanup_complete=cleanup_complete,
-            )
-            raise ProcessExecutionError(
-                ErrorCode.EXECUTION_TIMEOUT,
-                f"Process exceeded {request.timeout_seconds} seconds.",
-                process=timeout_process,
-                process_observations=tuple(process_observations),
-                output_sink=output_sink_metadata,
-                diagnostic_output=diagnostic_state.snapshot() if diagnostic_state else None,
-                retryable=True,
-            ) from exc
-        except asyncio.CancelledError:
-            if output_sink is not None:
-                output_sink.mark_incomplete()
-                output_sink_metadata = await output_sink.close()
+            if not isinstance(exc, (asyncio.CancelledError, OSError)):
+                raise
             if on_cleanup is not None:
                 with anyio.CancelScope(shield=True):
                     await on_cleanup(True)
-            raise ProcessCancelledError(
-                process=ProcessResult(
-                    wall_time_ns=time.monotonic_ns() - started,
-                    cancellation_cause=ProcessCancellationCause.CALLER_CANCELLED,
-                    cleanup_complete=True,
-                ),
+            if isinstance(exc, asyncio.CancelledError):
+                cause = ProcessCancellationCause.CALLER_CANCELLED
+            elif acquisition_timeout.expired():
+                cause = ProcessCancellationCause.TIMEOUT
+            else:
+                cause = ProcessCancellationCause.PROCESS_ERROR
+            # Acquisition returned no child handle or wait status.
+            startup_result = ProcessResult(
+                wall_time_ns=time.monotonic_ns() - started,
+                cancellation_cause=cause,
+                cleanup_complete=True,
+            )
+            diagnostics = diagnostic_state.snapshot() if diagnostic_state else None
+            if isinstance(exc, asyncio.CancelledError):
+                raise ProcessCancelledError(
+                    process=startup_result,
+                    process_observations=(),
+                    stdout=b"",
+                    stderr=b"",
+                    output_sink=output_sink_metadata,
+                    diagnostic_output=diagnostics,
+                ) from None
+            timed_out = cause is ProcessCancellationCause.TIMEOUT
+            raise ProcessExecutionError(
+                ErrorCode.EXECUTION_TIMEOUT if timed_out else ErrorCode.EXECUTION_FAILURE,
+                f"Process exceeded {request.timeout_seconds} seconds."
+                if timed_out
+                else "The operating system could not start the requested process.",
+                process=startup_result,
                 process_observations=(),
-                stdout=b"",
-                stderr=b"",
                 output_sink=output_sink_metadata,
-                diagnostic_output=diagnostic_state.snapshot() if diagnostic_state else None,
-            ) from None
-        except BaseException:
-            if output_sink is not None:
-                output_sink.mark_incomplete()
-                output_sink_metadata = await output_sink.close()
-            raise
+                diagnostic_output=diagnostics,
+                retryable=timed_out,
+            ) from exc
         assert process.stdout is not None
         assert process.stderr is not None
 
@@ -627,6 +625,9 @@ class SubprocessBroker:
                 wall_time_ns=time.monotonic_ns() - started,
                 cancellation_cause=cause,
                 cleanup_complete=cleanup_complete,
+                observed_output_bytes=output_budget.observed_bytes
+                if cause is ProcessCancellationCause.OUTPUT_LIMIT
+                else None,
                 peak_rss_bytes=resources.peak_rss_bytes if resources is not None else None,
                 resources=resources,
                 stdout=partial_stdout.decode(errors="replace"),
@@ -1361,7 +1362,7 @@ class SubprocessBroker:
             if is_dangerous_environment_name(name) and not is_safe_control_override(name, value):
                 raise DomainError(
                     ErrorCode.INVALID_INPUT,
-                    f"Environment override {name!r} is blocked by policy.",
+                    "An environment override name is blocked by policy.",
                 )
             if not is_valid_environment_entry(name, value):
                 raise DomainError(

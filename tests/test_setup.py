@@ -148,6 +148,50 @@ def test_opencode_setup_rejects_explicit_null_mcp_sections_consistently(
     assert config.read_text() == original
 
 
+@settings(max_examples=24, deadline=None)
+@given(letter=st.characters(min_codepoint=0x10000, max_codepoint=0x10FFFF))
+@example(letter="😀")
+def test_escaped_environment_matches_the_literal_launcher_environment(letter: str) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        for client in (SetupClient.CURSOR, SetupClient.OPENCODE):
+            (initial,) = plan_client_setup([client], [], home=root)
+            document = json.loads(initial.content)
+            environment = {"LOCAL_" + letter: "cache/" + letter}
+            field = "environment" if client is SetupClient.OPENCODE else "env"
+            document[client.server_section]["flameox"][field] = environment
+            initial.path.parent.mkdir(parents=True, exist_ok=True)
+            for escaped in (True, False):
+                content = json.dumps(document, ensure_ascii=escaped)
+                initial.path.write_text(content)
+                (planned,) = plan_client_setup([client], [], home=root)
+                (installed,) = read_client_installations([client], home=root)
+                assert planned.release_environment[1] == installed.environment == environment
+                assert initial.path.read_text() == content
+
+
+@pytest.mark.parametrize("client", [SetupClient.CURSOR, SetupClient.OPENCODE])
+@pytest.mark.parametrize(
+    "members",
+    [r'"BAD": "\ud800"', r'"\udfff": "value"', r'"LOCAL_😀":"a","LOCAL_\ud83d\ude00":"b"'],
+)
+def test_unlaunchable_or_duplicate_environment_is_rejected_during_planning(
+    tmp_path: Path, client: SetupClient, members: str
+) -> None:
+    (plan,) = plan_client_setup([client], [], home=tmp_path)
+    document = json.loads(plan.content)
+    field = "environment" if client is SetupClient.OPENCODE else "env"
+    document[client.server_section]["flameox"][field] = "PLACEHOLDER"
+    source = json.dumps(document).replace('"PLACEHOLDER"', "{" + members + "}")
+    plan.path.parent.mkdir(parents=True, exist_ok=True)
+    plan.path.write_text(source)
+    with pytest.raises(SetupFailure):
+        plan_client_setup([client], [], home=tmp_path)
+    with pytest.raises(SetupFailure):
+        read_client_installations([client], home=tmp_path)
+    assert plan.path.read_text() == source
+
+
 def test_codex_toml_setup_preserves_comments_and_unrelated_settings(tmp_path: Path) -> None:
     config = tmp_path / ".codex" / "config.toml"
     config.parent.mkdir(parents=True)
@@ -209,7 +253,7 @@ def test_setup_and_update_admit_only_launchable_client_environment_entries(
 
 @pytest.mark.process
 @pytest.mark.skipif(os.name != "posix", reason="Version probe shim requires POSIX")
-@pytest.mark.parametrize("mode", ["different", "matching", "output", "timeout"])
+@pytest.mark.parametrize("mode", ["different", "matching", "malformed", "output", "timeout"])
 def test_path_cli_advisory_is_bounded_nonfatal_and_settles_children(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
@@ -233,7 +277,8 @@ def test_path_cli_advisory_is_bounded_nonfatal_and_settles_children(
         "        os._exit(0)\n"
         "    time.sleep(30)\n"
         "elif mode == 'output':\n    print('x' * 8192)\n"
-        f"else:\n    print({__version__!r} if mode == 'matching' else '0.0.1')\n"
+        "elif mode == 'malformed':\n    print('build unknown')\n"
+        f"else:\n    print('v{__version__}' if mode == 'matching' else '0.0.1')\n"
     )
     executable.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path))

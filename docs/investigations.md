@@ -87,6 +87,10 @@ splitting one series into repeated trials with the same identity preserves its m
 Flameox benchmark exports and pyperf keep exact sums through aggregation, including byte and
 count measurements above the JSON safe-integer range.
 
+For a PyTorch benchmark capture, the SDK reads the same limits advertised by the capture tool.
+Integral JSON numbers such as `2.0` are valid sample and thread counts. Enabling CUDA-event
+timing adds a device series alongside the host series.
+
 Comparison and scaling aggregate native samples into per-series summaries inside their
 bounded readers. The sample population may therefore exceed the result-row page size without being
 silently clipped. The independent native sample and semantic-series safety ceilings still apply.
@@ -113,13 +117,20 @@ provides enough metadata. Known-different identities fail validation by default.
 `allow_heterogeneous=true` for an explicitly exploratory ratio; the result labels that comparison
 `heterogeneous` and retains the differing axes. The metrics block describes the complete input set.
 Each comparison row describes its baseline and candidate, with the baseline digest first for each
-differing axis. vLLM and SGLang comparisons select a named metric. Mooncake comparisons select a
+differing axis. vLLM and SGLang comparisons select a named metric. Within each vLLM latency metric, repeated
+entries for the same percentile rank count once. Conflicting values for one rank invalidate the
+export. Mooncake comparisons select a
 request measurement (timestamp, input length, output length, or prefix hash count).
+Mooncake summaries count every timestamp regression across the trace and report the zero-based
+line index of the first one, including when it falls beyond the requested page.
 Missing identity axes produce `partial`, not a
 claim of compatibility. Prompts, generations, endpoints, and raw model or dataset names remain
 excluded from normalized evidence. Failed or cancelled AIPerf records may omit token metrics;
 unknown token totals remain null, and incomplete token populations do not establish a workload
-identity. Successful records still require their token metrics.
+identity. Successful records still require their token metrics. AIPerf's `request_metrics_scope` identifies whether
+counts, totals and latency statistics describe all native requests or only a projected prefix.
+A truncated native projection leaves the workload identity unavailable. A smaller response page
+can still carry metrics and identity for the entire input when the reader processed every request.
 
 ## Pytest fixture work
 
@@ -131,7 +142,9 @@ workers; Flameox reports the maximum accumulated worker work separately and does
 quantity as wall-clock critical-path duration. Interrupted runs preserve incomplete invocations
 instead of assigning missing finalizers a zero duration. An import may contain only setup or
 only teardown for an invocation. Repeated or reversed fixture phases and outcomes that the
-capture plugin cannot emit for that phase produce `DECODE_FAILURE`.
+capture plugin cannot emit for that phase produce `DECODE_FAILURE`. A teardown marked
+`incomplete` has no measured duration. An import that supplies both is rejected before
+its value can contribute to fixture work.
 
 Session completion also retains pytest's nonzero `run_finished.exitstatus`. Repeated phase reports
 remain an ordered attempt history; a failed attempt followed by a passing attempt is reported as

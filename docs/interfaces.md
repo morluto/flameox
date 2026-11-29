@@ -119,6 +119,9 @@ Each operation declaration also owns its accepted source cardinality. The named 
 schema carries that exact range before resolving paths or starting capture. Single-artifact
 summaries require exactly one source, comparison operations require at least two, and only
 intentional aggregations accept a larger bounded collection.
+CPU and allocation rankings accept multiple sources only for V8 CPU and heap profiles,
+respectively. An explicit conflicting format fails before file access. Omitted formats and
+preserved evidence selectors are checked when resolved.
 
 Operation-specific fields appear directly at the tool's top level, defaulting according to the
 shared operation model. An operation may require fields such as the start and end bounds for
@@ -179,7 +182,12 @@ names the complete requested server provider set; preparing another provider doe
 existing session bindings. No durable provider inventory, project state, or job is created.
 
 Server-import requirements are compared with the active release, its advertised extras, and
-installed dependency versions. A release missing the requested extra has unknown activation status.
+installed dependency versions. Distribution metadata, the prepared server's version output, and the
+PATH CLI advisory use Python package version equality, so equivalent spellings such as `1.2` and
+`1.2.0` identify the same release. The launcher retains its exact version pin.
+A release missing the requested extra has unknown activation status. If an installed dependency
+reports a missing or malformed version, readiness remains unknown unless another required
+dependency is known to be missing or incompatible.
 `activation_status` is `ready`, `restart_required`, `unknown`, or `not_applicable`. `next_action` is
 null for ready or host-only requests. Otherwise `reconnect_mcp` explicitly says whether reconnection
 is required or conditional and tells the caller to preserve needed session analyses first. An
@@ -271,7 +279,8 @@ Requests cannot raise server limits.
 
 `query_evidence` returns 1-200 manifests per page. Its cursor is bound to both the immutable
 inventory snapshot and the original filters; callers resume by repeating those filters unchanged.
-Creation bounds accept timezone-aware RFC3339 timestamps exactly representable in microseconds.
+Creation bounds accept timezone-aware RFC3339 timestamps exactly representable in microseconds. Their UTC instants determine the order, including
+when local clocks repeat an hour.
 The upper bound must be at least the lower bound. Advertised JSON Schema types are enforced before execution, including rejection of
 numeric strings and booleans for integer fields, except the explicit decimal-string form of
 trace-window bounds. Integral JSON numbers such as `2.0` remain valid.
@@ -378,7 +387,9 @@ budget without changing decoder protection. Unspecified analysis limits retain
 their defaults and hard contract
 maxima still apply. MCP tools accept `limits` to lower these ceilings and `page_size` to lower the
 row bound. A rejected request receives all exceeded ceilings in one `details.safe_retry` mapping.
-Raising a server ceiling requires restart or reconnect with new `--limits`.
+Raising a server ceiling requires restart or reconnect with new `--limits`. Embedded servers and
+runtimes capture their startup ceilings at construction. Python callers can edit the supplied
+`RequestLimits` or a copy read from `runtime.limits` for a new instance.
 No workspace configuration is created.
 Paginated `flameox evidence query` output also carries an executable `next_page.argv` with the
 original filters, page size, and snapshot-bound cursor.
@@ -404,7 +415,9 @@ OpenCode JSON/JSONC files retain their comments and unrelated settings while set
 updates the `mcp.flameox` entry. OpenCode JSONC accepts JSON5 whitespace, including U+FEFF between
 tokens. Ambiguous duplicate JSON or JSONC keys and configuration nesting beyond
 parser limits are rejected before provider preparation or writes. Setup and update also validate
-the saved Flameox environment during planning, including dry runs. Names must be nonempty strings
+the saved Flameox environment during planning, including dry runs. Escaped Unicode characters in environment names
+and values have the same meaning as their literal spellings. Unpaired surrogates and duplicate
+names are rejected. Names must be nonempty strings
 without `=` or NUL and values must be strings without NUL. This validation reports the configuration
 path and omits the environment values.
 `--timeout-seconds` accepts 1 through 3,600 and defaults to 1,800. Resolver,
