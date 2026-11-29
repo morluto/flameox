@@ -116,7 +116,9 @@ safe-integer range use exact decimal strings in the public result.
 
 Each JSON object in a Flameox benchmark sample document must have unique member names.
 Import returns `DECODE_FAILURE` for duplicates. The PyTorch SDK preserves the existing file when
-it encounters a duplicate while appending a series.
+it encounters a duplicate while appending a series. On POSIX, a child created with Python's
+`fork()` can append to the same capture after its parent finishes publishing or exits.
+Completed series remain in the document.
 
 ## Comparison compatibility
 
