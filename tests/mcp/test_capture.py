@@ -135,3 +135,36 @@ def test_failed_capture_returns_full_provenance_inline(tmp_path: Path) -> None:
     assert execution["argv"][3:] == arguments
     assert execution["returncode"] == 7
     assert execution["status"] == "failed"
+
+
+@pytest.mark.integration
+def test_mcp_validates_every_merged_environment_before_executable_binding(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        async with Client(FlameoxServer(evidence_directory=tmp_path / "store")) as client:
+            result = await client.call_tool(
+                "capture_and_preview_artifact",
+                {
+                    "provider": {"kind": "direct"},
+                    "target": {
+                        "argv": [str(tmp_path / "missing-executable")],
+                        "cwd": str(tmp_path),
+                        "environment": {f"CAPTURE_TEST_{index}": "base" for index in range(32)},
+                    },
+                    "experiment": {
+                        "cases": [
+                            {"name": "baseline"},
+                            {"name": "candidate", "environment": {"CAPTURE_TEST_32": "new"}},
+                        ],
+                        "blocks": 1,
+                        "seed": 0,
+                        "metric": "wall_time_ns",
+                        "estimand": "mean_difference",
+                        "practical_threshold": 0,
+                    },
+                },
+            )
+        assert result.is_error
+        assert result.structured_content["code"] == "INVALID_INPUT"
+        assert "merged capture environment" in result.structured_content["message"]
+
+    anyio.run(exercise)
