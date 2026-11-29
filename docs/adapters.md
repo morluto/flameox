@@ -285,6 +285,9 @@ In-process collectors, including coverage.py, PyTorch, and
 Memray, must be installed in the declared workload interpreter; capture probes
 that interpreter before execution and never substitutes Flameox's interpreter.
 
+Coverage capture passes each source, include and omit selector as a separate native configuration
+value. Commas and dollar signs in those paths are literal.
+
 With the PyTorch profiler SDK, call `session.step()` after each scheduled workload step.
 Closing the context early can flush a partial native trace. Flameox retains that trace for
 inspection and reports an incomplete schedule as a workload failure. Selecting only

@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
+import tomlkit
+
 from flameox.adapters import torch_profiler
 from flameox.runtime_contracts import (
     BenchmarkSamplesCaptureArguments,
@@ -394,30 +396,35 @@ def _coverage(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvo
             "coverage capture requires a Python interpreter followed by a script or -m",
         )
     output = request.directory / ".coverage"
-    config = request.directory / "coverage.ini"
-    options = ["--data-file", str(output), "--rcfile", str(config)]
-    if arguments.branch:
-        options.append("--branch")
-    for name, values in (
-        ("source", arguments.source),
-        ("include", arguments.include),
-        ("omit", arguments.omit),
-    ):
-        if values:
-            options.extend((f"--{name}", ",".join(values)))
+    config = request.directory / "coverage.toml"
+    # coverage expands environment references in config strings after TOML parsing.
+    selectors = {
+        name: [value.replace("$", "$$") for value in values]
+        for name, values in (
+            ("source", arguments.source),
+            ("include", arguments.include),
+            ("omit", arguments.omit),
+        )
+        if values
+    }
+    settings = {"branch": arguments.branch, **selectors}
+    content = tomlkit.dumps({"tool": {"coverage": {"run": settings}}}).encode("utf-8")
     argv = (
         request.target_argv[0],
         "-m",
         "coverage",
         "run",
-        *options,
+        "--data-file",
+        str(output),
+        "--rcfile",
+        str(config),
         *request.target_argv[1:],
     )
     return CaptureInvocation(
         argv,
         request.environment,
         ((output, "coverage", "coverage"),),
-        support_files=((config, b"[run]\n"),),
+        support_files=((config, content),),
     )
 
 

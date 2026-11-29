@@ -11,8 +11,15 @@ from mcp import Client
 from mcp_types import TextContent
 
 from flameox.mcp.server import FlameoxServer
+from flameox.providers.capture import build_capture_invocation
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import CaptureTarget, EvidenceSource, RequestLimits, RuntimeFailure
+from flameox.runtime_contracts import (
+    CaptureTarget,
+    CoverageCaptureArguments,
+    EvidenceSource,
+    RequestLimits,
+    RuntimeFailure,
+)
 
 
 def _coverage_target(tmp_path: Path) -> CaptureTarget:
@@ -34,13 +41,24 @@ def _coverage_target(tmp_path: Path) -> CaptureTarget:
 
 
 @pytest.mark.process
-@pytest.mark.parametrize("headroom", range(7))
+@pytest.mark.parametrize("extra_bytes", [-1, 0, 1])
 def test_coverage_support_bytes_must_fit_before_launch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, headroom: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_bytes: int
 ) -> None:
     output_budget = 1024**2
-    monkeypatch.setattr("flameox.runtime.MAX_SESSION_SCRATCH_BYTES", output_budget + headroom)
     target = _coverage_target(tmp_path)
+    invocation = build_capture_invocation(
+        provider_id="coverage",
+        target_argv=target.argv,
+        environment=target.environment,
+        arguments=CoverageCaptureArguments.model_validate(target.capture_arguments),
+        directory=tmp_path,
+        managed_executable=lambda name, _: name,
+    )
+    support_bytes = sum(len(data) for _, data in invocation.support_files)
+    monkeypatch.setattr(
+        "flameox.runtime.MAX_SESSION_SCRATCH_BYTES", output_budget + support_bytes + extra_bytes
+    )
 
     async def exercise() -> None:
         runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
@@ -48,7 +66,7 @@ def test_coverage_support_bytes_must_fit_before_launch(
             capture = runtime.capture_and_analyze(
                 target, "summarize_coverage", limits=RequestLimits(max_output_bytes=output_budget)
             )
-            if headroom < len(b"[run]\n"):
+            if extra_bytes < 0:
                 with pytest.raises(RuntimeFailure) as failure:
                     await capture
                 assert failure.value.code == "LIMIT_EXCEEDED"
