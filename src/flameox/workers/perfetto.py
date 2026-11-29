@@ -173,7 +173,9 @@ def _query(request: PerfettoWorkerRequest) -> PerfettoWorkerResult:
 
     processor: Any | None = None
     try:
-        with open_verified_worker_input(request.source) as stream:
+        with open_verified_worker_input(
+            request.source, verify_on_error=(TraceProcessorException,)
+        ) as stream:
             processor = TraceProcessor(
                 trace=trace_chunks(stream),
                 config=TraceProcessorConfig(
