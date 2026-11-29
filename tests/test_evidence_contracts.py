@@ -5,11 +5,12 @@ import json
 import os
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import anyio
 import pytest
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from flameox.canonical import canonical_bytes
@@ -373,3 +374,51 @@ def test_declared_paths_have_one_spelling_through_publication(parts: list[str]) 
                 DataReference.model_validate(artifact)
             with pytest.raises(ValidationError):
                 WorkerOutputFile.model_validate(worker)
+
+
+@settings(max_examples=8, deadline=None)
+@given(suffix=st.text(alphabet="abcdefghij", min_size=1, max_size=6))
+def test_directory_sources_preserve_portable_and_legacy_windows_identities(suffix: str) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / "bundle"
+        source.mkdir()
+        names = [f"Z{suffix}", f"a/{suffix}", f"a-{suffix}"]
+        for name in names:
+            member = source / name
+            member.parent.mkdir(exist_ok=True)
+            member.write_text(name)
+
+        def ordered_digest(order: list[str]) -> str:
+            return hashlib.sha256(
+                b"".join(name.encode() + hashlib.sha256(name.encode()).digest() for name in order)
+            ).hexdigest()
+
+        portable = ordered_digest(names)
+        legacy = ordered_digest([names[1], names[2], names[0]])
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            generated = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+            assert generated["inputs"][0]["sha256"] == portable
+            admitted = runtime.analyze(
+                "preview_artifact", [PathSource(path=str(source), expected_sha256=legacy)], {}
+            )
+            reference = runtime.preserve_evidence(admitted["analysis_id"])
+        finally:
+            runtime.close()
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            replay = runtime.analyze(
+                "preview_artifact",
+                [EvidenceSource(kind="evidence", evidence_id=reference["evidence_id"])],
+                {},
+            )
+            assert replay["inputs"][0]["sha256"] == legacy
+            assert {row["path"] for row in replay["blocks"][1]["rows"]} == set(names)
+            saved = runtime.preserve_evidence(replay["analysis_id"])
+            assert (
+                runtime.read_evidence(saved["evidence_id"])["body"]["inputs"][0]["sha256"] == legacy
+            )
+        finally:
+            runtime.close()

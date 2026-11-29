@@ -296,9 +296,12 @@ class EvidenceRepository:
                 )
             digest = (
                 bundle_digest(
-                    (relative, member.sha256)
-                    for relative, member in members
-                    if relative is not None
+                    (
+                        (relative, member.sha256)
+                        for relative, member in members
+                        if relative is not None
+                    ),
+                    expected=source.sha256,
                 )
                 if is_directory
                 else members[0][1].sha256

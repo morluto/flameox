@@ -6,7 +6,7 @@ import hashlib
 import os
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from flameox.filesystem import BoundedFileSystem
@@ -39,9 +39,20 @@ class NativeSource:
         }
 
 
-def bundle_digest(members: Iterable[tuple[str, str]]) -> str:
+def bundle_digest(members: Iterable[tuple[str, str]], *, expected: str | None = None) -> str:
+    ordered = sorted(members, key=lambda item: PurePosixPath(item[0]))
+    digest = _ordered_digest(ordered)
+    if expected is not None and digest != expected:
+        # Format 4 originally used host Path ordering. Keep those Windows identities readable.
+        ordered.sort(key=lambda item: PureWindowsPath(item[0]))
+        if _ordered_digest(ordered) == expected:
+            return expected
+    return digest
+
+
+def _ordered_digest(members: Iterable[tuple[str, str]]) -> str:
     digest = hashlib.sha256()
-    for relative, sha256 in sorted(members, key=lambda item: Path(item[0])):
+    for relative, sha256 in members:
         digest.update(relative.encode() + bytes.fromhex(sha256))
     return digest.hexdigest()
 
@@ -129,7 +140,11 @@ def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
 
 
 def hash_path(
-    path: Path, *, max_bytes: int | None = None, max_files: int | None = None
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+    max_files: int | None = None,
+    expected_sha256: str | None = None,
 ) -> tuple[str, int, int]:
     if not path.is_file() and not path.is_dir():
         raise RuntimeFailure("INVALID_INPUT", f"Source is not a regular file or directory: {path}")
@@ -147,4 +162,4 @@ def hash_path(
         )
         members.append((item.relative_to(path).as_posix(), digest))
         size += item_size
-    return bundle_digest(members), size, len(files)
+    return bundle_digest(members, expected=expected_sha256), size, len(files)

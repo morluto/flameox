@@ -66,7 +66,9 @@ location; `FLAMEOX_DATA_DIR` overrides it. Flameox never creates or edits projec
 Artifact identity is the lowercase SHA-256 of native bytes. An artifact bundle
 contains the exact payload and metadata needed to validate its digest and size.
 Multi-file native inputs remain separate content-addressed artifacts whose
-manifest layout binds their relative paths. An `EvidenceSource` rebuilds such a
+manifest layout binds their relative paths. New bundle digests sort POSIX path components
+case-sensitively on every host. Readers also recognize format-4 digests produced with the
+former Windows ordering when checking an existing source identity. An `EvidenceSource` rebuilds such a
 bundle only in session scratch, so NVBench and similar directory formats remain
 reanalyzable without introducing a mutable repository checkout. If the scratch volume cannot
 represent the member names distinctly, replay returns `IO_FAILURE`. The preserved evidence
