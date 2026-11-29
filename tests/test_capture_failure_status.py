@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import signal
@@ -139,6 +140,95 @@ async def test_launch_failure_preserves_completed_work_and_unreported_exit(
             assert artifact["sha256"] == hashlib.sha256(b"measured\n").hexdigest()
     finally:
         reopened.close()
+
+
+@pytest.mark.process
+@pytest.mark.anyio
+@pytest.mark.parametrize("scenario", ["single", "scheduled", "oracle"])
+async def test_capture_preserves_failed_console_setup_without_launching_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    directory = {
+        "single": "console-0001",
+        "scheduled": "console-0002",
+        "oracle": "oracle-console-0002",
+    }[scenario]
+    original_open = os.open
+
+    def open_stream(path: Any, flags: int, mode: int = 0o777, **kwargs: Any) -> int:
+        if (
+            isinstance(path, Path)
+            and path.parent.name == directory
+            and path.name == "stderr"
+            and flags & os.O_CREAT
+        ):
+            raise OSError(errno.ENOSPC, "fixture storage exhausted")
+        return original_open(path, flags, mode, **kwargs)
+
+    monkeypatch.setattr("flameox.console_output.os.open", open_stream)
+    workload_marker = tmp_path / "workload"
+    oracle_marker = tmp_path / "oracle"
+
+    def marked_command(marker: Path) -> list[str]:
+        return [
+            sys.executable,
+            "-c",
+            "import sys; from pathlib import Path; "
+            "with_marker = Path(sys.argv[1]); "
+            "with_marker.write_bytes(with_marker.read_bytes() + b'x' "
+            "if with_marker.exists() else b'x'); print('measured')",
+            str(marker),
+        ]
+
+    experiment = (
+        None
+        if scenario == "single"
+        else ExperimentDesign(
+            cases=[ExperimentCase(name="baseline"), ExperimentCase(name="candidate")],
+            blocks=1,
+            seed=0,
+            metric="wall_time_ns",
+            estimand="mean_difference",
+            practical_threshold=0,
+            semantic_oracle=marked_command(oracle_marker) if scenario == "oracle" else None,
+        )
+    )
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        result = await runtime.capture_and_analyze(
+            CaptureTarget(
+                argv=marked_command(workload_marker),
+                cwd=str(tmp_path),
+                provider_id="direct",
+                console_output="full",
+            ),
+            "preview_artifact",
+            experiment=experiment,
+            preserve=True,
+        )
+        body = runtime.read_evidence(result["preserved"]["evidence_id"])["body"]
+    finally:
+        runtime.close()
+
+    executions = body["capture_request"]["executions"]
+    if scenario == "oracle":
+        assert [execution["returncode"] for execution in executions] == [0, 0]
+        failed = executions[-1]["semantic_oracle"]
+        assert oracle_marker.read_bytes() == b"x"
+    else:
+        failed = executions[-1]
+    assert failed["status"] == "failed"
+    assert failed["failure_code"] == "EXECUTION_FAILURE"
+    assert failed["returncode"] is None
+    assert failed.get("output_streams") is None
+    if scenario == "single":
+        assert not workload_marker.exists()
+    else:
+        assert executions[0]["status"] == "succeeded"
+        assert workload_marker.read_bytes() == (b"xx" if scenario == "oracle" else b"x")
+    measured = [a for a in body["artifacts"] if a["role"].endswith("/stdout")]
+    assert len(measured) == {"single": 0, "scheduled": 1, "oracle": 2}[scenario]
+    assert all(a["sha256"] == hashlib.sha256(b"measured\n").hexdigest() for a in measured)
 
 
 @pytest.mark.process

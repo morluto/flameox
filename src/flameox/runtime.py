@@ -56,7 +56,12 @@ from flameox.experiments import experiment_blocks
 from flameox.filesystem import open_binary
 from flameox.pagination import analysis_continuation, analysis_offset
 from flameox.paths import default_data_directory
-from flameox.process_models import ProcessResult, process_exit_code, process_returncode
+from flameox.process_models import (
+    ProcessCancellationCause,
+    ProcessResult,
+    process_exit_code,
+    process_returncode,
+)
 from flameox.providers.aiperf import AIPerfProvider
 from flameox.providers.availability import (
     SYSTEM_PROVIDER_GUIDANCE,
@@ -1375,6 +1380,12 @@ class AnalysisRuntime:
     def _capture_console_output(
         receipt: ExecutionOutcome | ProcessExecutionError, *, provider_id: str, role_prefix: str
     ) -> tuple[list[NativeSource], dict[str, Any]]:
+        if (
+            isinstance(receipt, ProcessExecutionError)
+            and receipt.console is None
+            and receipt.process.cancellation_cause is ProcessCancellationCause.IO_FAILURE
+        ):
+            return [], {}
         diagnostics = receipt.diagnostic_output
         if diagnostics is not None:
             metadata = ConsoleDiagnostics.model_validate(

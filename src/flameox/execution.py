@@ -431,7 +431,19 @@ class SubprocessBroker:
         )
         retention: ConsoleRetention = None
         if request.output_directory is not None:
-            retention = AsyncOutputSink(request.output_directory)
+            try:
+                retention = AsyncOutputSink(request.output_directory)
+            except OSError as error:
+                raise ProcessExecutionError(
+                    ErrorCode.EXECUTION_FAILURE,
+                    "Could not open the request-owned console streams.",
+                    process=ProcessResult(
+                        wall_time_ns=time.monotonic_ns() - started,
+                        cancellation_cause=ProcessCancellationCause.IO_FAILURE,
+                        cleanup_complete=True,
+                    ),
+                    process_observations=(),
+                ) from error
         elif request.diagnostic_bytes is not None:
             retention = DiagnosticStreams(request.diagnostic_bytes)
         acquisition_timeout = asyncio.timeout_at(deadline)
