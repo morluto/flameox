@@ -425,7 +425,8 @@ path and omits the environment values.
 `--timeout-seconds` accepts 1 through 3,600 and defaults to 1,800. Resolver,
 download, and compatibility failures retain bounded local uvx stderr. Setup verifies the base
 release even without optional providers. The release probe must return the planned version and
-a list of extra names. The catalog must contain at least one tool, and every entry must have a
+a list of extra names. Release discovery, collector receipts, and tool catalogs require unique
+JSON object members. The catalog must contain at least one tool, and every entry must have a
 nonempty name. Setup checks the original configuration bytes again before writing. Setup and update share the broker execution boundary, including
 output limits and descendant cleanup. System and
 vendor providers receive external installation guidance. Setup does not create a persistent global

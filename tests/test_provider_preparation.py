@@ -319,6 +319,7 @@ def test_prepare_activates_verified_collector_for_the_live_session_and_reuses_it
     ("provider", "failure"),
     [
         ("py-spy", "deep_receipt"),
+        ("py-spy", "duplicate_version"),
         ("py-spy", "collector_version"),
         ("py-spy", "adjacent_version"),
         ("memray", "server_version"),
@@ -337,7 +338,16 @@ def test_preparation_rejects_unverified_native_responses_without_activation(
     collector = server / "py-spy" if failure == "adjacent_version" else tmp_path / "collector"
     collector.write_text(f"#!{interpreter}\nimport sys\nsys.stdout.buffer.write(b'\\xff')\n")
     collector.chmod(0o755)
-    if failure == "server_version":
+    if failure == "duplicate_version":
+        collector.write_text(f"#!{interpreter}\nprint('py-spy {PY_SPY_VERSION}')\n")
+        payload = (
+            '{"version":"0","version":'
+            + json.dumps(PY_SPY_VERSION)
+            + ',"executable":'
+            + json.dumps(str(collector))
+            + "}"
+        ).encode()
+    elif failure == "server_version":
         payload = b"\xff"
     elif failure == "other_release":
         payload = b"999!0"

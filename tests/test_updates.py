@@ -188,21 +188,19 @@ def test_update_rejects_unrecognized_registration_before_release_lookup(
 
 
 @pytest.mark.parametrize(
-    "metadata",
+    "payload",
     [
-        {"info": {"name": "other", "version": "1.2.3"}},
-        {"info": {"name": "flameox", "version": "1.2.3rc1"}},
-        {"info": {"name": "flameox", "version": None}},
-        [],
+        b'{"info":{"name":"other","version":"1.2.3"}}',
+        b'{"info":{"name":"flameox","version":"1.2.3rc1"}}',
+        b'{"info":{"name":"flameox","version":null}}',
+        b"[]",
+        b'{"info":{"name":"flameox","version":"0","version":"1.2.3"}}',
     ],
 )
 def test_release_check_rejects_invalid_pypi_metadata(
-    monkeypatch: pytest.MonkeyPatch, metadata: object
+    monkeypatch: pytest.MonkeyPatch, payload: bytes
 ) -> None:
-    monkeypatch.setattr(
-        "flameox.updates.urlopen",
-        lambda *_args, **_kwargs: io.BytesIO(json.dumps(metadata).encode()),
-    )
+    monkeypatch.setattr("flameox.updates.urlopen", lambda *_args, **_kwargs: io.BytesIO(payload))
     with pytest.raises(SetupFailure):
         latest_release_version()
 
