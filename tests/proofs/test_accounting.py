@@ -13,6 +13,7 @@ import pytest
     ("problem", "expected_verdicts"),
     [
         ("accounting", ["unsat"] * 6),
+        ("recursive_attribution", ["unsat"] * 2),
         ("request_limits", ["unsat"] * 1),
         ("query_pagination", ["unsat"] * 2),
         ("scratch_files", ["unsat"] * 1),
