@@ -1180,10 +1180,10 @@ class SubprocessBroker:
             with suppress(psutil.Error):
                 descendant.terminate()
         if process.returncode is None:
-            with suppress(ProcessLookupError):
-                if os.name == "posix":
-                    os.killpg(process.pid, signal.SIGTERM)
-                else:
+            if os.name == "posix":
+                self._signal_group(process, signal.SIGTERM)
+            else:
+                with suppress(ProcessLookupError):
                     process.terminate()
             with suppress(TimeoutError):
                 async with asyncio.timeout(request.graceful_shutdown_seconds):
@@ -1192,15 +1192,7 @@ class SubprocessBroker:
         # A graceful root exit can leave reparented members in the owned group.
         group_may_exist = False
         if os.name == "posix":
-            group_may_exist = True
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                group_may_exist = False
-            except PermissionError:
-                # macOS can report EPERM for a group that only has zombies.
-                if process.returncode is None:
-                    raise
+            group_may_exist = self._signal_group(process, signal.SIGKILL)
         elif process.returncode is None:
             with suppress(ProcessLookupError):
                 process.kill()
@@ -1208,6 +1200,20 @@ class SubprocessBroker:
         descendants_stopped = await self._finish_descendant_cleanup(descendants)
         group_stopped = not group_may_exist or await self._confirm_group_exit(process.pid)
         return descendants_stopped and group_stopped
+
+    @staticmethod
+    def _signal_group(process: asyncio.subprocess.Process, signum: signal.Signals) -> bool:
+        try:
+            os.killpg(process.pid, signum)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            # macOS can refuse to signal a zombie before asyncio has reaped it.
+            if process.returncode is None:
+                with suppress(psutil.NoSuchProcess):
+                    if not SubprocessBroker._process_stopped(psutil.Process(process.pid)):
+                        raise
+        return True
 
     @staticmethod
     async def _confirm_group_exit(group_id: int) -> bool:
