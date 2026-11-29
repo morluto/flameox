@@ -161,7 +161,7 @@ def test_continuation_rejects_a_replaced_reader_while_the_projection_is_cached(
 ) -> None:
     from flameox.runtime_contracts import RequestLimits
 
-    def install(root: Path, version: str) -> Path:
+    def install(root: Path, version: str) -> tuple[Path, Path]:
         executable = root / "bin" / "ncu"
         executable.parent.mkdir(parents=True)
         executable.write_text(
