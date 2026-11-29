@@ -35,6 +35,7 @@ from flameox.adapters.text_preview import iter_text_fragments
 from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
 from flameox.capture_outcome import CaptureSucceeded, assess_capture, oracle_status
+from flameox.capture_plan import plan_capture
 from flameox.command_binding import ExecutableResolver
 from flameox.evidence_models import ConsoleDiagnostics, OutputStreams
 from flameox.executable_models import ResolvedExecutable
@@ -46,7 +47,7 @@ from flameox.execution import (
     ResourcePolicy,
     SubprocessBroker,
 )
-from flameox.experiments import capture_sequence, experiment_blocks
+from flameox.experiments import experiment_blocks
 from flameox.filesystem import open_binary
 from flameox.paths import default_data_directory
 from flameox.process_models import ProcessResult, process_exit_code, process_returncode
@@ -89,20 +90,17 @@ from flameox.repository import (
     RepositoryError,
 )
 from flameox.runtime_contracts import (
-    CAPTURE_PROVIDER_CONTRACTS,
     MAX_INPUTS,
     MAX_ROWS,
     OPERATION_BY_NAME,
     SEMANTIC_ORACLE_STDERR_ENV,
     SEMANTIC_ORACLE_STDOUT_ENV,
     AnalysisResult,
-    CaptureArguments,
     CaptureTarget,
     CpuHotspotArguments,
     EvidenceSource,
     ExperimentCase,
     ExperimentDesign,
-    Operation,
     PathSource,
     PreviewArguments,
     PySpyCaptureArguments,
@@ -110,9 +108,7 @@ from flameox.runtime_contracts import (
     RuntimeFailure,
     Source,
     StaticArguments,
-    StrictModel,
     WorkloadBudget,
-    compatible_capture_providers,
 )
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.scratch_usage import regular_file_sizes
@@ -146,16 +142,6 @@ class CachedAnalysis:
     replay_sources: list[dict[str, Any]]
     analysis_source_indices: list[int] | None = None
     preserved: dict[str, Any] | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ValidatedCaptureRequest:
-    spec: Operation
-    capture_arguments: CaptureArguments
-    analysis_arguments: StrictModel
-    limits: RequestLimits
-    cases: list[ExperimentCase]
-    blocks: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -814,79 +800,6 @@ class AnalysisRuntime:
             ) from error
         return identity
 
-    def _validate_capture_request(
-        self,
-        target: CaptureTarget,
-        operation: str,
-        *,
-        experiment: ExperimentDesign | None,
-        limits: RequestLimits | None,
-    ) -> ValidatedCaptureRequest:
-        selected_limits = limits.lowered_against(self.limits) if limits else self.limits
-        spec = OPERATION_BY_NAME.get(operation)
-        if spec is None:
-            raise RuntimeFailure(
-                "UNKNOWN_OPERATION",
-                f"Unknown operation: {operation}",
-                details={
-                    "requested_operation": operation,
-                    "available_operations": sorted(OPERATION_BY_NAME),
-                    "recovery": "Run `flameox mcp inspect` to select an operation.",
-                },
-            )
-        capture_arguments = self._capture_arguments(
-            target.provider_id, target.capture_arguments, operation=operation
-        )
-        analysis_arguments = spec.model.model_validate(target.analysis_arguments, strict=True)
-        output_formats = set(self._capture_output_formats(target.provider_id))
-        compatible_provider_ids = [contract.id for contract in compatible_capture_providers(spec)]
-        if target.provider_id not in compatible_provider_ids:
-            raise RuntimeFailure(
-                "UNSUPPORTED_FORMAT",
-                (f"Capture provider {target.provider_id!r} cannot feed spec {operation!r}."),
-                details={
-                    "provider_id": target.provider_id,
-                    "output_formats": sorted(output_formats),
-                    "operation": operation,
-                    "accepted_formats": list(spec.formats),
-                    "compatible_capture_providers": compatible_provider_ids,
-                },
-            )
-        if isinstance(analysis_arguments, CpuHotspotArguments):
-            analysis_arguments.validate_formats(output_formats)
-        cases = experiment.cases if experiment else [ExperimentCase(name="single")]
-        source_count = (
-            len(cases)
-            * (experiment.blocks if experiment else 1)
-            * len(CAPTURE_PROVIDER_CONTRACTS[target.provider_id].artifacts)
-        )
-        if source_count > MAX_INPUTS:
-            raise RuntimeFailure(
-                "LIMIT_EXCEEDED",
-                (
-                    f"Capture would produce {source_count} analysis sources; "
-                    f"the limit is {MAX_INPUTS}."
-                ),
-            )
-        spec.validate_source_count(source_count, formats=output_formats)
-        if experiment is not None and not spec.supports_experiments:
-            raise RuntimeFailure(
-                "INVALID_INPUT", f"{operation} does not support capture experiments."
-            )
-        return ValidatedCaptureRequest(
-            spec=spec,
-            capture_arguments=capture_arguments,
-            analysis_arguments=analysis_arguments,
-            limits=selected_limits,
-            cases=cases,
-            blocks=experiment.blocks if experiment else 1,
-        )
-
-    @staticmethod
-    def _capture_output_formats(provider_id: str) -> list[str]:
-        contract = CAPTURE_PROVIDER_CONTRACTS[provider_id]
-        return [artifact.format for artifact in contract.artifacts]
-
     async def capture_and_analyze(
         self,
         target: CaptureTarget,
@@ -946,20 +859,14 @@ class AnalysisRuntime:
         target = CaptureTarget.model_validate(target.model_dump(mode="python"))
         if experiment is not None:
             experiment = ExperimentDesign.model_validate(experiment.model_dump(mode="python"))
-        validated_capture = self._validate_capture_request(
-            target, operation, experiment=experiment, limits=limits
+        plan = plan_capture(
+            target, operation, experiment=experiment, limits=limits, server_limits=self.limits
         )
-        target = target.model_copy(
-            update={
-                "analysis_arguments": validated_capture.analysis_arguments.model_dump(mode="json")
-            }
-        )
+        target = plan.target
+        selected_limits = plan.limits
+        capture_arguments = plan.capture_arguments
+        sequence = plan.sequence
         mode = "experiment" if experiment is not None else "single"
-        selected_limits = validated_capture.limits
-        capture_arguments = validated_capture.capture_arguments
-        cases = validated_capture.cases
-        blocks = validated_capture.blocks
-        sequence = capture_sequence(cases, blocks, experiment)
         total = len(sequence)
         has_oracle = experiment is not None and experiment.semantic_oracle is not None
         full_output = (
@@ -1842,28 +1749,6 @@ class AnalysisRuntime:
             )
             for analysis_source in analysis_sources
         ]
-
-    @staticmethod
-    def _capture_arguments(
-        provider_id: str, arguments: dict[str, Any], *, operation: str
-    ) -> CaptureArguments:
-        contract = CAPTURE_PROVIDER_CONTRACTS.get(provider_id)
-        if contract is None:
-            raise RuntimeFailure(
-                "UNKNOWN_OPERATION",
-                f"Unknown capture provider: {provider_id}",
-                details={
-                    "requested_provider": provider_id,
-                    "available_capture_providers": sorted(CAPTURE_PROVIDER_CONTRACTS),
-                    "recovery": (
-                        "Inspect compatible provider variants with "
-                        "`flameox mcp inspect --tool TOOL_NAME`."
-                    ),
-                },
-            )
-        return cast(
-            CaptureArguments, contract.argument_model.model_validate(arguments, strict=True)
-        )
 
     def _reserve_capture_capacity(
         self,
