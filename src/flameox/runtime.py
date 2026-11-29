@@ -658,27 +658,21 @@ class AnalysisRuntime:
 
         def project() -> ProviderAnalysis | None:
             if nsight_reader is not None:
-                cached = self._cached_projection(projection_key)
-                if cached is not None:
-                    return cached
-                try:
-                    return canonical_provider_projection(
-                        self._nsight_compute_projection(resolved[0], nsight_reader, selected_limits)
-                    )
-                except ProviderFailure as error:
-                    raise RuntimeFailure(
-                        error.code,
-                        error.message,
-                        retryable=error.retryable,
-                        details=error.details,
-                        remediation=error.remediation,
-                    ) from error
+                return self._provider_projection(
+                    projection_key,
+                    lambda: self._nsight_compute_projection(
+                        resolved[0], nsight_reader, selected_limits
+                    ),
+                )
             return self._provider_projection(
                 projection_key,
-                operation=operation,
-                sources=resolved,
-                arguments=validated.model_dump(mode="python"),
-                limits=selected_limits,
+                lambda: self._provider_analysis(
+                    operation,
+                    resolved,
+                    validated.model_dump(mode="python"),
+                    max_rows=MAX_ROWS + 1,
+                    limits=selected_limits,
+                ),
             )
 
         # SARIF resolves source paths against the live workspace. The same native
