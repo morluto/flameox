@@ -250,8 +250,13 @@ class AnalysisRuntime:
         self._protected_sources: set[Path] = set()
         self._capture_reservations: dict[Path, tuple[int, int]] = {}
         self._request_lock = anyio.Lock()
+        self._active_preparations = 0
         self.dependencies = ProviderDependencies(
-            self.broker, self.scratch, limits=self.limits, state_lock=self._request_lock
+            self.broker,
+            self.scratch,
+            limits=self.limits,
+            state_lock=self._request_lock,
+            preparation_scope=self._prepare_in_session,
         )
 
     @property
@@ -278,11 +283,25 @@ class AnalysisRuntime:
             group.start_soon(execute)
         return result.result()
 
+    @contextmanager
+    def _prepare_in_session(self) -> Iterator[None]:
+        """Keep scratch alive while installers run outside the request lock."""
+        self._require_active_session()
+        self._active_preparations += 1
+        try:
+            yield
+        finally:
+            self._active_preparations -= 1
+
     def close(self) -> None:
         """Expire the session after its requests settle. A failed cleanup can be retried."""
         if self._session_state is _SessionState.CLOSED:
             return
-        if self._request_lock.statistics().locked or self._capture_reservations:
+        if (
+            self._request_lock.statistics().locked
+            or self._capture_reservations
+            or self._active_preparations
+        ):
             raise RuntimeFailure("SESSION_BUSY", "Finish or cancel active requests before closing")
         self._session_state = _SessionState.CLOSING
         self.analyses.clear()
