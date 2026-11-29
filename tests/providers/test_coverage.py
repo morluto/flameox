@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import errno
+import os
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -16,6 +19,7 @@ from flameox.runtime_contracts import (
     RequestLimits,
     RuntimeFailure,
 )
+from flameox.workers.protocol import WORKER_NATIVE_INPUT
 
 
 @pytest.mark.process
@@ -107,6 +111,72 @@ def test_rejected_coverage_preserves_native_bytes_across_retries(prefix_length: 
                     )
                 assert artifact.read_bytes() == original
                 assert failure.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("stage", ["free-space", "write", "verify"])
+@settings(max_examples=4, deadline=None)
+@given(lines=st.integers(1, 8), failure_errno=st.sampled_from([errno.ENOSPC, errno.EACCES]))
+def test_coverage_staging_io_failure_preserves_input_and_allows_retry(
+    stage: str, lines: int, failure_errno: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / ".coverage"
+        data = CoverageData(basename=str(path))
+        data.add_lines({"unit.py": set(range(1, lines + 1))})
+        data.write()
+        original = path.read_bytes()
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        sources = [PathSource(path=str(path), format="coverage")]
+        failure = OSError(failure_errno, "test staging I/O failure")
+        original_open = Path.open
+        original_disk_usage = shutil.disk_usage
+        original_os_open = os.open
+        injected = False
+
+        def disk_usage(target: str | Path) -> Any:
+            nonlocal injected
+            if stage == "free-space" and Path(target).parent.name == "artifact-workers":
+                injected = True
+                raise failure
+            return original_disk_usage(target)
+
+        def open_file(target: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+            nonlocal injected
+            if stage == "write" and target.name == WORKER_NATIVE_INPUT and mode == "xb":
+                injected = True
+                raise failure
+            return original_open(target, mode, *args, **kwargs)
+
+        def open_descriptor(
+            target: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+            flags: int,
+            mode: int = 0o777,
+            *,
+            dir_fd: int | None = None,
+        ) -> int:
+            nonlocal injected
+            if stage == "verify" and Path(os.fsdecode(target)).name == WORKER_NATIVE_INPUT:
+                injected = True
+                raise failure
+            return original_os_open(target, flags, mode, dir_fd=dir_fd)
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(shutil, "disk_usage", disk_usage)
+                patch.setattr(Path, "open", open_file)
+                patch.setattr(os, "open", open_descriptor)
+                with pytest.raises(RuntimeFailure) as rejected:
+                    runtime.analyze("summarize_coverage", sources, {})
+                assert rejected.value.code == "IO_FAILURE"
+            assert injected
+            assert path.read_bytes() == original
+            assert not list((runtime.scratch / "artifact-workers").iterdir())
+            result = runtime.analyze("summarize_coverage", sources, {})
+            assert result["blocks"][0]["values"]["line_count"] == lines
         finally:
             runtime.close()
 

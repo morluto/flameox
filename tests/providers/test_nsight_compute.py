@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import errno
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
 
 import anyio
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import CaptureTarget, RuntimeFailure
+from flameox.runtime_contracts import CaptureTarget, EvidenceSource, PathSource, RuntimeFailure
+from flameox.source_files import copy_verified_file
 
 
 def test_capture_rejects_missing_vendor_interface_before_execution(
@@ -45,6 +51,109 @@ def test_capture_rejects_missing_vendor_interface_before_execution(
 
     anyio.run(exercise)
     assert not marker.exists()
+
+
+@pytest.mark.process
+@pytest.mark.skipif(sys.platform == "win32", reason="Uses a local collector script")
+@pytest.mark.parametrize(
+    ("reader_changed", "staging_errno"),
+    [(False, None), (True, None), (False, errno.ENOSPC), (False, errno.EACCES)],
+)
+def test_capture_and_continuation_use_the_admitted_vendor_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader_changed: bool, staging_errno: int | None
+) -> None:
+    from flameox.runtime_contracts import RequestLimits
+
+    def install(root: Path, version: str) -> Path:
+        executable = root / "bin" / "ncu"
+        executable.parent.mkdir(parents=True)
+        executable.write_text(
+            f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+            "Path(sys.argv[sys.argv.index('--export') + 1]).write_bytes(b'observed report')\n"
+        )
+        executable.chmod(0o755)
+        interface = root / "extras" / "python" / "ncu_report.py"
+        interface.parent.mkdir(parents=True)
+        interface.write_text(
+            "class Range:\n"
+            "    def num_actions(self): return 0\n"
+            "class Report:\n"
+            f"    def get_version(self): return {version!r}\n"
+            "    def num_ranges(self): return 2\n"
+            "    def range_by_idx(self, index): return Range()\n"
+            "def load_report(path): return Report()\n"
+        )
+        return executable.parent
+
+    requested = install(tmp_path / "requested", "admitted")
+    ambient = install(tmp_path / "ambient", "other")
+    monkeypatch.setattr("flameox.providers.nsight_compute._INSTALL_ROOTS", ())
+    monkeypatch.setenv("PATH", str(ambient))
+    store = tmp_path / "store"
+    limits = RequestLimits(max_rows=1)
+    operation = "inspect_gpu_kernel_metrics"
+    runtime = AnalysisRuntime(evidence_directory=store)
+
+    def fail_staging(*_args: Any) -> None:
+        raise OSError(staging_errno, "Staging failed")
+
+    async def interrupt_analysis(completed: int, _total: int, message: str) -> None:
+        if completed != 1 or not message.startswith("captured"):
+            return
+        if reader_changed:
+            interface = requested.parent / "extras" / "python" / "ncu_report.py"
+            interface.write_text(interface.read_text().replace("admitted", "replaced"))
+        if staging_errno is not None:
+            monkeypatch.setattr("flameox.workers.harness.copy_verified_file", fail_staging)
+
+    async def exercise() -> None:
+        result = await runtime.capture_and_analyze(
+            CaptureTarget(
+                argv=[sys.executable, "-c", "pass"],
+                cwd=str(tmp_path),
+                provider_id="nsight-compute",
+                environment={"PATH": str(requested)},
+            ),
+            operation,
+            limits=limits,
+            preserve=True,
+            progress=interrupt_analysis,
+        )
+        if reader_changed or staging_errno is not None:
+            assert result["capture"]["executions"][0]["status"] == "succeeded"
+            expected_failure = "MISSING_OR_CHANGED_INPUT" if reader_changed else "IO_FAILURE"
+            assert result["analysis_failure"]["code"] == expected_failure
+            evidence = result["preserved"]["evidence_id"]
+            selection = runtime.repository.select_source(evidence, selector=None)
+            assert selection.members[0][1].path.read_bytes() == b"observed report"
+            monkeypatch.setattr("flameox.workers.harness.copy_verified_file", copy_verified_file)
+            replay = runtime.analyze(
+                operation,
+                [EvidenceSource(kind="evidence", evidence_id=evidence)],
+                {},
+                limits=limits,
+            )
+            assert replay["provider"]["version"] == "other"
+            return
+        assert result["analysis_failure"] is None
+        assert result["provider"]["version"] == "admitted"
+        assert result["continuation"]
+        handoff = runtime.next_analysis_request(result)
+        assert handoff is not None
+        sources = [EvidenceSource.model_validate(item) for item in handoff["sources"]]
+        page = runtime.analyze(
+            operation, sources, {}, limits=limits, continuation=result["continuation"]
+        )
+        assert page["provider"]["version"] == "admitted"
+        assert page["coverage"]["rows_observed"] == 2
+        assert page["continuation"] is None
+        offline = runtime.analyze(operation, sources, {}, limits=limits)
+        assert offline["provider"]["version"] == "other"
+
+    try:
+        anyio.run(exercise)
+    finally:
+        runtime.close()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Symlink creation requires platform privileges")
@@ -130,3 +239,69 @@ def test_report_completeness_tracks_omitted_observations(
         runtime.close()
     assert result["coverage"]["rows_returned"] == min(500, ranges + extra_action)
     assert result["coverage"]["complete"] is (ranges + extra_action <= 500)
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("extension", [".ncu-rep", ".ncu-repz"])
+@settings(max_examples=5, deadline=None)
+@given(digit=st.integers(1, 8))
+def test_bound_nsight_reader_only_loads_the_admitted_report(extension: str, digit: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / f"native{extension}"
+        header = bytes.fromhex("28b52ffd") if extension == ".ncu-repz" else b"NVR\0"
+        original, revised = (
+            header + f"version-{version}".encode() for version in (digit, digit + 1)
+        )
+        artifact.write_bytes(original)
+        interface = root / "ncu_report.py"
+        interface.write_text(
+            "from pathlib import Path\n"
+            "class Report:\n"
+            "    def __init__(self, version): self.version = version\n"
+            "    def get_version(self): return self.version\n"
+            "    def num_ranges(self): return 0\n"
+            "def load_report(path):\n"
+            f"    assert Path(path).suffix == {extension!r}\n"
+            "    return Report(Path(path).read_bytes()[4:].decode())\n"
+        )
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        analyze = runtime.nsight_compute.analyze
+
+        def substitute(*args: Any, **kwargs: Any) -> Any:
+            artifact.write_bytes(revised)
+            try:
+                return analyze(*args, **kwargs)
+            finally:
+                artifact.write_bytes(original)
+
+        operation = "inspect_gpu_kernel_metrics"
+        sources = [PathSource(path=str(artifact), format="nsight-compute")]
+        try:
+            with pytest.MonkeyPatch.context() as discovery:
+                discovery.setattr(
+                    "flameox.providers.nsight_compute.find_report_interface",
+                    lambda _: interface,
+                )
+                with pytest.MonkeyPatch.context() as revision:
+                    revision.setattr(runtime.nsight_compute, "analyze", substitute)
+                    with pytest.raises(RuntimeFailure) as failure:
+                        runtime.analyze(operation, sources, {})
+                    assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+                for payload in (original, revised):
+                    artifact.write_bytes(payload)
+                    result = runtime.analyze(operation, sources, {})
+                    assert result["provider"]["version"] == payload[4:].decode()
+                    assert artifact.read_bytes() == payload
+                evidence = runtime.preserve_evidence(result["analysis_id"])["evidence_id"]
+                artifact.unlink()
+                replay = AnalysisRuntime(evidence_directory=root / "store")
+                try:
+                    result = replay.analyze(
+                        operation, [EvidenceSource(kind="evidence", evidence_id=evidence)], {}
+                    )
+                    assert result["provider"]["version"] == revised[4:].decode()
+                finally:
+                    replay.close()
+        finally:
+            runtime.close()
