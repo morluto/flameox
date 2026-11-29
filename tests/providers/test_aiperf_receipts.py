@@ -189,6 +189,36 @@ def test_aiperf_verifies_native_bytes_when_normalization_stops_early(
         assert not list((root / "artifact-workers").iterdir())
 
 
+@pytest.mark.optional
+@pytest.mark.process
+@pytest.mark.parametrize("revision", ["tail", "invalid_prefix"])
+def test_aiperf_verifies_native_bytes_before_reporting_projection_budget(
+    revision: str,
+) -> None:
+    pytest.importorskip("aiperf")
+    admitted = json.dumps(_native_record()).encode() + b"\n" + b" " * 32
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "profile_export.jsonl"
+        path.write_bytes(admitted)
+        harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
+        request = AIPerfWorkerRequest(
+            source=WorkerInputFile(
+                path=str(path),
+                sha256=hashlib.sha256(admitted).hexdigest(),
+                byte_length=len(admitted),
+            ),
+            max_rows=8,
+            max_line_bytes=1024,
+            max_projection_bytes=1,
+        )
+        path.write_bytes(admitted[:-1] + b"\t" if revision == "tail" else b"!" + admitted[1:])
+        with pytest.raises(DomainError) as failure:
+            harness.run_typed_sync(AIPERF_WORKER, request)
+        assert failure.value.code == ErrorCode.MISSING_OR_CHANGED_INPUT
+        assert not list((root / "artifact-workers").iterdir())
+
+
 def _native_record() -> dict[str, Any]:
     return {
         "metadata": {
