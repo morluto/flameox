@@ -307,6 +307,9 @@ Nsight Compute capture requires both the `ncu` executable and NVIDIA's vendor-sh
 external setup guidance if the installation is incomplete. Capture uses the admitted reader for
 decoding and for its continuation while the session retains the capture. After restart, configure
 the same reader in the server environment to resume a preserved page.
+Both capture and direct analysis give the reader a verified private copy of the admitted report.
+The worker path carries the vendor extension inferred from the report bytes, including when a
+preserved artifact's storage path has no extension.
 
 Provider ownership is explicit during capture. py-spy executes from a verified session binding
 prepared independently with `uvx --from py-spy==0.4.2`, or from beside the server interpreter.

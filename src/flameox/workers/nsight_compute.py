@@ -22,11 +22,14 @@ from flameox.nsight_compute import (
 )
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.workers.nsight_compute_contract import (
+    NSIGHT_COMPRESSED_REPORT_SUFFIX,
     NSIGHT_COMPUTE_WORKER,
+    NSIGHT_REPORT_SUFFIX,
     NsightComputeWorkerRequest,
     NsightComputeWorkerResult,
 )
 from flameox.workers.protocol import (
+    WORKER_NATIVE_INPUT,
     WorkerApplication,
     WorkerFailureKind,
     run_typed_worker,
@@ -901,10 +904,14 @@ def _call_with_arg(
 def main() -> int:
     def handle(
         request: NsightComputeWorkerRequest,
-        _job_root: Path,
+        job_root: Path,
     ) -> NsightComputeWorkerResult:
+        staged = job_root / WORKER_NATIVE_INPUT
+        report = staged.with_suffix(NSIGHT_COMPRESSED_REPORT_SUFFIX)
+        if not report.is_file():
+            report = staged.with_suffix(NSIGHT_REPORT_SUFFIX)
         result = _extract(
-            Path(request.artifact_path),
+            report,
             interface_path=Path(request.interface_path),
             interface_sha256=request.interface_sha256,
             interface_size=request.interface_size,

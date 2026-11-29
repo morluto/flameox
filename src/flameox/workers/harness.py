@@ -5,7 +5,7 @@ import os
 import secrets
 import shutil
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -84,6 +84,7 @@ class IsolatedWorkerHarness:
         request: RequestT,
         source: NativeSource,
         *,
+        staged_suffix: Callable[[Path], str] | None = None,
         timeout_seconds: float | None = None,
         maximum_rss_bytes: int | None = None,
         maximum_writable_growth_bytes: int | None = None,
@@ -101,6 +102,8 @@ class IsolatedWorkerHarness:
                 )
             staged = job_root / WORKER_NATIVE_INPUT
             copy_verified_file(source, staged)
+            if staged_suffix is not None:
+                staged = staged.rename(staged.with_suffix(staged_suffix(staged)))
             if os.name == "posix":
                 staged.chmod(0o400)
             response = self._execute_typed(

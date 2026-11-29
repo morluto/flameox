@@ -7,9 +7,11 @@ from pydantic import Field, JsonValue, TypeAdapter
 from flameox.models import ContractModel
 from flameox.workers.protocol import WorkerDefinition, WorkerOperationId
 
+NSIGHT_REPORT_SUFFIX = ".ncu-rep"
+NSIGHT_COMPRESSED_REPORT_SUFFIX = ".ncu-repz"
+
 
 class NsightComputeWorkerRequest(ContractModel):
-    artifact_path: str = Field(min_length=1, max_length=4_096)
     interface_path: str = Field(min_length=1, max_length=4_096)
     interface_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     interface_size: Annotated[int, Field(ge=0)]
@@ -37,5 +39,5 @@ NSIGHT_COMPUTE_WORKER = WorkerDefinition(
     request=TypeAdapter(NsightComputeWorkerRequest),
     response=TypeAdapter(NsightComputeWorkerResult),
     name="Nsight Compute",
-    implementation="flameox.workers.nsight_compute/v3",
+    implementation="flameox.workers.nsight_compute/v4",
 )

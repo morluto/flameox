@@ -11,7 +11,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import CaptureTarget, PathSource, RuntimeFailure
+from flameox.runtime_contracts import CaptureTarget, EvidenceSource, PathSource, RuntimeFailure
 
 
 def test_capture_rejects_missing_vendor_interface_before_execution(
@@ -57,7 +57,7 @@ def test_capture_rejects_missing_vendor_interface_before_execution(
 def test_capture_and_continuation_use_the_admitted_vendor_reader(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader_changed: bool
 ) -> None:
-    from flameox.runtime_contracts import EvidenceSource, RequestLimits
+    from flameox.runtime_contracts import RequestLimits
 
     def install(root: Path, version: str) -> Path:
         executable = root / "bin" / "ncu"
@@ -229,7 +229,10 @@ def test_bound_nsight_reader_only_loads_the_admitted_report(extension: str, digi
     with TemporaryDirectory() as directory:
         root = Path(directory)
         artifact = root / f"native{extension}"
-        original, revised = (f"version-{version}".encode() for version in (digit, digit + 1))
+        header = bytes.fromhex("28b52ffd") if extension == ".ncu-repz" else b"NVR\0"
+        original, revised = (
+            header + f"version-{version}".encode() for version in (digit, digit + 1)
+        )
         artifact.write_bytes(original)
         interface = root / "ncu_report.py"
         interface.write_text(
@@ -240,7 +243,7 @@ def test_bound_nsight_reader_only_loads_the_admitted_report(extension: str, digi
             "    def num_ranges(self): return 0\n"
             "def load_report(path):\n"
             f"    assert Path(path).suffix == {extension!r}\n"
-            "    return Report(Path(path).read_text())\n"
+            "    return Report(Path(path).read_bytes()[4:].decode())\n"
         )
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         analyze = runtime.nsight_compute.analyze
@@ -268,7 +271,17 @@ def test_bound_nsight_reader_only_loads_the_admitted_report(extension: str, digi
                 for payload in (original, revised):
                     artifact.write_bytes(payload)
                     result = runtime.analyze(operation, sources, {})
-                    assert result["provider"]["version"] == payload.decode()
+                    assert result["provider"]["version"] == payload[4:].decode()
                     assert artifact.read_bytes() == payload
+                evidence = runtime.preserve_evidence(result["analysis_id"])["evidence_id"]
+                artifact.unlink()
+                replay = AnalysisRuntime(evidence_directory=root / "store")
+                try:
+                    result = replay.analyze(
+                        operation, [EvidenceSource(kind="evidence", evidence_id=evidence)], {}
+                    )
+                    assert result["provider"]["version"] == revised[4:].decode()
+                finally:
+                    replay.close()
         finally:
             runtime.close()

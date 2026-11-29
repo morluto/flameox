@@ -14,11 +14,18 @@ from flameox.canonical import digest_model
 from flameox.filesystem import BoundedFileSystem
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.runtime_errors import DomainError
+from flameox.source_files import NativeSource
 from flameox.workers.harness import IsolatedWorkerHarness
 from flameox.workers.nsight_compute_contract import (
+    NSIGHT_COMPRESSED_REPORT_SUFFIX,
     NSIGHT_COMPUTE_WORKER,
+    NSIGHT_REPORT_SUFFIX,
     NsightComputeWorkerRequest,
 )
+
+# Up to 4,096 interface path characters can require six JSON bytes each.
+_NSIGHT_REQUEST_BYTES = 32 * 1024
+_ZSTD_FRAME_MAGIC = bytes.fromhex("28b52ffd")
 
 _INSTALL_ROOTS = (
     Path("/opt/nvidia/nsight-compute"),
@@ -64,6 +71,13 @@ class NsightComputeReader:
     identity: str
 
 
+def _report_suffix(path: Path) -> str:
+    with path.open("rb") as stream:
+        header = stream.read(4)
+    # The compressed container has its own magic. Preserved payload paths are unnamed.
+    return NSIGHT_COMPRESSED_REPORT_SUFFIX if header == _ZSTD_FRAME_MAGIC else NSIGHT_REPORT_SUFFIX
+
+
 class NsightComputeProvider:
     """Read an explicit native Nsight Compute report with NVIDIA's typed interface."""
 
@@ -105,9 +119,13 @@ class NsightComputeProvider:
             ),
         )
 
+    @staticmethod
+    def worker_scratch_budget(max_output_bytes: int) -> tuple[int, int]:
+        return _NSIGHT_REQUEST_BYTES + max_output_bytes, 2
+
     def analyze(
         self,
-        path: Path,
+        source: NativeSource,
         *,
         reader: NsightComputeReader,
         max_rows: int,
@@ -117,10 +135,9 @@ class NsightComputeProvider:
     ) -> ProviderAnalysis:
         metric_limit = max(1, (max_rows + 1) // 2)
         observation_limit = max(1, max_rows - metric_limit)
-        response = self.harness.run_typed_sync(
+        with self.harness.run_staged_input_session(
             NSIGHT_COMPUTE_WORKER,
             NsightComputeWorkerRequest(
-                artifact_path=str(path),
                 interface_path=str(reader.interface_path),
                 interface_sha256=reader.interface_sha256,
                 interface_size=reader.interface_size,
@@ -129,13 +146,15 @@ class NsightComputeProvider:
                 max_metrics=metric_limit,
                 max_observations=observation_limit,
             ),
+            source,
+            staged_suffix=_report_suffix,
             timeout_seconds=timeout_seconds,
             maximum_rss_bytes=maximum_rss_bytes,
             maximum_writable_growth_bytes=maximum_output_bytes,
-        )
-        rows: list[dict[str, Any]] = [
-            {"evidence_kind": "measurement", **dict(item)} for item in response.measurements
-        ]
+        ) as (response, _job_root):
+            rows: list[dict[str, Any]] = [
+                {"evidence_kind": "measurement", **dict(item)} for item in response.measurements
+            ]
         rows.extend(
             {"evidence_kind": "observation", **dict(item)} for item in response.observations
         )

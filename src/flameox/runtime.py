@@ -624,15 +624,7 @@ class AnalysisRuntime:
                 )
             reader = capture_reader or self._bind_nsight_reader()
             implementation["nsight-compute"] = reader.identity
-            decode = partial(
-                self.nsight_compute.analyze,
-                resolved[0].path,
-                reader=reader,
-                max_rows=MAX_ROWS + 1,
-                timeout_seconds=selected_limits.timeout_seconds,
-                maximum_rss_bytes=selected_limits.max_memory_bytes,
-                maximum_output_bytes=selected_limits.max_output_bytes,
-            )
+            decode = partial(self._nsight_compute_projection, resolved[0], reader, selected_limits)
         else:
             decode = partial(
                 self._provider_analysis,
@@ -827,6 +819,24 @@ class AnalysisRuntime:
             ),
         )
         return self._copy_result(validated_result)
+
+    def _nsight_compute_projection(
+        self, source: NativeSource, reader: NsightComputeReader, limits: RequestLimits
+    ) -> ProviderAnalysis:
+        worker_bytes, worker_files = self.nsight_compute.worker_scratch_budget(
+            limits.max_output_bytes
+        )
+        self._prune_scratch(
+            reserved_bytes=source.size_bytes + worker_bytes, reserved_files=1 + worker_files
+        )
+        return self.nsight_compute.analyze(
+            source,
+            reader=reader,
+            max_rows=MAX_ROWS + 1,
+            timeout_seconds=limits.timeout_seconds,
+            maximum_rss_bytes=limits.max_memory_bytes,
+            maximum_output_bytes=limits.max_output_bytes,
+        )
 
     def _provider_projection(
         self,
