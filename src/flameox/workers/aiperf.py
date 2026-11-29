@@ -166,7 +166,9 @@ def _handle(request: AIPerfWorkerRequest, job_root: Path) -> AIPerfWorkerResult:
     truncated = False
     try:
         with (
-            open_verified_worker_input(request.source) as input_stream,
+            open_verified_worker_input(
+                request.source, verify_on_error=(ValueError,)
+            ) as input_stream,
             temporary.open("xb") as output_stream,
         ):
             line_index = 0

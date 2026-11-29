@@ -6,8 +6,8 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any
+from tempfile import TemporaryDirectory
 
 import pytest
 from hypothesis import example, given, settings
@@ -20,6 +20,7 @@ from flameox.source_files import NativeSource, sha256_file
 from flameox.workers.aiperf_contract import AIPERF_WORKER, AIPerfWorkerRequest, AIPerfWorkerResult
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
 from flameox.workers.input_file import WorkerInputFile
+
 from flameox.workers.protocol import (
     TYPED_WORKER_RESPONSE,
     TypedWorkerResponse,
@@ -57,7 +58,10 @@ def test_aiperf_admits_rows_within_both_the_request_and_worker_receipt(
     (tmp_path / "projection_fixture.py").write_text(
         """import hashlib
 import json
+import subprocess
+import sys
 from pathlib import Path
+from typing import Any
 from flameox.workers.aiperf_contract import AIPERF_WORKER, AIPerfWorkerResult
 from flameox.workers.protocol import (
     WorkerApplication, WorkerFailureKind, WorkerOutputFile, run_typed_worker,
@@ -132,6 +136,55 @@ raise SystemExit(run_typed_worker(WorkerApplication(
     assert not list((tmp_path / "artifact-workers").iterdir())
 
 
+@pytest.mark.optional
+@pytest.mark.process
+@pytest.mark.parametrize("revision", ["tail", "invalid_prefix"])
+@settings(max_examples=4, deadline=None)
+@given(padding=st.integers(min_value=262_144, max_value=393_216))
+@example(padding=262_144)
+def test_aiperf_verifies_native_bytes_when_normalization_stops_early(
+    padding: int, revision: str
+) -> None:
+    pytest.importorskip("aiperf")
+    native = {
+        "metadata": {
+            "session_num": 1,
+            "request_start_ns": 1,
+            "request_end_ns": 2,
+            "worker_id": "0",
+            "record_processor_id": "0",
+            "benchmark_phase": "profiling",
+        },
+        "metrics": {
+            "input_sequence_length": {"value": 1, "unit": "tokens"},
+            "output_sequence_length": {"value": 1, "unit": "tokens"},
+        },
+    }
+    admitted = json.dumps(native).encode() + b"\na record beyond the row cap\n" + b" " * padding
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "profile_export.jsonl"
+        path.write_bytes(admitted)
+        harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
+        request = AIPerfWorkerRequest(
+            source=WorkerInputFile(
+                path=str(path),
+                sha256=hashlib.sha256(admitted).hexdigest(),
+                byte_length=len(admitted),
+            ),
+            max_rows=1,
+            max_line_bytes=1024,
+        )
+        result = harness.run_typed_sync(AIPERF_WORKER, request)
+        assert result.truncated and result.row_count == 1
+
+        path.write_bytes(admitted[:-1] + b"\t" if revision == "tail" else b"!" + admitted[1:])
+        with pytest.raises(DomainError) as failure:
+            harness.run_typed_sync(AIPERF_WORKER, request)
+        assert failure.value.code == ErrorCode.MISSING_OR_CHANGED_INPUT
+        assert not list((root / "artifact-workers").iterdir())
+
+
 def _native_record() -> dict[str, Any]:
     return {
         "metadata": {
@@ -153,35 +206,6 @@ def _native_record() -> dict[str, Any]:
 @pytest.mark.process
 @settings(max_examples=4, deadline=None)
 @given(padding=st.integers(min_value=262_144, max_value=393_216))
-def test_aiperf_verifies_the_native_tail_without_normalizing_it(padding: int) -> None:
-    pytest.importorskip("aiperf")
-    admitted = (
-        json.dumps(_native_record()).encode() + b"\na record beyond the row cap\n" + b" " * padding
-    )
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        path = root / "profile_export.jsonl"
-        path.write_bytes(admitted)
-        harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
-        request = AIPerfWorkerRequest(
-            source=WorkerInputFile(
-                path=str(path),
-                sha256=hashlib.sha256(admitted).hexdigest(),
-                byte_length=len(admitted),
-            ),
-            max_rows=1,
-            max_line_bytes=1024,
-            max_projection_bytes=1024,
-        )
-        result = harness.run_typed_sync(AIPERF_WORKER, request)
-        assert result.truncated and result.row_count == 1
-
-        path.write_bytes(admitted[:-1] + b"\t")
-        with pytest.raises(DomainError) as failure:
-            harness.run_typed_sync(AIPERF_WORKER, request)
-        assert failure.value.code == ErrorCode.MISSING_OR_CHANGED_INPUT
-        assert not list((root / "artifact-workers").iterdir())
-
 
 @pytest.mark.optional
 @pytest.mark.process
