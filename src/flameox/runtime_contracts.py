@@ -625,7 +625,17 @@ class NsightComputeCaptureArguments(StrictModel):
     )
 
 
+def _rocprof_domain_schema(schema: dict[str, Any]) -> None:
+    domains = RocprofCaptureArguments.model_fields
+    schema["not"] = {
+        "required": [name for name, field in domains.items() if field.default is True],
+        "properties": {name: {"const": False} for name in domains},
+    }
+
+
 class RocprofCaptureArguments(StrictModel):
+    model_config = ConfigDict(json_schema_extra=_rocprof_domain_schema)
+
     hip_trace: bool = Field(default=False, description="Collect HIP API events.")
     kernel_trace: bool = Field(default=True, description="Collect kernel dispatch events.")
     memory_copy_trace: bool = Field(default=False, description="Collect memory-copy events.")
@@ -635,18 +645,13 @@ class RocprofCaptureArguments(StrictModel):
     scratch_memory_trace: bool = Field(default=False, description="Collect scratch-memory events.")
     marker_trace: bool = Field(default=False, description="Collect marker events.")
 
+    @property
+    def enabled_domains(self) -> tuple[str, ...]:
+        return tuple(name for name in RocprofCaptureArguments.model_fields if getattr(self, name))
+
     @model_validator(mode="after")
     def at_least_one_domain(self) -> RocprofCaptureArguments:
-        if not any(
-            (
-                self.hip_trace,
-                self.kernel_trace,
-                self.memory_copy_trace,
-                self.memory_allocation_trace,
-                self.scratch_memory_trace,
-                self.marker_trace,
-            )
-        ):
+        if not self.enabled_domains:
             raise ValueError("at least one ROCprof trace domain must be enabled")
         return self
 

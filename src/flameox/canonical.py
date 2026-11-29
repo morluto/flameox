@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from typing import Any, cast
 
 import rfc8785
@@ -9,6 +10,13 @@ from pydantic import BaseModel, JsonValue, TypeAdapter
 _JSON_VALUE: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 _I_JSON_INTEGER_MIN = -(2**53) + 1
 _I_JSON_INTEGER_MAX = 2**53 - 1
+
+
+def finite_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("JSON contains a non-finite number")
+    return number
 
 
 def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
