@@ -28,6 +28,7 @@ from flameox.providers.availability import MANAGED_PROVIDER_EXTRAS
 from flameox.providers.environment import (
     DEFAULT_PREPARATION_TIMEOUT_SECONDS,
     MAX_PREPARATION_TIMEOUT_SECONDS,
+    ProviderActivation,
     ProviderPreparation,
     SetupFailure,
     active_provider_status,
@@ -570,5 +571,5 @@ def prepare_providers(
         preparation_command,
         launcher_command,
         server_args,
-        active_provider_status(managed) if managed else "not_applicable",
+        active_provider_status(managed) if managed else ProviderActivation.NOT_APPLICABLE,
     )

@@ -14,6 +14,7 @@ from flameox.command_binding import ExecutableResolver
 from flameox.executable_models import ResolvedExecutable
 from flameox.execution import (
     INSTALLER_ENVIRONMENT_ALLOWLIST,
+    ExecutionOutcome,
     ExecutionRequest,
     ProcessExecutionError,
     SubprocessBroker,
@@ -22,6 +23,7 @@ from flameox.providers.availability import MANAGED_PROVIDER_EXTRAS
 from flameox.providers.environment import (
     DEFAULT_PREPARATION_TIMEOUT_SECONDS,
     MAX_PREPARATION_TIMEOUT_SECONDS,
+    ProviderActivation,
     ProviderPreparation,
     SetupFailure,
     active_provider_status,
@@ -83,7 +85,7 @@ class ProviderDependencies:
             executable, cwd=self.scratch, environment=dict(os.environ)
         )
 
-    async def _run(self, argv: list[str], timeout: int) -> bytes:
+    async def _run(self, argv: list[str], timeout: int) -> ExecutionOutcome:
         try:
             request = ExecutionRequest(
                 argv=tuple(argv),
@@ -104,7 +106,7 @@ class ProviderDependencies:
             raise SetupFailure(
                 "Provider preparation failed; verify package availability and platform support."
             )
-        return result.stdout
+        return result
 
     async def _prepare_py_spy(self, timeout: int) -> tuple[ResolvedExecutable, list[str]]:
         try:
@@ -116,8 +118,8 @@ class ProviderDependencies:
         adjacent = Path(sys.executable).with_name("py-spy.exe" if os.name == "nt" else "py-spy")
         if adjacent.is_file():
             output = await self._run([str(adjacent), "--version"], min(timeout, 10))
-            if output.strip() == f"py-spy {PY_SPY_VERSION}".encode():
-                return self._bind(str(adjacent)), []
+            if output.stdout.strip() == f"py-spy {PY_SPY_VERSION}".encode():
+                return output.executable_binding, []
         probe = (
             "import importlib.metadata,json,os,sysconfig; "
             "from pathlib import Path; "
@@ -138,19 +140,18 @@ class ProviderDependencies:
         ]
         output = await self._run(command, timeout)
         try:
-            receipt = json.loads(output)
+            receipt = json.loads(output.stdout)
             if receipt["version"] != PY_SPY_VERSION:
                 raise ValueError("version mismatch")
             path = Path(receipt["executable"])
             if not path.is_absolute():
                 raise ValueError("non-absolute collector")
-            binding = self._bind(str(path))
             version = await self._run([str(path), "--version"], min(timeout, 10))
-            if version.strip() != f"py-spy {PY_SPY_VERSION}".encode():
+            if version.stdout.strip() != f"py-spy {PY_SPY_VERSION}".encode():
                 raise ValueError("collector version mismatch")
         except (KeyError, TypeError, ValueError, DomainError, OSError, RecursionError) as error:
             raise SetupFailure("Prepared collector identity could not be verified.") from error
-        return binding, command
+        return version.executable_binding, command
 
     async def prepare(
         self,
@@ -174,13 +175,17 @@ class ProviderDependencies:
         if "py-spy" in managed:
             collector, command = await self._prepare_py_spy(timeout_seconds)
         server_providers = [item for item in managed if item != "py-spy"]
-        activation = active_provider_status(server_providers) if server_providers else "ready"
-        if server_providers and activation != "ready":
+        activation = (
+            active_provider_status(server_providers)
+            if server_providers
+            else ProviderActivation.READY
+        )
+        if server_providers and activation != ProviderActivation.READY:
             # The launcher still names the complete desired server environment. Preparing
             # it neither changes active imports nor discards unrelated collector bindings.
             command = [launcher_command, *launcher_args, "--version"]
             output = await self._run(command, timeout_seconds)
-            if output.strip() != __version__.encode():
+            if output.stdout.strip() != __version__.encode():
                 raise SetupFailure("Prepared Flameox release does not match the running release.")
         preparation = ProviderPreparation(
             requested,
@@ -189,7 +194,7 @@ class ProviderDependencies:
             command,
             launcher_command,
             [*launcher_args, "mcp", "serve"],
-            activation if managed else "not_applicable",
+            activation if managed else ProviderActivation.NOT_APPLICABLE,
         )
         # Publish session state only after every requested preparation succeeds.
         # Admission may be hashing the previous binding in a worker thread. Join
@@ -197,5 +202,15 @@ class ProviderDependencies:
         # subprocesses themselves do not hold this lock.
         if collector is not None:
             async with self._state_lock:
+                try:
+                    current = await anyio.to_thread.run_sync(
+                        self._bind, str(collector.invocation_path)
+                    )
+                except (DomainError, OSError) as error:
+                    raise SetupFailure(
+                        "Verified collector disappeared during preparation."
+                    ) from error
+                if current.identity != collector.identity:
+                    raise SetupFailure("Verified collector changed during preparation.")
                 self._py_spy = collector
         return preparation

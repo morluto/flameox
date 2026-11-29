@@ -352,10 +352,11 @@ class FlameoxServer(Server[AnalysisRuntime]):
             except provider_setup.SetupFailure as error:
                 raise RuntimeFailure("SETUP_FAILURE", str(error)) from error
             next_action = None
-            if prepared.restart_required is not False:
+            necessity = prepared.activation_status.reconnect_necessity
+            if necessity is not None:
                 next_action = {
                     "kind": "reconnect_mcp",
-                    "necessity": "required" if prepared.restart_required else "conditional",
+                    "necessity": necessity,
                     "launcher": {
                         "command": prepared.launcher_command,
                         "args": prepared.launcher_args,

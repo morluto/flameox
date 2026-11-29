@@ -178,7 +178,8 @@ Repeating preparation reuses its verified binding without installation. The retu
 names the complete requested server provider set; preparing another provider does not remove
 existing session bindings. No durable provider inventory, project state, or job is created.
 
-Server-import requirements are compared with the active release and installed dependency versions.
+Server-import requirements are compared with the active release, its advertised extras, and
+installed dependency versions. A release missing the requested extra has unknown activation status.
 `activation_status` is `ready`, `restart_required`, `unknown`, or `not_applicable`. `next_action` is
 null for ready or host-only requests. Otherwise `reconnect_mcp` explicitly says whether reconnection
 is required or conditional and tells the caller to preserve needed session analyses first. An

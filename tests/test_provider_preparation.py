@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import os
 import sys
@@ -7,11 +8,119 @@ from pathlib import Path
 
 import anyio
 import pytest
-from mcp import Client
+from mcp import Client, StdioServerParameters
+from mcp.client.session import ClientSession
+from mcp.client.stdio import stdio_client
 from mcp_types import TextContent
 
+from flameox import __version__
 from flameox.mcp.server import FlameoxServer
+from flameox.providers.environment import ProviderActivation, active_provider_status
 from flameox.providers.preparation import PY_SPY_VERSION
+
+
+def _install_metadata(root: Path, name: str, version: str, fields: list[str]) -> None:
+    info = root / f"{name}-{version}.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text(
+        "\n".join(["Metadata-Version: 2.3", f"Name: {name}", f"Version: {version}", *fields, ""])
+    )
+
+
+@pytest.mark.parametrize("advertised", [True, False])
+@pytest.mark.parametrize("release_matches", [True, False])
+@pytest.mark.parametrize("dependency", [None, "0.1", "1.0"])
+def test_active_environment_requires_the_release_extra_and_matching_dependencies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    advertised: bool,
+    release_matches: bool,
+    dependency: str | None,
+) -> None:
+    fields = ["Requires-Dist: flameox-test-dep>=1"]
+    if advertised:
+        fields.append("Provides-Extra: memory")
+    _install_metadata(tmp_path, "flameox", __version__ if release_matches else "0", fields)
+    if dependency:
+        _install_metadata(tmp_path, "flameox_test_dep", dependency, [])
+    monkeypatch.syspath_prepend(str(tmp_path))
+    assert importlib.metadata.distribution("flameox").version == (
+        __version__ if release_matches else "0"
+    )
+    expected = (
+        "unknown"
+        if not (release_matches and advertised)
+        else ("ready" if dependency == "1.0" else "restart_required")
+    )
+    assert active_provider_status(["memray"]) == expected
+
+
+@pytest.mark.e2e
+@pytest.mark.process
+@pytest.mark.skipif(os.name == "nt", reason="POSIX launcher fixture")
+def test_stdio_returns_conditional_reconnect_for_an_unadvertised_extra(tmp_path: Path) -> None:
+    _install_metadata(tmp_path, "flameox", __version__, ["Requires-Dist: anyio"])
+    uvx = tmp_path / "uvx"
+    uvx.write_text(
+        f"#!{sys.executable}\nimport sys\n"
+        f"assert 'flameox[memory]=={__version__}' in sys.argv and sys.argv[-1] == '--version'\n"
+        f"print({__version__!r})\n"
+    )
+    uvx.chmod(0o755)
+
+    async def exercise() -> None:
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "flameox", "mcp", "serve"],
+            cwd=tmp_path,
+            env={
+                "PATH": str(tmp_path) + os.pathsep + os.environ.get("PATH", ""),
+                "PYTHONPATH": str(tmp_path),
+                "FLAMEOX_DATA_DIR": str(tmp_path / "store"),
+            },
+        )
+        async with stdio_client(params) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            await session.list_tools()
+            result = await session.call_tool("prepare_providers", {"provider_ids": ["memray"]})
+            await session.validate_tool_result("prepare_providers", result)
+            assert not result.is_error
+            value = result.structured_content
+            assert value["activation_status"] == "unknown"
+            action = value["next_action"]
+            assert action["kind"] == "reconnect_mcp"
+            assert action["necessity"] == "conditional"
+            assert action["launcher"] == value["launcher"]
+
+    anyio.run(exercise)
+
+
+@pytest.mark.integration
+@pytest.mark.process
+@pytest.mark.skipif(os.name == "nt", reason="POSIX executable fixture")
+def test_preparation_detects_collector_replaced_during_version_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    interpreter = sys.executable
+    (tmp_path / "python").symlink_to(interpreter)
+    monkeypatch.setattr("flameox.providers.preparation.sys.executable", str(tmp_path / "python"))
+    collector = tmp_path / "py-spy"
+    collector.write_text(
+        f"#!{interpreter}\nfrom pathlib import Path\n"
+        "path = Path(__file__)\n"
+        "path.write_text(path.read_text() + '# updated during probe\\n')\n"
+        f"print('py-spy {PY_SPY_VERSION}')\n"
+    )
+    collector.chmod(0o755)
+
+    async def exercise() -> None:
+        async with Client(FlameoxServer(evidence_directory=tmp_path / "store")) as client:
+            result = await client.call_tool("prepare_providers", {"provider_ids": ["py-spy"]})
+            assert result.is_error
+            assert result.structured_content["code"] == "SETUP_FAILURE"
+            assert "changed" in result.structured_content["message"]
+
+    anyio.run(exercise)
 
 
 @pytest.mark.integration
@@ -61,7 +170,7 @@ def test_prepare_activates_verified_collector_for_the_live_session_and_reuses_it
         f"Path({str(invocations)!r}).open('a').write('called\\n')\n"
         f"with Path({str(environment_records)!r}).open('a') as output: "
         "output.write(json.dumps(dict(os.environ)) + '\\n')\n"
-        "if '--version' in sys.argv and any('flameox[memray]' in arg for arg in sys.argv):\n"
+        "if sys.argv[-1:] == ['--version']:\n"
         "    raise SystemExit(7)\n"
         f"print({receipt!r})\n"
     )
@@ -71,7 +180,9 @@ def test_prepare_activates_verified_collector_for_the_live_session_and_reuses_it
     monkeypatch.setenv("UV_NO_CONFIG", "1")
     monkeypatch.setenv("PYTHONPATH", "/untrusted-import-path")
     monkeypatch.setenv("UNRELATED_SECRET", "must-not-forward")
-    monkeypatch.setattr("flameox.providers.preparation.active_provider_status", lambda _: "unknown")
+    monkeypatch.setattr(
+        "flameox.providers.preparation.active_provider_status", lambda _: ProviderActivation.UNKNOWN
+    )
 
     async def exercise() -> None:
         async with Client(FlameoxServer(evidence_directory=tmp_path / "store")) as client:
@@ -156,7 +267,9 @@ def test_preparation_rejects_malformed_native_responses_without_activation(
     uvx.write_text(f"#!{interpreter}\nimport sys\nsys.stdout.buffer.write({payload!r})\n")
     uvx.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ.get("PATH", ""))
-    monkeypatch.setattr("flameox.providers.preparation.active_provider_status", lambda _: "unknown")
+    monkeypatch.setattr(
+        "flameox.providers.preparation.active_provider_status", lambda _: ProviderActivation.UNKNOWN
+    )
 
     async def exercise() -> None:
         async with Client(
