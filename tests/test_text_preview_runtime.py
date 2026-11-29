@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import re
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import anyio
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from mcp import Client
 
 from flameox.mcp.server import FlameoxServer
@@ -11,44 +16,70 @@ from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import EvidenceSource, PathSource, RequestLimits, RuntimeFailure
 
 
-@pytest.mark.parametrize("invalid_utf8", [False, True])
-def test_text_fragments_preserve_native_bytes_and_resume_after_restart(
-    tmp_path: Path, invalid_utf8: bool
+@given(
+    content=st.binary(max_size=80),
+    width=st.integers(1, 16),
+    page_size=st.integers(1, 4),
+)
+@example(
+    content=("日🙂\r\n" + "long" * 2000 + "\nlast").encode() + b"\xff\xfe", width=128, page_size=2
+)
+@example(content=b"ab\n\ncd\r\nef\r", width=2, page_size=1)
+@settings(max_examples=25, deadline=None)
+def test_text_fragments_keep_native_positions_across_restart(
+    content: bytes, width: int, page_size: int
 ) -> None:
-    path = tmp_path / "output.log"
-    content = ("日🙂\r\n" + "long" * 2000 + "\nlast").encode()
-    if invalid_utf8:
-        content += b"\xff\xfe"
-    path.write_bytes(content)
-    sources = [PathSource(path=str(path), format="text")]
-    options = {"text_fragment_chars": 128}
-    limits = RequestLimits(max_rows=2)
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "evidence")
-    try:
-        first = runtime.analyze("preview_artifact", sources, options, limits=limits)
-        fragments = [row["text"] for row in first["blocks"][1]["rows"]]
-        token = first["continuation"]
-        assert token is not None
-        preserved = runtime.preserve_evidence(first["analysis_id"])
-    finally:
-        runtime.close()
-    restarted = AnalysisRuntime(evidence_directory=tmp_path / "evidence")
-    try:
-        while token is not None:
-            page = restarted.analyze(
+    digest = hashlib.sha256(content).hexdigest()
+    lines = re.findall(r"[^\n]*\n|[^\n]+\Z", content.decode(errors="replace"))
+    expected = [
+        {
+            "input_sha256": digest,
+            "line": line_number,
+            "fragment": start // width,
+            "text": line[start : start + width],
+            "line_terminated": start + width >= len(line) and line.endswith("\n"),
+        }
+        for line_number, line in enumerate(lines, 1)
+        for start in range(0, len(line), width)
+    ]
+    with TemporaryDirectory() as directory:
+        store = Path(directory) / "evidence"
+        path = Path(directory) / "output.log"
+        path.write_bytes(content)
+        options = {"text_fragment_chars": width}
+        limits = RequestLimits(max_rows=page_size)
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            first = runtime.analyze(
                 "preview_artifact",
-                [EvidenceSource(kind="evidence", evidence_id=preserved["evidence_id"])],
+                [PathSource(path=str(path), format="text")],
                 options,
                 limits=limits,
-                continuation=token,
             )
-            fragments.extend(row["text"] for row in page["blocks"][1]["rows"])
-            token = page["continuation"]
-        assert "".join(fragments) == content.decode(errors="replace")
-        assert page["coverage"]["complete"] is True
-    finally:
-        restarted.close()
-    assert path.read_bytes() == content
+            saved = runtime.preserve_evidence(first["analysis_id"])
+            assert path.read_bytes() == content
+        finally:
+            runtime.close()
+        path.unlink()
+        restarted = AnalysisRuntime(evidence_directory=store)
+        try:
+            source = EvidenceSource(kind="evidence", evidence_id=saved["evidence_id"])
+            page = first
+            for offset in range(0, max(1, len(expected)), page_size):
+                assert page["blocks"][1]["rows"] == expected[offset : offset + page_size]
+                more = offset + page_size < len(expected)
+                assert page["coverage"]["complete"] is (not more)
+                assert (page["continuation"] is not None) is more
+                if more:
+                    page = restarted.analyze(
+                        "preview_artifact",
+                        [source],
+                        options,
+                        limits=limits,
+                        continuation=page["continuation"],
+                    )
+        finally:
+            restarted.close()
 
 
 @pytest.mark.parametrize("change", ["options", "content"])

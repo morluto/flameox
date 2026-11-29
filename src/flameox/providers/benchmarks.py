@@ -14,18 +14,11 @@ from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.workers.benchmark_samples_contract import (
     BENCHMARK_SAMPLES_WORKER,
     BenchmarkSamplesWorkerRequest,
-    BenchmarkSamplesWorkerResult,
 )
 from flameox.workers.harness import IsolatedWorkerHarness
 from flameox.workers.pyperf_contract import PYPERF_WORKER, PyperfWorkerRequest, PyperfWorkerResult
 
 _MAX_AGGREGATE_SERIES = 100_000
-
-_PROJECTIONS: dict[str, Literal["samples", "comparison", "scaling"]] = {
-    "summarize_benchmarks": "samples",
-    "compare_benchmarks": "comparison",
-    "analyze_benchmark_scaling": "scaling",
-}
 
 
 class BenchmarkProvider:
@@ -46,104 +39,192 @@ class BenchmarkProvider:
         maximum_rss_bytes: int,
         maximum_output_bytes: int,
     ) -> ProviderAnalysis | None:
-        projection = _PROJECTIONS.get(operation)
-        if not paths or projection is None:
+        if not paths:
             return None
-
-        worker_rows = max_rows if projection == "samples" else _MAX_AGGREGATE_SERIES
-        parsed: Sequence[BenchmarkSamplesWorkerResult | PyperfWorkerResult]
-        producers: list[str] | None = None
+        if operation not in {
+            "summarize_benchmarks",
+            "analyze_benchmark_scaling",
+            "compare_benchmarks",
+        }:
+            return None
         if all(format_name == "samples" for format_name in formats):
-            sample_results = [
-                self.harness.run_typed_sync(
-                    BENCHMARK_SAMPLES_WORKER,
-                    BenchmarkSamplesWorkerRequest(
-                        artifact_path=str(path),
-                        max_rows=worker_rows,
-                        projection=projection,
-                        metric=arguments.get("metric") if projection != "samples" else None,
-                    ),
-                    timeout_seconds=timeout_seconds,
-                    maximum_rss_bytes=maximum_rss_bytes,
-                    maximum_writable_growth_bytes=maximum_output_bytes,
-                )
-                for path in paths
-            ]
-            provider_id = "benchmark-samples"
-            provider_version = "flameox.benchmark-samples.v1"
-            if projection == "samples":
-                producers = sorted(
-                    {
-                        f"{item.producer}@{item.producer_version or 'unknown'}"
-                        for item in sample_results
-                    }
-                )
-            parsed = sample_results
-        elif all(format_name == "pyperf" for format_name in formats):
-            pyperf_results = [
-                self.harness.run_typed_sync(
-                    PYPERF_WORKER,
-                    PyperfWorkerRequest(
-                        artifact_path=str(path),
-                        max_rows=worker_rows,
-                        projection="samples" if projection == "samples" else "series",
-                        metric=arguments.get("metric"),
-                    ),
-                    timeout_seconds=timeout_seconds,
-                    maximum_rss_bytes=maximum_rss_bytes,
-                    maximum_writable_growth_bytes=maximum_output_bytes,
-                )
-                for path in paths
-            ]
-            provider_id = "pyperf"
-            provider_version = pyperf_results[0].reader_version
-            parsed = pyperf_results
-        else:
-            return None
-
-        if projection == "comparison" and len(parsed) < 2:
-            raise ProviderFailure("INVALID_INPUT", "compare_benchmarks requires at least 2 inputs")
-        if projection != "samples" and any(result.truncated for result in parsed):
-            raise ProviderFailure(
-                "LIMIT_EXCEEDED", f"{operation} exceeds the bounded semantic-series limit"
+            return self._structured_samples(
+                paths,
+                compare_arguments=arguments if operation == "compare_benchmarks" else None,
+                scaling_arguments=arguments if operation == "analyze_benchmark_scaling" else None,
+                max_rows=max_rows,
+                timeout_seconds=timeout_seconds,
+                maximum_rss_bytes=maximum_rss_bytes,
+                maximum_output_bytes=maximum_output_bytes,
             )
-        if projection == "comparison":
+        if any(format_name != "pyperf" for format_name in formats):
+            return None
+        parsed = [
+            self.harness.run_typed_sync(
+                PYPERF_WORKER,
+                PyperfWorkerRequest(
+                    artifact_path=str(path),
+                    max_rows=(
+                        _MAX_AGGREGATE_SERIES
+                        if operation in {"compare_benchmarks", "analyze_benchmark_scaling"}
+                        else max_rows
+                    ),
+                    projection=(
+                        "series"
+                        if operation in {"compare_benchmarks", "analyze_benchmark_scaling"}
+                        else "samples"
+                    ),
+                    metric=arguments.get("metric"),
+                ),
+                timeout_seconds=timeout_seconds,
+                maximum_rss_bytes=maximum_rss_bytes,
+                maximum_writable_growth_bytes=maximum_output_bytes,
+            )
+            for path in paths
+        ]
+        if operation == "compare_benchmarks":
+            return self._compare(parsed, arguments, max_rows=max_rows)
+        if operation == "analyze_benchmark_scaling":
+            if any(result.truncated for result in parsed):
+                raise ProviderFailure(
+                    "LIMIT_EXCEEDED",
+                    "analyze_benchmark_scaling exceeds the bounded semantic-series limit",
+                )
+            return scaling_projection(
+                [dict(row) for result in parsed for row in result.rows],
+                arguments,
+                provider_id="pyperf",
+                provider_version=parsed[0].reader_version,
+                max_rows=max_rows,
+            )
+        rows: list[dict[str, Any]] = []
+        observed = 0
+        limitations: list[str] = []
+        for input_index, result in enumerate(parsed):
+            observed += result.measurement_count + result.warmup_count
+            limitations.extend(result.limitations)
+            for row in result.rows:
+                if len(rows) < max_rows:
+                    rows.append({"input_index": input_index, **dict(row)})
+        return ProviderAnalysis(
+            provider_id="pyperf",
+            provider_version=parsed[0].reader_version,
+            blocks=[
+                {
+                    "type": "metrics",
+                    "values": {
+                        "input_count": len(parsed),
+                        "measurement_count": sum(item.measurement_count for item in parsed),
+                        "warmup_count": sum(item.warmup_count for item in parsed),
+                        "benchmark_names": sorted(
+                            {name for item in parsed for name in item.benchmark_names}
+                        ),
+                    },
+                },
+                {"type": "table", "rows": rows},
+            ],
+            rows_observed=observed,
+            complete=observed <= len(rows),
+            limitations=list(dict.fromkeys(limitations)),
+        )
+
+    def _structured_samples(
+        self,
+        paths: Sequence[Path],
+        *,
+        compare_arguments: Mapping[str, Any] | None,
+        scaling_arguments: Mapping[str, Any] | None,
+        max_rows: int,
+        timeout_seconds: float,
+        maximum_rss_bytes: int,
+        maximum_output_bytes: int,
+    ) -> ProviderAnalysis:
+        projection_arguments = (
+            compare_arguments if compare_arguments is not None else scaling_arguments
+        )
+        projection: Literal["samples", "comparison", "scaling"] = "samples"
+        if compare_arguments is not None:
+            projection = "comparison"
+        elif scaling_arguments is not None:
+            projection = "scaling"
+        parsed = [
+            self.harness.run_typed_sync(
+                BENCHMARK_SAMPLES_WORKER,
+                BenchmarkSamplesWorkerRequest(
+                    artifact_path=str(path),
+                    max_rows=_MAX_AGGREGATE_SERIES if projection != "samples" else max_rows,
+                    projection=projection,
+                    metric=(
+                        projection_arguments.get("metric")
+                        if projection_arguments is not None
+                        else None
+                    ),
+                ),
+                timeout_seconds=timeout_seconds,
+                maximum_rss_bytes=maximum_rss_bytes,
+                maximum_writable_growth_bytes=maximum_output_bytes,
+            )
+            for path in paths
+        ]
+        if compare_arguments is not None:
+            if any(item.truncated for item in parsed):
+                raise ProviderFailure(
+                    "LIMIT_EXCEEDED",
+                    "compare_benchmarks exceeds the bounded semantic-series limit",
+                )
             return self._compare_row_sets(
                 [item.rows for item in parsed],
-                arguments,
-                provider_id=provider_id,
-                provider_version=provider_version,
+                compare_arguments,
                 max_rows=max_rows,
+                provider_id="benchmark-samples",
+                provider_version="flameox.benchmark-samples.v1",
             )
-        if projection == "scaling":
+        if scaling_arguments is not None:
+            if any(item.truncated for item in parsed):
+                raise ProviderFailure(
+                    "LIMIT_EXCEEDED",
+                    "analyze_benchmark_scaling exceeds the bounded semantic-series limit",
+                )
             return scaling_projection(
-                [row for item in parsed for row in item.rows],
-                arguments,
-                provider_id=provider_id,
-                provider_version=provider_version,
+                [dict(row) for result in parsed for row in result.rows],
+                scaling_arguments,
+                provider_id="benchmark-samples",
+                provider_version="flameox.benchmark-samples.v1",
                 max_rows=max_rows,
             )
-
         rows: list[dict[str, Any]] = []
-        for index, input_rows in enumerate(item.rows for item in parsed):
-            rows.extend({"input_index": index, **row} for row in input_rows[: max_rows - len(rows)])
-        measurements = sum(item.measurement_count for item in parsed)
-        warmups = sum(item.warmup_count for item in parsed)
-        metrics: dict[str, Any] = {
-            "input_count": len(parsed),
-            "measurement_count": measurements,
-            "warmup_count": warmups,
-            "benchmark_names": sorted({name for item in parsed for name in item.benchmark_names}),
-        }
-        if producers is not None:
-            metrics["producers"] = producers
+        limitations: list[str] = []
+        observed = 0
+        for input_index, result in enumerate(parsed):
+            observed += result.measurement_count + result.warmup_count
+            limitations.extend(result.limitations)
+            for row in result.rows:
+                if len(rows) < max_rows:
+                    rows.append({"input_index": input_index, **dict(row)})
+        versions = sorted(
+            {f"{item.producer}@{item.producer_version or 'unknown'}" for item in parsed}
+        )
         return ProviderAnalysis(
-            provider_id=provider_id,
-            provider_version=provider_version,
-            blocks=[{"type": "metrics", "values": metrics}, {"type": "table", "rows": rows}],
-            rows_observed=measurements + warmups,
-            complete=measurements + warmups <= len(rows),
-            limitations=list(dict.fromkeys(text for item in parsed for text in item.limitations)),
+            provider_id="benchmark-samples",
+            provider_version="flameox.benchmark-samples.v1",
+            blocks=[
+                {
+                    "type": "metrics",
+                    "values": {
+                        "input_count": len(parsed),
+                        "measurement_count": sum(item.measurement_count for item in parsed),
+                        "warmup_count": sum(item.warmup_count for item in parsed),
+                        "benchmark_names": sorted(
+                            {name for item in parsed for name in item.benchmark_names}
+                        ),
+                        "producers": versions,
+                    },
+                },
+                {"type": "table", "rows": rows},
+            ],
+            rows_observed=observed,
+            complete=observed <= len(rows),
+            limitations=list(dict.fromkeys(limitations)),
         )
 
     @staticmethod
@@ -186,4 +267,23 @@ class BenchmarkProvider:
             max_rows=max_rows,
             provider_id=provider_id,
             provider_version=provider_version,
+        )
+
+    @staticmethod
+    def _compare(
+        parsed: Sequence[PyperfWorkerResult], arguments: Mapping[str, Any], *, max_rows: int
+    ) -> ProviderAnalysis:
+        if len(parsed) < 2:
+            raise ProviderFailure("INVALID_INPUT", "compare_benchmarks requires at least 2 inputs")
+        if any(result.truncated for result in parsed):
+            raise ProviderFailure(
+                "LIMIT_EXCEEDED",
+                "compare_benchmarks exceeds the bounded semantic-series limit",
+            )
+        return BenchmarkProvider._compare_row_sets(
+            [result.rows for result in parsed],
+            arguments,
+            max_rows=max_rows,
+            provider_id="pyperf",
+            provider_version=parsed[0].reader_version,
         )
