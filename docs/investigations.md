@@ -112,7 +112,9 @@ provides enough metadata. Known-different identities fail validation by default.
 `allow_heterogeneous=true` for an explicitly exploratory ratio; the result labels that comparison
 `heterogeneous` and retains the differing axes. The metrics block describes the complete input set.
 Each comparison row describes its baseline and candidate, with the baseline digest first for each
-differing axis. vLLM and SGLang comparisons select a named metric. Mooncake comparisons select a
+differing axis. vLLM and SGLang comparisons select a named metric. Within each vLLM latency metric, repeated
+entries for the same percentile rank count once. Conflicting values for one rank invalidate the
+export. Mooncake comparisons select a
 request measurement (timestamp, input length, output length, or prefix hash count).
 Missing identity axes produce `partial`, not a
 claim of compatibility. Prompts, generations, endpoints, and raw model or dataset names remain
