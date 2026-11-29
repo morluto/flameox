@@ -46,6 +46,7 @@ class OtlpInventoryCounts(ContractModel):
     events_count: Count
     links_count: Count
     counts_are_lower_bounds: bool
+    spans_without_valid_interval: Count | None = None
 
     @property
     def rows_observed(self) -> int:
