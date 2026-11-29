@@ -93,7 +93,8 @@ is returned as an exact decimal string, including for mixed integer and floating
 Fractional per-loop byte and count measurements in pyperf exports retain their native values in
 sample rows and pooled comparisons.
 
-For a PyTorch benchmark capture, the SDK reads the same limits advertised by the capture tool.
+For a PyTorch benchmark capture, the SDK validates the advertised limits before invoking the
+measured callable. Duplicate configuration keys are invalid even when both values agree.
 The host timer synchronizes the current PyTorch accelerator before each clock reading when one
 is available. The series records this as `device_synchronize`, including on MPS.
 Integral JSON numbers such as `2.0` are valid sample and thread counts. Enabling CUDA-event
