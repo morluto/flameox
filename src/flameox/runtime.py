@@ -2376,14 +2376,14 @@ class AnalysisRuntime:
     def _matches_bundle(self, path: Path, selection: EvidenceSelection) -> bool:
         source = selection.source
         try:
-            digest, size, _ = hash_path(
+            identity = hash_path(
                 path, max_bytes=source.size_bytes, max_files=len(selection.members)
             )
         except (OSError, RuntimeFailure) as error:
             raise self._repository_failure(
                 RepositoryError("REPOSITORY_CORRUPTION", "Evidence materialization is invalid.")
             ) from error
-        return (digest, size) == (source.sha256, source.size_bytes)
+        return identity == (source.sha256, source.size_bytes, len(selection.members))
 
     def _read_rows(
         self,
