@@ -60,6 +60,8 @@ durable SHA-256 identity derived from the canonical manifest body.
 - `runtime.py` owns bounded analysis, capture orchestration, scratch, and the session cache.
 - `providers/capture.py` owns provider-specific command construction and expected native outputs;
   `providers/availability.py` owns installation and workload requirements.
+- `providers/trace_export.py` owns native trace export selection, arguments, and accepted output layouts.
+  The runtime stages an export in a fresh directory and admits it to the session cache after validation.
 - `repository.py` owns lazy repository creation, validation, publication,
   source selection and layout, inventory queries, and immutable evidence inspection.
 - `evidence_models.py` owns typed persisted document shapes and membership invariants;

@@ -80,6 +80,7 @@ from flameox.providers.preparation import ProviderDependencies
 from flameox.providers.reliability import ReliabilityProvider
 from flameox.providers.source_evidence import SourceEvidenceProvider
 from flameox.providers.structured_workers import StructuredWorkerProviders
+from flameox.providers.trace_export import NSYS_OPERATIONS, TraceExport
 from flameox.providers.xctrace import XctraceProvider
 from flameox.repository import (
     EvidenceRepository,
@@ -733,15 +734,8 @@ class AnalysisRuntime:
                 "inspect_cpu_callers",
             }:
                 required_tools.append(("perf", source))
-            elif source.format == "nsys-rep" and operation in {
-                "summarize_trace",
-                "summarize_trace_operations",
-                "summarize_trace_lifecycle",
-                "inspect_gpu_launches",
-            }:
-                required_tools.append(("nsys", source))
-            elif source.format == "xctrace" and operation == "summarize_trace":
-                required_tools.append(("xcrun", source))
+            elif exporter := TraceExport.for_projection(source.format, operation):
+                required_tools.append((exporter.value, source))
         for executable, source in required_tools:
             binding = self._require_host_tool(
                 executable,
@@ -2753,26 +2747,20 @@ class AnalysisRuntime:
         if len(sources) != 1:
             return None
         source = sources[0]
-        if source.format in {"nsys-rep", "nsys-parquet"} and operation in {
-            "summarize_trace",
-            "summarize_trace_operations",
-            "summarize_trace_lifecycle",
-            "inspect_gpu_launches",
-        }:
-            provider_version = "parquetdir-v1"
-            path = source.path
-            if source.format == "nsys-rep":
-                path, provider_version = self._nsys_parquetdir(source, limits)
-            return self.nsight_systems.analyze(
-                path,
-                operation=operation,
-                max_rows=max_rows,
-                provider_version=provider_version,
-            )
-        if source.format == "xctrace" and operation == "summarize_trace":
-            path, provider_version = self._xctrace_toc(source, limits)
-            return self.xctrace.analyze(path, max_rows=max_rows, provider_version=provider_version)
-        return None
+        exporter = TraceExport.for_projection(source.format, operation)
+        if exporter is not None:
+            path, provider_version = self._export_trace(exporter, source, limits)
+            if exporter is TraceExport.XCTRACE_TOC:
+                return self.xctrace.analyze(
+                    path, max_rows=max_rows, provider_version=provider_version
+                )
+        elif source.format == "nsys-parquet" and operation in NSYS_OPERATIONS:
+            path, provider_version = source.path, "parquetdir-v1"
+        else:
+            return None
+        return self.nsight_systems.analyze(
+            path, operation=operation, max_rows=max_rows, provider_version=provider_version
+        )
 
     def _perf_collapsed(self, source: NativeSource, limits: RequestLimits) -> tuple[Path, str]:
         binding = ExecutableResolver().require_host_tool(
@@ -2875,132 +2863,56 @@ class AnalysisRuntime:
             "".join(f"{';'.join(stack)} {count}\n" for stack, count in sorted(stacks.items()))
         )
 
-    def _nsys_parquetdir(self, source: NativeSource, limits: RequestLimits) -> tuple[Path, str]:
+    def _export_trace(
+        self, exporter: TraceExport, source: NativeSource, limits: RequestLimits
+    ) -> tuple[Path, str]:
         binding = ExecutableResolver().require_host_tool(
-            "nsys", cwd=source.path.parent, environment=dict(os.environ)
+            exporter.value, cwd=source.path.parent, environment=dict(os.environ)
         )
-        provider_version = binding.identity.sha256
-        key = (source.sha256, provider_version)
+        version = binding.identity.sha256
+        key = (source.sha256, f"{exporter.value}:{version}")
         cached = self.scratch_artifacts.get(key)
         if cached is not None:
-            exported = next(
-                (
-                    path
-                    for path in (cached / "report.parquetdir", cached / "report")
-                    if path.is_dir()
-                ),
-                None,
-            )
+            exported = exporter.output(cached)
             if exported is not None:
                 self.scratch_artifacts.move_to_end(key)
-                return exported, provider_version
+                return exported, version
             self._remove_scratch_artifact(self.scratch_artifacts.pop(key))
-        conversions = self.scratch / "conversions"
-        conversions.mkdir(exist_ok=True)
-        conversion_root = Path(tempfile.mkdtemp(prefix="nsys-", dir=conversions))
-        output_base = conversion_root / "report"
-        request = ExecutionRequest(
-            argv=(
-                str(binding.invocation_path),
-                "export",
-                "--type",
-                "parquetdir",
-                "--output",
-                str(output_base),
-                "--force-overwrite",
-                "true",
-                "--quiet",
-                "true",
-                str(source.path),
-            ),
-            executable_binding=binding,
-            cwd=source.path.parent,
-            environment_allowlist=("PATH",),
-            allowed_working_roots=(source.path.parent,),
-            timeout_seconds=limits.timeout_seconds,
-            max_output_bytes=min(limits.max_output_bytes, 1024 * 1024),
-            resource_policy=ResourcePolicy(
-                filesystem_path=self.scratch,
-                staging_root=self.scratch,
-                writable_roots=(conversion_root,),
-                minimum_free_bytes=MINIMUM_FREE_STORAGE_BYTES,
-                maximum_rss_bytes=limits.max_memory_bytes,
-                maximum_writable_growth_bytes=limits.max_output_bytes,
-            ),
-        )
-        try:
-            outcome = self.broker.run_sync(request)
-            if process_exit_code(outcome.process.termination) != 0:
-                raise RuntimeFailure(
-                    "DECODE_FAILURE",
-                    "Nsight Systems export failed before producing trustworthy evidence",
-                )
-            candidates = (output_base.with_suffix(".parquetdir"), output_base)
-            exported = next((candidate for candidate in candidates if candidate.is_dir()), None)
-            if exported is None:
-                raise RuntimeFailure(
-                    "EXECUTION_FAILURE", "Nsight Systems did not create a parquetdir export"
-                )
-            self._cache_scratch_artifact(key, conversion_root)
-            return exported, provider_version
-        except BaseException:
-            shutil.rmtree(conversion_root, ignore_errors=True)
-            raise
 
-    def _xctrace_toc(self, source: NativeSource, limits: RequestLimits) -> tuple[Path, str]:
-        binding = ExecutableResolver().require_host_tool(
-            "xcrun", cwd=source.path.parent, environment=dict(os.environ)
-        )
-        provider_version = binding.identity.sha256
-        key = (source.sha256, f"xctrace-toc:{provider_version}")
-        cached = self.scratch_artifacts.get(key)
-        if cached is not None and (cached / "toc.xml").is_file():
-            self.scratch_artifacts.move_to_end(key)
-            return cached / "toc.xml", provider_version
-        if cached is not None:
-            self._remove_scratch_artifact(self.scratch_artifacts.pop(key))
         conversions = self.scratch / "conversions"
         conversions.mkdir(exist_ok=True)
-        conversion_root = Path(tempfile.mkdtemp(prefix="xctrace-", dir=conversions))
-        output = conversion_root / "toc.xml"
-        request = ExecutionRequest(
-            argv=(
-                str(binding.invocation_path),
-                "xctrace",
-                "export",
-                "--input",
-                str(source.path),
-                "--toc",
-                "--output",
-                str(output),
-            ),
-            executable_binding=binding,
-            cwd=source.path.parent,
-            environment_allowlist=("PATH",),
-            allowed_working_roots=(source.path.parent,),
-            timeout_seconds=limits.timeout_seconds,
-            max_output_bytes=min(limits.max_output_bytes, 1024 * 1024),
-            resource_policy=ResourcePolicy(
-                filesystem_path=self.scratch,
-                staging_root=self.scratch,
-                writable_roots=(conversion_root,),
-                minimum_free_bytes=MINIMUM_FREE_STORAGE_BYTES,
-                maximum_rss_bytes=limits.max_memory_bytes,
-                maximum_writable_growth_bytes=limits.max_output_bytes,
-            ),
-        )
+        conversion_root = Path(tempfile.mkdtemp(prefix=f"{exporter.value}-", dir=conversions))
         try:
+            request = ExecutionRequest(
+                argv=(
+                    str(binding.invocation_path),
+                    *exporter.arguments(source.path, conversion_root),
+                ),
+                executable_binding=binding,
+                cwd=source.path.parent,
+                environment_allowlist=("PATH",),
+                allowed_working_roots=(source.path.parent,),
+                timeout_seconds=limits.timeout_seconds,
+                max_output_bytes=min(limits.max_output_bytes, 1024 * 1024),
+                resource_policy=ResourcePolicy(
+                    filesystem_path=self.scratch,
+                    staging_root=self.scratch,
+                    writable_roots=(conversion_root,),
+                    minimum_free_bytes=MINIMUM_FREE_STORAGE_BYTES,
+                    maximum_rss_bytes=limits.max_memory_bytes,
+                    maximum_writable_growth_bytes=limits.max_output_bytes,
+                ),
+            )
             outcome = self.broker.run_sync(request)
             if process_exit_code(outcome.process.termination) != 0:
+                raise RuntimeFailure("DECODE_FAILURE", f"{exporter.value} trace export failed")
+            output = exporter.output(conversion_root)
+            if output is None:
                 raise RuntimeFailure(
-                    "DECODE_FAILURE", "xctrace export failed before producing trustworthy evidence"
-                )
-            if not output.is_file():
-                raise RuntimeFailure(
-                    "EXECUTION_FAILURE", "xctrace did not create a table-of-contents export"
+                    "EXECUTION_FAILURE", f"{exporter.value} did not create its trace export"
                 )
             self._cache_scratch_artifact(key, conversion_root)
-            return output, provider_version
+            return output, version
         except BaseException:
             shutil.rmtree(conversion_root, ignore_errors=True)
             raise
