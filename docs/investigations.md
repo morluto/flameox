@@ -39,7 +39,9 @@ do not advertise that field and reject experiments before a target starts. The
 CLI accepts the same `ExperimentDesign` object through `capture --experiment JSON` when the chosen
 operation supports it. An experiment declares cases, blocks, seed, metric, estimand, practical
 threshold, and an optional semantic oracle. Cases are bounded and execute through the same broker
-as a single capture.
+as a single capture. Each block shuffles a fresh copy of the case list using the design seed
+plus the zero-based block index. Negative block seeds use their signed decimal text as the RNG
+seed. Nonnegative block seeds retain their historical integer-seeded order.
 
 For GPU kernel work, the agent normally compiles and edits with its native coding tools, records
 correctness through `inspect_kernel_validation` and `compare_kernel_validation` analysis, checks hazards with an
@@ -71,13 +73,16 @@ owns randomized case order and repeated measurements within one request.
 
 `analyze_benchmark_scaling` is distinct from both workflows. The caller names a declared numeric benchmark
 dimension such as `elements`; Flameox groups positive measurements for each compatible benchmark
-series while retaining all non-axis dimensions, averages repeated samples at each input value,
-and fits
+series while retaining all non-axis dimensions. It pools totals and counts across trials at each
+input value before converting the mean to floating point. It then fits
 `measurement = coefficient * input ** exponent` in log space. The result reports the observed
 input range, point count, exponent, and goodness of fit. A series with fewer than two distinct
 positive input values is explicitly inconclusive rather than falling back to a generic benchmark
 summary. The fit describes the measured range; it does not establish asymptotic complexity or a
 causal performance change.
+
+For pyperf, the selected axis comes from each run’s native metadata. Runs with different
+coordinates remain separate when they use the same benchmark name and loop count.
 
 Scaling uses stable positive means to avoid overflow from adding finite samples before averaging.
 It omits measurements outside its finite numeric range and reports the omission; a series without
@@ -85,9 +90,15 @@ enough remaining points is inconclusive. Benchmark comparison returns a typed `L
 when pooled totals or derived ratios exceed the finite numeric range. Reordering samples or
 splitting one series into repeated trials with the same identity preserves its mean and ratio. Integer samples from
 Flameox benchmark exports and pyperf keep exact sums through aggregation, including byte and
-count measurements above the JSON safe-integer range.
+count measurements above the JSON safe-integer range. An integral mean that binary64 would round
+is returned as an exact decimal string, including for mixed integer and floating-point samples.
+Fractional per-loop byte and count measurements in pyperf exports retain their native values in
+sample rows and pooled comparisons.
 
-For a PyTorch benchmark capture, the SDK reads the same limits advertised by the capture tool.
+For a PyTorch benchmark capture, the SDK validates the advertised limits before invoking the
+measured callable. Duplicate configuration keys are invalid even when both values agree.
+The host timer synchronizes the current PyTorch accelerator before each clock reading when one
+is available. The series records this as `device_synchronize`, including on MPS.
 Integral JSON numbers such as `2.0` are valid sample and thread counts. Enabling CUDA-event
 timing adds a device series alongside the host series.
 
@@ -125,13 +136,18 @@ differing axis. vLLM and SGLang comparisons select a named metric. Within each v
 entries for the same percentile rank count once. Conflicting values for one rank invalidate the
 export. Mooncake comparisons select a
 request measurement (timestamp, input length, output length, or prefix hash count).
+SGLang reports mean observed concurrency as the `sglang.concurrency` metric. Its configured
+`max_concurrency` is a workload identity field when present in the export.
 Mooncake summaries count every timestamp regression across the trace and report the zero-based
 line index of the first one, including when it falls beyond the requested page.
 Missing identity axes produce `partial`, not a
 claim of compatibility. Prompts, generations, endpoints, and raw model or dataset names remain
 excluded from normalized evidence. Failed or cancelled AIPerf records may omit token metrics;
 unknown token totals remain null, and incomplete token populations do not establish a workload
-identity. Successful records still require their token metrics. AIPerf's `request_metrics_scope` identifies whether
+identity. Successful records still require their token metrics. AIPerf computes median time to first token from integer nanoseconds.
+An even population can have a half-nanosecond median. The result uses exact decimal text when
+binary64 would round away that half. The workload identity includes each request’s relative schedule and token counts, including repeated requests.
+It is independent of JSONL arrival order. AIPerf's `request_metrics_scope` identifies whether
 counts, totals and latency statistics describe all native requests or only a projected prefix.
 A truncated native projection leaves the workload identity unavailable. A smaller response page
 can still carry metrics and identity for the entire input when the reader processed every request.
@@ -159,10 +175,13 @@ starts the next observed attempt. `retried` counts these transitions. `phase_out
 contains the final attempt’s observed phases, and `phase_attempts` retains earlier reports
 when retries occur. Collected
 test counts describe logical test identities; executed counts include worker replicas. Test
-identities longer than the event bound retain a prefix and a digest of the complete identity.
+and fixture identities that exceed the character or encoded JSON byte bound retain a prefix
+and a digest of the complete identity.
 
 The capture plugin is scoped to the owned pytest invocation and propagated through pytest arguments
 to xdist workers; it does not export plugin state that would instrument nested pytest processes.
+The fixture teardown timer wraps finalizers registered during fixture setup. Callbacks added
+after setup can contribute to the test teardown duration outside that fixture interval.
 A completed timing callback proves only that teardown was observed. Fixture success or failure is
 combined with pytest's teardown report, and attribution that pytest cannot identify precisely
 remains incomplete rather than being reported as a successful finalizer.
@@ -189,4 +208,8 @@ Kernel-validation producers retain authority over their declared verdicts, but F
 internal consistency. Structurally ambiguous documents, including duplicate semantic measurements,
 are rejected. Status or comparator contradictions remain visible as bounded consistency failures and
 make the derived summary inconclusive; producer statuses and native JSON remain unchanged. Cases with
-no outputs still produce case evidence rows.
+no outputs still produce case evidence rows. Kernel summaries and comparisons report incomplete
+coverage when any contributing producer omits its coverage declaration or sets it to false.
+Matching metrics retain each producer's value and verdict, including exact agreement reported as
+positive infinity and unavailable measurements reported as null. Deltas and ratios require two
+finite measurements, and ratios also require a nonzero baseline.

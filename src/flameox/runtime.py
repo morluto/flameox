@@ -94,6 +94,7 @@ from flameox.repository import (
     EvidenceRepository,
     EvidenceSelection,
     RepositoryError,
+    evidence_source,
 )
 from flameox.runtime_contracts import (
     MAX_INPUTS,
@@ -140,6 +141,12 @@ _EXPIRED_ANALYSIS_REMEDIATION = (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class RescueReceipt:
+    evidence_id: str
+    continuation: str | None
+
+
 @dataclass(slots=True)
 class CachedAnalysis:
     result: dict[str, Any]
@@ -178,6 +185,13 @@ class BoundCapture:
             ),
             "returncode_scope": self.invocation.returncode_scope,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class _ScratchCommitment:
+    size_bytes: int
+    file_count: int
+    writable_root_files: int
 
 
 class _SessionState(Enum):
@@ -238,13 +252,18 @@ class AnalysisRuntime:
         )
         self.analyses: OrderedDict[str, CachedAnalysis] = OrderedDict()
         self.projections: OrderedDict[str, tuple[ProviderAnalysis, int]] = OrderedDict()
-        self.rescues: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self.rescues: OrderedDict[tuple[str, str], RescueReceipt] = OrderedDict()
         self.scratch_artifacts: OrderedDict[tuple[str, str], Path] = OrderedDict()
         self._protected_sources: set[Path] = set()
         self._capture_reservations: dict[Path, tuple[int, int]] = {}
         self._request_lock = anyio.Lock()
+        self._active_preparations = 0
         self.dependencies = ProviderDependencies(
-            self.broker, self.scratch, limits=self.limits, state_lock=self._request_lock
+            self.broker,
+            self.scratch,
+            limits=self.limits,
+            state_lock=self._request_lock,
+            preparation_scope=self._prepare_in_session,
         )
 
     @property
@@ -271,11 +290,25 @@ class AnalysisRuntime:
             group.start_soon(execute)
         return result.result()
 
+    @contextmanager
+    def _prepare_in_session(self) -> Iterator[None]:
+        """Keep scratch alive while installers run outside the request lock."""
+        self._require_active_session()
+        self._active_preparations += 1
+        try:
+            yield
+        finally:
+            self._active_preparations -= 1
+
     def close(self) -> None:
         """Expire the session after its requests settle. A failed cleanup can be retried."""
         if self._session_state is _SessionState.CLOSED:
             return
-        if self._request_lock.statistics().locked or self._capture_reservations:
+        if (
+            self._request_lock.statistics().locked
+            or self._capture_reservations
+            or self._active_preparations
+        ):
             raise RuntimeFailure("SESSION_BUSY", "Finish or cancel active requests before closing")
         self._session_state = _SessionState.CLOSING
         self.analyses.clear()
@@ -405,18 +438,18 @@ class AnalysisRuntime:
             raise RuntimeFailure(
                 "LIMIT_EXCEEDED", "Reservations exceed the session scratch ceiling"
             )
-        used_bytes, used_files = self._scratch_commitment()
+        usage = self._scratch_commitment()
         protected = (
             self._protected_sources
             | self._capture_reservations.keys()
             | ({protected_root} if protected_root is not None else set())
         )
         while (
-            used_bytes + reserved_bytes > MAX_SESSION_SCRATCH_BYTES
-            or used_files + reserved_files > MAX_SESSION_SCRATCH_FILES
+            usage.size_bytes + reserved_bytes > MAX_SESSION_SCRATCH_BYTES
+            or usage.file_count + reserved_files > MAX_SESSION_SCRATCH_FILES
         ):
             if self._evict_oldest_analysis(protected_roots=tuple(protected)):
-                used_bytes, used_files = self._scratch_commitment()
+                usage = self._scratch_commitment()
                 continue
             removable = next(
                 (
@@ -427,14 +460,11 @@ class AnalysisRuntime:
                 None,
             )
             if removable is None:
-                break
+                raise RuntimeFailure(
+                    "LIMIT_EXCEEDED", "Request exceeded the session scratch ceiling"
+                )
             self._remove_scratch_artifact(self.scratch_artifacts.pop(removable))
-            used_bytes, used_files = self._scratch_commitment()
-        if (
-            used_bytes + reserved_bytes > MAX_SESSION_SCRATCH_BYTES
-            or used_files + reserved_files > MAX_SESSION_SCRATCH_FILES
-        ):
-            raise RuntimeFailure("LIMIT_EXCEEDED", "Request exceeded the session scratch ceiling")
+            usage = self._scratch_commitment()
 
     def analyze(
         self,
@@ -671,15 +701,15 @@ class AnalysisRuntime:
             }
             limitations = provider_analysis.limitations
         for source in resolved:
-            current_digest, current_size, _ = hash_path(
+            current_identity = hash_path(
                 source.path,
                 max_bytes=selected_limits.max_input_bytes,
                 max_files=selected_limits.max_input_files,
             )
-            if (current_digest, current_size, source.path.is_dir()) != (
+            if current_identity != (
                 source.sha256,
                 source.size_bytes,
-                source.is_directory,
+                source.directory_file_count,
             ):
                 raise RuntimeFailure(
                     "MISSING_OR_CHANGED_INPUT", f"Input changed during analysis: {source.path}"
@@ -1120,14 +1150,7 @@ class AnalysisRuntime:
                     )
                 else:
                     for native in resolved_artifacts:
-                        captured_native = NativeSource(
-                            native.path,
-                            native.sha256,
-                            native.size_bytes,
-                            native.format,
-                            native.producer,
-                            role_prefix + native.role,
-                        )
+                        captured_native = replace(native, role=role_prefix + native.role)
                         captured.append(captured_native)
                         analysis_sources.append(captured_native)
                 returncode = process_returncode(process.termination) if process else None
@@ -1280,7 +1303,7 @@ class AnalysisRuntime:
                             ),
                         )
                 except RuntimeFailure as error:
-                    result = self._capture_failure_result(
+                    cached = self._failed_capture_analysis(
                         target=target,
                         operation=operation,
                         mode=mode,
@@ -1291,6 +1314,7 @@ class AnalysisRuntime:
                         limits=selected_limits,
                         failure=error,
                     )
+                    result = cached.result
                 else:
                     cached = self.analyses[str(result["analysis_id"])]
                     if target.provider_id == "py-spy":
@@ -1308,14 +1332,17 @@ class AnalysisRuntime:
                     cached.analysis_source_indices = self._captured_source_indices(
                         captured, analysis_sources
                     )
-                    result = self._finalize_capture_result(
-                        result,
-                        cached,
-                        operation=operation,
-                        mode=mode,
-                        experiment=experiment,
-                        executions=executions,
+                    cached.manifest_body["capture_request"] = self._capture_request_body(
+                        target, mode, experiment, executions
                     )
+                result = self._finalize_capture_result(
+                    result,
+                    cached,
+                    operation=operation,
+                    mode=mode,
+                    experiment=experiment,
+                    executions=executions,
+                )
                 if preserve:
                     try:
                         result["preserved"] = self.preserve_evidence(str(result["analysis_id"]))
@@ -1390,7 +1417,7 @@ class AnalysisRuntime:
             io_error=sink.io_error,
         )
 
-    def _capture_failure_result(
+    def _failed_capture_analysis(
         self,
         *,
         target: CaptureTarget,
@@ -1402,7 +1429,7 @@ class AnalysisRuntime:
         analysis_sources: list[NativeSource],
         limits: RequestLimits,
         failure: RuntimeFailure,
-    ) -> dict[str, Any]:
+    ) -> CachedAnalysis:
         capture_request = self._capture_request_body(target, mode, experiment, executions)
         failure_body = {
             "code": failure.code,
@@ -1451,24 +1478,15 @@ class AnalysisRuntime:
             "truncation": None,
             "limitations": [
                 "Requested analysis failed; inspect the capture outcome and retained diagnostics. "
-                "No analysis claims are available."
+                "Artifact analysis produced no claims."
             ],
             "continuation": None,
-            "capture": {
-                "mode": mode,
-                "requested_operation": operation,
-                "executions": executions,
-                "outcome": self._capture_outcome(executions),
-            },
             "analysis_failure": failure_body,
         }
-        validated = AnalysisResult.model_validate(result).model_dump(
-            mode="json", exclude_none=False
-        )
         manifest_body = {
             "evidence_kind": "capture",
             "operation": operation,
-            "provider": validated["provider"],
+            "provider": result["provider"],
             "inputs": [
                 {
                     "sha256": item.sha256,
@@ -1481,21 +1499,17 @@ class AnalysisRuntime:
             "capture_request": capture_request,
             "analysis_request": analysis_request,
             "episode": {"created_at": datetime.now(UTC).isoformat()},
-            "coverage": validated["coverage"],
-            "limitations": validated["limitations"],
+            "coverage": result["coverage"],
+            "limitations": result["limitations"],
         }
         analysis_source_indices = self._captured_source_indices(captured, analysis_sources)
-        self._cache_analysis(
-            analysis_id,
-            CachedAnalysis(
-                validated,
-                captured,
-                manifest_body,
-                replay_sources=[],
-                analysis_source_indices=analysis_source_indices,
-            ),
+        return CachedAnalysis(
+            result,
+            captured,
+            manifest_body,
+            replay_sources=[],
+            analysis_source_indices=analysis_source_indices,
         )
-        return self._copy_result(validated)
 
     def _finalize_capture_result(
         self,
@@ -1523,6 +1537,7 @@ class AnalysisRuntime:
         cached.result = validated_result
         cached.manifest_body["coverage"] = self._copy_result(validated_result["coverage"])
         cached.manifest_body["limitations"] = list(validated_result["limitations"])
+        self._cache_analysis(validated_result["analysis_id"], cached)
         return self._copy_result(validated_result)
 
     @staticmethod
@@ -1831,13 +1846,19 @@ class AnalysisRuntime:
             sources = projection["analysis_sources"]
         else:
             sources = cached.replay_sources
-        analysis_request = cached.manifest_body["analysis_request"]
-        return self._copy_result(
+        return self._page_request(cached.manifest_body, sources, continuation)
+
+    @staticmethod
+    def _page_request(
+        body: Mapping[str, Any], sources: list[dict[str, Any]], continuation: str
+    ) -> dict[str, Any]:
+        request = body["analysis_request"]
+        return deepcopy(
             {
-                "operation": cached.manifest_body["operation"],
+                "operation": body["operation"],
                 "sources": sources,
-                "options": analysis_request["arguments"],
-                "limits": analysis_request["limits"],
+                "options": request["arguments"],
+                "limits": request["limits"],
                 "continuation": continuation,
             }
         )
@@ -1862,11 +1883,18 @@ class AnalysisRuntime:
         return str(selected)
 
     def rescue_evidence(self, analysis_id: str, destination: str) -> dict[str, Any]:
+        rescued, _ = self.rescue_evidence_page(analysis_id, destination)
+        return rescued
+
+    def rescue_evidence_page(
+        self, analysis_id: str, destination: str
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         self._require_active_session()
         selected = self._rescue_destination(destination)
         rescue_key = (analysis_id, str(selected))
         rescues = self.rescues
-        previous_id = rescues.get(rescue_key)
+        previous = rescues.get(rescue_key)
+        previous_id = previous.evidence_id if previous else None
         cached = self.analyses.get(analysis_id)
         alternate = EvidenceRepository(selected, f"{self.session_id}-rescue")
         protected = self._protected_sources.copy()
@@ -1874,7 +1902,7 @@ class AnalysisRuntime:
         try:
             exists = os.path.lexists(selected)
             if previous_id is not None and exists:
-                result = self._verified_rescue(alternate, previous_id)
+                result, body = self._verified_rescue(alternate, previous_id)
             elif cached is None:
                 raise RuntimeFailure(
                     "EXPIRED_SESSION_ANALYSIS",
@@ -1898,12 +1926,12 @@ class AnalysisRuntime:
                             analysis=durable,
                         )
                     )
-                    result = self._verified_rescue(alternate, evidence_id)
+                    result, body = self._verified_rescue(alternate, evidence_id)
                 else:
                     if cached.preserved is not None:
                         self._protected_sources.update(source.path for source in cached.sources)
                         cached = replace(cached, sources=self._preserved_rescue_sources(cached))
-                    result = self._publish_rescue_stage(
+                    result, body = self._publish_rescue_stage(
                         selected=selected,
                         cached=cached,
                         durable=durable,
@@ -1922,13 +1950,24 @@ class AnalysisRuntime:
         finally:
             self._protected_sources = protected
             self._discard_unretained_scratch(retained_artifacts)
+        evidence_id = result["evidence_id"]
         if cached is not None:
             self.analyses.move_to_end(analysis_id)
-        rescues[rescue_key] = result["evidence_id"]
+            receipt = RescueReceipt(evidence_id, cached.result.get("continuation"))
+        else:
+            assert previous is not None  # Only a verified retry can outlive its analysis.
+            receipt = previous
+        rescues[rescue_key] = receipt
         rescues.move_to_end(rescue_key)
         while len(rescues) > MAX_SESSION_RESCUES:
             rescues.popitem(last=False)
-        return result
+        if receipt.continuation is None:
+            return result, None
+        sources = [
+            evidence_source(evidence_id, "logical", i)
+            for i in body["source_layout"]["analysis_sources"]
+        ]
+        return result, self._page_request(body, sources, receipt.continuation)
 
     def _preserved_rescue_sources(self, cached: CachedAnalysis) -> list[NativeSource]:
         """Recover publication sources without imposing analysis-reader cardinality or limits."""
@@ -1955,21 +1994,6 @@ class AnalysisRuntime:
             ]
         except RepositoryError as exc:
             raise self._repository_failure(exc) from exc
-
-    def rescue_evidence_page(
-        self, analysis_id: str, destination: str
-    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-        """Rescue an analysis and return a handoff for the restarted repository."""
-
-        rescued = self.rescue_evidence(analysis_id, destination)
-        cached = self.analyses.get(analysis_id)
-        if cached is None:
-            return rescued, None
-        alternate = EvidenceRepository(Path(rescued["rescue_destination"]), self.session_id)
-        projection = alternate.read_agent_projection(str(rescued["evidence_id"]))
-        return rescued, self.next_analysis_request(
-            cached.result, preserved_sources=projection["analysis_sources"]
-        )
 
     def _rescue_destination(self, destination: str) -> Path:
         supplied = Path(destination)
@@ -2019,7 +2043,7 @@ class AnalysisRuntime:
         cached: CachedAnalysis,
         durable: Mapping[str, Any],
         previous_id: str | None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         stage_name = f".flameox-rescue-{secrets.token_hex(12)}"
         stage = selected.parent / stage_name
         stage.mkdir(mode=0o700)
@@ -2044,7 +2068,9 @@ class AnalysisRuntime:
             shutil.rmtree(stage, ignore_errors=True)
 
     @staticmethod
-    def _verified_rescue(repository: EvidenceRepository, evidence_id: str) -> dict[str, Any]:
+    def _verified_rescue(
+        repository: EvidenceRepository, evidence_id: str
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         manifest = repository.read(evidence_id)
         destination = repository.root
         return {
@@ -2059,7 +2085,7 @@ class AnalysisRuntime:
                     "destination, then read the returned evidence_id."
                 ),
             },
-        }
+        }, manifest["body"]
 
     @staticmethod
     def _terminated_limit(
@@ -2073,7 +2099,9 @@ class AnalysisRuntime:
         observed: int | float | None = None
         if cause.value == "timeout":
             configured = budget.timeout_seconds
-            observed = process.wall_time_ns / 1_000_000_000 if process.wall_time_ns else None
+            observed = (
+                process.wall_time_ns / 1_000_000_000 if process.wall_time_ns is not None else None
+            )
         elif cause.value == "output_limit":
             configured = limits.max_output_bytes
             observed = process.observed_output_bytes
@@ -2238,13 +2266,13 @@ class AnalysisRuntime:
                     raise RuntimeFailure(
                         "MISSING_OR_CHANGED_INPUT", f"Source could not be resolved: {source.path}"
                     ) from exc
-                digest, size, file_count = hash_path(
+                digest, size, directory_count = hash_path(
                     path,
                     max_bytes=limits.max_input_bytes - total_size,
                     max_files=limits.max_input_files - total_files,
                 )
                 total_size += size
-                total_files += file_count
+                total_files += 1 if directory_count is None else directory_count
                 if source.expected_sha256 and digest != source.expected_sha256:
                     raise RuntimeFailure(
                         "MISSING_OR_CHANGED_INPUT", f"SHA-256 mismatch: {source.path}"
@@ -2257,6 +2285,7 @@ class AnalysisRuntime:
                         source.format or self._sniff(path),
                         source.producer,
                         "input" if len(sources) == 1 else f"input-{source_index + 1:04d}",
+                        directory_file_count=directory_count,
                     )
                 )
         # Admit the entire request before allocating any bundle. Pin every source so
@@ -2337,39 +2366,20 @@ class AnalysisRuntime:
     def _materialize_evidence_bundle(self, selection: EvidenceSelection) -> NativeSource:
         destination = self._evidence_destination(selection)
         key = (selection.evidence_id, f"evidence:{selection.source.role}")
-        if not destination.exists():
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            stage = Path(
-                tempfile.mkdtemp(prefix=f"{destination.name}.partial-", dir=destination.parent)
-            )
-            try:
-                for relative, artifact in selection.members:
-                    assert relative is not None
-                    target = stage / relative
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    try:
-                        copy_verified_file(artifact, target)
-                    except RuntimeFailure as error:
-                        raise self._repository_failure(
-                            RepositoryError("REPOSITORY_CORRUPTION", error.message)
-                        ) from error
-                stage.rename(destination)
-            finally:
-                if stage.exists():
-                    shutil.rmtree(stage)
-        self.scratch_artifacts[key] = destination
-        self.scratch_artifacts.move_to_end(key)
         source = selection.source
         try:
-            digest, size, _ = hash_path(
-                destination, max_bytes=source.size_bytes, max_files=len(selection.members)
-            )
-            if (digest, size) != (source.sha256, source.size_bytes):
-                raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", "Evidence materialization changed")
-        except (OSError, RuntimeFailure) as error:
-            raise self._repository_failure(
-                RepositoryError("REPOSITORY_CORRUPTION", "Evidence materialization is invalid.")
+            if not destination.exists():
+                self._stage_evidence_bundle(selection, destination)
+            elif not self._matches_bundle(destination, selection):
+                raise self._repository_failure(
+                    RepositoryError("REPOSITORY_CORRUPTION", "Evidence materialization is invalid.")
+                )
+        except OSError as error:
+            raise RuntimeFailure(
+                "IO_FAILURE", "Could not materialize the preserved directory in session scratch."
             ) from error
+        self.scratch_artifacts[key] = destination
+        self.scratch_artifacts.move_to_end(key)
         return NativeSource(
             destination,
             source.sha256,
@@ -2377,7 +2387,43 @@ class AnalysisRuntime:
             source.format,
             source.producer,
             source.role,
+            directory_file_count=len(selection.members),
         )
+
+    def _stage_evidence_bundle(self, selection: EvidenceSelection, destination: Path) -> None:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(
+            prefix=f"{destination.name}.partial-", dir=destination.parent
+        ) as directory:
+            stage = Path(directory)
+            for relative, artifact in selection.members:
+                assert relative is not None
+                target = stage / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    copy_verified_file(artifact, target)
+                except RuntimeFailure as error:
+                    raise self._repository_failure(
+                        RepositoryError("REPOSITORY_CORRUPTION", error.message)
+                    ) from error
+            # A volume can silently coalesce distinct directory names.
+            if not self._matches_bundle(stage, selection):
+                raise RuntimeFailure(
+                    "IO_FAILURE", "Scratch cannot represent the preserved directory layout."
+                )
+            stage.rename(destination)
+
+    def _matches_bundle(self, path: Path, selection: EvidenceSelection) -> bool:
+        source = selection.source
+        try:
+            identity = hash_path(
+                path, max_bytes=source.size_bytes, max_files=len(selection.members)
+            )
+        except RuntimeFailure as error:
+            raise self._repository_failure(
+                RepositoryError("REPOSITORY_CORRUPTION", "Evidence materialization is invalid.")
+            ) from error
+        return identity == (source.sha256, source.size_bytes, len(selection.members))
 
     def _read_rows(
         self,
@@ -2655,6 +2701,16 @@ class AnalysisRuntime:
             operation, source.path, source.format, arguments, max_rows=max_rows
         )
 
+    @staticmethod
+    def _conversion_key(
+        source: NativeSource, decoder: str, limits: RequestLimits
+    ) -> tuple[str, str]:
+        # A warm session must enforce the same decoder budgets as a cold request.
+        return (
+            source.sha256,
+            f"{decoder}:{limits.timeout_seconds}:{limits.max_memory_bytes}:{limits.max_output_bytes}",
+        )
+
     def _perf_data_hotspots(
         self, source: NativeSource, limits: RequestLimits, *, max_rows: int
     ) -> ProviderAnalysis:
@@ -2662,7 +2718,9 @@ class AnalysisRuntime:
             "perf", cwd=source.path.parent, environment=dict(os.environ)
         )
         provider_version = binding.identity.sha256
-        key = (source.sha256, f"perf-script:{PERF_SCRIPT_FIELDS}:{provider_version}")
+        key = self._conversion_key(
+            source, f"perf-script:{PERF_SCRIPT_FIELDS}:{provider_version}", limits
+        )
         cached = self.scratch_artifacts.get(key)
         if cached is not None and cached.is_file():
             self.scratch_artifacts.move_to_end(key)
@@ -2735,7 +2793,7 @@ class AnalysisRuntime:
             exporter.value, cwd=source.path.parent, environment=dict(os.environ)
         )
         version = binding.identity.sha256
-        key = (source.sha256, f"{exporter.value}:{version}")
+        key = self._conversion_key(source, f"{exporter.value}:{version}", limits)
         cached = self.scratch_artifacts.get(key)
         if cached is not None:
             exported = exporter.output(cached)
@@ -2785,9 +2843,11 @@ class AnalysisRuntime:
     def _capture_resource_policy(
         self, limits: RequestLimits, *, budget: WorkloadBudget, writable_root: Path
     ) -> ResourcePolicy:
-        _used_bytes, used_files = self._scratch_commitment(consuming_root=writable_root)
-        remaining_files = MAX_SESSION_SCRATCH_FILES - used_files - 4
-        if remaining_files < 1:
+        usage = self._scratch_commitment(consuming_root=writable_root)
+        remaining_files = MAX_SESSION_SCRATCH_FILES - usage.file_count - 4
+        # The broker scans every regular file in the root, including those already charged.
+        root_file_limit = usage.writable_root_files + remaining_files
+        if remaining_files < 0 or root_file_limit < 1:
             raise RuntimeFailure(
                 "LIMIT_EXCEEDED", "Capture would exceed the session scratch file ceiling"
             )
@@ -2796,7 +2856,7 @@ class AnalysisRuntime:
             writable_roots=(writable_root,),
             minimum_free_bytes=MINIMUM_FREE_STORAGE_BYTES,
             maximum_rss_bytes=budget.max_memory_bytes,
-            max_observed_files=remaining_files,
+            max_observed_files=root_file_limit,
             maximum_writable_growth_bytes=limits.max_output_bytes,
         )
 
@@ -2822,7 +2882,7 @@ class AnalysisRuntime:
             raise RuntimeFailure("INVALID_INPUT", "cwd must be a directory")
         return resolved
 
-    def _scratch_commitment(self, *, consuming_root: Path | None = None) -> tuple[int, int]:
+    def _scratch_commitment(self, *, consuming_root: Path | None = None) -> _ScratchCommitment:
         try:
             sizes = dict(regular_file_sizes(self.scratch))
         except OSError as error:
@@ -2836,7 +2896,12 @@ class AnalysisRuntime:
             allocated = [size for path, size in sizes.items() if path.is_relative_to(root)]
             used_bytes += max(0, reserved_bytes - sum(allocated))
             used_files += max(0, reserved_files - len(allocated))
-        return used_bytes, used_files
+        root_files = (
+            sum(path.is_relative_to(consuming_root) for path in sizes)
+            if consuming_root is not None
+            else 0
+        )
+        return _ScratchCommitment(used_bytes, used_files, root_files)
 
     @asynccontextmanager
     async def _capture_scope(self) -> AsyncIterator[Path]:

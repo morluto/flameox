@@ -9,6 +9,12 @@ from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 type AggregateSeries = dict[bytes, tuple[dict[str, Any], int | Fraction, int]]
 
 
+def _project_mean(mean: Fraction, total: int | Fraction) -> int | float:
+    if mean.denominator == 1 and (isinstance(total, int) or float(mean) != mean.numerator):
+        return mean.numerator
+    return float(mean)
+
+
 def compare_series(
     series: Sequence[AggregateSeries],
     arguments: Mapping[str, Any],
@@ -57,12 +63,8 @@ def compare_series(
                         **identity,
                         "baseline_index": baseline_index,
                         "candidate_index": input_index,
-                        "baseline_mean": baseline_mean.numerator
-                        if isinstance(baseline_total, int) and baseline_mean.denominator == 1
-                        else float(baseline_mean),
-                        "candidate_mean": candidate_mean.numerator
-                        if isinstance(candidate_total, int) and candidate_mean.denominator == 1
-                        else float(candidate_mean),
+                        "baseline_mean": _project_mean(baseline_mean, baseline_total),
+                        "candidate_mean": _project_mean(candidate_mean, candidate_total),
                         "ratio": ratio,
                     }
                 )

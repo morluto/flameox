@@ -336,18 +336,6 @@ def _rocprof(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoc
     arguments = cast(RocprofCaptureArguments, _arguments(request, RocprofCaptureArguments))
     output_root = request.directory / "rocprof"
     output = output_root / "rocprofv3_results.pftrace"
-    options = [
-        flag
-        for enabled, flag in (
-            (arguments.hip_trace, "--hip-trace"),
-            (arguments.kernel_trace, "--kernel-trace"),
-            (arguments.memory_copy_trace, "--memory-copy-trace"),
-            (arguments.memory_allocation_trace, "--memory-allocation-trace"),
-            (arguments.scratch_memory_trace, "--scratch-memory-trace"),
-            (arguments.marker_trace, "--marker-trace"),
-        )
-        if enabled
-    ]
     argv = (
         "rocprofv3",
         "--output-format",
@@ -356,7 +344,7 @@ def _rocprof(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoc
         "rocprofv3",
         "-d",
         str(output_root),
-        *options,
+        *("--" + domain.replace("_", "-") for domain in arguments.enabled_domains),
         "--",
         *request.target_argv,
     )
@@ -521,9 +509,10 @@ def resolve_capture_artifacts(
             raise RuntimeFailure(
                 "INVALID_INPUT", "Node capture directory contains unexpected output"
             )
-        digest, size, file_count = hash_path(
+        digest, size, directory_count = hash_path(
             member, max_bytes=remaining_bytes, max_files=remaining_files
         )
+        file_count = 1 if directory_count is None else directory_count
         remaining_bytes -= size
         remaining_files -= file_count
         if file_count:
@@ -535,6 +524,7 @@ def resolve_capture_artifacts(
                     format_name,
                     provider_id,
                     f"{role}/{member.name}" if profiles else role,
+                    directory_file_count=directory_count,
                 )
             )
     return sources

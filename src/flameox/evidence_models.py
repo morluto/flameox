@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, Literal
 
 from pydantic import (
@@ -16,6 +17,7 @@ from pydantic import (
     model_validator,
 )
 
+from flameox.canonical import canonical_bytes
 from flameox.capture_outcome import (
     CaptureFailureReason,
     CaptureSucceeded,
@@ -123,6 +125,12 @@ class ExecutionLimit(EvidenceModel):
     observation_available: bool
     recovery: str
 
+    @model_validator(mode="after")
+    def observation_matches_availability(self) -> ExecutionLimit:
+        if self.observation_available != (self.observed is not None):
+            raise ValueError("Limit observation availability contradicts the recorded value")
+        return self
+
 
 class OutputStreams(EvidenceModel):
     stdout_bytes: int = Field(ge=0)
@@ -206,12 +214,27 @@ class ArtifactRejection(EvidenceModel):
     message: Nonempty
 
 
+def _recorded_cwd(value: str) -> str:
+    if "\x00" in value or not (
+        PurePosixPath(value).is_absolute() or PureWindowsPath(value).is_absolute()
+    ):
+        raise ValueError("Recorded working directory must be absolute on the capture host")
+    return value
+
+
+class RecordedCaptureTarget(CaptureTarget):
+    @field_validator("cwd")
+    @classmethod
+    def absolute_cwd(cls, value: str) -> str:
+        return _recorded_cwd(value)
+
+
 class CaptureExecution(ExecutionConsole):
     case: str
     block: Annotated[int, Field(ge=1)]
     argv: Argv
     capture_argv: Argv
-    cwd: str
+    cwd: Annotated[str, AfterValidator(_recorded_cwd)]
     returncode: int | None
     status: Literal["succeeded", "failed"]
     failure_code: str | None
@@ -226,19 +249,14 @@ class CaptureExecution(ExecutionConsole):
     workload_executable_sha256: Digest
     artifact_rejections: list[ArtifactRejection] = Field(default_factory=list)
 
-    @field_validator("cwd")
-    @classmethod
-    def absolute_cwd(cls, value: str) -> str:
-        if not Path(value).is_absolute():
-            raise ValueError("Capture cwd must be absolute")
-        return value
-
     @model_validator(mode="after")
     def attribution(self) -> CaptureExecution:
         if (self.returncode_scope == "collector" and self.workload_returncode is not None) or (
             self.returncode_scope == "workload" and self.workload_returncode != self.returncode
         ):
             raise ValueError("Invalid capture exit attribution")
+        if self.returncode is not None and self.wall_time_ns is None:
+            raise ValueError("A recorded capture exit requires elapsed wall time")
         process_failure = None if self.failure_code in CaptureFailureReason else self.failure_code
         if self.limit is not None and process_failure is None:
             raise ValueError("A process terminated by a limit requires a failure code")
@@ -260,7 +278,7 @@ class CaptureExecution(ExecutionConsole):
 
 
 class CaptureRequest(EvidenceModel):
-    target: CaptureTarget
+    target: RecordedCaptureTarget
     mode: Literal["single", "experiment"]
     experiment: ExperimentDesign | None
     executions: list[CaptureExecution]
@@ -292,6 +310,9 @@ class CaptureRequest(EvidenceModel):
                 for block in range(1, self.experiment.blocks + 1)
             }
         )
+        blocks = [execution.block for execution in self.executions]
+        if blocks != sorted(blocks):
+            raise ValueError("capture executions must follow the declared block order")
         scheduled = {(execution.case, execution.block) for execution in self.executions}
         if scheduled != expected or len(self.executions) != len(expected):
             raise ValueError("capture must record each scheduled case and block exactly once")
@@ -498,6 +519,15 @@ class EvidenceManifest(EvidenceModel):
     format_version: str
     evidence_id: Digest
     body: ManifestBody
+
+    @model_validator(mode="before")
+    @classmethod
+    def verify_stored_body(cls, value: object) -> object:
+        if not isinstance(value, dict) or "body" not in value:
+            return value
+        if hashlib.sha256(canonical_bytes(value["body"])).hexdigest() != value.get("evidence_id"):
+            raise ValueError("Evidence identity does not match its stored body")
+        return value
 
     @model_validator(mode="after")
     def artifact_versions_match_manifest(self) -> EvidenceManifest:

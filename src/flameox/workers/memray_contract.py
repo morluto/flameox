@@ -70,6 +70,6 @@ MEMRAY_WORKER = WorkerDefinition(
     request=TypeAdapter(MemrayWorkerRequest),
     response=TypeAdapter(MemrayWorkerResult),
     name="Memray",
-    implementation="flameox.workers.memray/v2",
+    implementation="flameox.workers.memray/v3",
     timeout_seconds=300,
 )

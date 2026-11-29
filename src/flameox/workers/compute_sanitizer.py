@@ -183,18 +183,18 @@ def _handle(
     request: ComputeSanitizerWorkerRequest, _job_root: Path
 ) -> ComputeSanitizerWorkerResult:
     records: list[dict[str, object]] = []
-    limitations: list[str] = []
-    root_seen = False
+    limitations: dict[str, None] = {}
+    ancestors: list[ET.Element] = []
     classifications: Counter[str] = Counter()
     frames_truncated = False
     for event, element in iterparse(request.artifact_path, events=("start", "end")):
-        if event == "start" and not root_seen:
-            root_seen = True
-            if element.tag != "ComputeSanitizerOutput":
+        if event == "start":
+            if not ancestors and element.tag != "ComputeSanitizerOutput":
                 raise ValueError("root element is not ComputeSanitizerOutput")
-        if event != "end":
+            ancestors.append(element)
             continue
-        if element.tag == "record":
+        ancestors.pop()
+        if len(ancestors) == 1 and element.tag == "record":
             if len(records) >= request.max_records:
                 what = element.find("what")
                 classification = _classification(
@@ -208,9 +208,10 @@ def _handle(
                 frames_truncated |= stack_truncated
                 records.append(record)
                 classification = str(record["classification"])
-                limitations.extend(record_limitations)
+                limitations.update(dict.fromkeys(record_limitations))
             classifications[classification] += 1
-            element.clear()
+        elif element.tag == "record":
+            limitations["Ignored a record outside the ComputeSanitizerOutput record list."] = None
         elif element.tag not in {
             "ComputeSanitizerOutput",
             "kind",
@@ -241,15 +242,15 @@ def _handle(
             "frame",
             "module",
         }:
-            limitations.append(f"Unknown Compute Sanitizer XML element: {element.tag}.")
-    if not root_seen:
-        raise ValueError("XML document is empty")
+            limitations[f"Unknown Compute Sanitizer XML element: {element.tag}."] = None
+        if len(ancestors) == 1:
+            ancestors[0].remove(element)
     if classifications.total() > len(records):
-        limitations.append(f"Sanitizer records were truncated to {request.max_records}.")
+        limitations[f"Sanitizer records were truncated to {request.max_records}."] = None
     return ComputeSanitizerWorkerResult(
         records=tuple(cast(dict[str, JsonValue], row) for row in records),
         classifications=dict(classifications),
-        limitations=tuple(dict.fromkeys(limitations)),
+        limitations=tuple(limitations),
         frames_truncated=frames_truncated,
     )
 
@@ -261,7 +262,7 @@ def main() -> int:
             handler=_handle,
             invalid_failure=WorkerFailureKind.INPUT_MALFORMED,
             invalid_message="Compute Sanitizer XML is unsupported or invalid",
-            caught=(OSError, ET.ParseError, ValueError, KeyError, TypeError),
+            caught=(OSError, ET.ParseError, ValueError, LookupError, TypeError),
         )
     )
 

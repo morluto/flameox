@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import venv
@@ -66,10 +67,15 @@ def test_pytest_keeps_long_ids_and_worker_executions_distinct(
     tmp_path: Path, distribution: str
 ) -> None:
     test_file = tmp_path / "test_long.py"
+    test_name = f"{test_file.name}::test_case"
+    case_ids = {
+        "boundary": "x" * (4096 - len(f"{test_name}[]")),
+        **{case: "x" * 4096 + case + "z" * 64 for case in ("a", "b")},
+    }
     test_file.write_text(
         "import pytest\n"
-        "@pytest.mark.parametrize('case', ['a', 'b'], ids=['x'*4096+'a', 'x'*4096+'b'])\n"
-        "def test_case(case):\n    assert case == 'a'\n"
+        f"@pytest.mark.parametrize('case', {list(case_ids)!r}, ids={list(case_ids.values())!r})\n"
+        "def test_case(case):\n    assert case != 'b'\n"
         "def test_deselected():\n    pass\n"
     )
 
@@ -78,7 +84,16 @@ def test_pytest_keeps_long_ids_and_worker_executions_distinct(
         try:
             result = await runtime.capture_and_analyze(
                 CaptureTarget(
-                    argv=[sys.executable, "-m", "pytest", "-q", "-k", "test_case", str(test_file)]
+                    argv=[
+                        sys.executable,
+                        "-m",
+                        "pytest",
+                        "-q",
+                        f"--rootdir={tmp_path}",
+                        "-k",
+                        "test_case",
+                        str(test_file),
+                    ]
                     + (["-n", "2", "--dist", distribution] if distribution != "single" else []),
                     cwd=str(tmp_path),
                     provider_id="pytest",
@@ -87,9 +102,9 @@ def test_pytest_keeps_long_ids_and_worker_executions_distinct(
             )
             metrics = result["blocks"][0]["values"]
             replicas = 2 if distribution == "each" else 1
-            assert metrics["collected"] == 2
-            assert metrics["executed"] == 2 * replicas
-            assert metrics["passed"] == replicas
+            assert metrics["collected"] == len(case_ids)
+            assert metrics["executed"] == len(case_ids) * replicas
+            assert metrics["passed"] == (len(case_ids) - 1) * replicas
             assert metrics["failed"] == replicas
             assert metrics["unexecuted"] == 0
             assert "retried" not in metrics
@@ -103,8 +118,17 @@ def test_pytest_keeps_long_ids_and_worker_executions_distinct(
             assert kinds[0] == "run_started" and kinds.count("run_started") == 1
             assert kinds[-1] == "run_finished" and "run_finished" not in kinds[:-1]
             collected = {event["nodeid"] for event in events if event["event"] == "test_collected"}
-            assert len(collected) == 2
-            assert all(len(nodeid) == 4096 and "sha256:" in nodeid for nodeid in collected)
+            assert len(collected) == len(case_ids)
+            assert all(len(nodeid) == 4096 for nodeid in collected)
+            assert f"{test_name}[{case_ids['boundary']}]" in collected
+            for case in ("a", "b"):
+                full_id = f"{test_name}[{case_ids[case]}]"
+                digest = hashlib.sha256(full_id.encode()).hexdigest()
+                (recorded,) = [
+                    nodeid for nodeid in collected if nodeid.endswith(f"[sha256:{digest}]")
+                ]
+                if case == "b":
+                    assert {row["nodeid"] for row in rows} == {recorded}
             assert {
                 event["nodeid"] for event in events if event["event"] == "test_phase"
             } == collected
@@ -440,6 +464,66 @@ def test_pytest_fixture_capture_attributes_session_work_per_xdist_worker(
 
 
 @pytest.mark.process
+@pytest.mark.parametrize("label", ["🚀", "\x01"])
+def test_pytest_capture_keeps_long_fixture_and_test_identities_within_the_event_budget(
+    tmp_path: Path, label: str
+) -> None:
+    from hashlib import sha256
+
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\ndisable_test_id_escaping_and_forfeit_all_rights_to_community_support = True\n"
+    )
+    name = label * 3500
+    test_file = tmp_path / "test_names.py"
+    test_file.write_text(
+        "import pytest\n"
+        f"@pytest.fixture(autouse=True, name={name!r})\n"
+        "def marker(): pass\n"
+        f"@pytest.mark.parametrize('case', [0, 1], ids={[name + 'a', name + 'b']!r})\n"
+        "def test_case(case): pass\n"
+    )
+
+    async def exercise() -> None:
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+        try:
+            result = await runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=[sys.executable, "-m", "pytest", "-q", test_file.name],
+                    cwd=str(tmp_path),
+                    provider_id="pytest",
+                ),
+                "inspect_pytest_fixtures",
+            )
+            native = next(item for item in result["inputs"] if item["format"] == "pytest")
+            records = Path(native["path"]).read_bytes().splitlines(keepends=True)
+            assert max(map(len, records)) <= 64 * 1024
+            events = [json.loads(record) for record in records]
+            assert events[-1]["exitstatus"] == 0
+            collected = {e["nodeid"] for e in events if e["event"] == "test_collected"}
+            cases = [f"{test_file.name}::test_case[{name}{suffix}]" for suffix in "ab"]
+
+            def represents(identity: str, full: str) -> bool:
+                return identity == full or identity.endswith(
+                    f"...[sha256:{sha256(full.encode()).hexdigest()}]"
+                )
+
+            assert len(collected) == 2
+            assert all(any(represents(identity, full) for identity in collected) for full in cases)
+            phases = [
+                (e["nodeid"], e["phase"])
+                for e in events
+                if e["event"] == "fixture_phase" and represents(e["fixture"], name)
+            ]
+            assert sorted(phases) == sorted(
+                (i, step) for i in collected for step in ("setup", "teardown")
+            )
+        finally:
+            runtime.close()
+
+    anyio.run(exercise)
+
+
+@pytest.mark.process
 def test_pytest_fixture_capture_retains_teardown_failure(tmp_path: Path) -> None:
     (tmp_path / "conftest.py").write_text(
         "import pytest\n\n"
@@ -597,6 +681,40 @@ def test_pytest_interrupted_retry_metrics_match_diagnostic_classification(
     }
     assert phases["pending-success"] == {"subtest": "incomplete"}
     assert phases["pending-failure"] == {"subtest": "failed"}
+
+
+def test_pytest_attempt_boundaries_for_sparse_worker_reports() -> None:
+    phases = ("setup", "call", "teardown")
+    workers = {f"{first}-{second}": (first, second) for first, second in product(phases, repeat=2)}
+    events = [
+        {
+            "event": "test_phase",
+            "nodeid": "same-test",
+            "worker_id": worker,
+            "phase": sequence[step],
+            "outcome": outcome,
+        }
+        for step, outcome in enumerate(("rerun", "failed"))
+        for worker, sequence in workers.items()
+    ]
+    result = _analyze_pytest_events("summarize_failures", events)
+    metrics = result["blocks"][0]["values"]
+    assert metrics["executed"] == 9
+    assert metrics["retried"] == 6
+    rows = result["blocks"][1]["rows"]
+    assert len(rows) == len(workers)
+    assert {row["worker_id"] for row in rows} == workers.keys()
+    same_attempt = {("setup", "call"), ("setup", "teardown"), ("call", "teardown")}
+    for row in rows:
+        first, second = workers[row["worker_id"]]
+        if (first, second) in same_attempt:
+            assert row["phase_outcomes"] == {first: "rerun", second: "failed"}
+            assert "phase_attempts" not in row
+        else:
+            assert row["phase_outcomes"] == {second: "failed"}
+            history = {first: ["rerun"]}
+            history.setdefault(second, []).append("failed")
+            assert row["phase_attempts"] == history
 
 
 def test_pytest_attempt_boundaries_for_sparse_worker_reports() -> None:

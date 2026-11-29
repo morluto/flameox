@@ -4,6 +4,8 @@ import json
 import math
 from collections import defaultdict
 from collections.abc import Mapping
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, cast
@@ -12,6 +14,7 @@ from flameox.canonical import unique_json_object
 from flameox.filesystem import read_regular_bytes
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.providers.perf import rank_collapsed_stacks
+from flameox.sample_sum import SampleSum
 
 _MAX_PROFILE_BYTES = 64 * 1024 * 1024
 _MAX_FRAMES = 100_000
@@ -52,8 +55,8 @@ class CpuProfileProvider:
             if operation == "inspect_cpu_callers"
             else None
         )
-        self_weights: defaultdict[int, int | float] = defaultdict(int)
-        inclusive_weights: defaultdict[int, int | float] = defaultdict(int)
+        self_weights: defaultdict[int, SampleSum] = defaultdict(SampleSum)
+        inclusive_weights: defaultdict[int, SampleSum] = defaultdict(SampleSum)
         sample_count = 0
         unresolved_sample_count = 0
         weight_units: set[str] = set()
@@ -84,41 +87,36 @@ class CpuProfileProvider:
             for sample_index, stack_value in enumerate(samples):
                 if not isinstance(stack_value, list):
                     raise ProviderFailure("DECODE_FAILURE", "Speedscope stack is invalid")
-                try:
-                    weight = (
-                        1 if weights is None else _number(weights[sample_index], "sample weight")
-                    ) * weight_scale
-                except OverflowError as error:
-                    raise ProviderFailure(
-                        "DECODE_FAILURE", "Speedscope weight is invalid"
-                    ) from error
-                if isinstance(weight, float) and not math.isfinite(weight):
-                    raise ProviderFailure("DECODE_FAILURE", "Speedscope weight is invalid")
+                weight = _sample_weight(
+                    1 if weights is None else weights[sample_index], weight_scale
+                )
                 if not stack_value:
                     unresolved_sample_count += 1
                     continue
                 stack = [_frame_index(value, len(normalized_frames)) for value in stack_value]
-                self_weights[stack[-1]] = _sum_weights(self_weights[stack[-1]], weight)
+                self_weights[stack[-1]].add(weight)
                 for frame_index in set(stack):
-                    inclusive_weights[frame_index] = _sum_weights(
-                        inclusive_weights[frame_index], weight
-                    )
+                    inclusive_weights[frame_index].add(weight)
                 if callers is not None:
                     callers.add(profile_index, stack, weight)
-        rows = [
-            {
-                **normalized_frames[index],
-                "self_weight": self_weights[index],
-                "inclusive_weight": inclusive_weights[index],
-                "unit": next(iter(weight_units)),
-            }
-            for index in inclusive_weights
-        ]
-        rows.sort(key=lambda row: (-row["self_weight"], str(row["function"])))
-        if not rows:
+        if not inclusive_weights:
             raise ProviderFailure(
                 "DECODE_FAILURE", "Speedscope profile contains no resolved samples"
             )
+        unit = next(iter(weight_units))
+        exact_self = {index: self_weights[index].total() for index in inclusive_weights}
+        rows = [
+            {
+                **normalized_frames[index],
+                "self_weight": _project_weight(exact_self[index], unit),
+                "inclusive_weight": _project_weight(inclusive_weights[index].total(), unit),
+                "unit": unit,
+            }
+            for index in sorted(
+                inclusive_weights,
+                key=lambda i: (-exact_self[i], normalized_frames[i]["function"]),
+            )
+        ]
         limitations = [
             "Sample weights rank observed CPU stacks and do not prove causal optimization impact."
         ]
@@ -130,12 +128,12 @@ class CpuProfileProvider:
         metrics = {
             "frame_count": len(normalized_frames),
             "sample_count": sample_count,
-            "weight_unit": next(iter(weight_units)),
+            "weight_unit": unit,
         }
         if unresolved_sample_count:
             metrics["unresolved_sample_count"] = unresolved_sample_count
         if callers is not None:
-            rows = callers.rows(next(iter(weight_units)))
+            rows = callers.rows(unit)
             metrics["edge_count"] = len(rows)
             limitations.append(
                 "Each edge is counted once per sampled stack, including recursive self-edges; "
@@ -171,10 +169,10 @@ class _SampledCallers:
             or function.casefold()
             in f"{frame['file']}:{frame['line']}:{frame['function']}".casefold()
         }
-        self.weights: defaultdict[tuple[int, int, int], int | float] = defaultdict(int)
+        self.weights: defaultdict[tuple[int, int, int], SampleSum] = defaultdict(SampleSum)
         self.samples: defaultdict[tuple[int, int, int], int] = defaultdict(int)
 
-    def add(self, profile: int, stack: list[int], weight: int | float) -> None:
+    def add(self, profile: int, stack: list[int], weight: int | float | Fraction) -> None:
         for caller, callee in set(pairwise(stack)):
             if self.direction == "callers":
                 matches = callee in self.matches
@@ -189,7 +187,7 @@ class _SampledCallers:
                 raise ProviderFailure(
                     "LIMIT_EXCEEDED", "Speedscope caller edge count exceeds the limit"
                 )
-            self.weights[key] = _sum_weights(self.weights[key], weight)
+            self.weights[key].add(weight)
             self.samples[key] += 1
 
     def rows(self, unit: str) -> list[dict[str, Any]]:
@@ -205,11 +203,12 @@ class _SampledCallers:
                     for field in ("frame_index", "function", "file", "line", "column")
                 },
                 "sample_count": self.samples[(profile, caller, callee)],
-                "weight": weight,
+                "weight": _project_weight(weight, unit),
                 "unit": unit,
             }
             for (profile, caller, callee), weight in sorted(
-                self.weights.items(), key=lambda item: (-item[1], item[0])
+                ((key, total.total()) for key, total in self.weights.items()),
+                key=lambda item: (-item[1], item[0]),
             )
         ]
 
@@ -220,9 +219,10 @@ def _read_speedscope(path: Path) -> tuple[list[dict[str, Any]], list[Any]]:
     try:
         document = json.loads(
             read_regular_bytes(path, max_bytes=_MAX_PROFILE_BYTES),
+            parse_float=Decimal,
             object_pairs_hook=unique_json_object,
         )
-    except (OSError, ValueError, RecursionError) as error:
+    except (InvalidOperation, OSError, ValueError, RecursionError) as error:
         raise ProviderFailure("DECODE_FAILURE", "py-spy Speedscope profile is invalid") from error
     root = _object(document, "Speedscope profile")
     shared = _object(root.get("shared"), "Speedscope shared data")
@@ -241,14 +241,14 @@ def _object(value: object, subject: str) -> dict[str, Any]:
     return cast(dict[str, Any], value)
 
 
-def _speedscope_weight_unit(value: object) -> tuple[str, int | float]:
+def _speedscope_weight_unit(value: object) -> tuple[str, float | None]:
     if value == "bytes":
         raise ProviderFailure(
             "UNSUPPORTED_FORMAT",
             "Byte-weighted Speedscope profiles are not CPU hotspot evidence",
         )
     if value == "none":
-        return "samples", 1
+        return "samples", None
     if isinstance(value, str) and value in _SPEEDSCOPE_TIME_SCALES:
         return "seconds", _SPEEDSCOPE_TIME_SCALES[value]
     raise ProviderFailure("DECODE_FAILURE", "Speedscope weight unit is invalid")
@@ -274,22 +274,36 @@ def _frame_index(value: object, frame_count: int) -> int:
     return value
 
 
-def _number(value: object, subject: str) -> int | float:
-    if (
-        not isinstance(value, int | float)
-        or isinstance(value, bool)
-        or value < 0
-        or (isinstance(value, float) and not math.isfinite(value))
-    ):
-        raise ProviderFailure("DECODE_FAILURE", f"{subject} is invalid")
-    return value
-
-
-def _sum_weights(left: int | float, right: int | float) -> int | float:
+def _sample_weight(value: object, seconds_per_unit: float | None) -> int | Fraction:
+    if isinstance(value, bool) or not isinstance(value, int | Decimal) or value < 0:
+        raise ProviderFailure("DECODE_FAILURE", "Speedscope sample weight is invalid")
+    if seconds_per_unit is None and isinstance(value, int):
+        return value
     try:
-        result = left + right
+        number = float(value)
+        if seconds_per_unit is not None:
+            number *= seconds_per_unit
+    except OverflowError as error:
+        raise ProviderFailure("DECODE_FAILURE", "Speedscope weight is invalid") from error
+    if not math.isfinite(number):
+        raise ProviderFailure("DECODE_FAILURE", "Speedscope weight is invalid")
+    if (
+        seconds_per_unit is None
+        and isinstance(value, Decimal)
+        and value == value.to_integral_value()
+    ):
+        return Fraction(int(value))
+    return Fraction(number)
+
+
+def _project_weight(total: int | Fraction, unit: str) -> int | float:
+    if isinstance(total, int):
+        return total
+    try:
+        rounded = float(total)
     except OverflowError as error:
         raise ProviderFailure("LIMIT_EXCEEDED", "Speedscope weight total is too large") from error
-    if isinstance(result, float) and not math.isfinite(result):
-        raise ProviderFailure("LIMIT_EXCEEDED", "Speedscope weight total is too large")
-    return result
+    # Decimal-origin totals must fit the native finite range, including exact counts.
+    if unit == "samples" and total.denominator == 1:
+        return total.numerator
+    return rounded

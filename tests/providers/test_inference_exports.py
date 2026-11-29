@@ -156,26 +156,39 @@ def test_vllm_percentile_rank_identifies_one_aggregate(
 
 @settings(max_examples=24, deadline=None)
 @given(st.integers(1, 2**62), st.integers(1, 2**62))
-@example(2**53 + 1, 2**53 + 2)
-def test_token_count_comparison_uses_the_native_counts(baseline: int, candidate: int) -> None:
+@example(2**53, 2**53 + 1)
+@example(2**54, 2**54)
+def test_vllm_comparison_keeps_native_measurements_and_time_scales(
+    baseline: int, candidate: int
+) -> None:
     with TemporaryDirectory() as directory:
         sources = []
         for index, value in enumerate((baseline, candidate)):
             path = Path(directory) / f"{index}.json"
-            path.write_text(json.dumps(_vllm_payload(input_tokens=value)))
+            payload = _vllm_payload(throughput=value, input_tokens=value)
+            scale = float(value) if index == 1 and float(value) == value else value
+            payload.update(actual_duration=value, time_scale=scale)
+            path.write_text(json.dumps(payload))
             sources.append(PathSource(path=str(path), format="vllm-benchmark"))
         runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
         try:
-            result = runtime.analyze(
-                "compare_inference",
-                sources,
-                {"metric": "vllm.total_input_tokens", "allow_heterogeneous": True},
-            )
+            for metric in ("total_input_tokens", "request_throughput", "duration_seconds"):
+                result = runtime.analyze(
+                    "compare_inference",
+                    sources,
+                    {"metric": f"vllm.{metric}", "allow_heterogeneous": True},
+                )
+                row = result["blocks"][1]["rows"][0]
+                assert (int(row["baseline_mean"]), int(row["candidate_mean"])) == (
+                    baseline,
+                    candidate,
+                )
+                assert row["ratio"] == float(Fraction(candidate, baseline))
+                assert ("workload.time_scale" in row["identity_differences"]) == (
+                    baseline != candidate
+                )
         finally:
             runtime.close()
-    row = result["blocks"][1]["rows"][0]
-    assert (int(row["baseline_mean"]), int(row["candidate_mean"])) == (baseline, candidate)
-    assert row["ratio"] == float(Fraction(candidate, baseline))
 
 
 def test_inference_comparison_rejects_unrepresentable_derived_ratio(tmp_path: Path) -> None:
@@ -348,6 +361,63 @@ def test_inference_metric_must_identify_a_measurement(
         runtime.close()
 
 
+@given(baseline=st.integers(1, 16), candidate=st.integers(1, 16), change_cap=st.booleans())
+@example(baseline=4, candidate=8, change_cap=False)
+@example(baseline=4, candidate=4, change_cap=True)
+@settings(max_examples=12, deadline=None)
+def test_sglang_comparison_separates_measured_concurrency_from_the_configured_cap(
+    baseline: int, candidate: int, change_cap: bool
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = []
+        for name, measured, cap in (
+            ("baseline", baseline, 4),
+            ("candidate", candidate, 5 if change_cap else 4),
+        ):
+            path = root / f"{name}.jsonl"
+            path.write_text(
+                json.dumps(
+                    {
+                        "duration": 1,
+                        "num_prompts": 8,
+                        "completed": 8,
+                        "total_input_tokens": 16,
+                        "total_output_tokens": 24,
+                        "model": "m",
+                        "tokenizer": "t",
+                        "backend": "b",
+                        "dataset_name": "d",
+                        "request_rate": 8,
+                        "max_concurrency": cap,
+                        "concurrency": measured / 4,
+                    }
+                )
+                + "\n"
+            )
+            sources.append(PathSource(path=str(path), format="sglang-benchmark"))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            if change_cap:
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("compare_inference", sources, {"metric": "sglang.concurrency"})
+                assert failure.value.code == "INVALID_INPUT"
+                assert failure.value.details == {"differing_fields": ["workload.max_concurrency"]}
+            else:
+                result = runtime.analyze(
+                    "compare_inference", sources, {"metric": "sglang.concurrency"}
+                )
+                (row,) = result["blocks"][1]["rows"]
+                assert row["compatibility"] == "compatible"
+                assert (row["baseline_mean"], row["candidate_mean"], row["ratio"]) == (
+                    baseline / 4,
+                    candidate / 4,
+                    candidate / baseline,
+                )
+        finally:
+            runtime.close()
+
+
 def test_sglang_rejects_detailed_output_and_projects_scalars(tmp_path: Path) -> None:
     aggregate = tmp_path / "aggregate.jsonl"
     aggregate.write_text(
@@ -512,6 +582,7 @@ def test_aiperf_workload_identity_requires_the_full_request_population(last_toke
             },
         }
         native = json.dumps(record) + "\n"
+        record["metadata"]["credit_issued_ns"] = 1
         record["metrics"]["input_sequence_length"]["value"] = last_tokens
         suffix = json.dumps(record) + "\n"
         population = MAX_ROWS + 2
@@ -536,6 +607,78 @@ def test_aiperf_workload_identity_requires_the_full_request_population(last_toke
             metrics = page["blocks"][0]["values"]
             assert page["continuation"] is not None
             assert metrics["request_metrics_scope"] == "all_requests"
+            assert metrics["input_tokens"] == 1 + last_tokens
+            identity = metrics["comparison_identity"]["workload"]
+            export.write_text(suffix + native)
+            reordered = runtime.analyze("summarize_inference", [source], {})
+            assert [r["input_tokens"] for r in reordered["blocks"][1]["rows"]] == [last_tokens, 1]
+            assert reordered["blocks"][0]["values"]["comparison_identity"]["workload"] == identity
+            export.write_text(suffix + native + native)
+            repeated = runtime.analyze("summarize_inference", [source], {})
+            assert repeated["blocks"][0]["values"]["comparison_identity"]["workload"] != identity
+            assert "workload" in metrics["comparison_identity"]
+            assert "workload" not in metrics["comparison_identity_unavailable"]
+        finally:
+            runtime.close()
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@settings(max_examples=3, deadline=None)
+@given(last_tokens=st.integers(2, 10_000), ttft=st.integers(0, 2**55), gap=st.integers(0, 3))
+@example(last_tokens=2, ttft=2**53 + 1, gap=0)
+@example(last_tokens=2, ttft=2**52, gap=1)
+@example(last_tokens=2, ttft=0, gap=1)
+def test_aiperf_summary_uses_exact_values_from_the_projected_population(
+    last_tokens: int, ttft: int, gap: int
+) -> None:
+    pytest.importorskip("aiperf")
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        export = root / "profile_export.jsonl"
+        record: dict[str, Any] = {
+            "metadata": {
+                "session_num": 1,
+                "request_start_ns": 1,
+                "request_end_ns": 2,
+                "worker_id": "0",
+                "record_processor_id": "0",
+                "benchmark_phase": "profiling",
+            },
+            "metrics": {
+                "input_sequence_length": {"value": 1, "unit": "tokens"},
+                "output_sequence_length": {"value": 1, "unit": "tokens"},
+                "time_to_first_token": {"value": ttft, "unit": "ns"},
+            },
+        }
+        native = json.dumps(record) + "\n"
+        record["metrics"]["input_sequence_length"]["value"] = last_tokens
+        record["metrics"]["time_to_first_token"]["value"] += gap
+        suffix = json.dumps(record) + "\n"
+        population = MAX_ROWS + 2
+        export.write_text(native * (population - 1) + suffix)
+        source = PathSource(path=str(export), format="aiperf")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            clipped = runtime.analyze(
+                "summarize_inference", [source], {}, limits=RequestLimits(max_rows=1)
+            )
+            metrics = clipped["blocks"][0]["values"]
+            projected = metrics["request_count"]
+            assert 0 < projected < population
+            assert metrics["comparison_identity"] == {}
+            assert "workload" in metrics["comparison_identity_unavailable"]
+            assert metrics["request_metrics_scope"] == "projected_requests"
+            assert Fraction(metrics["median_ttft_ns"]) == ttft
+            assert metrics["input_tokens"] == projected
+            export.write_text(native + suffix)
+            page = runtime.analyze(
+                "summarize_inference", [source], {}, limits=RequestLimits(max_rows=1)
+            )
+            metrics = page["blocks"][0]["values"]
+            assert page["continuation"] is not None
+            assert metrics["request_metrics_scope"] == "all_requests"
+            assert Fraction(metrics["median_ttft_ns"]) == Fraction(2 * ttft + gap, 2)
             assert metrics["input_tokens"] == 1 + last_tokens
             assert "workload" in metrics["comparison_identity"]
             assert "workload" not in metrics["comparison_identity_unavailable"]

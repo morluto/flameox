@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import statistics
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
-from flameox.canonical import digest_model
+from flameox.canonical import canonical_identity_bytes, digest_model
 from flameox.filesystem import open_binary
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.providers.inference_comparison import compare_inference_metric
@@ -19,6 +18,21 @@ from flameox.workers.aiperf_contract import (
 from flameox.workers.harness import IsolatedWorkerHarness
 
 _PROJECTED_LINE_BYTES = 16 * 1024
+
+
+def _median_ns(values: list[int]) -> int | float | str | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    whole, half = divmod(ordered[middle - 1] + ordered[middle], 2)
+    if not half:
+        return whole
+    numeric = whole + 0.5
+    # At larger magnitudes binary64 rounds the half nanosecond to an integer.
+    return f"{whole}.5" if numeric.is_integer() else numeric
 
 
 class AIPerfProvider:
@@ -91,7 +105,8 @@ class AIPerfProvider:
                 for row in rows
             ]
             identity["workload"] = digest_model(
-                workload, projection="flameox.inference.workload/v1"
+                sorted(workload, key=canonical_identity_bytes),
+                projection="flameox.inference.workload/v2",
             )
         return ProviderAnalysis(
             provider_id="aiperf",
@@ -107,7 +122,7 @@ class AIPerfProvider:
                         "successful_requests": len(successful),
                         **token_totals,
                         **missing_counts,
-                        "median_ttft_ns": statistics.median(ttfts) if ttfts else None,
+                        "median_ttft_ns": _median_ns(ttfts),
                         "p95_latency_ns": self._percentile(latencies, 0.95),
                         "comparison_identity": identity,
                         "comparison_identity_unavailable": ["system"]

@@ -61,7 +61,11 @@ measurement unavailable. A scan that encounters an extra regular file reports th
 file-count ceiling. A byte-limit termination retains the triggering growth sample. Read failures
 prevent admission when session scratch usage cannot be established.
 Enforcement is sampled, not an atomic filesystem snapshot or strict disk
-quota. RSS remains unavailable when the process exits without a sample.
+quota. When a process exits before its RSS can be read, the broker keeps the other readings
+from that sample. A permission failure during enumeration or measurement marks `peak_rss_bytes`
+in `unavailable_metrics`. The reported peak then covers the readable processes and can still
+trigger the memory budget. Without any RSS reading, the peak and backend are null on both
+successful and policy-terminated runs.
 
 Synchronous adapters running in an AnyIO worker thread return broker execution to the
 originating request's event loop and cancellation scope. They do not create a second event loop
@@ -94,6 +98,11 @@ session ceiling, admission fails before evicting any analysis or native scratch.
 roots cannot be evicted. The capture scope releases the reservation and removes unretained scratch
 on every exit, including cancellation and progress-callback failure.
 
+Before a workload or semantic oracle starts, the runtime counts regular files in the writable
+case directory as part of session usage. The broker scans that entire directory, so its file
+limit includes those existing files plus the remaining growth allowance. Files elsewhere in
+scratch, outstanding sibling reservations and four slots of headroom reduce that allowance.
+
 Evidence requests admit all selected source sizes and file counts before materializing any bundle.
 Active analysis inputs stay pinned during subsequent input acquisition and conversion. Evicting a
 handle never removes a scratch source still referenced by another cached analysis or active request,
@@ -104,7 +113,8 @@ Failed analyses use the same bounded handle cache as successful analyses.
 Provider projections have a separate least-recently-used cache bounded by entry count and serialized
 bytes. Continuation pages reuse the same immutable bounded projection, while every request still
 binds the projection to the Flameox implementation and any external decoder executable digest, and
-resolves and hashes its sources before and after analysis. Eviction changes latency only.
+resolves and hashes its sources before and after analysis. Cached perf, xctrace, and Nsight conversions are reused only when the decoder’s timeout, RSS,
+and output ceilings match. Page size changes can reuse the conversion. Eviction changes latency only.
 
 Capture performs compatibility, invocation binding, executable, aggregate scratch, and provenance
 admission before allocating request scratch or executing workload and oracle processes. These

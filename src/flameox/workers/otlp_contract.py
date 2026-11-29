@@ -96,5 +96,5 @@ OTLP_WORKER = WorkerDefinition(
     request=TypeAdapter(OtlpWorkerRequest),
     response=TypeAdapter(OtlpWorkerResult),
     name="OTLP",
-    implementation="flameox.workers.otlp/v3",
+    implementation="flameox.workers.otlp/v4",
 )

@@ -61,7 +61,11 @@ The first explicit preservation creates exactly:
 
 `repository.json` contains only `format_version` and `created_at`. It does not bind the repository
 to a project path and is not mutable lifecycle state. The default follows the platform user-data
-location; `FLAMEOX_DATA_DIR` overrides it. Flameox never creates or edits project Git files.
+location. Empty or relative platform data directories fall back to the user profile.
+`FLAMEOX_DATA_DIR` overrides the platform default. Flameox never creates or edits project Git files.
+
+Stored capture working directories retain the recording host’s POSIX or Windows spelling.
+Reading and replaying preserved inputs does not require that directory to exist on the reader.
 
 ## Identities
 
@@ -70,7 +74,9 @@ contains the exact payload and metadata needed to validate its digest and size.
 Multi-file native inputs remain separate content-addressed artifacts whose
 manifest layout binds their relative paths. An `EvidenceSource` rebuilds such a
 bundle only in session scratch, so NVBench and similar directory formats remain
-reanalyzable without introducing a mutable repository checkout.
+reanalyzable without introducing a mutable repository checkout. If the scratch volume cannot
+represent the member names distinctly, replay returns `IO_FAILURE`. The preserved evidence
+can be replayed on a volume that supports the layout.
 
 Derived identity keys retain wide native integers using typed decimal tags,
 without rounding them or conflating them with strings. Native JSON objects that
@@ -85,7 +91,8 @@ both logical and expanded artifact roles. If either collides, it assigns determi
 `source-NNNN/` namespaces to the source groups together. Relative paths are explicit layout fields,
 not parsed from newly published roles. Analysis inputs retain their original roles and identities.
 
-Evidence identity is SHA-256 of the RFC 8785 canonical manifest body. The body
+Evidence identity is SHA-256 of the RFC 8785 canonical manifest body. Readers verify the stored
+body and its validated projection against that identity, including the JSON types of nested fields. The body
 contains operation/provider identity, input digests, effective capture and
 analysis requests, the evidence-episode timestamp, data-file digests, coverage,
 and limitations. Process-local handles such as `analysis_id` and continuation
@@ -102,8 +109,11 @@ returned row counts cannot exceed observed counts. Successful analyses inventory
 analysis inputs. Failed capture analyses inventory every retained source, including console files
 that were outside the requested analysis.
 
-Published capture executions carry terminal verdicts. Capture and oracle verdicts must agree
-with their process outcomes, required artifacts and retained failure reasons. Each workload argv
+Published capture executions carry terminal verdicts. A recorded exit includes elapsed wall
+time. Workload and oracle limit receipts distinguish an observed value, including zero, from an
+unavailable measurement. Capture and oracle verdicts must agree
+with their process outcomes, required artifacts and retained failure reasons. Experiment receipts
+are recorded in ascending block order, preserving the observed case order within each block. Each workload argv
 must match the case override or the target default. An oracle receipt must identify the declared
 oracle command, and every successful execution with a declared oracle must have its receipt.
 
@@ -120,6 +130,10 @@ provider identity. It replaces capture requests with digests and bounded status 
 returns argv, environment values, working directories, input paths, or scratch paths.
 
 ## Publication
+
+Preservation and rescue retain the file count measured for each native directory at admission.
+If a directory gains enough files to exceed that count, publication reports
+`MISSING_OR_CHANGED_INPUT` before hashing its members.
 
 Artifact and evidence directories are assembled beneath the same-filesystem
 `.staging` tree. Files are flushed and fsynced, the complete staged bundle is

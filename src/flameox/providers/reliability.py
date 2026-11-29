@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import math
 from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -9,7 +8,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from flameox.canonical import unique_json_object
+from flameox.canonical import finite_json_float, unique_json_object
 from flameox.filesystem import open_binary
 from flameox.observations import (
     MAX_OBSERVATION_EVENT_BYTES,
@@ -28,13 +27,6 @@ _MAX_LINE_BYTES = 64 * 1024
 class _PendingSubtests:
     first_index: int
     failed: bool = False
-
-
-def _finite_float(value: str) -> float:
-    number = float(value)
-    if not math.isfinite(number):
-        raise ValueError("event contains a non-finite number")
-    return number
 
 
 class ReliabilityProvider:
@@ -396,8 +388,8 @@ class ReliabilityProvider:
                     event = json.loads(
                         raw,
                         object_pairs_hook=unique_json_object,
-                        parse_float=_finite_float,
-                        parse_constant=_finite_float,
+                        parse_float=finite_json_float,
+                        parse_constant=finite_json_float,
                     )
                     if not isinstance(event, dict):
                         raise ValueError("event must be an object")

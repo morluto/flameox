@@ -23,7 +23,18 @@ from flameox.workers.protocol import (
     run_typed_worker,
 )
 
-_SLICE_QUERY = """
+
+def _slice_identifier(*keys: str) -> str:
+    aliases = ", ".join(f"'args.{key}'" for key in keys)
+    value = (
+        f"CASE WHEN a.key IN ({aliases}) "
+        "THEN coalesce(a.string_value, cast(a.int_value AS TEXT)) END"
+    )
+    # Equal extrema mean every supplied spelling identifies the same native value.
+    return f"CASE WHEN min({value}) = max({value}) THEN min({value}) END"
+
+
+_SLICE_QUERY = f"""
     SELECT
         s.id,
         s.depth,
@@ -53,14 +64,14 @@ _SLICE_QUERY = """
             THEN a.string_value END) AS input_shapes,
         max(CASE WHEN a.flat_key IN ('args.Input Dims', 'args.Input Shapes')
             AND a.key != a.flat_key THEN 1 ELSE 0 END) AS has_indexed_shapes,
-        sum(CASE WHEN a.key IN ('args.Bytes', 'args.Allocation Bytes')
-            THEN a.int_value END) AS allocation_bytes,
+        min(CASE WHEN a.key IN ('args.Bytes', 'args.Allocation Bytes')
+            THEN a.int_value END) AS min_bytes,
+        max(CASE WHEN a.key IN ('args.Bytes', 'args.Allocation Bytes')
+            THEN a.int_value END) AS max_bytes,
         max(CASE WHEN a.key IN ('args.phase', 'args.Phase')
             THEN a.string_value END) AS phase,
-        max(CASE WHEN a.key IN (
-            'args.correlation', 'args.correlationId', 'args.Correlation ID',
-            'args.External id', 'args.external id'
-        ) THEN coalesce(a.string_value, cast(a.int_value AS TEXT)) END) AS correlation_id,
+        {_slice_identifier("correlation", "correlationId", "Correlation ID")} AS correlation_id,
+        {_slice_identifier("External id", "external id")} AS external_id,
         max(CASE WHEN a.key IN ('args.device', 'args.deviceId', 'args.Device')
             THEN coalesce(a.string_value, cast(a.int_value AS TEXT)) END) AS device,
         max(CASE WHEN a.key IN ('args.stream', 'args.streamId', 'args.Stream')
@@ -94,6 +105,7 @@ _CALL_GRAPH_QUERY = f"""
 
 _SLICE_PAGE = f"""
     SELECT *, count(*) OVER () AS total,
+        CASE WHEN min_bytes = max_bytes THEN min_bytes END AS allocation_bytes,
         CASE WHEN input_shapes IS NOT NULL THEN 'text'
              WHEN has_indexed_shapes THEN 'indexed_only'
              ELSE 'unavailable' END AS input_shapes_status
@@ -111,7 +123,7 @@ _PYTORCH_SELECTION = """
        OR name GLOB 'ProfilerStep#*'
        OR input_shapes IS NOT NULL
        OR has_indexed_shapes
-       OR allocation_bytes IS NOT NULL
+       OR min_bytes IS NOT NULL
 """
 
 

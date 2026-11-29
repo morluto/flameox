@@ -292,13 +292,10 @@ def test_native_otlp_window_returns_exactly_overlapping_spans(
 
 @pytest.mark.process
 @given(
-    trace_ids=st.lists(
-        st.binary(min_size=16, max_size=16).filter(any), min_size=2, max_size=2, unique=True
-    ),
-    span_ids=st.lists(
-        st.binary(min_size=8, max_size=8).filter(any), min_size=3, max_size=3, unique=True
-    ),
+    trace_ids=st.lists(st.binary(min_size=16, max_size=16), min_size=2, max_size=2, unique=True),
+    span_ids=st.lists(st.binary(min_size=8, max_size=8), min_size=3, max_size=3, unique=True),
 )
+@example(trace_ids=[bytes(16)] * 2, span_ids=[bytes(8)] * 3)
 @settings(max_examples=10, deadline=None)
 def test_native_json_and_protobuf_preserve_the_same_otlp_identities(
     trace_ids: list[bytes], span_ids: list[bytes]
@@ -312,6 +309,17 @@ def test_native_json_and_protobuf_preserve_the_same_otlp_identities(
 
     trace_id, linked_trace_id = trace_ids
     span_id, parent_id, linked_span_id = span_ids
+    identifiers = {
+        "trace_id": trace_id,
+        "span_id": span_id,
+        "parent_span_id": parent_id,
+        "linked_trace_id": linked_trace_id,
+        "linked_span_id": linked_span_id,
+    }
+    expected_limitations = {f"{key}:all_zero" for key, raw in identifiers.items() if not any(raw)}
+    expected_ids = {
+        key: raw.hex() if any(raw) else "invalid-" + raw.hex() for key, raw in identifiers.items()
+    }
     request = ExportTraceServiceRequest()
     scope = request.resource_spans.add().scope_spans.add()
     span = scope.spans.add(
@@ -346,7 +354,7 @@ def test_native_json_and_protobuf_preserve_the_same_otlp_identities(
             ):
                 path.write_bytes(payload)
                 observed = runtime.analyze("summarize_trace", [source], {})
-                assert observed["limitations"] == []
+                assert set(observed["limitations"]) == expected_limitations
                 projections.append(observed["blocks"])
         finally:
             runtime.close()
@@ -356,13 +364,11 @@ def test_native_json_and_protobuf_preserve_the_same_otlp_identities(
     rows = protobuf[1]["rows"]
     (span_row,) = [row for row in rows if row["table"] == "spans"]
     (link_row,) = [row for row in rows if row["table"] == "links"]
-    for row in (span_row, link_row):
-        assert (row["trace_id"], row["span_id"]) == (trace_id.hex(), span_id.hex())
-    assert span_row["parent_span_id"] == parent_id.hex()
-    assert (link_row["linked_trace_id"], link_row["linked_span_id"]) == (
-        linked_trace_id.hex(),
-        linked_span_id.hex(),
-    )
+    for row, fields in (
+        (span_row, ("trace_id", "span_id", "parent_span_id")),
+        (link_row, ("trace_id", "span_id", "linked_trace_id", "linked_span_id")),
+    ):
+        assert {key: row[key] for key in fields} == {key: expected_ids[key] for key in fields}
     assert json.loads(span_row["attributes_json"]) == {
         "traceId": {"type": "bytes", "base64": base64.b64encode(trace_id).decode("ascii")}
     }
@@ -498,6 +504,88 @@ def test_otlp_projections_rank_the_full_native_population(
             ("span_started", "late-record"),
             ("span_event", "first-event"),
         ]
+
+
+@pytest.mark.process
+@given(
+    raw_id=st.binary(min_size=8, max_size=8),
+    invalid=st.sampled_from(["!", " ", ".", "\x00", "é"]),
+    extension=st.from_regex(r"future[A-Z][A-Za-z]{0,10}", fullmatch=True),
+    value=st.one_of(st.none(), st.integers(), st.lists(st.text(max_size=15), max_size=4)),
+)
+@settings(max_examples=5, deadline=None)
+@example(extension="futureMetadata", value=37, raw_id=b"\xff" * 8, invalid="!")
+def test_otlp_json_extensions_preserve_known_trace_evidence(
+    extension: str, value: object, raw_id: bytes, invalid: str
+) -> None:
+    import base64
+    import json
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as directory:
+        trace = Path(directory) / "trace"
+        _write_otlp_trace(trace, include_event=True, json_encoding=True)
+        document = json.loads(trace.read_bytes())
+        resource = document["resourceSpans"][0]
+        scope = resource["scopeSpans"][0]
+        span = scope["spans"][1]
+        span["parentSpanId"] = raw_id.hex()
+        attribute = {"bytesValue": base64.b64encode(raw_id).decode()}
+        span["attributes"] = [{"key": "payload", "value": attribute}]
+        trace.write_text(json.dumps(document))
+        runtime = AnalysisRuntime()
+        sources = [PathSource(path=str(trace), format="otlp")]
+        try:
+            original = runtime.analyze("summarize_trace", sources, {})
+            span["parentSpanId"] = base64.urlsafe_b64encode(raw_id).decode().rstrip("=")
+            attribute["bytesValue"] = span["parentSpanId"]
+            for message in (document, resource, scope, scope["scope"], span, span["events"][0]):
+                message[extension] = {"kind": "unknown-to-this-reader", "payload": value}
+            trace.write_text(json.dumps(document))
+            extended = runtime.analyze("summarize_trace", sources, {})
+            span["parentSpanId"] += invalid
+            trace.write_text(json.dumps(document))
+            with pytest.raises(RuntimeFailure) as malformed:
+                runtime.analyze("summarize_trace", sources, {})
+            assert malformed.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
+    assert original["blocks"][0]["values"]["spans_count"] == 3
+    assert extended["blocks"] == original["blocks"]
+
+
+@pytest.mark.process
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"resourceLogs": []},
+        {"arbitrary": {"spans": []}},
+        {"resourceSpans": [{"scopeSpans": [{"spans": [{"kind": "UNRECOGNIZED_KIND"}]}]}]},
+        {"resourceSpans": "invalid", "future": 1},
+        {"resourceSpans": [{"scopeSpans": [{"spans": [{"parentSpanId": "!!!!"}]}]}]},
+        {
+            "resourceSpans": [
+                {"resource": {"attributes": [{"key": "x", "value": {"bytesValue": "Y!Q=="}}]}}
+            ]
+        },
+    ],
+)
+def test_otlp_json_rejects_unrecognized_envelopes_and_invalid_known_fields(
+    tmp_path: Path, document: dict[str, object]
+) -> None:
+    import json
+
+    from flameox.runtime_contracts import RuntimeFailure
+
+    trace = tmp_path / "trace.json"
+    trace.write_text(json.dumps(document))
+    runtime = AnalysisRuntime()
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze("summarize_trace", [PathSource(path=str(trace), format="otlp")], {})
+        assert failure.value.code == "DECODE_FAILURE"
+    finally:
+        runtime.close()
 
 
 @pytest.mark.process

@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -12,8 +13,9 @@ import stat
 import tempfile
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any
@@ -38,7 +40,11 @@ from flameox.evidence_models import (
 from flameox.evidence_query import EvidenceQueryFilters, creation_bounds_reversed
 from flameox.filesystem import BoundedFileSystem
 from flameox.pagination import decode_page_token, encode_page_token, page_offset
-from flameox.runtime_contracts import LOWERCASE_SHA256_PATTERN, RuntimeFailure
+from flameox.runtime_contracts import (
+    LOWERCASE_SHA256_PATTERN,
+    MAX_SAFE_JSON_INTEGER,
+    RuntimeFailure,
+)
 from flameox.runtime_errors import DomainError
 from flameox.source_files import (
     NativeSource,
@@ -56,6 +62,17 @@ class RepositoryError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+def _manifest_integer(token: str) -> int | float:
+    number = int(token)
+    if abs(number) <= MAX_SAFE_JSON_INTEGER:
+        return number
+    # RFC 8785 sometimes emits a wide binary64 measurement without an exponent.
+    value = float(token)
+    if math.isfinite(value) and Decimal(canonical_bytes(value).decode("ascii")) == number:
+        return value
+    return number
 
 
 def artifact_selector(evidence_id: str, collection: str, index: int) -> str:
@@ -269,6 +286,23 @@ class EvidenceRepository:
         return artifacts, layout, artifact_refs, analysis_bytes, manifest
 
     @staticmethod
+    def _publication_files(source: NativeSource) -> list[Path]:
+        if source.path.is_dir() != source.is_directory:
+            raise RepositoryError(
+                "MISSING_OR_CHANGED_INPUT", "Input kind changed before preservation."
+            )
+        if source.directory_file_count is None:
+            return [source.path]
+        try:
+            return directory_files(source.path, max_files=source.directory_file_count)
+        except RuntimeFailure as error:
+            if error.code != "LIMIT_EXCEEDED":
+                raise
+            raise RepositoryError(
+                "MISSING_OR_CHANGED_INPUT", "Directory grew beyond its admitted file count."
+            ) from error
+
+    @staticmethod
     def _publication_layout(
         sources: Sequence[NativeSource],
         body: Mapping[str, Any],
@@ -276,12 +310,8 @@ class EvidenceRepository:
     ) -> tuple[list[NativeSource], SourceLayout]:
         groups: list[list[tuple[str | None, NativeSource]]] = []
         for source in sources:
-            if source.path.is_dir() != source.is_directory:
-                raise RepositoryError(
-                    "MISSING_OR_CHANGED_INPUT", "Input kind changed before preservation."
-                )
+            files = EvidenceRepository._publication_files(source)
             is_directory = source.is_directory
-            files = directory_files(source.path) if is_directory else [source.path]
             members = []
             remaining = source.size_bytes
             for path in files:
@@ -324,14 +354,15 @@ class EvidenceRepository:
         artifacts: list[NativeSource] = []
         logical: list[LogicalSource] = []
         for index, (source, members) in enumerate(zip(sources, groups, strict=True)):
-            role = f"source-{index + 1:04d}/{source.role}" if namespace else source.role
+            prefix = f"source-{index + 1:04d}/" if namespace else ""
             indices = list(range(len(artifacts), len(artifacts) + len(members)))
-            for relative, member in members:
-                member.role = role if relative is None else f"{role}:{relative}"
-                artifacts.append(member)
+            artifacts.extend(
+                replace(member, role=prefix + member.role) if namespace else member
+                for _, member in members
+            )
             logical.append(
                 LogicalSource(
-                    role=role,
+                    role=prefix + source.role,
                     sha256=source.sha256,
                     size_bytes=source.size_bytes,
                     format=source.format,
@@ -378,8 +409,17 @@ class EvidenceRepository:
         if self._inspect_state() is _RepositoryState.UNINITIALIZED:
             raise RepositoryError("MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist.")
         path = self._evidence_path(evidence_id)
-        if not path.is_dir():
-            raise RepositoryError("MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist.")
+        for component in (path.parent, path):
+            try:
+                mode = component.lstat().st_mode
+            except FileNotFoundError as error:
+                raise RepositoryError(
+                    "MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist."
+                ) from error
+            if not stat.S_ISDIR(mode):
+                raise RepositoryError(
+                    "REPOSITORY_CORRUPTION", "Evidence inventory path must be a directory."
+                )
         return path
 
     def _read_manifest(self, evidence_id: str) -> EvidenceManifest:
@@ -576,6 +616,7 @@ class EvidenceRepository:
                 "missing_artifact_roles": True,
                 "artifact_rejections": True,
                 "wall_time_ns": True,
+                "limit": True,
                 "containment": True,
                 "output_streams": True,
                 "console_diagnostics": diagnostic_counts,
@@ -762,7 +803,11 @@ class EvidenceRepository:
                 BoundedFileSystem((self.root,)).open_regular(path) as descriptor,
                 os.fdopen(descriptor, "rb", closefd=False) as stream,
             ):
-                value = json.load(stream, object_pairs_hook=unique_json_object)
+                value = json.load(
+                    stream,
+                    object_pairs_hook=unique_json_object,
+                    parse_int=_manifest_integer if model is EvidenceManifest else int,
+                )
             header = VersionHeader.model_validate(value)
             if header.format_version != REPOSITORY_FORMAT:
                 raise RepositoryError(
