@@ -54,3 +54,22 @@
 (assert (distinct committed (+ reserved (positive-part (- output-written output-limit)))))
 (check-sat)
 (pop 1)
+
+; A UTF-8 diagnostic re-encodes intact scalar values at their original width.
+; Each U+FFFD can represent one, two, or three retained bytes, including a literal U+FFFD.
+; The empty prefix has encoded = retained = replacements = 0.
+(declare-const encoded Int)
+(declare-const retained Int)
+(declare-const replacements Int)
+(declare-const width Int)
+(declare-const replacement Bool)
+(define-fun possible-bytes ((e Int) (r Int) (n Int)) Bool
+  (and (<= (- e (* 2 n)) r) (<= r e)))
+(push 1)
+(assert (possible-bytes encoded retained replacements))
+(assert (and (<= 1 width) (<= width (ite replacement 3 4))))
+(assert (not (possible-bytes (+ encoded (ite replacement 3 width))
+                             (+ retained width)
+                             (+ replacements (ite replacement 1 0)))))
+(check-sat)
+(pop 1)
