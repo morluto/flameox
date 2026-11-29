@@ -94,6 +94,9 @@ def test_pytest_keeps_long_ids_and_worker_executions_distinct(
                 assert {row["worker_id"] for row in rows} == {"gw0", "gw1"}
             native = next(item for item in result["inputs"] if item["format"] == "pytest")
             events = [json.loads(line) for line in Path(native["path"]).read_text().splitlines()]
+            kinds = [event["event"] for event in events]
+            assert kinds[0] == "run_started" and kinds.count("run_started") == 1
+            assert kinds[-1] == "run_finished" and "run_finished" not in kinds[:-1]
             collected = {event["nodeid"] for event in events if event["event"] == "test_collected"}
             assert len(collected) == 2
             assert all(len(nodeid) == 4096 and "sha256:" in nodeid for nodeid in collected)
@@ -349,6 +352,10 @@ def test_pytest_fixture_capture_attributes_session_work_per_xdist_worker(
     test_file = tmp_path / "test_parallel.py"
     test_file.write_text(
         "import pytest\n\n"
+        "@pytest.fixture(params=['skip', 'xfail'])\n"
+        "def optional(request):\n"
+        "    getattr(pytest, request.param)('deliberate outcome')\n"
+        "def test_optional(optional): pass\n"
         "@pytest.mark.parametrize('case', range(4))\n"
         "def test_case(case):\n"
         "    assert case >= 0\n"
@@ -370,6 +377,11 @@ def test_pytest_fixture_capture_attributes_session_work_per_xdist_worker(
 
     result = anyio.run(exercise)
     rows = result["blocks"][1]["rows"]
+    assert {
+        row["setup_outcome"]
+        for row in rows
+        if row["row_kind"] == "fixture_invocation" and row["fixture"] == "optional"
+    } == {"skipped", "xfailed"}
     aggregate = next(
         row
         for row in rows
