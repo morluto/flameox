@@ -1582,7 +1582,7 @@ class AnalysisRuntime:
         }
         if experiment is not None:
             comparison_blocks, experiment_limitations = experiment_blocks(experiment, executions)
-            result["blocks"].extend(comparison_blocks)
+            result["blocks"].extend(canonical_result_value(comparison_blocks))
             result["limitations"].extend(experiment_limitations)
         validated_result = AnalysisResult.model_validate(result).model_dump(
             mode="json", exclude_none=False

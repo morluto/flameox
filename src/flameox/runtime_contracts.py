@@ -915,7 +915,7 @@ class ExperimentDesign(StrictModel):
     estimand: Literal["median_difference", "mean_difference"] = Field(
         description="Summary statistic of candidate-minus-baseline paired differences."
     )
-    practical_threshold: float = Field(
+    practical_threshold: int | float = Field(
         description=(
             "Absolute margin for describing the observed point estimate, in nanoseconds. "
             "Being within this margin does not establish statistical or semantic equivalence."
@@ -935,6 +935,10 @@ class ExperimentDesign(StrictModel):
         ),
         max_length=256,
     )
+
+    @field_serializer("practical_threshold", when_used="json")
+    def canonical_threshold(self, value: int | float) -> int | float | str:
+        return str(value) if isinstance(value, int) and value > MAX_SAFE_JSON_INTEGER else value
 
     @model_validator(mode="after")
     def case_names_are_unique(self) -> ExperimentDesign:

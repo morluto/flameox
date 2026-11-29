@@ -235,6 +235,24 @@ class CaptureRequest(EvidenceModel):
     experiment: ExperimentDesign | None
     executions: list[CaptureExecution]
 
+    @model_validator(mode="after")
+    def executions_cover_schedule(self) -> CaptureRequest:
+        if (self.mode == "experiment") != (self.experiment is not None):
+            raise ValueError("capture mode must agree with the experiment design")
+        expected = (
+            {("single", 1)}
+            if self.experiment is None
+            else {
+                (case.name, block)
+                for case in self.experiment.cases
+                for block in range(1, self.experiment.blocks + 1)
+            }
+        )
+        scheduled = {(execution.case, execution.block) for execution in self.executions}
+        if scheduled != expected or len(self.executions) != len(expected):
+            raise ValueError("capture must record each scheduled case and block exactly once")
+        return self
+
 
 class AnalysisInput(EvidenceModel):
     sha256: Digest
