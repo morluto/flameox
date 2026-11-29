@@ -961,7 +961,7 @@ def _valid_environment(value: dict[str, str]) -> dict[str, str]:
         raise ValueError("environment overrides must be bounded names and values")
     blocked = blocked_environment_override(value)
     if blocked is not None:
-        raise ValueError(f"environment override {blocked!r} is blocked by policy")
+        raise ValueError("an environment override name is blocked by policy")
     return value
 
 

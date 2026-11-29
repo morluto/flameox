@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from typing import Any
 
 from pydantic import ValidationError
@@ -25,6 +26,9 @@ def validation_failure(error: ValidationError) -> dict[str, Any]:
     marker = "accepted values: "
     if accepted is None and marker in message:
         accepted = [item.strip() for item in message.split(marker, 1)[1].split(",")]
+    if _echoes_input(message, issue.get("input")):
+        # Validator messages are not guaranteed caller-free; never reflect rejected input.
+        message = "Value failed validation for this field."
     location = list(issue["loc"])
     # Pydantic inserts a selected union tag in loc. It is not an object key.
     if len(location) >= 2 and location[0] == "provider":
@@ -52,3 +56,32 @@ def validation_failure(error: ValidationError) -> dict[str, Any]:
         "accepted_values": accepted,
         "details": {"error_type": str(issue["type"])},
     }
+
+
+_MIN_ECHO_LENGTH = 4
+_MAX_INPUT_STRINGS = 4_096
+
+
+def _echoes_input(message: str, value: object) -> bool:
+    return any(
+        len(text) >= _MIN_ECHO_LENGTH
+        and re.search(rf"(?<!\w){re.escape(text)}(?!\w)", message) is not None
+        for text in _input_strings(value)
+    )
+
+
+def _input_strings(value: object) -> Iterator[str]:
+    """Yield bounded string keys and leaves from rejected input in traversal order."""
+    pending = [value]
+    seen = 0
+    while pending and seen < _MAX_INPUT_STRINGS:
+        item = pending.pop()
+        seen += 1
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                pending.append(child)
+                pending.append(key)
+        elif isinstance(item, list | tuple):
+            pending.extend(item)
