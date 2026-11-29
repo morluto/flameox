@@ -32,7 +32,7 @@ from flameox.evidence_models import (
     SourceLayout,
     VersionHeader,
 )
-from flameox.evidence_query import EvidenceQueryFilters
+from flameox.evidence_query import EvidenceQueryFilters, creation_bounds_reversed
 from flameox.filesystem import BoundedFileSystem
 from flameox.runtime_contracts import LOWERCASE_SHA256_PATTERN, RuntimeFailure
 from flameox.runtime_errors import DomainError
@@ -623,11 +623,7 @@ class EvidenceRepository:
         for name, bound in (("created_after", created_after), ("created_before", created_before)):
             if bound is not None and (not isinstance(bound, datetime) or bound.utcoffset() is None):
                 raise RepositoryError("INVALID_INPUT", f"{name} must include a timezone")
-        if (
-            created_after is not None
-            and created_before is not None
-            and created_after > created_before
-        ):
+        if creation_bounds_reversed(created_after, created_before):
             raise RepositoryError("INVALID_INPUT", "created_after must not exceed created_before")
         if not self._require_metadata_or_absent():
             if cursor is not None:
