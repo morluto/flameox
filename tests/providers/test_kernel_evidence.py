@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from typing import Any
 
@@ -10,7 +10,8 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import PathSource, RequestLimits, RuntimeFailure
+from flameox.runtime_contracts import EvidenceSource, PathSource, RequestLimits, RuntimeFailure
+from flameox.source_files import directory_files
 
 
 def _kernel_document(value: float, *, status: str = "pass") -> dict[str, object]:
@@ -874,6 +875,66 @@ def test_triton_cache_bundle_keeps_distinct_native_paths_and_global_counts(
     assert result["coverage"]["complete"] == (max_rows >= 2)
     if max_rows >= 2:
         assert rows[1]["cache_path"] == "second/scatter.autotune.json"
+
+
+@settings(max_examples=6, deadline=None)
+@given(suffix=st.text(alphabet="abcdef", min_size=1, max_size=6))
+def test_triton_directory_continuations_bind_the_member_order(suffix: str) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        bundle = root / "bundle"
+        bundle.mkdir()
+        names = [f"Z{suffix}.autotune.json", f"a{suffix}.autotune.json"]
+        for name in names:
+            (bundle / name).write_text(
+                json.dumps({"key": [name], "configs_timings": [[{"kwargs": {}}, [1, 0.5, 2]]]})
+            )
+
+        def windows_files(path: Path, *, max_files: int) -> list[Path]:
+            return sorted(directory_files(path, max_files=max_files), key=PureWindowsPath)
+
+        operation = "inspect_triton_autotune"
+        limits = RequestLimits(max_rows=1)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        identity = runtime._projection_runtime_identity
+
+        def legacy_identity(*args: Any) -> dict[str, str]:
+            result = identity(*args)
+            result.pop("directory_order", None)
+            return result
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime, "_projection_runtime_identity", legacy_identity)
+                patch.setattr("flameox.providers.kernel_evidence.directory_files", windows_files)
+                previous = runtime.analyze(
+                    operation,
+                    [PathSource(path=str(bundle), format="triton-cache")],
+                    {},
+                    limits=limits,
+                )
+            assert previous["blocks"][1]["rows"][0]["cache_path"] == names[1]
+            assert previous["continuation"] is not None
+            evidence = runtime.preserve_evidence(previous["analysis_id"])["evidence_id"]
+        finally:
+            runtime.close()
+
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        sources = [EvidenceSource(kind="evidence", evidence_id=evidence)]
+        try:
+            with pytest.raises(RuntimeFailure, match="Continuation does not match") as failure:
+                runtime.analyze(
+                    operation, sources, {}, limits=limits, continuation=previous["continuation"]
+                )
+            assert failure.value.code == "INVALID_INPUT"
+            first = runtime.analyze(operation, sources, {}, limits=limits)
+            second = runtime.analyze(
+                operation, sources, {}, limits=limits, continuation=first["continuation"]
+            )
+            assert [page["blocks"][1]["rows"][0]["cache_path"] for page in (first, second)] == names
+            assert second["continuation"] is None
+        finally:
+            runtime.close()
 
 
 def test_triton_compilation_without_autotuning_is_not_complete_negative_evidence(

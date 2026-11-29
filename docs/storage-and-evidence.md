@@ -191,8 +191,8 @@ digests, sizes, and analysis mappings. Layouts and relative paths are required; 
 membership from role strings. Omitting the selector chooses the sole recorded analysis input.
 Records with zero or several analysis inputs require an explicit selector from `inspect_evidence`.
 
-Directory previews order members by relative POSIX path components on every host. Restart older
-directory previews at page one because their offsets used the host’s path order.
+Directory previews and Triton cache bundle analyses order members by relative POSIX path components
+on every host. Restart older pages from the beginning because their offsets used the host’s path order.
 
 Member paths are normalized relative POSIX paths, with no drive, root, backslash, or parent
 traversal. Analysis rejects a native directory containing an unsupported member path with

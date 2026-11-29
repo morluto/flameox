@@ -810,7 +810,9 @@ class AnalysisRuntime:
         self, operation: str, sources: Sequence[NativeSource]
     ) -> dict[str, str]:
         identity = {"flameox": __version__}
-        if operation == "preview_artifact" and any(source.is_directory for source in sources):
+        if operation in {"preview_artifact", "inspect_triton_autotune"} and any(
+            source.is_directory for source in sources
+        ):
             identity["directory_order"] = "posix-parts-v1"
         required_tools: list[tuple[str, NativeSource]] = []
         for source in sources:
