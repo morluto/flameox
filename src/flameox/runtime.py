@@ -2644,10 +2644,8 @@ class AnalysisRuntime:
                 if error.code is ErrorCode.UNAVAILABLE_CAPABILITY
                 else "EXECUTION_FAILURE"
                 if isinstance(error, ProcessExecutionError)
-                else "LIMIT_EXCEEDED"
-                if error.code is ErrorCode.LIMIT_EXCEEDED
-                else "MISSING_OR_CHANGED_INPUT"
-                if error.code is ErrorCode.MISSING_OR_CHANGED_INPUT
+                else error.code.value
+                if error.code in {ErrorCode.LIMIT_EXCEEDED, ErrorCode.MISSING_OR_CHANGED_INPUT}
                 else "DECODE_FAILURE"
             )
             raise RuntimeFailure(
