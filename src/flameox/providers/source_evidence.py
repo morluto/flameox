@@ -56,21 +56,24 @@ class SourceEvidenceProvider:
             )
 
     @staticmethod
-    def sarif(path: Path, arguments: Mapping[str, Any], *, max_rows: int) -> ProviderAnalysis:
+    def sarif(
+        source: NativeSource, arguments: Mapping[str, Any], *, max_rows: int
+    ) -> ProviderAnalysis:
         try:
             source_root = Path(arguments["source_root"]).resolve()
         except (OSError, RuntimeError) as error:
             raise ProviderFailure(
                 "INVALID_INPUT", "The SARIF source root cannot be resolved"
             ) from error
-        parsed = parse_sarif(
-            path,
-            source_root=source_root,
-            include_paths=tuple(arguments.get("include_paths", ())),
-            exclude_paths=tuple(arguments.get("exclude_paths", ())),
-            default_exclude_paths=DEFAULT_EXCLUDE_PATHS,
-            maximum_candidates=max_rows,
-        )
+        with source.open_verified() as stream:
+            parsed = parse_sarif(
+                stream,
+                source_root=source_root,
+                include_paths=tuple(arguments.get("include_paths", ())),
+                exclude_paths=tuple(arguments.get("exclude_paths", ())),
+                default_exclude_paths=DEFAULT_EXCLUDE_PATHS,
+                maximum_candidates=max_rows,
+            )
         if not parsed.supported:
             raise ProviderFailure("UNSUPPORTED_FORMAT", "Only SARIF 2.1.0 is supported")
         coverage = parsed.coverage

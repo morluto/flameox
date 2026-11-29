@@ -195,6 +195,10 @@ native input. Small documents are decoded from verified byte snapshots. Streamin
 verified EOF before their results are accepted. Triton cache directory rows use member order
 from admission and verify each referenced cache against its member identity.
 
+Speedscope, collapsed perf stacks, pytest reports, observations, and SARIF also read verified
+native bytes. A partial SARIF projection can still retain usable rows when its native bytes
+match the admitted input.
+
 Handlers receive resolved paths, exact digests, explicit format/producer hints,
 provider arguments, and effective limits. They return typed observed/derived
 blocks, staged native outputs, coverage, truncation, and limitations. They never
@@ -215,7 +219,7 @@ budget. The native OTLP decoder and both summaries still run within worker resou
 Trace windows include instants at the start and exclude instants at the end. Positive-duration
 spans and slices match when their intervals overlap. Perfetto counts matching rows before paging. The worker
 verifies the length and digest of the native trace as it streams it to Trace Processor.
-Perfetto and AIPerf finish checking the admitted bytes when a decoder rejects a prefix.
+Perfetto, AIPerf, and collapsed perf stacks finish checking the admitted bytes when a decoder rejects a prefix.
 A size or digest mismatch reports changed input. A decoder error on verified bytes
 reports a decode failure.
 For PyTorch, `source_slice_count` counts all positive-duration slices and `pytorch_event_count`
