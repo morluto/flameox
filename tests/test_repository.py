@@ -66,6 +66,29 @@ def test_directory_admission_agrees_with_persistable_member_names(stem: str, tem
             runtime.close()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Uses raw POSIX filenames on Linux")
+@settings(max_examples=12, deadline=None)
+@given(suffix=st.integers(0x80, 0xFF), nested=st.booleans())
+def test_directory_admission_rejects_non_utf8_native_member(suffix: int, nested: bool) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        bundle, store = root / "bundle", root / "store"
+        parent = bundle / "nested" if nested else bundle
+        parent.mkdir(parents=True)
+        # One non-ASCII byte at the end cannot form a complete UTF-8 sequence.
+        member = os.fsencode(parent) + b"/samples-" + bytes([suffix])
+        with open(member, "wb") as stream:
+            stream.write(b"native")
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            with pytest.raises(RuntimeFailure) as error:
+                runtime.analyze("preview_artifact", [PathSource(path=str(bundle))], {})
+            assert error.value.code == "INVALID_INPUT"
+            assert not store.exists()
+        finally:
+            runtime.close()
+
+
 def test_missing_repository_metadata_does_not_hide_preserved_evidence(tmp_path: Path) -> None:
     artifact = tmp_path / "samples.json"
     artifact.write_text('[{"value":1}]')
