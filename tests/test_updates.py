@@ -50,7 +50,7 @@ def test_update_preserves_providers_client_settings_and_disabled_state(
     entry[environment_key] = {"KEEP": "value"}
     if client is SetupClient.OPENCODE:
         entry["enabled"] = False
-        entry["command"].extend(["--limits", '{"max_rows":10}'])
+        entry["command"].append('--limits={"max_rows":10}')
     else:
         entry["args"].extend(["--limits", '{"max_rows":10}'])
     source = tomlkit.dumps(document) if client is SetupClient.CODEX else json.dumps(document)
@@ -189,14 +189,36 @@ def test_update_prepares_all_environments_before_writing_and_allows_explicit_rol
     assert not SetupClient.CLAUDE.config_path(tmp_path).exists()
 
 
-@pytest.mark.parametrize("kind", ["custom", "duplicate", "symlink", "missing", "old_launcher"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "custom",
+        "duplicate",
+        "symlink",
+        "missing",
+        "old_launcher",
+        ["--help"],
+        ["unexpected"],
+        ["--limits"],
+        ["--limits", "[]"],
+        ["--limits", '{"max_rows":0}'],
+        ['--limits={"max_rows":1,"max_rows":2}'],
+        ["--limits=invalid"],
+        ["--limits", "{}", "--help"],
+    ],
+)
 def test_update_rejects_unrecognized_registration_before_release_lookup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str | list[str]
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     config = SetupClient.CURSOR.config_path(tmp_path)
     config.parent.mkdir(parents=True)
-    if kind == "custom":
+    if isinstance(kind, list):
+        (plan,) = plan_client_setup([SetupClient.CURSOR], [], home=tmp_path)
+        document = json.loads(plan.content)
+        document["mcpServers"]["flameox"]["args"].extend(kind)
+        config.write_text(json.dumps(document))
+    elif kind == "custom":
         config.write_text('{"mcpServers":{"flameox":{"command":"custom","args":[]}}}')
     elif kind == "old_launcher":
         config.write_text(
@@ -229,9 +251,13 @@ def test_update_rejects_unrecognized_registration_before_release_lookup(
         "flameox.cli.latest_release_version",
         lambda: pytest.fail("invalid registration contacted PyPI"),
     )
+    original = config.read_bytes() if config.exists() else None
     result = CliRunner().invoke(app, ["update", "--client", "cursor", "--check"])
     assert result.exit_code == 2, result.output
     assert "Traceback" not in result.output
+    if isinstance(kind, list):
+        assert "Flameox launcher" in result.output
+    assert (config.read_bytes() if config.exists() else None) == original
 
 
 @pytest.mark.parametrize(
