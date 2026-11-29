@@ -15,7 +15,19 @@
 (assert (distinct matches (and (< s hi) (or (>= s lo) (> (+ s d) lo)))))
 (check-sat)
 (pop)
-; OTLP start/end predicate for spans with valid timestamps.
-(assert (distinct matches
-  (and (< s hi) (or (> (+ s d) lo) (and (= d 0) (= s lo))))))
+; Admission to the OTLP predicate also requires native start and end timestamps.
+(reset)
+(set-logic LIA)
+(declare-const s Int)
+(declare-const e Int)
+(declare-const lo Int)
+(declare-const hi Int)
+(assert (and (>= s 0) (>= e 0) (<= 0 lo) (< lo hi)))
+(define-fun valid () Bool (and (> s 0) (>= e s)))
+(define-fun overlaps () Bool
+  (exists ((t Int))
+    (and valid (<= lo t) (< t hi)
+         (ite (= e s) (= t s) (and (<= s t) (< t e))))))
+(assert (distinct overlaps
+  (and valid (< s hi) (or (> e lo) (and (= e s) (= s lo))))))
 (check-sat)

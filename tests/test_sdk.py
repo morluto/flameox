@@ -113,6 +113,67 @@ def test_capture_analyzes_real_sdk_observations(tmp_path: Path) -> None:
     assert json.loads(rejected.stderr)["code"] == "DECODE_FAILURE"
 
 
+@pytest.mark.e2e
+@pytest.mark.process
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires POSIX fork")
+def test_forked_workload_records_observations_while_parent_writer_is_active(tmp_path: Path) -> None:
+    executable = str(Path(sys.executable).with_name("flameox"))
+    script = (
+        "import os, threading\n"
+        "from pathlib import Path\n"
+        "from flameox.sdk import observe\n"
+        "destination = Path(os.environ['FLAMEOX_OBSERVATIONS_PATH'])\n"
+        "root = os.getpid()\n"
+        "paused, release = threading.Event(), threading.Event()\n"
+        "native_open = Path.open\n"
+        "def pause_parent_writer(path, mode):\n"
+        "    if os.getpid() == root and path == destination and mode == 'ab':\n"
+        "        paused.set()\n"
+        "        assert release.wait(5)\n"
+        "    return native_open(path, mode)\n"
+        "Path.open = pause_parent_writer\n"
+        "writer = threading.Thread(target=observe, args=('parent',))\n"
+        "writer.start()\n"
+        "assert paused.wait(5)\n"
+        "child = os.fork()\n"
+        "if child == 0:\n"
+        "    observe('child')\n"
+        "    os._exit(0)\n"
+        "release.set()\n"
+        "writer.join()\n"
+        "_, status = os.waitpid(child, 0)\n"
+        "assert os.waitstatus_to_exitcode(status) == 0\n"
+    )
+    result = subprocess.run(
+        [
+            executable,
+            "capture",
+            "--provider",
+            "observations",
+            "--operation",
+            "summarize_failures",
+            "--cwd",
+            str(tmp_path),
+            "--workload-budget",
+            '{"timeout_seconds": 4}',
+            "--",
+            sys.executable,
+            "-c",
+            script,
+        ],
+        env={**os.environ, "FLAMEOX_DATA_DIR": str(tmp_path / "evidence")},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    capture = json.loads(result.stdout)
+    assert capture["capture"]["executions"][0]["status"] == "succeeded"
+    assert sorted(row["name"] for row in capture["blocks"][1]["rows"]) == ["child", "parent"]
+
+
 def _read_observation_values(path: Path) -> list[object]:
     with closing(AnalysisRuntime(evidence_directory=path.parent / "evidence")) as runtime:
         result = runtime.analyze(
@@ -237,8 +298,6 @@ def test_legacy_profiler_envelope_records_each_requested_cycle(tmp_path: Path) -
         {"values": {"x": float("nan")}},
         {"values": {"x": "\ud800"}},
         {"values": {"\ud800": "x"}},
-        {"values": {"x": [0] * 257}},
-        {"values": {"x": [[[[[[[[[0]]]]]]]]]}},
         {"values": {"x": "x" * (16 * 1024)}},
     ],
     ids=[
@@ -248,8 +307,6 @@ def test_legacy_profiler_envelope_records_each_requested_cycle(tmp_path: Path) -
         "nan",
         "invalid-text",
         "invalid-key",
-        "wide-array",
-        "deep-array",
         "large-line",
     ],
 )

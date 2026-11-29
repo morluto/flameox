@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
-
-import json5
+from typing import Any
 
 from flameox.providers.environment import SetupFailure
 
@@ -97,7 +97,9 @@ def _jsonc_value_end(source: str, index: int) -> int:
     return index
 
 
-def _jsonc_object_properties(source: str, object_start: int) -> tuple[list[_JsoncProperty], int]:
+def _jsonc_object_properties(
+    source: str, object_start: int, decode: Callable[[str], Any]
+) -> tuple[list[_JsoncProperty], int]:
     if object_start == len(source) or source[object_start] != "{":
         raise SetupFailure("Client configuration must contain a JSON object.")
     properties: list[_JsoncProperty] = []
@@ -106,7 +108,7 @@ def _jsonc_object_properties(source: str, object_start: int) -> tuple[list[_Json
         key_start = index
         if source[index] in "\"'":
             key_end = _jsonc_string_end(source, index)
-            key = json5.loads(source[index:key_end])
+            key = decode(source[index:key_end])
             if not isinstance(key, str):
                 raise SetupFailure("Client configuration contains an invalid property name.")
         else:
@@ -119,7 +121,7 @@ def _jsonc_object_properties(source: str, object_start: int) -> tuple[list[_Json
                 key_end += 1
             # The full document already passed JSON5 validation. Decode identifiers
             # with the same grammar, including escapes and Unicode combining marks.
-            key = next(iter(json5.loads("{" + source[index:key_end] + ":null}")))
+            key = next(iter(decode("{" + source[index:key_end] + ":null}")))
         index = _jsonc_skip_trivia(source, key_end)
         if index == len(source) or source[index] != ":":
             raise SetupFailure("Client configuration is missing a property separator.")
@@ -186,8 +188,10 @@ def _updated_value(source: str, original: object, value: object) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _update_fields(source: str, start: int, fields: dict[str, object], indent: str) -> str:
-    properties, end = _jsonc_object_properties(source, start)
+def _update_fields(
+    source: str, start: int, fields: dict[str, object], indent: str, decode: Callable[[str], Any]
+) -> str:
+    properties, end = _jsonc_object_properties(source, start, decode)
     by_name = {item.key: item for item in properties}
     missing = [key for key in fields if key not in by_name]
     if missing:
@@ -198,17 +202,22 @@ def _update_fields(source: str, start: int, fields: dict[str, object], indent: s
     for prop in reversed(properties):
         if prop.key in fields:
             token = source[prop.value_start : prop.value_end]
-            updated = _updated_value(token, json5.loads(token), fields[prop.key])
+            updated = _updated_value(token, decode(token), fields[prop.key])
             source = source[: prop.value_start] + updated + source[prop.value_end :]
     return source
 
 
-def update_mcp_entry(source: str, section_path: tuple[str, ...], entry: dict[str, object]) -> str:
+def update_mcp_entry(
+    source: str,
+    section_path: tuple[str, ...],
+    entry: dict[str, object],
+    decode: Callable[[str], Any],
+) -> str:
     start = _jsonc_skip_trivia(source, 0)
     indent = ""
     keys = (*section_path, "flameox")
     for index, name in enumerate(keys):
-        properties, end = _jsonc_object_properties(source, start)
+        properties, end = _jsonc_object_properties(source, start, decode)
         child_indent = (
             _jsonc_line_indent(source, properties[0].key_start, indent + "  ")
             if properties
@@ -225,6 +234,6 @@ def update_mcp_entry(source: str, section_path: tuple[str, ...], entry: dict[str
         start = prop.value_start
         indent = child_indent
     if source[start] == "{":
-        return _update_fields(source, start, entry, indent)
+        return _update_fields(source, start, entry, indent, decode)
     rendered = json.dumps(entry, ensure_ascii=False, indent=2).replace("\n", "\n" + indent)
     return source[:start] + rendered + source[_jsonc_value_end(source, start) :]
