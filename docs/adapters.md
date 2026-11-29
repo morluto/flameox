@@ -339,6 +339,9 @@ provider's request contract.
 The pyperf reader recognizes plain JSON and gzip suites from their bytes, including after
 preservation removes the original filename.
 
+Pyperf benchmark names must fit on one line without leading or trailing whitespace.
+Capture validates the name before starting the workload.
+
 Pyperf command capture preserves multiline typed argv through a metadata-safe launcher because
 pyperf rejects newline characters in its display metadata. The launcher executes the original argv
 without shell parsing, but its startup is included in each command measurement; exact Flameox
