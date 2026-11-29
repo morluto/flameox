@@ -14,6 +14,37 @@ from flameox.runtime_contracts import (
 )
 
 
+@pytest.mark.parametrize("operation", ["inspect_gpu_launches", "preview_artifact"])
+@pytest.mark.parametrize("shape", ["root", "struct", "list_struct"])
+def test_parquet_rejects_duplicate_sibling_field_names(
+    tmp_path: Path, operation: str, shape: str
+) -> None:
+    directory = tmp_path / "report.parquetdir"
+    directory.mkdir()
+    path = directory / "CUDA_GPU_KERN_SUM.parquet"
+    fields = [pa.array([3]), pa.array([7])]
+    names = ["duration", "duration"]
+    if shape == "root":
+        table = pa.Table.from_arrays(fields, names=names)
+    else:
+        column = pa.StructArray.from_arrays(fields, names=names)
+        nested = pa.ListArray.from_arrays([0, 1], column) if shape == "list_struct" else column
+        table = pa.table({"activity": nested})
+    pq.write_table(table, path)
+    source = (
+        PathSource(path=str(path), format="parquet")
+        if operation == "preview_artifact"
+        else PathSource(path=str(directory), format="nsys-parquet")
+    )
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze(operation, [source], {})
+        assert failure.value.code == "DECODE_FAILURE"
+    finally:
+        runtime.close()
+
+
 @pytest.mark.parametrize("collision", [False, True])
 def test_nsight_systems_projects_native_uint64_identifiers_losslessly(
     tmp_path: Path, collision: bool

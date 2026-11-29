@@ -5,9 +5,8 @@ from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 
-from flameox.filesystem import open_binary
+from flameox.adapters.parquet import open_parquet
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 
 _OPERATION_TABLE_PREFIXES = (
@@ -79,8 +78,7 @@ class NsightSystemsParquetProvider:
         tables: list[str] = []
         try:
             for file in files:
-                with open_binary(file) as stream:
-                    parquet = pq.ParquetFile(stream)
+                with open_parquet(file) as parquet:
                     tables.append(file.stem)
                     observed += parquet.metadata.num_rows
                     if len(rows) >= max_rows:
