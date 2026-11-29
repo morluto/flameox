@@ -40,7 +40,10 @@ Ordinary subprocess startup checks for request-scope cancellation before launch.
 Transport acquisition is shielded from repeated scope cancellation so a created
 process reaches broker-owned cleanup; an explicitly configured deadline remains active.
 Cancellation before acquisition returns a cleanup receipt with an unreported
-termination, not a fabricated exit code.
+termination, not a fabricated exit code. If the operating system cannot start an admitted executable,
+the capture records a failed attempt with an unreported return code and incomplete console streams.
+Earlier cases retain their native output. A failed oracle records its own launch error alongside the
+workload’s observed exit code.
 
 No-deadline execution passes `None` to the standard
 [`asyncio.timeout_at`](https://docs.python.org/3.12/library/asyncio-task.html#asyncio.timeout_at)

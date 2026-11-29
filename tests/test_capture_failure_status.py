@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import signal
 import sys
@@ -48,6 +49,94 @@ class ExitedBeforeCollectionBroker(SubprocessBroker):
             await anyio.sleep(0)
 
         return await super().run(request, on_started=wait_for_exit, on_cleanup=on_cleanup)
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Uses a script with a stale interpreter path")
+@pytest.mark.parametrize("failed_launch", ["single", "scheduled", "oracle"])
+@pytest.mark.anyio
+async def test_launch_failure_preserves_completed_work_and_unreported_exit(
+    tmp_path: Path, failed_launch: str
+) -> None:
+    stale = tmp_path / "report"
+    stale.write_text(f"#!{tmp_path}/removed-venv/bin/python\n")
+    stale.chmod(0o755)
+    good = [sys.executable, "-c", "print('measured')"]
+    target = CaptureTarget(
+        cwd=str(tmp_path),
+        provider_id="direct",
+        argv=[str(stale)] if failed_launch == "single" else good,
+    )
+    experiment = None
+    if failed_launch != "single":
+        experiment = ExperimentDesign(
+            cases=[
+                ExperimentCase(name="baseline"),
+                ExperimentCase(
+                    name="candidate", argv=[str(stale)] if failed_launch == "scheduled" else None
+                ),
+            ],
+            blocks=1,
+            seed=0,
+            metric="wall_time_ns",
+            estimand="mean_difference",
+            practical_threshold=0,
+            semantic_oracle=[str(stale)] if failed_launch == "oracle" else None,
+        )
+    store = tmp_path / "evidence"
+    runtime = AnalysisRuntime(evidence_directory=store)
+    try:
+        result = await runtime.capture_and_analyze(
+            target, "preview_artifact", experiment=experiment, preserve=True
+        )
+        evidence_id = result["preserved"]["evidence_id"]
+    finally:
+        runtime.close()
+
+    reopened = AnalysisRuntime(evidence_directory=store)
+    try:
+        body = reopened.read_evidence(evidence_id)["body"]
+        executions = body["capture_request"]["executions"]
+        if failed_launch == "scheduled":
+            healthy, failure = executions
+            assert (healthy["case"], healthy["status"], healthy["returncode"]) == (
+                "baseline",
+                "succeeded",
+                0,
+            )
+            assert failure["case"] == "candidate"
+            failures = [failure]
+        elif failed_launch == "oracle":
+            assert len(executions) == 2
+            assert all(
+                x["returncode"] == 0 and x["failure_code"] == "SEMANTIC_ORACLE_FAILED"
+                for x in executions
+            )
+            failures = [x["semantic_oracle"] for x in executions]
+        else:
+            failures = executions
+
+        assert failures
+        for failure in failures:
+            assert failure["status"] == "failed"
+            assert failure["failure_code"] == "EXECUTION_FAILURE"
+            assert failure["returncode"] is None
+            assert failure["limit"] is None
+            if failed_launch == "oracle":
+                console = failure["console_diagnostics"]
+                assert console["stdout_observed_bytes"] == console["stderr_observed_bytes"] == 0
+            else:
+                console = failure["output_streams"]
+                assert console["stdout_bytes"] == console["stderr_bytes"] == 0
+            assert not console["stdout_complete"] and not console["stderr_complete"]
+        measured_outputs = [
+            a for a in body["artifacts"] if a["role"].endswith("/stdout") and a["size_bytes"]
+        ]
+        assert len(measured_outputs) == {"single": 0, "scheduled": 1, "oracle": 2}[failed_launch]
+        for artifact in measured_outputs:
+            assert artifact["sha256"] == hashlib.sha256(b"measured\n").hexdigest()
+    finally:
+        reopened.close()
 
 
 @pytest.mark.process
