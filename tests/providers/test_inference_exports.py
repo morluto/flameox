@@ -213,32 +213,86 @@ def test_inference_compare_rejects_known_differences_unless_explicit(tmp_path: P
     assert "model-b" not in json.dumps(exploratory)
 
 
-def test_inference_compare_treats_one_sided_optional_identity_as_partial(tmp_path: Path) -> None:
-    baseline = tmp_path / "baseline.json"
-    candidate = tmp_path / "candidate.json"
-    baseline_payload = _vllm_payload(throughput=5.0)
-    baseline_payload["model"] = "model-a"
-    candidate_payload = _vllm_payload(throughput=10.0)
-    candidate_payload.update({"model": "model-a", "backend": "ray"})
-    baseline.write_text(json.dumps(baseline_payload))
-    candidate.write_text(json.dumps(candidate_payload))
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+@settings(max_examples=20, deadline=None)
+@given(
+    backends=st.lists(st.sampled_from((None, "local", "remote")), min_size=3, max_size=3),
+    baseline_index=st.integers(0, 2),
+)
+@example(backends=["local", "local", "remote"], baseline_index=0)
+@example(backends=["local", None, "remote"], baseline_index=2)
+def test_inference_row_compatibility_depends_on_its_pair(
+    backends: list[str | None], baseline_index: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        sources = []
+        for index, backend in enumerate(backends):
+            payload = _vllm_payload()
+            payload.update(
+                model="model-a",
+                tokenizer="t",
+                dataset_name="d",
+                request_rate=1,
+                max_concurrency=1,
+                num_prompts=2,
+            )
+            if backend is not None:
+                payload["backend"] = backend
+            path = Path(directory) / f"{index}.json"
+            path.write_text(json.dumps(payload))
+            sources.append(PathSource(path=str(path), format="vllm-benchmark"))
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            result = runtime.analyze(
+                "compare_inference",
+                sources,
+                {"baseline_index": baseline_index, "allow_heterogeneous": True},
+            )
+        finally:
+            runtime.close()
+    baseline = backends[baseline_index]
+    for row in result["blocks"][1]["rows"]:
+        candidate = backends[row["candidate_index"]]
+        unavailable = baseline is None or candidate is None
+        different = not unavailable and baseline != candidate
+        expected = "partial" if unavailable else "heterogeneous" if different else "compatible"
+        assert row["compatibility"] == expected
+        assert row["identity_unavailable"] == (["system.backend"] if unavailable else [])
+        assert set(row["identity_differences"]) == ({"system.backend"} if different else set())
+        if different:
+            all_digests = result["blocks"][0]["values"]["identity_differences"]["system.backend"]
+            assert row["identity_differences"]["system.backend"] == [
+                all_digests[baseline_index],
+                all_digests[row["candidate_index"]],
+            ]
+
+
+@pytest.mark.parametrize(
+    ("format_name", "metric"),
+    [("vllm-benchmark", "value"), ("sglang-benchmark", "value"), ("mooncake-trace", "line_index")],
+)
+def test_inference_metric_must_identify_a_measurement(
+    tmp_path: Path, format_name: str, metric: str
+) -> None:
+    payload = {
+        "vllm-benchmark": _vllm_payload(),
+        "sglang-benchmark": {
+            "duration": 1,
+            "completed": 1,
+            "total_input_tokens": 2,
+            "total_output_tokens": 3,
+        },
+        "mooncake-trace": {"timestamp": 11, "input_length": 2, "output_length": 3},
+    }[format_name]
+    artifact = tmp_path / "input.json"
+    artifact.write_text(json.dumps(payload))
+    source = PathSource(path=str(artifact), format=format_name)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
     try:
-        result = runtime.analyze(
-            "compare_inference",
-            [
-                PathSource(path=str(baseline), format="vllm-benchmark"),
-                PathSource(path=str(candidate), format="vllm-benchmark"),
-            ],
-            {"metric": "vllm.request_throughput"},
-        )
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze("compare_inference", [source, source], {"metric": metric})
+        assert failure.value.code == "INVALID_INPUT"
     finally:
         runtime.close()
-
-    row = result["blocks"][1]["rows"][0]
-    assert row["compatibility"] == "partial"
-    assert row["identity_differences"] == {}
-    assert "system.backend" in row["identity_unavailable"]
 
 
 def test_sglang_rejects_detailed_output_and_projects_scalars(tmp_path: Path) -> None:
