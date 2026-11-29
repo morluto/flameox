@@ -202,6 +202,9 @@ budget. The native OTLP decoder and both summaries still run within worker resou
 Trace windows include instants at the start and exclude instants at the end. Positive-duration
 spans and slices match when their intervals overlap. Perfetto counts matching rows before paging. The worker
 verifies the length and digest of the native trace as it streams it to Trace Processor.
+Perfetto and AIPerf finish checking the admitted bytes when a decoder rejects a prefix.
+A size or digest mismatch reports changed input. A decoder error on verified bytes
+reports a decode failure.
 For PyTorch, `source_slice_count` counts all positive-duration slices and `pytorch_event_count`
 counts the subset matching the PyTorch selection. `Bytes` and `Allocation Bytes` are alternative
 spellings of a slice allocation. Matching values contribute one signed byte count. Conflicting
@@ -354,9 +357,11 @@ The xctrace table-of-contents projection includes element text before the first 
 When non-whitespace text after a nested element is omitted, coverage is incomplete and the
 result identifies the omission.
 
+Benchmark sample and pyperf workers verify the admitted native bytes before returning results.
 The pyperf reader recognizes plain JSON and gzip suites from their bytes, including after
-preservation removes the original filename. The reader validates warmup values across the whole
-suite before applying the sample page or series projection.
+preservation removes the original filename. It finishes verifying admitted bytes before reporting
+a decoder failure. The reader validates warmup values across the whole suite before applying the
+sample page or series projection.
 
 Pyperf benchmark names must fit on one line without leading or trailing whitespace.
 Capture validates the name before starting the workload.
