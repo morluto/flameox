@@ -235,7 +235,8 @@ Numeric aggregation requires compatible semantic units. Providers normalize conv
 one declared output unit before pooling and reject incompatible dimensions; for example, seconds
 and nanoseconds may become seconds, while bytes and elapsed time cannot share a CPU-hotspot total.
 Speedscope sample counts written with integral decimal or exponent notation retain their integer precision during aggregation.
-Fractional sampled weights are accumulated without intermediate rounding. Reordering samples
+Speedscope time weights are converted to seconds before rounding each sample to binary64.
+The resulting fractional sampled weights are accumulated exactly. Reordering samples
 therefore preserves frame and caller-edge totals.
 Rows and metrics expose the normalized unit so consumers never have to infer it from the format.
 

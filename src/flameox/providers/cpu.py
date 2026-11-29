@@ -19,11 +19,11 @@ from flameox.sample_sum import SampleSum
 _MAX_PROFILE_BYTES = 64 * 1024 * 1024
 _MAX_FRAMES = 100_000
 _MAX_SAMPLES = 1_000_000
-_SPEEDSCOPE_TIME_SCALES = {
-    "nanoseconds": 1e-9,
-    "microseconds": 1e-6,
-    "milliseconds": 1e-3,
-    "seconds": 1.0,
+_SPEEDSCOPE_DECIMAL_PLACES = {
+    "nanoseconds": 9,
+    "microseconds": 6,
+    "milliseconds": 3,
+    "seconds": 0,
 }
 
 
@@ -241,7 +241,7 @@ def _object(value: object, subject: str) -> dict[str, Any]:
     return cast(dict[str, Any], value)
 
 
-def _speedscope_weight_unit(value: object) -> tuple[str, float | None]:
+def _speedscope_weight_unit(value: object) -> tuple[str, int | None]:
     if value == "bytes":
         raise ProviderFailure(
             "UNSUPPORTED_FORMAT",
@@ -249,8 +249,8 @@ def _speedscope_weight_unit(value: object) -> tuple[str, float | None]:
         )
     if value == "none":
         return "samples", None
-    if isinstance(value, str) and value in _SPEEDSCOPE_TIME_SCALES:
-        return "seconds", _SPEEDSCOPE_TIME_SCALES[value]
+    if isinstance(value, str) and value in _SPEEDSCOPE_DECIMAL_PLACES:
+        return "seconds", _SPEEDSCOPE_DECIMAL_PLACES[value]
     raise ProviderFailure("DECODE_FAILURE", "Speedscope weight unit is invalid")
 
 
@@ -274,26 +274,33 @@ def _frame_index(value: object, frame_count: int) -> int:
     return value
 
 
-def _sample_weight(value: object, seconds_per_unit: float | None) -> int | Fraction:
+def _sample_weight(value: object, decimal_places: int | None) -> int | Fraction:
     if isinstance(value, bool) or not isinstance(value, int | Decimal) or value < 0:
         raise ProviderFailure("DECODE_FAILURE", "Speedscope sample weight is invalid")
-    if seconds_per_unit is None and isinstance(value, int):
+    if decimal_places is None and isinstance(value, int):
         return value
     try:
-        number = float(value)
-        if seconds_per_unit is not None:
-            number *= seconds_per_unit
+        number = (
+            float(value) if decimal_places is None else _weight_in_seconds(value, decimal_places)
+        )
     except OverflowError as error:
         raise ProviderFailure("DECODE_FAILURE", "Speedscope weight is invalid") from error
     if not math.isfinite(number):
         raise ProviderFailure("DECODE_FAILURE", "Speedscope weight is invalid")
-    if (
-        seconds_per_unit is None
-        and isinstance(value, Decimal)
-        and value == value.to_integral_value()
-    ):
+    if decimal_places is None and isinstance(value, Decimal) and value == value.to_integral_value():
         return Fraction(int(value))
     return Fraction(number)
+
+
+def _weight_in_seconds(value: int | Decimal, decimal_places: int) -> float:
+    if isinstance(value, int):
+        return value / 10**decimal_places
+    if not decimal_places:
+        return float(value)
+    # Format the exact coefficient and shift its exponent without applying the
+    # Decimal context or constructing a denominator for extreme small values.
+    coefficient, exponent = format(value, "e").split("e")
+    return float(f"{coefficient}e{int(exponent) - decimal_places}")
 
 
 def _project_weight(total: int | Fraction, unit: str) -> int | float:
