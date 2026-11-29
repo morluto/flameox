@@ -187,9 +187,9 @@ Server-import requirements are compared with the active release, its advertised 
 installed dependency versions. Distribution metadata, the prepared server's version output, and the
 PATH CLI advisory use Python package version equality, so equivalent spellings such as `1.2` and
 `1.2.0` identify the same release. The launcher retains its exact version pin.
-A release missing the requested extra has unknown activation status. If an installed dependency
-reports a missing or malformed version, readiness remains unknown unless another required
-dependency is known to be missing or incompatible.
+A release missing the requested extra has unknown activation status. An unreadable requirement
+or dependency version leaves readiness unknown unless a required dependency is known to be
+missing or incompatible. Dependency order does not change that decision.
 `activation_status` is `ready`, `restart_required`, `unknown`, or `not_applicable`. `next_action` is
 null for ready or host-only requests. Otherwise `reconnect_mcp` explicitly says whether reconnection
 is required or conditional and tells the caller to preserve needed session analyses first. The launcher
