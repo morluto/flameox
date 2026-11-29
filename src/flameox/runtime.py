@@ -2815,16 +2815,14 @@ class AnalysisRuntime:
                 maximum_output_bytes=limits.max_output_bytes,
             )
         if operation == "inspect_performance_candidates" and source.format == "sarif":
-            return self.source_evidence.sarif(source.path, arguments, max_rows=max_rows)
+            return self.source_evidence.sarif(source, arguments, max_rows=max_rows)
         if source.format in {"pytest", "observations"} and operation in {
             "summarize_failures",
             "inspect_pytest_fixtures",
             "summarize_coverage",
             "inspect_performance_candidates",
         }:
-            return self.reliability.analyze(
-                operation, source.path, source.format, max_rows=max_rows
-            )
+            return self.reliability.analyze(operation, source, max_rows=max_rows)
         return None
 
     def _native_conversion_analysis(
@@ -2864,9 +2862,7 @@ class AnalysisRuntime:
         if len(sources) != 1 or operation not in {"rank_cpu_hotspots", "inspect_cpu_callers"}:
             return None
         source = sources[0]
-        return self.cpu_profiles.analyze(
-            operation, source.path, source.format, arguments, max_rows=max_rows
-        )
+        return self.cpu_profiles.analyze(operation, source, arguments, max_rows=max_rows)
 
     @contextmanager
     def _native_snapshot(

@@ -5,10 +5,8 @@ from __future__ import annotations
 import re
 from collections import Counter
 from collections.abc import Iterable, Iterator
-from pathlib import Path
 from typing import BinaryIO
 
-from flameox.filesystem import open_binary
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 
 # Request the offset explicitly. It delimits the symbol even when its name ends in
@@ -107,17 +105,16 @@ def _rank(
     )
 
 
-def rank_collapsed_stacks(path: Path, *, max_rows: int) -> ProviderAnalysis:
-    with open_binary(path) as stream:
-        return _rank(
-            _collapsed_leaves(stream),
-            max_rows=max_rows,
-            provider="perf-collapsed",
-            version="collapsed-stacks-v1",
-            limitations=[
-                "Input must be collapsed perf stacks, not raw perf.data or perf script output."
-            ],
-        )
+def rank_collapsed_stacks(stream: BinaryIO, *, max_rows: int) -> ProviderAnalysis:
+    return _rank(
+        _collapsed_leaves(stream),
+        max_rows=max_rows,
+        provider="perf-collapsed",
+        version="collapsed-stacks-v1",
+        limitations=[
+            "Input must be collapsed perf stacks, not raw perf.data or perf script output."
+        ],
+    )
 
 
 def rank_script_output(stream: BinaryIO, *, max_rows: int, version: str) -> ProviderAnalysis:
