@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.metadata
+import json
 import math
 import os
 import sys
@@ -9,7 +10,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from flameox.canonical import sha256_id
+from flameox.canonical import sha256_id, unique_json_object
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.workers.aiperf_contract import (
     AIPERF_WORKER,
@@ -173,6 +174,8 @@ def _handle(request: AIPerfWorkerRequest, job_root: Path) -> AIPerfWorkerResult:
                 if row_count >= request.max_rows:
                     truncated = True
                     break
+                # Pydantic keeps the last duplicate member; reject ambiguous records first.
+                json.loads(raw, object_pairs_hook=unique_json_object)
                 record = MetricRecordInfo.model_validate_json(raw)
                 encoded = _projection(record, line_index).model_dump_json().encode() + b"\n"
                 output_stream.write(encoded)

@@ -9,6 +9,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from flameox.canonical import unique_json_object
 from flameox.filesystem import open_binary
 from flameox.observations import (
     MAX_OBSERVATION_EVENT_BYTES,
@@ -18,12 +19,9 @@ from flameox.observations import (
 from flameox.providers import pytest_session
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.providers.pytest_attempts import TestAttempts
+from flameox.providers.pytest_fixtures import FixtureInvocation, Setup, observe_fixture_phase
 
 _MAX_LINE_BYTES = 64 * 1024
-_FIXTURE_OUTCOMES = {
-    "setup": {"passed", "failed", "skipped", "xfailed"},
-    "teardown": {"observed", "incomplete"},
-}
 
 
 @dataclass(slots=True)
@@ -56,7 +54,7 @@ class ReliabilityProvider:
         )
 
     def _pytest_fixtures(self, path: Path, *, max_rows: int) -> ProviderAnalysis:
-        invocations: dict[str, dict[str, Any]] = {}
+        invocations: dict[str, FixtureInvocation] = {}
         state: pytest_session.SessionState = pytest_session.Running.ACTIVE
         teardown_failures: set[tuple[str, str]] = set()
         for index, event in self._pytest_events(path):
@@ -72,82 +70,50 @@ class ReliabilityProvider:
                 continue
             if event_name != "fixture_phase":
                 continue
-            required = ("fixture", "scope", "phase", "outcome", "worker_id", "invocation_id")
-            if not all(isinstance(event.get(field), str) for field in required):
-                raise ProviderFailure("DECODE_FAILURE", "Fixture event fields are invalid")
-            duration = event.get("duration_ns")
-            if duration is not None and (
-                not isinstance(duration, int) or isinstance(duration, bool) or duration < 0
-            ):
-                raise ProviderFailure("DECODE_FAILURE", "Fixture duration is invalid")
-            invocation_id = str(event["invocation_id"])
-            invocation = invocations.setdefault(
-                invocation_id,
-                {
-                    "index": index,
-                    "fixture": str(event["fixture"]),
-                    "scope": str(event["scope"]),
-                    "worker_id": str(event["worker_id"]),
-                    "nodeid": str(event.get("nodeid") or ""),
-                    "setup_duration_ns": None,
-                    "teardown_duration_ns": None,
-                    "setup_outcome": None,
-                    "teardown_outcome": None,
-                },
-            )
-            if any(
-                invocation[field] != str(event.get(field) or "")
-                for field in ("fixture", "scope", "worker_id", "nodeid")
-            ):
-                raise ProviderFailure("DECODE_FAILURE", "Fixture invocation identity changed")
-            phase = str(event["phase"])
-            if event["outcome"] not in _FIXTURE_OUTCOMES.get(phase, set()):
-                raise ProviderFailure("DECODE_FAILURE", "Fixture phase or outcome is invalid")
-            if (
-                invocation["teardown_outcome"] is not None
-                or invocation[f"{phase}_outcome"] is not None
-            ):
-                raise ProviderFailure(
-                    "DECODE_FAILURE", "Fixture phases are repeated or out of order"
-                )
-            invocation[f"{phase}_duration_ns"] = duration
-            invocation[f"{phase}_outcome"] = str(event["outcome"])
+            observe_fixture_phase(index, event, invocations)
 
         failed_teardown_workers = {worker for worker, _nodeid in teardown_failures}
         aggregate_values: dict[tuple[str, str], dict[str, Any]] = {}
         worker_work: dict[str, int] = defaultdict(int)
         invocation_rows: list[dict[str, Any]] = []
         for invocation_id, invocation in invocations.items():
-            setup_duration = invocation["setup_duration_ns"]
-            teardown_duration = invocation["teardown_duration_ns"]
-            known_work = sum(
-                value for value in (setup_duration, teardown_duration) if isinstance(value, int)
-            )
-            worker_work[str(invocation["worker_id"])] += known_work
-            may_include_failed_teardown = bool(teardown_failures) and (
-                (str(invocation["worker_id"]), str(invocation["nodeid"])) in teardown_failures
-                or (
-                    str(invocation["scope"]) != "function"
-                    and str(invocation["worker_id"]) in failed_teardown_workers
-                )
+            identity = invocation.identity
+            setup: Setup | None
+            if isinstance(invocation.phases, Setup):
+                setup, teardown = invocation.phases, None
+            else:
+                setup, teardown = invocation.phases.setup, invocation.phases
+            setup_duration = setup.duration_ns if setup else None
+            teardown_duration = teardown.duration_ns if teardown else None
+            known_work = (setup_duration or 0) + (teardown_duration or 0)
+            worker_work[identity.worker_id] += known_work
+            may_include_failed_teardown = (
+                identity.worker_id,
+                identity.nodeid,
+            ) in teardown_failures or (
+                identity.scope != "function" and identity.worker_id in failed_teardown_workers
             )
             complete = (
-                isinstance(setup_duration, int)
-                and isinstance(teardown_duration, int)
-                and invocation["teardown_outcome"] == "observed"
+                setup_duration is not None
+                and teardown_duration is not None
                 and not may_include_failed_teardown
             )
             invocation_rows.append(
                 {
                     "row_kind": "fixture_invocation",
                     "invocation_id": invocation_id,
-                    **invocation,
+                    "index": invocation.index,
+                    **identity._asdict(),
+                    "setup_outcome": setup.outcome if setup else None,
+                    "teardown_outcome": teardown.outcome if teardown else None,
+                    "setup_duration_ns": setup_duration,
+                    "teardown_duration_ns": teardown_duration,
                     "known_work_ns": known_work,
                     "teardown_failure_reported": may_include_failed_teardown,
                     "complete": complete,
                 }
             )
-            key = (str(invocation["fixture"]), str(invocation["scope"]))
+            key = (identity.fixture, identity.scope)
             aggregate = aggregate_values.setdefault(
                 key,
                 {
@@ -159,11 +125,9 @@ class ReliabilityProvider:
                 },
             )
             aggregate["invocation_count"] += 1
-            aggregate["workers"].add(str(invocation["worker_id"]))
-            aggregate["setup_work_ns"] += setup_duration if isinstance(setup_duration, int) else 0
-            aggregate["teardown_work_ns"] += (
-                teardown_duration if isinstance(teardown_duration, int) else 0
-            )
+            aggregate["workers"].add(identity.worker_id)
+            aggregate["setup_work_ns"] += setup_duration or 0
+            aggregate["teardown_work_ns"] += teardown_duration or 0
             aggregate["incomplete_invocation_count"] += int(not complete)
         aggregate_rows = [
             {
@@ -431,6 +395,7 @@ class ReliabilityProvider:
                         continue
                     event = json.loads(
                         raw,
+                        object_pairs_hook=unique_json_object,
                         parse_float=_finite_float,
                         parse_constant=_finite_float,
                     )

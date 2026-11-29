@@ -7,7 +7,7 @@ import os
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Literal
 
@@ -85,11 +85,12 @@ class OutputSinkFailure(Exception):
 
 @dataclass(slots=True)
 class OutputBudget:
-    remaining: int
+    limit: int
+    observed_bytes: int = field(default=0, init=False)
 
     def take(self, requested: int) -> int:
-        retained = min(requested, self.remaining)
-        self.remaining -= retained
+        retained = min(requested, max(0, self.limit - self.observed_bytes))
+        self.observed_bytes += requested
         return retained
 
 
