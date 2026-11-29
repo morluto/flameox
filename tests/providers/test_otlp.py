@@ -507,7 +507,6 @@ def test_otlp_projections_rank_the_full_native_population(
 
 
 @pytest.mark.process
-@pytest.mark.process
 @given(
     extension=st.from_regex(r"future[A-Z][A-Za-z]{0,10}", fullmatch=True),
     value=st.one_of(st.none(), st.integers(), st.lists(st.text(max_size=15), max_size=4)),
