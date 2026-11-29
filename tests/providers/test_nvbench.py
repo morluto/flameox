@@ -291,9 +291,18 @@ def test_nvbench_comparison_uses_typed_axes_even_when_labels_coincide(
         root = Path(directory)
         sources = [
             PathSource(
-                path=str(_bundle(
-                    root / str(index), [1.0], state_name="same display label", axis_values=axes
-                )),
+                path=str(
+                    _bundle(
+                        root / str(index),
+                        [1.0],
+                        state_name=(
+                            "reordered display label"
+                            if index == 1 and change == "order"
+                            else "same display label"
+                        ),
+                        axis_values=axes,
+                    )
+                ),
                 format="nvbench",
             )
             for index, axes in enumerate([baseline_axes, candidate_axes])
@@ -312,8 +321,31 @@ def test_nvbench_comparison_uses_typed_axes_even_when_labels_coincide(
         assert dimensions[f"axis.{reserved}"] == value
         assert dimensions[f"axis.{prefixed}"] == "x"
         assert dimensions["axis_types"] == {
-            f"axis.{reserved}": "float64", f"axis.{prefixed}": "string"
+            f"axis.{reserved}": "float64",
+            f"axis.{prefixed}": "string",
         }
+
+
+def test_nvbench_explicitly_empty_axes_ignore_different_display_labels(tmp_path: Path) -> None:
+    baseline = _bundle(tmp_path / "baseline", [2.0], state_name="elements=4", axis_values=[])
+    candidate = _bundle(tmp_path / "candidate", [1.0], state_name="elements=8", axis_values=[])
+    report = candidate / "results.json"
+    document = json.loads(report.read_text())
+    document["benchmarks"][0]["states"][0]["axis_values"] = None
+    report.write_text(json.dumps(document))
+
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        result = runtime.analyze(
+            "compare_benchmarks",
+            [PathSource(path=str(path), format="nvbench") for path in (baseline, candidate)],
+            {},
+        )
+    finally:
+        runtime.close()
+    [row] = result["blocks"][1]["rows"]
+    assert row["dimensions"] == {"device": 0, "type_config_index": None}
+    assert row["ratio"] == 0.5
 
 
 @pytest.mark.parametrize(
