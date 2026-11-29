@@ -809,7 +809,9 @@ def _cli_analysis_sources(
                 "INVALID_INPUT",
                 "Evidence has no complete handoff for one analysis request.",
                 remediation=(
-                    "Call inspect_evidence and choose a bounded subset of logical_sources.",
+                    "Subset replay requires MCP or Python. Call inspect_evidence, choose a "
+                    "bounded subset from logical_sources, and pass those sources to a named "
+                    "analysis tool or AnalysisRuntime.analyze.",
                 ),
             )
         return [EvidenceSource.model_validate(item) for item in handoff]
