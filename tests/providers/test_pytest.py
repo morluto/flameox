@@ -671,11 +671,12 @@ def test_malformed_pytest_reports_cannot_disappear_from_a_completed_run(
     previous=st.lists(st.sampled_from(["setup", "call", "teardown"]), min_size=1, max_size=5),
     terminal=st.sampled_from(["passed", "setup", "call", "teardown", "skipped"]),
     sparse=st.booleans(),
+    subcases=st.lists(st.sampled_from(["passed", "skipped"]), max_size=5),
 )
-@example(previous=["call"], terminal="teardown", sparse=False)
-@example(previous=["call"], terminal="passed", sparse=True)
+@example(previous=["call"], terminal="teardown", sparse=False, subcases=["passed", "skipped"])
+@example(previous=["call"], terminal="passed", sparse=True, subcases=[])
 def test_pytest_retries_preserve_attempts_and_classify_the_terminal_attempt(
-    previous: list[str], terminal: str, sparse: bool
+    previous: list[str], terminal: str, sparse: bool, subcases: list[str]
 ) -> None:
     histories: list[dict[str, str]] = []
     for failed_phase in previous:
@@ -702,16 +703,17 @@ def test_pytest_retries_preserve_attempts_and_classify_the_terminal_attempt(
         for attempt in histories
         for phase, outcome in attempt.items()
     ]
-    with_subtests = []
+    with_subtests: list[dict[str, Any]] = []
     for event in events:
         if event["phase"] == "call":
+            outcomes = list(subcases)
+            if event["outcome"] in ("failed", "rerun"):
+                outcomes.insert(len(outcomes) // 2, "failed")
             with_subtests.extend(
-                {**event, "event": "subtest", "outcome": outcome}
-                for outcome in (
-                    "passed",
-                    "failed" if event["outcome"] in ("failed", "rerun") else "skipped",
-                )
+                {**event, "event": "subtest", "outcome": value} for value in outcomes
             )
+            if event["outcome"] == "failed":
+                event = {**event, "outcome": "passed"}
         with_subtests.append(event)
     result = _analyze_pytest_events("summarize_failures", with_subtests)
     metrics = result["blocks"][0]["values"]
