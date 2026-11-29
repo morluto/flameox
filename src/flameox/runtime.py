@@ -21,7 +21,7 @@ from enum import Enum, auto
 from functools import partial
 from io import BytesIO
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import anyio
 import ijson
@@ -82,6 +82,7 @@ from flameox.providers.cpu import CpuProfileProvider
 from flameox.providers.inference_exports import InferenceExportProvider
 from flameox.providers.kernel_evidence import KernelEvidenceProvider
 from flameox.providers.memray import MemrayProvider
+from flameox.providers.native_conversion import BoundNativeDecoder, ConversionKey
 from flameox.providers.nsight_compute import NsightComputeProvider
 from flameox.providers.nsight_systems import NsightSystemsParquetProvider
 from flameox.providers.nvbench import NvbenchProvider
@@ -225,18 +226,7 @@ class _CachedConversion:
     output: NativeSource
 
 
-@dataclass(frozen=True, slots=True)
-class _ConversionKey:
-    source_sha256: str
-    source_is_directory: bool
-    working_directory: str
-    decoder: str
-    timeout_seconds: float
-    max_memory_bytes: int
-    max_output_bytes: int
-
-
-type _ScratchKey = tuple[str, str] | _ConversionKey
+type _ScratchKey = tuple[str, str] | ConversionKey
 type _ScratchArtifact = NativeSource | _CachedConversion
 
 
@@ -459,7 +449,7 @@ class AnalysisRuntime:
         else:
             path.unlink(missing_ok=True)
 
-    def _retain_conversion(self, key: _ConversionKey, path: Path, output: NativeSource) -> None:
+    def _retain_conversion(self, key: ConversionKey, path: Path, output: NativeSource) -> None:
         self.scratch_artifacts[key] = _CachedConversion(path, output)
         self.scratch_artifacts.move_to_end(key)
         try:
@@ -632,7 +622,10 @@ class AnalysisRuntime:
             validated = validated.model_copy(update={"source_root": str(resolved[0].path.parent)})
         if isinstance(validated, CpuHotspotArguments):
             validated.validate_formats(item.format for item in resolved)
+        native_decoder = self._bind_native_decoder(operation, resolved)
         implementation = self._projection_runtime_identity(operation, resolved)
+        if native_decoder is not None:
+            implementation[native_decoder.decoder] = native_decoder.projection_identity
         identity: dict[str, Any] = {
             "operation": operation,
             "inputs": [
@@ -659,6 +652,7 @@ class AnalysisRuntime:
                 sources=resolved,
                 arguments=validated.model_dump(mode="python"),
                 limits=selected_limits,
+                native_decoder=native_decoder,
             )
 
         # SARIF resolves source paths against the live workspace. The same native
@@ -834,6 +828,7 @@ class AnalysisRuntime:
         sources: list[NativeSource],
         arguments: Mapping[str, Any],
         limits: RequestLimits,
+        native_decoder: BoundNativeDecoder | None,
     ) -> ProviderAnalysis | None:
         cached = self._cached_projection(projection_key)
         if cached is not None:
@@ -847,6 +842,7 @@ class AnalysisRuntime:
                     # Every page slices the same bounded provider population.
                     max_rows=MAX_ROWS + 1,
                     limits=limits,
+                    native_decoder=native_decoder,
                 )
             )
         except ProviderFailure as error:
@@ -858,6 +854,26 @@ class AnalysisRuntime:
                 remediation=error.remediation,
             ) from error
         return projected
+
+    def _bind_native_decoder(
+        self, operation: str, sources: Sequence[NativeSource]
+    ) -> BoundNativeDecoder | None:
+        if len(sources) != 1:
+            return None
+        source = sources[0]
+        decoder: TraceExport | Literal["perf"] | None
+        if source.format == "perf-data" and operation == "rank_cpu_hotspots":
+            decoder = "perf"
+        else:
+            decoder = TraceExport.for_projection(source.format, operation)
+        if decoder is None:
+            return None
+        cwd = source.path.parent
+        search_path = os.environ.get("PATH")
+        executable = self._require_host_tool(
+            decoder, cwd=cwd, environment={} if search_path is None else {"PATH": search_path}
+        )
+        return BoundNativeDecoder(decoder, executable, source, search_path)
 
     def _projection_runtime_identity(
         self, operation: str, sources: Sequence[NativeSource]
@@ -875,22 +891,6 @@ class AnalysisRuntime:
             source.format in {"nsys-parquet", "nsys-rep"} for source in sources
         ):
             identity["nsys_table_order"] = "filename-v1"
-        required_tools: list[tuple[str, NativeSource]] = []
-        for source in sources:
-            if source.format == "perf-data" and operation in {
-                "rank_cpu_hotspots",
-                "inspect_cpu_callers",
-            }:
-                required_tools.append(("perf", source))
-            elif exporter := TraceExport.for_projection(source.format, operation):
-                required_tools.append((exporter.value, source))
-        for executable, source in required_tools:
-            binding = self._require_host_tool(
-                executable,
-                cwd=source.path.parent,
-                environment=dict(os.environ),
-            )
-            identity[executable] = binding.identity.sha256
         try:
             if any(
                 source.format in {"perfetto", "chrome-trace", "pytorch", "rocprof-pftrace"}
@@ -2599,9 +2599,14 @@ class AnalysisRuntime:
         *,
         max_rows: int,
         limits: RequestLimits,
+        native_decoder: BoundNativeDecoder | None,
     ) -> ProviderAnalysis | None:
         try:
-            if cpu_profile := self._cpu_profile(operation, sources, arguments, limits, max_rows):
+            if native_conversion := self._native_conversion_analysis(
+                operation, sources, max_rows=max_rows, limits=limits, native_decoder=native_decoder
+            ):
+                return native_conversion
+            if cpu_profile := self._cpu_profile(operation, sources, arguments, max_rows):
                 return cpu_profile
             if kernel_evidence := self.kernel_evidence.analyze(
                 operation,
@@ -2720,10 +2725,6 @@ class AnalysisRuntime:
                     maximum_rss_bytes=limits.max_memory_bytes,
                     maximum_output_bytes=limits.max_output_bytes,
                 )
-            if platform_trace := self._platform_trace_analysis(
-                operation, sources, max_rows=max_rows, limits=limits
-            ):
-                return platform_trace
             if structured := self.structured_workers.analyze(
                 operation,
                 sources,
@@ -2809,53 +2810,44 @@ class AnalysisRuntime:
             return self.reliability.analyze(operation, source, max_rows=max_rows)
         return None
 
-    def _platform_trace_analysis(
+    def _native_conversion_analysis(
         self,
         operation: str,
         sources: list[NativeSource],
         *,
         max_rows: int,
         limits: RequestLimits,
+        native_decoder: BoundNativeDecoder | None,
     ) -> ProviderAnalysis | None:
+        if native_decoder is not None:
+            if native_decoder.decoder == "perf":
+                return self._perf_data_hotspots(native_decoder, limits, max_rows=max_rows)
+            return self._export_trace(
+                native_decoder.decoder,
+                native_decoder,
+                limits,
+                operation=operation,
+                max_rows=max_rows,
+            )
         if len(sources) != 1:
             return None
         source = sources[0]
         if source.format == "nsys-parquet" and operation in NSYS_OPERATIONS:
             with self._native_snapshot(source, "input.parquetdir") as staged:
                 return self.nsight_systems.analyze(staged, operation=operation, max_rows=max_rows)
-        exporter = TraceExport.for_projection(source.format, operation)
-        if exporter is None:
-            return None
-        return self._export_trace(exporter, source, limits, operation=operation, max_rows=max_rows)
+        return None
 
     def _cpu_profile(
         self,
         operation: str,
         sources: list[NativeSource],
         arguments: Mapping[str, Any],
-        limits: RequestLimits,
         max_rows: int,
     ) -> ProviderAnalysis | None:
         if len(sources) != 1 or operation not in {"rank_cpu_hotspots", "inspect_cpu_callers"}:
             return None
         source = sources[0]
-        if source.format == "perf-data" and operation == "rank_cpu_hotspots":
-            return self._perf_data_hotspots(source, limits, max_rows=max_rows)
         return self.cpu_profiles.analyze(operation, source, arguments, max_rows=max_rows)
-
-    @staticmethod
-    def _conversion_key(
-        source: NativeSource, decoder: str, limits: RequestLimits
-    ) -> _ConversionKey:
-        return _ConversionKey(
-            source_sha256=source.sha256,
-            source_is_directory=source.is_directory,
-            working_directory=str(source.path.parent),
-            decoder=decoder,
-            timeout_seconds=limits.timeout_seconds,
-            max_memory_bytes=limits.max_memory_bytes,
-            max_output_bytes=limits.max_output_bytes,
-        )
 
     @contextmanager
     def _native_snapshot(
@@ -2910,7 +2902,7 @@ class AnalysisRuntime:
         )
 
     def _reuse_conversion(
-        self, key: _ConversionKey, project: Callable[[Path], ProviderAnalysis]
+        self, key: ConversionKey, project: Callable[[Path], ProviderAnalysis]
     ) -> ProviderAnalysis | None:
         cached = self.scratch_artifacts.get(key)
         if not isinstance(cached, _CachedConversion):
@@ -2927,15 +2919,15 @@ class AnalysisRuntime:
             return project(staged)
 
     def _perf_data_hotspots(
-        self, source: NativeSource, limits: RequestLimits, *, max_rows: int
+        self,
+        decoder: BoundNativeDecoder,
+        limits: RequestLimits,
+        *,
+        max_rows: int,
     ) -> ProviderAnalysis:
-        binding = ExecutableResolver().require_host_tool(
-            "perf", cwd=source.path.parent, environment=dict(os.environ)
-        )
+        binding = decoder.executable
         provider_version = binding.identity.sha256
-        key = self._conversion_key(
-            source, f"perf-script:{PERF_SCRIPT_FIELDS}:{provider_version}", limits
-        )
+        key = decoder.conversion_key(limits)
 
         def project(path: Path) -> ProviderAnalysis:
             with open_binary(path) as stream:
@@ -2943,12 +2935,12 @@ class AnalysisRuntime:
 
         if reused := self._reuse_conversion(key, project):
             return reused
-        cwd = Path(key.working_directory)
+        cwd = decoder.working_directory
         conversion_root = self.scratch / "conversions"
         conversion_root.mkdir(exist_ok=True)
         with (
             self._native_snapshot(
-                source, "perf.data", output_bytes=limits.max_output_bytes
+                decoder.source, "perf.data", output_bytes=limits.max_output_bytes
             ) as staged,
             tempfile.TemporaryDirectory(prefix="perf-", dir=conversion_root) as writable,
         ):
@@ -2963,7 +2955,8 @@ class AnalysisRuntime:
                 ),
                 executable_binding=binding,
                 cwd=cwd,
-                environment_allowlist=("PATH",),
+                environment_allowlist=(),
+                environment_overrides=decoder.environment,
                 allowed_working_roots=(cwd,),
                 timeout_seconds=limits.timeout_seconds,
                 max_output_bytes=limits.max_output_bytes,
@@ -3014,17 +3007,15 @@ class AnalysisRuntime:
     def _export_trace(
         self,
         exporter: TraceExport,
-        source: NativeSource,
+        decoder: BoundNativeDecoder,
         limits: RequestLimits,
         *,
         operation: str,
         max_rows: int,
     ) -> ProviderAnalysis:
-        binding = ExecutableResolver().require_host_tool(
-            exporter.value, cwd=source.path.parent, environment=dict(os.environ)
-        )
+        binding = decoder.executable
         version = binding.identity.sha256
-        key = self._conversion_key(source, f"{exporter.value}:{version}", limits)
+        key = decoder.conversion_key(limits)
         project: Callable[[Path], ProviderAnalysis]
         if exporter is TraceExport.XCTRACE_TOC:
             project = partial(self.xctrace.analyze, max_rows=max_rows, provider_version=version)
@@ -3037,14 +3028,14 @@ class AnalysisRuntime:
             )
         if reused := self._reuse_conversion(key, project):
             return reused
-        cwd = Path(key.working_directory)
+        cwd = decoder.working_directory
 
         conversions = self.scratch / "conversions"
         conversions.mkdir(exist_ok=True)
         conversion_root = Path(tempfile.mkdtemp(prefix=f"{exporter.value}-", dir=conversions))
         try:
             with self._native_snapshot(
-                source, exporter.input_name, output_bytes=limits.max_output_bytes
+                decoder.source, exporter.input_name, output_bytes=limits.max_output_bytes
             ) as staged:
                 request = ExecutionRequest(
                     argv=(
@@ -3053,7 +3044,8 @@ class AnalysisRuntime:
                     ),
                     executable_binding=binding,
                     cwd=cwd,
-                    environment_allowlist=("PATH",),
+                    environment_allowlist=(),
+                    environment_overrides=decoder.environment,
                     allowed_working_roots=(cwd,),
                     timeout_seconds=limits.timeout_seconds,
                     max_output_bytes=min(limits.max_output_bytes, 1024 * 1024),

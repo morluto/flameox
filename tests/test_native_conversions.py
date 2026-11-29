@@ -249,7 +249,7 @@ def test_nsight_parquet_projection_reads_the_admitted_members(value: int) -> Non
         table.write_bytes(original)
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         sources = [PathSource(path=str(bundle), format="nsys-parquet")]
-        decode = runtime._platform_trace_analysis
+        decode = runtime._native_conversion_analysis
 
         def substitute(*args: Any, **kwargs: Any) -> Any:
             table.write_bytes(revised)
@@ -260,7 +260,7 @@ def test_nsight_parquet_projection_reads_the_admitted_members(value: int) -> Non
 
         try:
             with pytest.MonkeyPatch.context() as patch:
-                patch.setattr(runtime, "_platform_trace_analysis", substitute)
+                patch.setattr(runtime, "_native_conversion_analysis", substitute)
                 with pytest.raises(RuntimeFailure) as failure:
                     runtime.analyze("summarize_trace", sources, {})
                 assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
@@ -416,5 +416,91 @@ def test_conversion_reuse_distinguishes_its_input_context(different_kind: bool, 
             assert [
                 result["blocks"][1]["rows"][0]["attributes"]["label"] for result in results
             ] == labels
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Uses a local converter executable")
+@pytest.mark.parametrize("change", ["installation", "symlink", "child-path", "after-admission"])
+@settings(max_examples=4, deadline=None)
+@given(tag=st.text(alphabet="abcdef", min_size=1, max_size=6))
+def test_native_conversion_uses_its_admitted_invocation(change: str, tag: str) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        admitted = root / f"admitted-{tag}"
+        later = root / f"later-{tag}"
+        admitted.mkdir()
+        later.mkdir()
+        script = (
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "output = Path(sys.argv[sys.argv.index('--output')+1])\n"
+            "selected = Path(sys.argv[0])\n"
+            f"label = {change!r}\n"
+            "if label in {'installation', 'symlink'}: label = selected.resolve().parent.name\n"
+            "else: label = Path(os.environ['PATH'].split(os.pathsep)[0]).name\n"
+            "output.write_text('<trace><run label=\"' + label + '\"/></trace>')\n"
+        )
+        for location in (admitted, later):
+            if location == later and change == "child-path":
+                continue
+            executable = location / "xcrun"
+            distinct_bytes = location == later and change == "after-admission"
+            executable.write_text(script + ("# changed executable\n" if distinct_bytes else ""))
+            executable.chmod(0o755)
+        system_path = os.environ.get("PATH", os.defpath)
+        first_path = os.pathsep.join((str(admitted), system_path))
+        second_path = os.pathsep.join((str(later), first_path))
+        entry = root / "bin"
+        if change == "symlink":
+            entry.symlink_to(admitted, target_is_directory=True)
+            first_path = second_path = os.pathsep.join((str(entry), system_path))
+
+        source = root / "recording.trace"
+        source.write_bytes(b"admitted recording")
+        inputs = [PathSource(path=str(source), format="xctrace")]
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+
+        def analyze(max_rows: int, *, timeout: int = 30) -> tuple[str, str, str]:
+            result = runtime.analyze(
+                "summarize_trace",
+                inputs,
+                {},
+                limits=RequestLimits(max_rows=max_rows, timeout_seconds=timeout),
+            )
+            evidence = runtime.preserve_evidence(result["analysis_id"])["evidence_id"]
+            body = runtime.read_evidence(evidence)["body"]
+            identity = body["analysis_request"]["projection_implementation"]["xcrun"]
+            row = result["blocks"][1]["rows"][0]
+            return row["attributes"]["label"], result["provider"]["version"], identity
+
+        try:
+            patch.setenv("PATH", first_path)
+            first = analyze(1)
+            assert first[0] == admitted.name
+            if change == "after-admission":
+                decode = runtime._provider_analysis
+
+                def switch_path(*args: Any, **kwargs: Any) -> Any:
+                    with pytest.MonkeyPatch.context() as ambient:
+                        ambient.setenv("PATH", second_path)
+                        return decode(*args, **kwargs)
+
+                # A different timeout forces both projection and conversion to run.
+                with pytest.MonkeyPatch.context() as during_projection:
+                    during_projection.setattr(runtime, "_provider_analysis", switch_path)
+                    assert analyze(2, timeout=20) == first
+            else:
+                if change == "symlink":
+                    entry.unlink()
+                    entry.symlink_to(later, target_is_directory=True)
+                patch.setenv("PATH", second_path)
+                second, resized = analyze(1), analyze(2)
+                assert (second[0], resized[0]) == (later.name, later.name)
+                assert second[1] == first[1]
+                assert second[2] != first[2]
+                assert resized == second
         finally:
             runtime.close()

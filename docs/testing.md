@@ -80,6 +80,12 @@ requested count. Filesystem tests exercise size changes between the descriptor c
 read, and verify that later writes leave the consumer's byte snapshot unchanged. The snapshot
 accounting checks that all retained bytes fit the admitted bundle total.
 
+The [native decoder model](../tests/proofs/native_decoder_invocation.smt2) finds two
+counterexamples to byte-only identity and checks that an admitted invocation fixes both the
+executed program and its forwarded `PATH`. The cache argument assumes collision-free
+digests and unchanged dependencies of the invoked program. Generated tests exercise
+installation changes, symlink retargeting, and a `PATH` change after admission.
+
 The [converter inventory model](../tests/proofs/converter_inventory_bound.smt2) checks
 that file admission uses the same member count as the verified copy. The model assumes
 that a successful copy materializes exactly the admitted inventory and checks the regular
