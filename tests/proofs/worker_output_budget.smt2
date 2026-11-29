@@ -1,4 +1,4 @@
-; validate_output_file charges each returned byte once. A read returns at most
+; open_verified_outputs charges each returned byte once. A read returns at most
 ; its requested count and an empty read terminates the loop.
 (set-logic QF_LIA)
 (declare-const declared Int)
@@ -36,5 +36,17 @@
 (push)
 (assert (and (>= probe-bytes 0) (<= probe-bytes 1)))
 (assert (> (+ hashed probe-bytes) (+ declared 1)))
+(check-sat)
+(pop)
+
+; Each accepted buffer receives exactly the digest input. Admitted declarations bound the
+; sum of the earlier buffers, this file, and every remaining file.
+(declare-const prior Int)
+(declare-const later-declarations Int)
+(declare-const budget Int)
+(assert (and (>= prior 0) (>= later-declarations 0)
+             (<= (+ prior declared later-declarations) budget)))
+(push)
+(assert (> (+ prior hashed) budget))
 (check-sat)
 (pop)

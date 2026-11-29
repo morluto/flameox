@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
 from flameox.canonical import canonical_identity_bytes, digest_model
-from flameox.filesystem import open_binary
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.providers.inference_comparison import compare_inference_metric
 from flameox.workers.aiperf_contract import (
@@ -61,8 +61,14 @@ class AIPerfProvider:
             maximum_rss_bytes=maximum_rss_bytes,
             maximum_writable_growth_bytes=maximum_output_bytes,
         ) as (result, job_root):
-            projection = self.harness.validate_output_file(job_root, result.output)
-            rows = self._read_projection(projection, expected_rows=result.row_count)
+            if result.row_count > max_rows:
+                raise ProviderFailure("LIMIT_EXCEEDED", "AIPerf exceeded the admitted row budget")
+            with self.harness.open_verified_outputs(
+                job_root, (result.output,), max_bytes=maximum_output_bytes
+            ) as outputs:
+                rows = self._read_projection(
+                    outputs[result.output.role], expected_rows=result.row_count
+                )
         successful = [row for row in rows if row["outcome"] == "succeeded"]
         latencies = [
             int(value) for row in successful if (value := row.get("latency_ns")) is not None
@@ -138,20 +144,22 @@ class AIPerfProvider:
         )
 
     @staticmethod
-    def _read_projection(path: Path, *, expected_rows: int) -> list[dict[str, Any]]:
+    def _read_projection(stream: BytesIO, *, expected_rows: int) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         try:
-            with open_binary(path) as stream:
-                while raw := stream.readline(_PROJECTED_LINE_BYTES + 1):
-                    if len(raw) > _PROJECTED_LINE_BYTES:
-                        raise ValueError("AIPerf projection row exceeds its byte bound")
-                    projected = AIPerfProjectionRow.model_validate_json(raw)
-                    rows.append(projected.model_dump(mode="json"))
-        except (OSError, ValidationError, ValueError) as error:
+            for _ in range(expected_rows):
+                raw = stream.readline(_PROJECTED_LINE_BYTES + 1)
+                if not raw:
+                    break
+                if len(raw) > _PROJECTED_LINE_BYTES:
+                    raise ValueError("AIPerf projection row exceeds its byte bound")
+                projected = AIPerfProjectionRow.model_validate_json(raw)
+                rows.append(projected.model_dump(mode="json"))
+        except (ValidationError, ValueError) as error:
             raise ProviderFailure(
                 "DECODE_FAILURE", "AIPerf returned an invalid prompt-free projection"
             ) from error
-        if len(rows) != expected_rows:
+        if len(rows) != expected_rows or stream.read(1):
             raise ProviderFailure(
                 "DECODE_FAILURE", "AIPerf projection count contradicts its worker receipt"
             )

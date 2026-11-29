@@ -7,12 +7,15 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated, cast
 from uuid import uuid4
 
 import anyio
 import psutil
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from pydantic import Field, TypeAdapter
 
 from flameox.execution import ProcessCancelledError
@@ -141,12 +144,54 @@ def test_worker_file_verification_rejects_size_changes_after_stat(
     monkeypatch.setattr("flameox.workers.harness.os.read", mutate_during_read)
     harness = IsolatedWorkerHarness(WorkerRuntimeConfig(tmp_path, tmp_path, tmp_path))
     if size_delta:
-        with pytest.raises(DomainError) as failure:
-            harness.validate_output_file(tmp_path, receipt)
+        with (
+            pytest.raises(DomainError) as failure,
+            harness.open_verified_outputs(tmp_path, (receipt,), max_bytes=length),
+        ):
+            pytest.fail("changed worker output reached the consumer")
         assert failure.value.code is ErrorCode.MISSING_OR_CHANGED_INPUT
     else:
-        assert harness.validate_output_file(tmp_path, receipt) == path
+        with harness.open_verified_outputs(tmp_path, (receipt,), max_bytes=length) as files:
+            assert files[receipt.role].read() == changed_payload
     assert sum(bytes_read) <= length + 1
+
+
+@pytest.mark.parametrize("fits", [True, False])
+@settings(max_examples=10, deadline=None)
+@given(left=st.binary(min_size=1, max_size=128), right=st.binary(min_size=1, max_size=128))
+def test_verified_worker_outputs_are_bounded_and_keep_the_admitted_bytes(
+    fits: bool, left: bytes, right: bytes
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        originals = {"left": left, "right": right}
+        receipts = []
+        for role, payload in originals.items():
+            (root / role).write_bytes(payload)
+            receipts.append(
+                WorkerOutputFile(
+                    role=role,
+                    relative_path=role,
+                    media_type="application/octet-stream",
+                    byte_length=len(payload),
+                    sha256="sha256:" + hashlib.sha256(payload).hexdigest(),
+                )
+            )
+        total = len(left) + len(right)
+        harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
+        if fits:
+            with harness.open_verified_outputs(root, receipts, max_bytes=total) as files:
+                for role, payload in originals.items():
+                    (root / role).write_bytes(payload + b"later write")
+                    assert files[role].read() == payload
+            assert all(file.closed for file in files.values())
+        else:
+            with (
+                pytest.raises(DomainError) as failure,
+                harness.open_verified_outputs(root, receipts, max_bytes=total - 1),
+            ):
+                pytest.fail("over-budget worker outputs reached the consumer")
+            assert failure.value.code is ErrorCode.LIMIT_EXCEEDED
 
 
 @pytest.mark.process

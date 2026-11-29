@@ -67,8 +67,8 @@ during a scan.
 Worker output verification checks the declared-length budget at initialization, after every read,
 and at the one-byte EOF probe. The model assumes each descriptor read returns at most the
 requested count. Filesystem tests exercise size changes between the descriptor check and the first
-read. The proof covers bytes read through verification, while provider readers own later use of the
-verified file.
+read, and verify that later writes leave the consumer's byte snapshot unchanged. The snapshot
+accounting checks that all retained bytes fit the admitted bundle total.
 
 ## Evidence and limits
 
