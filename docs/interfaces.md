@@ -247,7 +247,7 @@ so a key containing a dot is not confused with a nested path. Pagination can sto
 of the document; only a complete preview has validated JSON through end-of-file.
 Native row fields named `input_sha256`, or `section` in JSON section rows, remain under
 `value` when they collide with preview metadata. CSV requires UTF-8, distinct headers, matching record widths and complete quoted fields.
-Newlines and escaped quotes inside a quoted field belong to that field. Preview rows use the same canonical
+Blank data records have zero fields. Newlines and escaped quotes inside a quoted field belong to that field. Preview rows use the same canonical
 value projection as typed providers: integers outside the interoperable JSON range and nonfinite
 native numeric values become strings before inline output or preservation. Native JSON parser
 limits still apply; YAJL can replace unpaired escaped surrogates during JSON decoding, while
