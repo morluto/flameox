@@ -5,6 +5,7 @@ import math
 from collections import defaultdict
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, cast
@@ -53,8 +54,8 @@ class CpuProfileProvider:
             if operation == "inspect_cpu_callers"
             else None
         )
-        self_weights: defaultdict[int, int | float] = defaultdict(int)
-        inclusive_weights: defaultdict[int, int | float] = defaultdict(int)
+        self_weights: defaultdict[int, int | Fraction] = defaultdict(int)
+        inclusive_weights: defaultdict[int, int | Fraction] = defaultdict(int)
         sample_count = 0
         unresolved_sample_count = 0
         weight_units: set[str] = set()
@@ -92,27 +93,28 @@ class CpuProfileProvider:
                     unresolved_sample_count += 1
                     continue
                 stack = [_frame_index(value, len(normalized_frames)) for value in stack_value]
-                self_weights[stack[-1]] = _sum_weights(self_weights[stack[-1]], weight)
+                self_weights[stack[-1]] += weight
                 for frame_index in set(stack):
-                    inclusive_weights[frame_index] = _sum_weights(
-                        inclusive_weights[frame_index], weight
-                    )
+                    inclusive_weights[frame_index] += weight
                 if callers is not None:
                     callers.add(profile_index, stack, weight)
-        rows = [
-            {
-                **normalized_frames[index],
-                "self_weight": self_weights[index],
-                "inclusive_weight": inclusive_weights[index],
-                "unit": next(iter(weight_units)),
-            }
-            for index in inclusive_weights
-        ]
-        rows.sort(key=lambda row: (-row["self_weight"], str(row["function"])))
-        if not rows:
+        if not inclusive_weights:
             raise ProviderFailure(
                 "DECODE_FAILURE", "Speedscope profile contains no resolved samples"
             )
+        unit = next(iter(weight_units))
+        rows = [
+            {
+                **normalized_frames[index],
+                "self_weight": _project_weight(self_weights[index], unit),
+                "inclusive_weight": _project_weight(inclusive_weights[index], unit),
+                "unit": unit,
+            }
+            for index in sorted(
+                inclusive_weights,
+                key=lambda i: (-self_weights[i], normalized_frames[i]["function"]),
+            )
+        ]
         limitations = [
             "Sample weights rank observed CPU stacks and do not prove causal optimization impact."
         ]
@@ -124,12 +126,12 @@ class CpuProfileProvider:
         metrics = {
             "frame_count": len(normalized_frames),
             "sample_count": sample_count,
-            "weight_unit": next(iter(weight_units)),
+            "weight_unit": unit,
         }
         if unresolved_sample_count:
             metrics["unresolved_sample_count"] = unresolved_sample_count
         if callers is not None:
-            rows = callers.rows(next(iter(weight_units)))
+            rows = callers.rows(unit)
             metrics["edge_count"] = len(rows)
             limitations.append(
                 "Each edge is counted once per sampled stack, including recursive self-edges; "
@@ -165,10 +167,10 @@ class _SampledCallers:
             or function.casefold()
             in f"{frame['file']}:{frame['line']}:{frame['function']}".casefold()
         }
-        self.weights: defaultdict[tuple[int, int, int], int | float] = defaultdict(int)
+        self.weights: defaultdict[tuple[int, int, int], int | Fraction] = defaultdict(int)
         self.samples: defaultdict[tuple[int, int, int], int] = defaultdict(int)
 
-    def add(self, profile: int, stack: list[int], weight: int | float) -> None:
+    def add(self, profile: int, stack: list[int], weight: int | Fraction) -> None:
         for caller, callee in set(pairwise(stack)):
             if self.direction == "callers":
                 matches = callee in self.matches
@@ -183,7 +185,7 @@ class _SampledCallers:
                 raise ProviderFailure(
                     "LIMIT_EXCEEDED", "Speedscope caller edge count exceeds the limit"
                 )
-            self.weights[key] = _sum_weights(self.weights[key], weight)
+            self.weights[key] += weight
             self.samples[key] += 1
 
     def rows(self, unit: str) -> list[dict[str, Any]]:
@@ -199,7 +201,7 @@ class _SampledCallers:
                     for field in ("frame_index", "function", "file", "line", "column")
                 },
                 "sample_count": self.samples[(profile, caller, callee)],
-                "weight": weight,
+                "weight": _project_weight(weight, unit),
                 "unit": unit,
             }
             for (profile, caller, callee), weight in sorted(
@@ -269,11 +271,7 @@ def _frame_index(value: object, frame_count: int) -> int:
     return value
 
 
-class _DecimalCount(int):
-    """An integral decimal literal whose aggregates must still fit in a finite float."""
-
-
-def _sample_weight(value: object, seconds_per_unit: float | None) -> int | float:
+def _sample_weight(value: object, seconds_per_unit: float | None) -> int | Fraction:
     if isinstance(value, bool) or not isinstance(value, int | Decimal) or value < 0:
         raise ProviderFailure("DECODE_FAILURE", "Speedscope sample weight is invalid")
     if seconds_per_unit is None and isinstance(value, int):
@@ -286,22 +284,23 @@ def _sample_weight(value: object, seconds_per_unit: float | None) -> int | float
         raise ProviderFailure("DECODE_FAILURE", "Speedscope weight is invalid") from error
     if not math.isfinite(number):
         raise ProviderFailure("DECODE_FAILURE", "Speedscope weight is invalid")
-    if seconds_per_unit is not None:
-        return number
-    assert isinstance(value, Decimal)
-    return _DecimalCount(value) if value == value.to_integral_value() else number
+    if (
+        seconds_per_unit is None
+        and isinstance(value, Decimal)
+        and value == value.to_integral_value()
+    ):
+        return Fraction(int(value))
+    return Fraction(number)
 
 
-def _sum_weights(left: int | float, right: int | float) -> int | float:
+def _project_weight(total: int | Fraction, unit: str) -> int | float:
+    if isinstance(total, int):
+        return total
     try:
-        result = left + right
-        if isinstance(result, int) and (
-            isinstance(left, _DecimalCount) or isinstance(right, _DecimalCount)
-        ):
-            float(result)  # Retain the overflow boundary of decimal-origin weights.
-            return _DecimalCount(result)
+        rounded = float(total)
     except OverflowError as error:
         raise ProviderFailure("LIMIT_EXCEEDED", "Speedscope weight total is too large") from error
-    if isinstance(result, float) and not math.isfinite(result):
-        raise ProviderFailure("LIMIT_EXCEEDED", "Speedscope weight total is too large")
-    return result
+    # Decimal-origin totals must fit the native finite range, including exact counts.
+    if unit == "samples" and total.denominator == 1:
+        return total.numerator
+    return rounded

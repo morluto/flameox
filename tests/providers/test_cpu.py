@@ -825,25 +825,28 @@ def test_cpu_analysis_rejects_input_changes_and_retries_from_the_admitted_bytes(
 
 
 @given(
-    unit=st.sampled_from(("none", "seconds")),
+    unit=st.sampled_from(("none", "seconds", "milliseconds")),
     samples=st.lists(
-        st.tuples(st.lists(st.integers(0, 3), max_size=6), st.integers(0, 2**55)), max_size=16
+        st.tuples(
+            st.lists(st.integers(0, 3), max_size=6),
+            st.integers(0, 2**55) | st.sampled_from((0.25, 0.5, 0.75)),
+        ),
+        max_size=16,
     ),
 )
 @example(unit="none", samples=[([0, 1], 2**53 + 1), ([0, 1], 1)])
+@example(unit="none", samples=[([0, 1], weight) for weight in (2**53, 0.5, 0.5, 1)])
+@example(unit="milliseconds", samples=[([0, 1], 0.5), ([1], 0.25)])
 def test_sampled_stack_weights_and_edges_conserve_attribution(
     unit: str,
-    samples: list[tuple[list[int], int]],
+    samples: list[tuple[list[int], int | float]],
 ) -> None:
+    from fractions import Fraction
     from itertools import pairwise
     from tempfile import TemporaryDirectory
 
     from flameox.providers.cpu import CpuProfileProvider
 
-    # Include one resolved sample, so profiles with an arbitrary number of
-    # unresolved samples always have a rankable frame.
-    if unit == "seconds":
-        samples = [(stack, value % 1024) for stack, value in samples]
     samples = [([0], 1), *samples]
     with TemporaryDirectory() as directory:
         path = Path(directory) / "profile.json"
@@ -861,7 +864,10 @@ def test_sampled_stack_weights_and_edges_conserve_attribution(
             }
         )
         # Integral weights can be encoded in any JSON number notation.
-        weights = [str(value) + ("", ".0", "e0")[i % 3] for i, (_, value) in enumerate(samples)]
+        weights = [
+            str(value) + (("", ".0", "e0")[i % 3] if isinstance(value, int) else "")
+            for i, (_, value) in enumerate(samples)
+        ]
         path.write_text(document.replace('"WEIGHTS"', ",".join(weights)))
         cpu = CpuProfileProvider()
         ranks = cpu.analyze("rank_cpu_hotspots", path, "py-spy", {}, max_rows=4)
@@ -870,23 +876,38 @@ def test_sampled_stack_weights_and_edges_conserve_attribution(
     metrics = ranks.blocks[0]["values"]
     assert ranks.provider_id == "py-spy-speedscope"
     assert metrics["frame_count"] == 4
-    assert metrics["weight_unit"] == ("seconds" if unit == "seconds" else "samples")
-    order = [(row["self_weight"], row["function"]) for row in ranks.blocks[1]["rows"]]
-    assert order == sorted(order, key=lambda item: (-item[0], item[1]))
+    assert metrics["weight_unit"] == ("samples" if unit == "none" else "seconds")
     assert metrics["sample_count"] == len(samples)
     assert metrics.get("unresolved_sample_count", 0) == sum(not stack for stack, _ in samples)
-    assert {
-        row["frame_index"]: (row["self_weight"], row["inclusive_weight"])
-        for row in ranks.blocks[1]["rows"]
-    } == {
-        i: (
-            sum(weight for stack, weight in samples if stack and stack[-1] == i),
-            sum(weight for stack, weight in samples if i in stack),
+    weights_exact = [
+        (
+            stack,
+            Fraction(
+                weight
+                if unit == "none"
+                else float(weight) * (0.001 if unit == "milliseconds" else 1.0)
+            ),
         )
-        for i in range(4)
-        if any(i in stack for stack, _ in samples)
+        for stack, weight in samples
+    ]
+
+    def projected(total: Fraction) -> int | float:
+        return total.numerator if unit == "none" and total.denominator == 1 else float(total)
+
+    frames = {i for stack, _ in samples for i in stack}
+    expected_self = {
+        i: sum((weight for stack, weight in weights_exact if stack and stack[-1] == i), Fraction())
+        for i in frames
     }
-    assert len(ranks.blocks[1]["rows"]) == len({i for stack, _ in samples for i in stack})
+    rows = ranks.blocks[1]["rows"]
+    assert [row["frame_index"] for row in rows] == sorted(
+        frames, key=lambda i: (-expected_self[i], str(i))
+    )
+    for row in rows:
+        index = row["frame_index"]
+        inclusive = sum((weight for stack, weight in weights_exact if index in stack), Fraction())
+        assert row["self_weight"] == projected(expected_self[index])
+        assert row["inclusive_weight"] == projected(inclusive)
     expected_edges = {edge for stack, _ in samples for edge in pairwise(stack)}
     assert len(edges.blocks[1]["rows"]) == len(expected_edges)
     assert {
@@ -895,70 +916,12 @@ def test_sampled_stack_weights_and_edges_conserve_attribution(
     } == {
         edge: (
             sum(edge in pairwise(stack) for stack, _ in samples),
-            sum(weight for stack, weight in samples if edge in pairwise(stack)),
+            projected(
+                sum(
+                    (weight for stack, weight in weights_exact if edge in pairwise(stack)),
+                    Fraction(),
+                )
+            ),
         )
         for edge in expected_edges
     }
-
-
-def test_sampled_fractional_and_millisecond_weights_conserve_frame_and_edge_totals() -> None:
-    from itertools import pairwise
-    from tempfile import TemporaryDirectory
-
-    from flameox.providers.cpu import CpuProfileProvider
-
-    stacks = [[0, 1], [1]]
-    samples_by_unit = (
-        ("none", "0.5,0.25", "samples", (0.5, 0.25)),
-        ("milliseconds", "0.5,0.25", "seconds", (0.5 * 1e-3, 0.25 * 1e-3)),
-    )
-    for unit, weight_text, expected_unit, weights in samples_by_unit:
-        samples = list(zip(stacks, weights, strict=True))
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / "profile.json"
-            document = json.dumps(
-                {
-                    "shared": {"frames": [{"name": str(i)} for i in range(4)]},
-                    "profiles": [
-                        {
-                            "type": "sampled",
-                            "unit": unit,
-                            "samples": stacks,
-                            "weights": ["WEIGHTS"],
-                        }
-                    ],
-                }
-            )
-            path.write_text(document.replace('"WEIGHTS"', weight_text))
-            cpu = CpuProfileProvider()
-            ranks = cpu.analyze("rank_cpu_hotspots", path, "py-spy", {}, max_rows=4)
-            edges = cpu.analyze("inspect_cpu_callers", path, "py-spy", {}, max_rows=16)
-        assert ranks is not None and edges is not None
-        metrics = ranks.blocks[0]["values"]
-        assert metrics["weight_unit"] == expected_unit
-        assert metrics["sample_count"] == len(samples)
-        assert {
-            row["frame_index"]: (row["self_weight"], row["inclusive_weight"])
-            for row in ranks.blocks[1]["rows"]
-        } == {
-            i: (
-                sum(weight for stack, weight in samples if stack and stack[-1] == i),
-                sum(weight for stack, weight in samples if i in stack),
-            )
-            for i in range(4)
-            if any(i in stack for stack, _ in samples)
-        }
-        expected_edges = {edge for stack, _ in samples for edge in pairwise(stack)}
-        assert {
-            (row["caller_frame_index"], row["callee_frame_index"]): (
-                row["sample_count"],
-                row["weight"],
-            )
-            for row in edges.blocks[1]["rows"]
-        } == {
-            edge: (
-                sum(edge in pairwise(stack) for stack, _ in samples),
-                sum(weight for stack, weight in samples if edge in pairwise(stack)),
-            )
-            for edge in expected_edges
-        }
