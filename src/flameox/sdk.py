@@ -18,6 +18,7 @@ from flameox.benchmark_samples import (
     BenchmarkSeries,
     BenchmarkSeriesLabel,
 )
+from flameox.canonical import unique_json_object
 from flameox.observations import (
     MAX_OBSERVATION_EVENT_BYTES,
     bounded_observation_value,
@@ -182,8 +183,10 @@ def _torch_benchmark_config() -> TorchBenchmarkRuntimeArguments:
     if raw is None:
         raise RuntimeError("torch_benchmark() requires Flameox benchmark capture configuration")
     try:
-        return TorchBenchmarkRuntimeArguments.model_validate(json.loads(raw), strict=True)
-    except ValueError as exc:
+        return TorchBenchmarkRuntimeArguments.model_validate(
+            json.loads(raw, object_pairs_hook=unique_json_object), strict=True
+        )
+    except (ValueError, RecursionError) as exc:
         raise RuntimeError("Flameox torch.benchmark configuration is invalid") from exc
 
 
