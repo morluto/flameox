@@ -98,15 +98,17 @@ def test_compute_sanitizer_nested_stack_omission_marks_coverage_incomplete(
 @example(["Precise", "Race"], 1)
 @example(["Race", "Precise"], 2)
 @example(["Api"], 2)
+@example([], 1)
 def test_sanitizer_histogram_counts_records_beyond_the_retained_witnesses(
     kinds: list[str], cap: int
 ) -> None:
     with TemporaryDirectory() as directory:
         artifact = Path(directory) / "report.xml"
         artifact.write_text(
-            "<ComputeSanitizerOutput>"
+            "<ComputeSanitizerOutput><saveLocation><record><kind>Race</kind></record></saveLocation>"
             + "".join(
-                f"<record><kind>{kind}</kind><what><text>{index}</text></what></record>"
+                f"<record><kind>{kind}</kind><what><text>{index}</text>"
+                "<record><kind>Api</kind></record></what></record>"
                 for index, kind in enumerate(kinds)
             )
             + "</ComputeSanitizerOutput>"

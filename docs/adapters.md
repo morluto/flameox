@@ -324,5 +324,5 @@ attributes use the same projection; native integer attributes retain exact value
 SARIF candidate coordinates index the native result within each run. Signed invocation exit
 codes are preserved when all reported codes agree. An explicitly unsuccessful invocation or
 invalid `executionSuccessful` flag marks candidate coverage incomplete. Findings already
-present in the export remain available. Compute Sanitizer marks
+present in the export remain available. Compute Sanitizer counts direct `record` children of `ComputeSanitizerOutput` and reports misplaced nested records as a limitation. It marks
 coverage incomplete when host-stack frames are omitted, separately from omitted record counts.
