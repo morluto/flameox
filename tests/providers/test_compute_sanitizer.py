@@ -137,19 +137,26 @@ def test_sanitizer_histogram_counts_records_beyond_the_retained_witnesses(
 
 
 @pytest.mark.process
-def test_unknown_xml_encoding_returns_a_native_input_failure(tmp_path: Path) -> None:
-    artifact = tmp_path / "sanitizer.xml"
-    artifact.write_bytes(b'<?xml version="1.0" encoding="x-unknown"?><ComputeSanitizerOutput/>')
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        with pytest.raises(
-            RuntimeFailure, match="Compute Sanitizer XML is unsupported or invalid"
-        ) as failure:
-            runtime.analyze(
-                "inspect_sanitizer_failures",
-                [PathSource(path=str(artifact), format="compute-sanitizer")],
-                {},
-            )
-        assert failure.value.code == "DECODE_FAILURE"
-    finally:
-        runtime.close()
+@given(st.from_regex(r"x-flameox-[a-zA-Z0-9._-]{1,24}", fullmatch=True))
+@example("x-unknown")
+@settings(max_examples=8, deadline=None)
+def test_unknown_xml_encoding_returns_a_native_input_failure(encoding: str) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "sanitizer.xml"
+        artifact.write_bytes(
+            f'<?xml version="1.0" encoding="{encoding}"?><ComputeSanitizerOutput/>'.encode("ascii")
+        )
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            with pytest.raises(
+                RuntimeFailure, match="Compute Sanitizer XML is unsupported or invalid"
+            ) as failure:
+                runtime.analyze(
+                    "inspect_sanitizer_failures",
+                    [PathSource(path=str(artifact), format="compute-sanitizer")],
+                    {},
+                )
+            assert failure.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
