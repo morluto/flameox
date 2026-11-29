@@ -98,6 +98,11 @@ session ceiling, admission fails before evicting any analysis or native scratch.
 roots cannot be evicted. The capture scope releases the reservation and removes unretained scratch
 on every exit, including cancellation and progress-callback failure.
 
+Before a workload or semantic oracle starts, the runtime counts regular files in the writable
+case directory as part of session usage. The broker scans that entire directory, so its file
+limit includes those existing files plus the remaining growth allowance. Files elsewhere in
+scratch, outstanding sibling reservations and four slots of headroom reduce that allowance.
+
 Evidence requests admit all selected source sizes and file counts before materializing any bundle.
 Active analysis inputs stay pinned during subsequent input acquisition and conversion. Evicting a
 handle never removes a scratch source still referenced by another cached analysis or active request,
