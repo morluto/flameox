@@ -1188,6 +1188,106 @@ async def test_cancellation_settles_a_reparented_group_member(exit_code: int) ->
 
 @pytest.mark.anyio
 @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX group signals")
+@pytest.mark.parametrize("by_file_count", [False, True], ids=["bytes", "files"])
+@settings(max_examples=4, deadline=None)
+@given(limit=st.integers(1, 8))
+async def test_writable_ceiling_applies_to_output_written_during_group_cleanup(
+    by_file_count: bool, limit: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        writable = root / "output"
+        writable.mkdir()
+        loop = asyncio.get_running_loop()
+        live_sample_started = asyncio.Event()
+        samples = 0
+        group_id: int | None = None
+        killpg = os.killpg
+        sizes = [0] * (limit + 1) if by_file_count else [limit + 1]
+        write_late_output = f"""
+while not Path('settling').exists():
+    time.sleep(.005)
+for index, size in enumerate({sizes!r}):
+    (Path('output') / str(index)).write_bytes(b'x' * size)
+Path('written').touch()
+"""
+        exit_root = """
+while not Path('reparented.pid').exists():
+    time.sleep(.005)
+sys.exit(7)
+"""
+
+        def sample(
+            path: Path, *, max_files: int, exclude: tuple[Path, ...] = ()
+        ) -> int | TreeScanFailure:
+            nonlocal samples
+            if path == writable:
+                samples += 1
+                if samples == 2:
+                    loop.call_soon_threadsafe(live_sample_started.set)
+            return bounded_tree_size(path, max_files=max_files, exclude=exclude)
+
+        def defer_group_signal(pid: int, sig: int) -> None:
+            if pid == group_id:
+                if sig == signal.SIGKILL and not (root / "written").exists():
+                    return
+                if sig == 0:
+                    if (root / "written").exists():
+                        killpg(pid, signal.SIGKILL)
+                    else:
+                        (root / "settling").touch()
+            killpg(pid, sig)
+
+        async def observe_root(pid: int) -> None:
+            nonlocal group_id
+            group_id = pid
+
+        async def release_group_fixture() -> None:
+            await live_sample_started.wait()
+            (root / "launch").touch()
+
+        patch.setattr("flameox.execution.bounded_tree_size", sample)
+        patch.setattr(os, "killpg", defer_group_signal)
+        work = request(
+            root,
+            "-c",
+            _REPARENTED_GROUP_PROGRAM,
+            "",
+            write_late_output,
+            exit_root,
+            resource_policy=ResourcePolicy(
+                filesystem_path=root,
+                writable_roots=(writable,),
+                minimum_free_bytes=0,
+                max_observed_files=limit,
+                maximum_writable_growth_bytes=limit,
+                sampling_interval_ms=10_000,
+            ),
+        )
+        try:
+            failure: ProcessExecutionError | None = None
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(release_group_fixture)
+                try:
+                    await SubprocessBroker().run(work, on_started=observe_root)
+                except ProcessExecutionError as rejected:
+                    failure = rejected
+            assert (root / "written").exists()
+            assert failure is not None
+            assert failure.code is ErrorCode.LIMIT_EXCEEDED
+            assert failure.process.cleanup_complete
+            assert failure.process.termination == ExitedProcessTermination(exit_code=7)
+            assert failure.process.resources is not None
+            if by_file_count:
+                assert failure.process.resources.observed_file_limit == limit
+            else:
+                assert failure.process.resources.triggering_writable_growth_bytes == limit + 1
+        finally:
+            _settle_group_fixture(root / "reparented.pid")
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX group signals")
 @pytest.mark.parametrize("deliver_signal", [True, False], ids=["delayed", "unconfirmed"])
 async def test_group_cleanup_preserves_receipt_while_signal_is_pending(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deliver_signal: bool
