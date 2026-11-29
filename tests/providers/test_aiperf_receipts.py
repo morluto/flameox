@@ -206,7 +206,6 @@ def _native_record() -> dict[str, Any]:
 @pytest.mark.process
 @settings(max_examples=4, deadline=None)
 @given(padding=st.integers(min_value=262_144, max_value=393_216))
-
 @pytest.mark.optional
 @pytest.mark.process
 @settings(max_examples=4, deadline=None)
