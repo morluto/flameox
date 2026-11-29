@@ -32,7 +32,7 @@ class PerfettoProvider:
         binary = self._binary()
         return digest_model(
             [str(binary), str(binary.resolve()), self._identity(binary)],
-            projection="flameox.perfetto.reader/v3",
+            projection="flameox.perfetto.reader/v4",
         )
 
     def analyze(

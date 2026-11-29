@@ -200,6 +200,10 @@ empty arrays, so full argument shapes and scalar positions require the native tr
 With `unavailable`, Perfetto exposes no shape values. This includes both absent arguments
 and arrays made up entirely of empty arrays.
 
+Perfetto slice rows preserve native `correlation_id` and `external_id` independently as text.
+Kineto can export a CUDA correlation ID and the ID of a linked CPU activity on the same slice.
+An absent ID or disagreement between spellings of the same ID yields null for that field.
+
 Nsight Systems CUDA runtime, driver, and synchronization tables feed `summarize_trace_operations`.
 MPI rank and communicator mappings, OS runtime callchains and arguments, NVTX schema and scope
 metadata, and Vulkan memory type entries remain available in `summarize_trace`. They do not

@@ -292,3 +292,67 @@ def test_projection_counts_and_window_membership_precede_pagination(
         assert row["input_shapes"] is None
         assert row["input_shapes_status"] == "indexed_only"
     assert [r["name"] for r in window["blocks"][1]["rows"]] == ["left-instant"]
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@settings(max_examples=3, deadline=None)
+@given(correlation=st.integers(0, 2**32 - 1), external=st.integers(0, 2**32 - 1))
+@example(correlation=34_417, external=537)
+def test_slice_native_identifiers_are_independent_across_pages(
+    correlation: int, external: int
+) -> None:
+    pytest.importorskip("perfetto")
+    if _trace_processor() is None:
+        pytest.skip("A native Trace Processor executable is required")
+    correlation_text, external_text = str(correlation), str(external)
+    observations = [
+        ({"correlation": correlation, "external id": external}, (correlation_text, external_text)),
+        (
+            {"correlationId": external_text, "External id": correlation_text},
+            (external_text, correlation_text),
+        ),
+        (
+            {"Correlation ID": correlation_text, "correlation": correlation},
+            (correlation_text, None),
+        ),
+        ({"External id": external}, (None, external_text)),
+        (
+            {
+                "correlation": correlation_text,
+                "Correlation ID": correlation_text + "x",
+                "external id": external_text,
+            },
+            (None, external_text),
+        ),
+        (
+            {
+                "correlationId": correlation_text,
+                "External id": external_text,
+                "external id": external_text + "x",
+            },
+            (correlation_text, None),
+        ),
+    ]
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "trace.json"
+        events = [
+            {"name": "launch", "ph": "X", "pid": 1, "tid": 1, "ts": i * 2, "dur": 1, "args": args}
+            for i, (args, _) in enumerate(observations)
+        ]
+        path.write_text(json.dumps({"traceEvents": events}))
+        runtime = AnalysisRuntime(limits=RequestLimits(max_rows=3))
+        sources = [PathSource(path=str(path), format="chrome-trace")]
+        try:
+            first = runtime.analyze("summarize_trace", sources, {})
+            second = runtime.analyze(
+                "summarize_trace", sources, {}, continuation=first["continuation"]
+            )
+        finally:
+            runtime.close()
+    observed = [
+        (row["correlation_id"], row.get("external_id"))
+        for page in (first, second)
+        for row in page["blocks"][1]["rows"]
+    ]
+    assert observed == [identity for _, identity in observations]
