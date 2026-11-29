@@ -128,7 +128,8 @@ population, truncation flags, and nullable millisecond timings. A missing measur
 truncated timing vector leaves its mean unavailable and coverage incomplete.
 Native timing values retain producer order, including positive-infinity sentinels;
 they are not averaged as repeated samples. The best configuration is derived
-using Triton's lexicographic comparison. Native caches do not prove cache hits,
+using Triton's lexicographic comparison. The selected native candidate index distinguishes
+rows with the same configuration digest. Native caches do not prove cache hits,
 device identity, semantic correctness, or representative performance improvement.
 
 The `inspect_triton_autotune` capture request uses Triton 3.7 in the declared workload interpreter.
