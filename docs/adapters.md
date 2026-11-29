@@ -203,7 +203,8 @@ describe that same projected population. A bounded prefix of unrelated native ro
 that the requested activity is absent. OTLP time windows apply their span predicate before resource
 and scope rows consume the normalization budget; only owning context for retained spans is emitted.
 OTLP operation summaries group all timed spans by operation, kind, and status before ranking
-by total duration. Lifecycle summaries count all transitions and return the earliest transitions
+by total duration. Integral mean durations retain exact nanoseconds, including values above the
+JSON safe-integer range. Fractional means use floating point. Lifecycle summaries count all transitions and return the earliest transitions
 across the trace. Resource, scope, and link rows consume only the inventory projection's row
 budget. The native OTLP decoder and both summaries still run within worker resource limits.
 Trace windows include instants at the start and exclude instants at the end. Positive-duration
@@ -304,6 +305,10 @@ sample. Failed or ambiguous decoder output is never installed in the session
 conversion cache. A nonzero decoder exit reports at most 4 KiB of replacement-decoded stderr with
 retained and omitted byte counts, plus its typed exit or signal termination.
 
+Nsight Systems reads top-level Parquet files in filename order, matching the extension
+case-insensitively. This order also applies after preservation. Restart pages issued before
+this ordering change from the first page.
+
 Nsight Systems prefers `parquetdir` export. Flameox does not read or create a
 Nsight SQLite export. Memray aggregation streams bounded records or uses
 session-local in-memory DuckDB; it does not create a temporary SQLite database.
@@ -351,6 +356,9 @@ Benchmark sample and pyperf workers verify the admitted native bytes before retu
 The pyperf reader recognizes plain JSON and gzip suites from their bytes, including after
 preservation removes the original filename.
 
+Pyperf benchmark names must fit on one line without leading or trailing whitespace.
+Capture validates the name before starting the workload.
+
 Pyperf command capture preserves multiline typed argv through a metadata-safe launcher because
 pyperf rejects newline characters in its display metadata. The launcher executes the original argv
 without shell parsing, but its startup is included in each command measurement; exact Flameox
@@ -378,7 +386,9 @@ lifecycle transitions at the same timestamp place the start first, followed by e
 order, then the end. See the [OTLP JSON encoding](https://opentelemetry.io/docs/specs/otlp/#json-protobuf-encoding).
 
 SARIF's implicit source root is resolved into effective analysis arguments, so preserved replay
-and continuation retain the same path scope.
+and continuation retain the same path scope. A continuation also binds the selected candidates.
+If a workspace symlink changes the candidate paths or membership between sessions, restart
+from the first page. SARIF continuations issued before candidate binding also require a restart.
 Nsight Systems rows preserve colliding native `table` columns under `value`; the outer `table`
 continues to identify the actual source table.
 
