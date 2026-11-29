@@ -930,6 +930,10 @@ class AnalysisRuntime:
         include_next_request: bool,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         self._require_active_session()
+        # The caller can keep editing its models while this request awaits progress or I/O.
+        target = CaptureTarget.model_validate(target.model_dump(mode="python"))
+        if experiment is not None:
+            experiment = ExperimentDesign.model_validate(experiment.model_dump(mode="python"))
         validated_capture = self._validate_capture_request(
             target, operation, experiment=experiment, limits=limits
         )
