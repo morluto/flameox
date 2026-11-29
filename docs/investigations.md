@@ -82,12 +82,18 @@ causal performance change.
 Scaling uses stable positive means to avoid overflow from adding finite samples before averaging.
 It omits measurements outside its finite numeric range and reports the omission; a series without
 enough remaining points is inconclusive. Benchmark comparison returns a typed `LIMIT_EXCEEDED`
-when aggregate totals or derived ratios exceed the finite numeric range. Native exact integer
-samples remain unchanged.
+when pooled totals or derived ratios exceed the finite numeric range. Reordering samples or
+splitting one series into repeated trials with the same identity preserves its mean and ratio. Integer samples from
+Flameox benchmark exports and pyperf keep exact sums through aggregation, including byte and
+count measurements above the JSON safe-integer range.
 
 Comparison and scaling aggregate native samples into per-series summaries inside their
 bounded readers. The sample population may therefore exceed the result-row page size without being
 silently clipped. The independent native sample and semantic-series safety ceilings still apply.
+
+Benchmark sample rows preserve each observation’s native numeric type. An integer ratio appears in
+`value_int` and a floating-point ratio appears in `value_float`. Integer values outside the JSON
+safe-integer range use exact decimal strings in the public result.
 
 ## Comparison compatibility
 
@@ -105,7 +111,11 @@ they remain in native evidence and do not split otherwise compatible series.
 Inference exports expose digest-only workload and system identities when their native format
 provides enough metadata. Known-different identities fail validation by default. A caller may set
 `allow_heterogeneous=true` for an explicitly exploratory ratio; the result labels that comparison
-`heterogeneous` and retains the differing axes. Missing identity axes produce `partial`, not a
+`heterogeneous` and retains the differing axes. The metrics block describes the complete input set.
+Each comparison row describes its baseline and candidate, with the baseline digest first for each
+differing axis. vLLM and SGLang comparisons select a named metric. Mooncake comparisons select a
+request measurement (timestamp, input length, output length, or prefix hash count).
+Missing identity axes produce `partial`, not a
 claim of compatibility. Prompts, generations, endpoints, and raw model or dataset names remain
 excluded from normalized evidence. Failed or cancelled AIPerf records may omit token metrics;
 unknown token totals remain null, and incomplete token populations do not establish a workload
@@ -119,12 +129,18 @@ duration. Session-scoped fixtures therefore appear once per xdist worker, rather
 mistaken for one global invocation. Aggregate work is summed evidence and can overlap across
 workers; Flameox reports the maximum accumulated worker work separately and does not label either
 quantity as wall-clock critical-path duration. Interrupted runs preserve incomplete invocations
-instead of assigning missing finalizers a zero duration.
+instead of assigning missing finalizers a zero duration. An import may contain only setup or
+only teardown for an invocation. Repeated or reversed fixture phases and outcomes that the
+capture plugin cannot emit for that phase produce `DECODE_FAILURE`.
 
 Session completion also retains pytest's nonzero `run_finished.exitstatus`. Repeated phase reports
 remain an ordered attempt history; a failed attempt followed by a passing attempt is reported as
 flaky rather than allowing the later report to erase the failure. Attempts are grouped by
-worker and test identity so replicated xdist executions do not become false retries. Collected
+worker and test identity so replicated xdist executions do not become false retries. Within
+one execution, phases advance through setup, call, and teardown. A repeated or earlier phase
+starts the next observed attempt. `retried` counts these transitions. `phase_outcomes`
+contains the final attempt’s observed phases, and `phase_attempts` retains earlier reports
+when retries occur. Collected
 test counts describe logical test identities; executed counts include worker replicas. Test
 identities longer than the event bound retain a prefix and a digest of the complete identity.
 

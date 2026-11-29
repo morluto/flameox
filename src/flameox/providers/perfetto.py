@@ -13,8 +13,10 @@ from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.workers.harness import IsolatedWorkerHarness
 from flameox.workers.perfetto_contract import (
     PERFETTO_WORKER,
+    PerfettoCallGraphResult,
     PerfettoExtractRequest,
-    PerfettoExtractResult,
+    PerfettoPytorchResult,
+    PerfettoSlicesResult,
     PerfettoWindowRequest,
     PerfettoWindowResult,
 )
@@ -30,7 +32,7 @@ class PerfettoProvider:
         binary = self._binary()
         return digest_model(
             [str(binary), str(binary.resolve()), self._identity(binary)],
-            projection="flameox.perfetto.reader/v1",
+            projection="flameox.perfetto.reader/v2",
         )
 
     def analyze(
@@ -100,69 +102,50 @@ class PerfettoProvider:
             maximum_rss_bytes=maximum_rss_bytes,
             maximum_writable_growth_bytes=maximum_output_bytes,
         )
-        if not isinstance(response, PerfettoExtractResult):
-            raise ProviderFailure("DECODE_FAILURE", "Perfetto returned another operation")
-        metrics: dict[str, Any]
-        if operation == "inspect_trace_call_graph":
-            rows = [row.model_dump(mode="json") for row in response.call_graph_rows]
-            metrics = {"edge_count": response.projected_total}
-        else:
-            slices = [row.model_dump(mode="json") for row in response.rows]
-            rows = self._project(operation, slices)
-            slice_count = len(slices)
-            metrics = {"slice_count": slice_count}
         limitations = [
             "Slice duration is inclusive and nested slices can overlap.",
             "Trace nesting does not by itself prove causal dependence.",
         ]
-        if operation == "summarize_pytorch_trace":
+        if operation == "inspect_trace_call_graph" and isinstance(
+            response, PerfettoCallGraphResult
+        ):
+            rows = [row.model_dump(mode="json") for row in response.rows]
+            metrics = {"edge_count": response.total}
+        elif operation == "summarize_pytorch_trace" and isinstance(response, PerfettoPytorchResult):
+            rows = [
+                {"event_kind": self._pytorch_kind(row.name), **row.model_dump(mode="json")}
+                for row in response.rows
+            ]
             metrics = {
-                "source_slice_count": slice_count,
-                "pytorch_event_count": len(rows),
+                "source_slice_count": response.source_slice_count,
+                "pytorch_event_count": response.total,
             }
-            if not rows:
+            if response.total == 0:
                 limitations.append("no_pytorch_activity_observed")
+        elif operation == "summarize_trace" and isinstance(response, PerfettoSlicesResult):
+            rows = [row.model_dump(mode="json") for row in response.rows]
+            metrics = {"slice_count": response.total}
+        else:
+            raise ProviderFailure("DECODE_FAILURE", "Perfetto returned another operation")
         return ProviderAnalysis(
             provider_id="perfetto",
             provider_version=version,
             blocks=[
                 {"type": "metrics", "values": metrics},
-                {"type": "table", "rows": rows[:max_rows]},
+                {"type": "table", "rows": rows},
             ],
-            rows_observed=(
-                response.projected_total
-                if operation == "inspect_trace_call_graph" and response.projected_total is not None
-                else len(rows) + int(response.truncated)
-            ),
-            complete=not response.truncated and len(rows) <= max_rows,
+            rows_observed=response.total,
+            complete=len(rows) == response.total,
             limitations=limitations,
         )
 
     @staticmethod
-    def _project(operation: str, slices: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if operation == "summarize_pytorch_trace":
-            rows = []
-            for row in slices:
-                name = str(row["name"])
-                category = str(row.get("category") or "").casefold()
-                if not (
-                    "pytorch" in category
-                    or "torch" in category
-                    or name.startswith(("aten::", "autograd::", "torch::", "ProfilerStep#"))
-                    or row.get("input_shapes") is not None
-                    or row.get("allocation_bytes") is not None
-                ):
-                    continue
-                event_kind = (
-                    "operator"
-                    if name.startswith(("aten::", "autograd::", "torch::"))
-                    else "profiler_step"
-                    if name.startswith("ProfilerStep#")
-                    else "runtime"
-                )
-                rows.append({"event_kind": event_kind, **row})
-            return rows
-        return slices
+    def _pytorch_kind(name: str) -> str:
+        if name.startswith(("aten::", "autograd::", "torch::")):
+            return "operator"
+        if name.startswith("ProfilerStep#"):
+            return "profiler_step"
+        return "runtime"
 
     @staticmethod
     def _binary() -> Path:

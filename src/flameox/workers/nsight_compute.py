@@ -572,7 +572,14 @@ def _extract(  # noqa: C901 - bounded traversal mirrors the official report hier
     metric_seen = 0
     actions_truncated = False
     metrics_truncated = False
-    rules_truncated = False
+    observation_omitted = False
+
+    def observe(row: dict[str, object]) -> None:
+        nonlocal observation_omitted
+        if len(observations) < max_observations:
+            observations.append(row)
+        else:
+            observation_omitted = True
 
     bounded_range_total = min(range_total, max_ranges)
     for range_index in range(bounded_range_total):
@@ -584,14 +591,13 @@ def _extract(  # noqa: C901 - bounded traversal mirrors the official report hier
             f"range-{range_index}",
             limitations=limitations,
         )
-        if len(observations) < max_observations:
-            observations.append(
-                {
-                    "kind": "profile.range",
-                    "name": _bounded_text(range_name, 500),
-                    "value": {"range_index": range_index, "action_count": action_total},
-                }
-            )
+        observe(
+            {
+                "kind": "profile.range",
+                "name": _bounded_text(range_name, 500),
+                "value": {"range_index": range_index, "action_count": action_total},
+            }
+        )
         action_budget = max_actions - action_seen
         actions_in_range = min(action_total, action_budget)
         for action_index in range(actions_in_range):
@@ -607,14 +613,13 @@ def _extract(  # noqa: C901 - bounded traversal mirrors the official report hier
                 "workload_type": _safe_json(workload_type, limitations=limitations),
                 "identity": action_identity,
             }
-            if len(observations) < max_observations:
-                observations.append(
-                    {
-                        "kind": "profile.action",
-                        "name": action_name,
-                        "value": action_value,
-                    }
-                )
+            observe(
+                {
+                    "kind": "profile.action",
+                    "name": action_name,
+                    "value": action_value,
+                }
+            )
 
             remaining_metrics = max_metrics - metric_seen
             raw_metric_names = action.metric_names() or ()
@@ -683,8 +688,8 @@ def _extract(  # noqa: C901 - bounded traversal mirrors the official report hier
                     measurements.append(
                         {**common, "provider_value_kind": value_kind, "value": value}
                     )
-                elif value_kind == "string" and len(observations) < max_observations:
-                    observations.append(
+                elif value_kind == "string":
+                    observe(
                         {
                             "kind": "profile.attribute",
                             "name": metric_name[:500],
@@ -732,7 +737,7 @@ def _extract(  # noqa: C901 - bounded traversal mirrors the official report hier
                     }
                 )
             if len(bounded_rules) > rule_budget:
-                rules_truncated = True
+                observation_omitted = True
                 limitations.append("Rule results were truncated by the observation budget.")
 
             source_files = _call(action, "source_files", {}, limitations=limitations) or {}
@@ -749,6 +754,7 @@ def _extract(  # noqa: C901 - bounded traversal mirrors the official report hier
                         }
                     )
                 else:
+                    observation_omitted = True
                     limitations.append("Source files were truncated by the observation budget.")
             markers = _call(action, "source_markers", (), limitations=limitations) or ()
             try:
@@ -805,6 +811,7 @@ def _extract(  # noqa: C901 - bounded traversal mirrors the official report hier
                     }
                 )
             if marker_details_truncated:
+                observation_omitted = True
                 limitations.append(
                     "Source marker source/SASS/PTX details were truncated by the "
                     "observation budget."
@@ -815,19 +822,16 @@ def _extract(  # noqa: C901 - bounded traversal mirrors the official report hier
                 except StopIteration:
                     pass
                 else:
+                    observation_omitted = True
                     limitations.append("Source markers were truncated by the observation budget.")
-        if actions_in_range < action_total or (
-            action_seen >= max_actions and range_index + 1 < bounded_range_total
-        ):
+        if actions_in_range < action_total:
             actions_truncated = True
-        if action_seen >= max_actions:
-            break
 
     if range_total > max_ranges:
         limitations.append(f"Ranges were truncated to {max_ranges} entries.")
     if actions_truncated:
         limitations.append(f"Actions were bounded to {max_actions} entries.")
-    if len(observations) >= max_observations:
+    if observation_omitted:
         limitations.append(f"Observations were bounded to {max_observations} entries.")
     return {
         "ok": True,
@@ -843,8 +847,7 @@ def _extract(  # noqa: C901 - bounded traversal mirrors the official report hier
                 range_total > max_ranges,
                 actions_truncated,
                 metrics_truncated,
-                rules_truncated,
-                len(observations) >= max_observations,
+                observation_omitted,
             )
         ),
         "limitations": list(dict.fromkeys(limitations)),

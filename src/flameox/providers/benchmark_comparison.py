@@ -6,7 +6,7 @@ from typing import Any
 
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 
-type AggregateSeries = dict[bytes, tuple[dict[str, Any], int | float, int]]
+type AggregateSeries = dict[bytes, tuple[dict[str, Any], int | Fraction, int]]
 
 
 def compare_series(

@@ -13,7 +13,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from flameox.sdk import observe, phase
+from flameox.sdk import observe, phase, torch_profiler
 
 
 @pytest.mark.e2e
@@ -22,7 +22,7 @@ def test_capture_analyzes_real_sdk_observations(tmp_path: Path) -> None:
     executable = str(Path(sys.executable).with_name("flameox"))
     environment = {**os.environ, "FLAMEOX_DATA_DIR": str(tmp_path / "evidence")}
     script = (
-        "from flameox.sdk import observe, phase\n"
+        "from flameox.sdk import observe, phase, torch_profiler\n"
         "with phase('compile'):\n"
         "    observe('compiled', duration_ns=12)\n"
         "observe('finished')\n"
@@ -125,3 +125,39 @@ def test_nested_observations_restore_the_enclosing_phase(names: list[str], fail:
         *(("flameox.phase.end", name) for name in reversed(names)),
         ("outside", None),
     ]
+
+
+@pytest.mark.integration
+@pytest.mark.optional
+@pytest.mark.requires_torch
+@pytest.mark.serial
+def test_workload_exception_preserves_its_partial_cpu_trace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    monkeypatch.setenv("FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT", str(tmp_path))
+    monkeypatch.setenv(
+        "FLAMEOX_TORCH_PROFILER_CONFIG",
+        json.dumps(
+            {
+                "mode": "sdk",
+                "activities": ["cpu"],
+                "schedule": {"wait": 0, "warmup": 1, "active": 3, "repeat": 1, "skip_first": 0},
+                "record_shapes": False,
+                "profile_memory": False,
+                "with_stack": False,
+                "with_flops": False,
+                "with_modules": False,
+            }
+        ),
+    )
+    failure = LookupError("workload stopped during recording")
+    with pytest.raises(LookupError) as caught, torch_profiler() as session:
+        session.step()
+        with session.phase("interrupted"):
+            torch.ones(1)
+            raise failure
+
+    assert caught.value is failure
+    trace = json.loads((tmp_path / "torch-trace-cycle-0000.json").read_bytes())
+    assert any(event.get("name") == "flameox.phase:interrupted" for event in trace["traceEvents"])

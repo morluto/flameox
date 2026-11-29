@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
@@ -327,6 +328,71 @@ def test_sarif_candidate_coordinates_resolve_within_each_native_run(tmp_path: Pa
             assert row["message"] == result["message"]["text"]
     finally:
         runtime.close()
+
+
+@settings(max_examples=30, deadline=None)
+@given(
+    st.sampled_from([None, 6]),
+    st.one_of(st.none(), st.integers(1, 10)),
+    st.one_of(st.none(), st.integers(1, 10)),
+    st.sampled_from([None, 5, 6, 7]),
+    st.booleans(),
+)
+@example(6, 4, 2, None, False)
+@example(6, 1, 2, 7, True)
+@example(None, 9, 3, None, False)
+@example(None, None, None, None, False)
+def test_sarif_projects_only_decodable_paths_and_ordered_regions(
+    line: int | None, start: int | None, end: int | None, last_line: int | None, invalid_utf8: bool
+) -> None:
+    with TemporaryDirectory() as directory:
+        artifact = Path(directory) / "native.sarif"
+        region = {
+            key: value
+            for key, value in (
+                ("startLine", line),
+                ("startColumn", start),
+                ("endColumn", end),
+                ("endLine", last_line),
+            )
+            if value is not None
+        }
+        uri = "bad%ff.py" if invalid_utf8 else "caf%C3%A9.py"
+        entry = {"physicalLocation": {"artifactLocation": {"uri": uri}, "region": region}}
+        run = {
+            "tool": {"driver": {"name": "scanner"}},
+            "results": [
+                {"message": {"text": "candidate"}, "locations": [entry]},
+                {
+                    "message": {"text": "sibling"},
+                    "locations": [
+                        {
+                            "physicalLocation": {
+                                "artifactLocation": {"uri": "sibling.py"},
+                                "region": {"startLine": 1},
+                            }
+                        }
+                    ],
+                },
+            ],
+        }
+        artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            result = runtime.analyze(
+                "inspect_performance_candidates", [PathSource(path=str(artifact))], {}
+            )
+        finally:
+            runtime.close()
+    if line is None:
+        ordered = not region
+    else:
+        ordered = (line, start or 1) <= (last_line or line, end or float("inf"))
+    valid = not invalid_utf8 and ordered
+    assert result["blocks"][0]["values"]["invalid_count"] == int(not valid)
+    rows = result["blocks"][1]["rows"]
+    assert result["blocks"][0]["values"]["result_count"] == 2
+    assert [row["relative_path"] for row in rows] == (["café.py"] if valid else []) + ["sibling.py"]
 
 
 @pytest.mark.parametrize("number", ["1e3", "1e10000"])

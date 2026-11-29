@@ -134,8 +134,8 @@ def pytest_sessionstart(session: object) -> None:
         _write({"event": "run_started", "run_started_at_ns": time.time_ns()})
 
 
-def pytest_collection_modifyitems(items: list[Any]) -> None:
-    for item in items:
+def pytest_collection_finish(session: Any) -> None:
+    for item in session.items:
         _write(
             {
                 "event": "test_collected",
@@ -145,8 +145,11 @@ def pytest_collection_modifyitems(items: list[Any]) -> None:
         )
 
 
+@pytest.hookimpl(tryfirst=True)  # type: ignore[untyped-decorator]
 def pytest_collectreport(report: Any) -> None:
-    if report.failed:
+    if report.failed and not getattr(report, "_flameox_collection_recorded", False):
+        # xdist serializes worker report attributes and replays the report on the controller.
+        report._flameox_collection_recorded = True
         _write(
             {
                 "event": "collection_error",

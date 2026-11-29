@@ -17,7 +17,7 @@ from pydantic import (
     model_validator,
 )
 
-from flameox.environment_policy import blocked_environment_override
+from flameox.environment_policy import blocked_environment_override, is_valid_environment_entry
 
 MAX_INPUTS = 32
 MAX_ROWS = 1_000
@@ -654,7 +654,7 @@ def _default_torch_activities() -> list[Literal["cpu", "cuda", "cuda_if_availabl
 class TorchProfilerCaptureArguments(StrictModel):
     activities: list[Literal["cpu", "cuda", "cuda_if_available"]] = Field(
         default_factory=_default_torch_activities,
-        description="Profiler activities to record; cuda_if_available falls back without error.",
+        description="Profiler activities. cuda_if_available uses CPU when CUDA is unavailable.",
         min_length=1,
         max_length=2,
     )
@@ -955,7 +955,7 @@ class ExperimentDesign(StrictModel):
 
 def _valid_environment(value: dict[str, str]) -> dict[str, str]:
     if any(
-        not key or len(key) > 256 or "\x00" in key + item or "=" in key or len(item) > 8192
+        not is_valid_environment_entry(key, item) or len(key) > 256 or len(item) > 8192
         for key, item in value.items()
     ):
         raise ValueError("environment overrides must be bounded names and values")
@@ -1031,7 +1031,7 @@ class AnalysisResult(StrictModel):
     blocks: list[EvidenceBlock] = Field(description="Bounded metrics and evidence tables.")
     coverage: Coverage
     truncation: Truncation | None = Field(
-        description="The terminating bound and next unread offset, or null when complete."
+        description="Bound and next unread offset, or null when no bound was reached."
     )
     limitations: list[str] = Field(
         description="Constraints on interpreting or generalizing the evidence."

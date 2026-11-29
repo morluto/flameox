@@ -216,7 +216,11 @@ the exact `next_page.environment` needed to open its alternate evidence store. A
 sets continuation to null and reports the exact preservation or rescue rerun because its scratch is
 released at exit. Scratch can be released immediately after preserved evidence is available.
 A changed input cannot reuse a continuation. Preview `offset` counts logical rows: text lines, JSONL
-records, CSV data records, Parquet records, and projected JSON entries.
+records, CSV data records, Parquet records, and projected JSON entries. Parquet map values appear as ordered arrays of
+key/value pairs, preserving repeated keys and null values.
+Parquet times of day and timestamps stored at nanosecond precision retain all nine fractional
+digits in generic previews and Nsight table rows. A timezone-aware timestamp includes its offset.
+Nanosecond durations use signed decimal strings counting nanoseconds. Null durations remain null.
 
 For oversized text lines, `preview_artifact` accepts the top-level
 `text_fragment_chars` field (1–4,096 decoded characters per fragment). It requires text sources,
@@ -243,6 +247,10 @@ JSONL rejects invalid Unicode. Native bytes remain authoritative.
 Decoded offsets must be integers within the available bounded population. Negative offsets and
 offsets at or beyond the end fail with `INVALID_INPUT`; they never use Python slicing semantics or
 produce empty complete evidence.
+
+A missing native stack or partial source document can leave coverage incomplete after all
+available rows were returned. In that case `truncation` and `continuation` are both null, and
+`limitations` identifies the missing evidence.
 
 Projection providers may expose a bounded prefix when their native reader cannot
 resume safely. Such results keep `coverage.complete=false`, identify
@@ -313,8 +321,9 @@ the structured result. Each execution identifies whether `returncode` belongs to
 collector, retains separate collector and workload executable SHA-256 identities, and leaves
 `workload_returncode` null for wrapped captures. Exit ownership is declared by each invocation
 builder: self-reporting workloads retain their observed exit even when they use a provider other
-than `direct`. A usable profile does not
-prove workload success. When retained, preserved stdout, stderr, and profiles
+than `direct`. Capture and oracle return codes preserve normal exit statuses and negative POSIX
+signal numbers. A null return code means the broker had no termination status to report.
+A usable profile does not prove workload success. When retained, preserved stdout, stderr, and profiles
 are individually selectable from `inspect_evidence`.
 The first declared case is the baseline. A case inherits the target argv when it omits `argv`, and
 its environment overrides the target environment. Each block randomizes case order from the
@@ -392,8 +401,12 @@ Relative override paths are relative to the setup/update working directory. Thes
 the selected user configuration; they do not establish whether project or administrator policy
 overrides that registration in a running client.
 OpenCode JSON/JSONC files retain their comments and unrelated settings while setup creates or
-updates the `mcp.flameox` entry. Ambiguous duplicate JSON or JSONC keys and configuration nesting beyond
-parser limits are rejected before provider preparation or writes.
+updates the `mcp.flameox` entry. OpenCode JSONC accepts JSON5 whitespace, including U+FEFF between
+tokens. Ambiguous duplicate JSON or JSONC keys and configuration nesting beyond
+parser limits are rejected before provider preparation or writes. Setup and update also validate
+the saved Flameox environment during planning, including dry runs. Names must be nonempty strings
+without `=` or NUL and values must be strings without NUL. This validation reports the configuration
+path and omits the environment values.
 `--timeout-seconds` accepts 1 through 3,600 and defaults to 1,800. Resolver,
 download, and compatibility failures retain bounded local uvx stderr. Setup verifies the base
 release even without optional providers. The release probe must return the planned version and

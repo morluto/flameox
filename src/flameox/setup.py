@@ -19,11 +19,13 @@ from tomlkit.items import InlineTable
 
 from flameox import __version__
 from flameox.atomic import atomic_write_text
+from flameox.canonical import unique_json_object
+from flameox.client_json import update_mcp_entry
 from flameox.command_binding import ExecutableResolver
+from flameox.environment_policy import is_valid_environment_entry
 from flameox.execution import ExecutionRequest, SubprocessBroker
 from flameox.filesystem import BoundedFileSystem
 from flameox.installation import verify_releases
-from flameox.opencode_config import update_mcp_entry
 from flameox.providers.availability import MANAGED_PROVIDER_EXTRAS
 from flameox.providers.environment import (
     DEFAULT_PREPARATION_TIMEOUT_SECONDS,
@@ -140,7 +142,10 @@ class ClientSetupPlan:
     @property
     def release_environment(self) -> tuple[Requirement, dict[str, str]]:
         document = _parse_client_configuration(self.client, self.path, self.content)
-        entry = document[self.client.server_section]["flameox"]
+        section = document.get(self.client.server_section)
+        entry = section.get("flameox") if isinstance(section, MutableMapping) else None
+        if not isinstance(entry, MutableMapping):
+            raise SetupFailure(f"Missing Flameox registration in {self.path}")
         command = _entry_command(self.client, entry)
         return _installed_launcher_requirement(command, self.path), _client_environment(
             self.client, self.path, entry
@@ -177,10 +182,13 @@ class ClientInstallation:
         return str(Version(next(iter(self.requirement.specifier)).version))
 
     def plan_update(self, version: str) -> ClientUpdatePlan:
-        document = deepcopy(self.document)
-        entry = document[self.client.server_section]["flameox"]
         extras = f"[{','.join(sorted(self.requirement.extras))}]" if self.requirement.extras else ""
-        requirement = f"flameox{extras}=={Version(version)}"
+        target = Version(version)
+        requirement = (
+            self.command_line[6]
+            if Version(self.version) == target
+            else f"flameox{extras}=={target}"
+        )
         updated = [*self.command_line]
         updated[6] = requirement
         action: Literal["update", "already_current"] = (
@@ -189,16 +197,17 @@ class ClientInstallation:
         if action == "already_current":
             content = self.original
         elif self.client is SetupClient.CODEX:
-            args = entry["args"]
+            document = deepcopy(self.document)
+            args = document[self.client.server_section]["flameox"]["args"]
             args[5] = requirement
             content = tomlkit.dumps(document)
-        elif self.client is SetupClient.OPENCODE:
-            content = update_mcp_entry(
-                self.original, self.client.server_section, {"command": updated}
-            )
         else:
-            entry["args"] = updated[1:]
-            content = f"{json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True)}\n"
+            fields: dict[str, object] = (
+                {"command": updated}
+                if self.client is SetupClient.OPENCODE
+                else {"args": updated[1:]}
+            )
+            content = update_mcp_entry(self.original, self.client.server_section, fields)
         return ClientUpdatePlan(
             ClientSetupPlan(self.client, self.path, action, True, self.original, content),
             self.version,
@@ -275,15 +284,6 @@ def _json_entry(client: SetupClient, command: str, args: list[str]) -> dict[str,
     return {"command": command, "args": args}
 
 
-def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate JSON object key")
-        result[key] = value
-    return result
-
-
 def _read_configuration(path: Path) -> str:
     with (
         BoundedFileSystem((path.parent,)).open_regular(path) as descriptor,
@@ -315,7 +315,7 @@ def _parse_client_configuration(
             if client is SetupClient.CODEX
             else json5.loads(source, allow_duplicate_keys=False)
             if client is SetupClient.OPENCODE
-            else json.loads(source, object_pairs_hook=_unique_json_object)
+            else json.loads(source, object_pairs_hook=unique_json_object)
         )
     except (ValueError, RecursionError, TOMLKitError) as error:
         raise SetupFailure(f"Could not read {client.display_name} configuration: {path}") from error
@@ -330,7 +330,8 @@ def _client_environment(client: SetupClient, path: Path, entry: Any) -> dict[str
     environment_key = "environment" if client is SetupClient.OPENCODE else "env"
     environment = entry.get(environment_key, {})
     if not isinstance(environment, MutableMapping) or not all(
-        isinstance(key, str) and isinstance(value, str) for key, value in environment.items()
+        isinstance(key, str) and isinstance(value, str) and is_valid_environment_entry(key, value)
+        for key, value in environment.items()
     ):
         raise SetupFailure(f"Invalid Flameox environment in {path}; repair it before preparation.")
     return dict(environment)
@@ -351,17 +352,18 @@ def _json_plan(
         )
     entry = _json_entry(client, command, args)
     existing = section.get("flameox")
-    if isinstance(existing, dict) and all(
-        type(existing.get(key)) is type(value) and existing[key] == value
-        for key, value in entry.items()
-    ):
-        return source, source or "", "already_current"
+    if isinstance(existing, dict):
+        _client_environment(client, path, existing)
+        if all(
+            type(existing.get(key)) is type(value) and existing[key] == value
+            for key, value in entry.items()
+        ):
+            return source, source or "", "already_current"
     action: Literal["create", "update"] = "update" if existing is not None else "create"
-    section["flameox"] = {**existing, **entry} if isinstance(existing, dict) else entry
-    if client is SetupClient.OPENCODE and source is not None:
-        content = update_mcp_entry(source, section_name, entry)
+    if source is None:
+        content = json.dumps({section_name: {"flameox": entry}}, indent=2, sort_keys=True) + "\n"
     else:
-        content = f"{json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True)}\n"
+        content = update_mcp_entry(source, section_name, entry)
     return source, content, action
 
 
@@ -380,10 +382,10 @@ def _codex_plan(
     entry = servers.get("flameox")
     expected = {"command": command, "args": args}
     if entry is not None:
-        if isinstance(entry, MutableMapping) and all(
-            entry.get(key) == value for key, value in expected.items()
-        ):
-            return source, source or "", "already_current"
+        if isinstance(entry, MutableMapping):
+            _client_environment(SetupClient.CODEX, path, entry)
+            if all(entry.get(key) == value for key, value in expected.items()):
+                return source, source or "", "already_current"
         action: Literal["create", "update", "already_current"] = "update"
     else:
         action = "create"
