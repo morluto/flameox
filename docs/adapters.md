@@ -242,7 +242,8 @@ ambiguous. These label-only inputs lack native type information for matching typ
 
 Numeric aggregation requires compatible semantic units. Providers normalize convertible units to
 one declared output unit before pooling and reject incompatible dimensions; for example, seconds
-and nanoseconds may become seconds, while bytes and elapsed time cannot share a CPU-hotspot total.
+and nanoseconds may become seconds, while bytes and elapsed time cannot share a CPU-hotspot total. Sampled time profiles require native weights for each stack.
+Count-only profiles may omit weights and then contribute one count per stack.
 Speedscope sample counts written with integral decimal or exponent notation retain their integer precision during aggregation.
 Fractional sampled weights are accumulated without intermediate rounding. Reordering samples
 therefore preserves frame and caller-edge totals.
