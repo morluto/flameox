@@ -9,7 +9,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import PathSource
+from flameox.runtime_contracts import PathSource, RuntimeFailure
 from flameox.source_files import NativeSource, sha256_file
 
 
@@ -134,3 +134,22 @@ def test_sanitizer_histogram_counts_records_beyond_the_retained_witnesses(
     ]
     assert result.rows_observed == len(kinds)
     assert result.complete is (len(kinds) <= cap)
+
+
+@pytest.mark.process
+def test_unknown_xml_encoding_returns_a_native_input_failure(tmp_path: Path) -> None:
+    artifact = tmp_path / "sanitizer.xml"
+    artifact.write_bytes(b'<?xml version="1.0" encoding="x-unknown"?><ComputeSanitizerOutput/>')
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.raises(
+            RuntimeFailure, match="Compute Sanitizer XML is unsupported or invalid"
+        ) as failure:
+            runtime.analyze(
+                "inspect_sanitizer_failures",
+                [PathSource(path=str(artifact), format="compute-sanitizer")],
+                {},
+            )
+        assert failure.value.code == "DECODE_FAILURE"
+    finally:
+        runtime.close()
