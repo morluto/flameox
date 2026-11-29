@@ -36,3 +36,20 @@
             (distinct (+ first-take (smaller second remaining)) (smaller (+ chunk second) limit))))
 (check-sat)
 (pop 1)
+
+; During setup, support bytes are written before the provider consumes its output budget.
+; After setup, only provider output above its budget may increase the scratch commitment.
+(declare-const support-size Int)
+(declare-const support-written Int)
+(declare-const output-limit Int)
+(declare-const output-written Int)
+(assert (and (>= support-size 0) (>= support-written 0) (<= support-written support-size)
+             (>= output-limit 0) (>= output-written 0)))
+(assert (=> (> output-written 0) (= support-written support-size)))
+(define-fun reserved () Int (+ support-size output-limit))
+(define-fun allocated () Int (+ support-written output-written))
+(define-fun committed () Int (+ allocated (positive-part (- reserved allocated))))
+(push 1)
+(assert (distinct committed (+ reserved (positive-part (- output-written output-limit)))))
+(check-sat)
+(pop 1)
