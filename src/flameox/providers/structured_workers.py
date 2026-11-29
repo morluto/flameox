@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from pathlib import Path
 from time import monotonic
 from typing import Any, Literal, cast
 
@@ -13,6 +12,7 @@ from flameox.workers.compute_sanitizer_contract import (
     ComputeSanitizerWorkerRequest,
 )
 from flameox.workers.harness import IsolatedWorkerHarness
+from flameox.workers.input_file import WorkerInputFile
 from flameox.workers.pstats_contract import PSTATS_WORKER, PstatsWorkerRequest
 from flameox.workers.v8_profiles_contract import (
     V8_PROFILE_WORKER,
@@ -44,9 +44,7 @@ class StructuredWorkerProviders:
             source = sources[0]
             return self._analyze_source(
                 operation,
-                source.path,
-                source.sha256,
-                source.format,
+                source,
                 arguments,
                 max_rows=max_rows,
                 timeout_seconds=timeout_seconds,
@@ -72,9 +70,7 @@ class StructuredWorkerProviders:
                 raise ProviderFailure("LIMIT_EXCEEDED", "V8 profile analysis exceeded its timeout.")
             analysis = self._analyze_source(
                 operation,
-                source.path,
-                source.sha256,
-                source.format,
+                source,
                 arguments,
                 max_rows=max_rows,
                 timeout_seconds=remaining_seconds,
@@ -117,9 +113,7 @@ class StructuredWorkerProviders:
     def _analyze_source(
         self,
         operation: str,
-        path: Path,
-        input_sha256: str,
-        format_name: str,
+        source: NativeSource,
         arguments: dict[str, object],
         *,
         max_rows: int,
@@ -127,6 +121,7 @@ class StructuredWorkerProviders:
         maximum_rss_bytes: int,
         maximum_output_bytes: int,
     ) -> ProviderAnalysis | None:
+        path, format_name = source.path, source.format
         if operation in {"rank_cpu_hotspots", "inspect_cpu_callers"} and format_name == "pstats":
             metric = str(arguments.get("metric") or "self_time_seconds")
             pstats_result = self.harness.run_typed_sync(
@@ -140,7 +135,9 @@ class StructuredWorkerProviders:
                         else None
                     ),
                     direction=cast(Any, arguments.get("direction", "both")),
-                    artifact_path=str(path),
+                    source=WorkerInputFile(
+                        path=str(path), sha256=source.sha256, byte_length=source.size_bytes
+                    ),
                     max_rows=max_rows,
                 ),
                 timeout_seconds=timeout_seconds,
@@ -184,8 +181,9 @@ class StructuredWorkerProviders:
                 V8_PROFILE_WORKER,
                 V8ProfileRequest(
                     profile_kind=profile_kind,
-                    artifact_path=str(path),
-                    artifact_id=input_sha256,
+                    source=WorkerInputFile(
+                        path=str(path), sha256=source.sha256, byte_length=source.size_bytes
+                    ),
                     max_nodes=_V8_MAX_NODES,
                     max_samples=_V8_MAX_SAMPLES,
                     max_rows=max_rows,
@@ -221,7 +219,9 @@ class StructuredWorkerProviders:
             sanitizer_result = self.harness.run_typed_sync(
                 COMPUTE_SANITIZER_WORKER,
                 ComputeSanitizerWorkerRequest(
-                    artifact_path=str(path),
+                    source=WorkerInputFile(
+                        path=str(path), sha256=source.sha256, byte_length=source.size_bytes
+                    ),
                     max_records=max_rows,
                     max_frames=max_rows,
                 ),
