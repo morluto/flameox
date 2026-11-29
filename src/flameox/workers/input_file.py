@@ -4,9 +4,8 @@ import hashlib
 import io
 from collections.abc import Buffer, Iterator
 from contextlib import ExitStack, contextmanager
-from enum import Enum, auto
 from pathlib import Path
-from typing import BinaryIO, Never
+from typing import BinaryIO
 
 from pydantic import Field
 
@@ -27,12 +26,6 @@ def _input_changed() -> DomainError:
     )
 
 
-class _InputState(Enum):
-    READING = auto()
-    VERIFIED = auto()
-    REJECTED = auto()
-
-
 class _VerifyingRawInput(io.RawIOBase):
     def __init__(self, file: io.FileIO, source: WorkerInputFile) -> None:
         super().__init__()
@@ -40,48 +33,35 @@ class _VerifyingRawInput(io.RawIOBase):
         self._remaining = source.byte_length
         self._expected_sha256 = source.sha256
         self._digest = hashlib.sha256()
-        self._state = _InputState.READING
+        self._verified = False
 
     def readable(self) -> bool:
         return True
 
     def readinto(self, buffer: Buffer) -> int:
         with memoryview(buffer).cast("B") as view:
-            if not view or self._state is _InputState.VERIFIED:
+            if not view or self._verified:
                 return 0
-            if self._state is _InputState.REJECTED:
-                raise _input_changed()
             try:
                 if self._remaining == 0:
                     if self._file.read(1) or self._digest.hexdigest() != self._expected_sha256:
-                        self._reject()
-                    self._state = _InputState.VERIFIED
+                        raise _input_changed()
+                    self._verified = True
                     return 0
                 destination = view[: self._remaining]
                 count = self._file.readinto(destination)
             except OSError as error:
-                self._reject(error)
+                raise _input_changed() from error
             if not count:
-                self._reject()
+                raise _input_changed()
             self._digest.update(destination[:count])
             self._remaining -= count
             return count
 
-    def _reject(self, cause: OSError | None = None) -> Never:
-        self._state = _InputState.REJECTED
-        raise _input_changed() from cause
-
-
-def _verify_remaining_input(stream: BinaryIO) -> None:
-    while stream.read(1024 * 1024):
-        pass
-
 
 @contextmanager
-def open_verified_worker_input(
-    source: WorkerInputFile, *, verify_on_error: tuple[type[Exception], ...] = ()
-) -> Iterator[BinaryIO]:
-    """Verify unread bytes at normal exit or before reporting a selected decoder error."""
+def open_verified_worker_input(source: WorkerInputFile) -> Iterator[BinaryIO]:
+    """Allow a successful read only after checking the admitted length and digest."""
     path = Path(source.path)
     with ExitStack() as opened:
         try:
@@ -92,9 +72,7 @@ def open_verified_worker_input(
         except (DomainError, OSError) as error:
             raise _input_changed() from error
         with io.BufferedReader(_VerifyingRawInput(file, source)) as stream:
-            try:
-                yield stream
-            except verify_on_error:
-                _verify_remaining_input(stream)
-                raise
-            _verify_remaining_input(stream)
+            yield stream
+            # A row limit may leave an unparsed tail. Verify its bytes before returning.
+            while stream.read(1024 * 1024):
+                pass

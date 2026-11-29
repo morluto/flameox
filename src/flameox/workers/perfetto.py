@@ -184,9 +184,7 @@ def _verified_processor(request: PerfettoWorkerRequest) -> Iterator[Any]:
         else:
             os.environ["PATH"] = os.fsdecode(bytes.fromhex(request.reader.search_path_hex))
         with ExitStack() as processes:
-            with open_verified_worker_input(
-                request.source, verify_on_error=(TraceProcessorException,)
-            ) as stream:
+            with open_verified_worker_input(request.source) as stream:
                 binding = resolver.revalidate(request.reader.executable)
                 if os.name == "posix":
                     endpoint = processes.enter_context(
