@@ -84,6 +84,12 @@ cannot commit a binding. The generated request test pauses the real executable
 verification, cancels via the caller task or scope, and checks shutdown and the
 preserved prior binding.
 
+The [capture release model](../tests/proofs/capture_release.smt2) checks that
+after cancellation the capture retains its reservation until the state boundary
+allows cleanup. The generated capture test sends repeated caller cancellations
+while a sibling request owns the boundary, then verifies that a new capture
+can use the released budget and shutdown removes the scratch directory.
+
 The [group settlement model](../tests/proofs/process_group_settlement.smt2) checks
 that a graceful root exit or a pending signal alone cannot yield complete cleanup.
 The broker test reparents a group member between polls and generates root exit statuses.

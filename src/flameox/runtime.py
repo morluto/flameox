@@ -99,7 +99,7 @@ from flameox.repository import (
     RepositoryError,
     evidence_source,
 )
-from flameox.request_work import run_joined_thread
+from flameox.request_work import run_joined_thread, run_required_cleanup
 from flameox.runtime_contracts import (
     MAX_INPUTS,
     MAX_ROWS,
@@ -3101,8 +3101,9 @@ class AnalysisRuntime:
             yield root
             failed = False
         finally:
-            with anyio.CancelScope(shield=True):
-                await self.run_in_request(partial(self._release_capture_scope, root, failed))
+            await run_required_cleanup(
+                lambda: self.run_in_request(partial(self._release_capture_scope, root, failed))
+            )
 
     def _release_capture_scope(self, root: Path, failed: bool) -> None:
         if failed:
