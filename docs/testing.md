@@ -56,6 +56,10 @@ tests connect that model to the worker and runtime. The architecture CI job also
 The Perfetto allocation proof checks the empty aggregate and each additional slice argument.
 Given SQL integer extrema that ignore nulls, the projection reports a byte count exactly when
 all observed counts agree. The trace tests exercise that assumption with the native reader.
+The [process group model](../tests/proofs/perfetto_process_group.smt2) checks the
+broker's cleanup after a worker exits. Generated POSIX tests kill a Perfetto worker
+between process samples and also exercise a request timeout. The model assumes
+the kernel delivers the group signal and the decoder inherits its worker's group.
 
 For a fixed inventory and predicate, the pagination proof checks the initial state and each
 scan transition. The emitted count stays within capacity and equals the number of matches

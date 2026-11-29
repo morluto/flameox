@@ -198,6 +198,9 @@ spans and slices match when their intervals overlap. Perfetto counts matching ro
 verifies the length and digest of the native trace as it streams it to Trace Processor.
 Trace Processor selection and its forwarded `PATH` are bound at admission. The worker
 checks the admitted executable before launch and again before accepting query results.
+On POSIX the decoder joins the broker's process group. The worker connects to the
+loopback listener opened by the decoder process family. It keeps using Perfetto's
+Python API for parsing and queries.
 For PyTorch, `source_slice_count` counts all positive-duration slices and `pytorch_event_count`
 counts the subset matching the PyTorch selection. `Bytes` and `Allocation Bytes` are alternative
 spellings of a slice allocation. Matching values contribute one signed byte count. Conflicting

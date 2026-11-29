@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Generator, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Any, BinaryIO
 
 from flameox.command_binding import ExecutableResolver
@@ -22,6 +22,7 @@ from flameox.workers.perfetto_contract import (
     PerfettoWorkerRequest,
     PerfettoWorkerResult,
 )
+from flameox.workers.perfetto_process import trace_processor_endpoint
 from flameox.workers.protocol import (
     WorkerApplication,
     WorkerFailureKind,
@@ -158,7 +159,6 @@ def _verified_processor(request: PerfettoWorkerRequest) -> Iterator[Any]:
             # The constructor closes its subprocess when parsing raises this type.
             raise TraceProcessorException(error.message) from error
 
-    processor: Any | None = None
     resolver = ExecutableResolver()
     previous_path = os.environ.get("PATH")
     try:
@@ -166,19 +166,27 @@ def _verified_processor(request: PerfettoWorkerRequest) -> Iterator[Any]:
             os.environ.pop("PATH", None)
         else:
             os.environ["PATH"] = os.fsdecode(bytes.fromhex(request.reader.search_path_hex))
-        with open_verified_worker_input(request.source) as stream:
-            binding = resolver.revalidate(request.reader.executable)
-            processor = TraceProcessor(
-                trace=trace_chunks(stream),
-                config=TraceProcessorConfig(
-                    bin_path=str(binding.invocation_path),
-                    fetch_latest_trace_processor=False,
-                    load_timeout=30,
-                    unique_port=True,
-                ),
-            )
-        yield processor
-        resolver.revalidate(binding)
+        with ExitStack() as processes:
+            with open_verified_worker_input(request.source) as stream:
+                binding = resolver.revalidate(request.reader.executable)
+                if os.name == "posix":
+                    endpoint = processes.enter_context(
+                        trace_processor_endpoint(binding.invocation_path)
+                    )
+                    processor = TraceProcessor(trace=trace_chunks(stream), addr=endpoint)
+                else:
+                    processor = TraceProcessor(
+                        trace=trace_chunks(stream),
+                        config=TraceProcessorConfig(
+                            bin_path=str(binding.invocation_path),
+                            fetch_latest_trace_processor=False,
+                            load_timeout=30,
+                            unique_port=True,
+                        ),
+                    )
+                processes.callback(processor.close)
+            yield processor
+            resolver.revalidate(binding)
     except (TraceProcessorException, OSError, ValueError, RuntimeError) as exc:
         if isinstance(exc, TraceProcessorException) and isinstance(exc.__cause__, DomainError):
             raise exc.__cause__ from None
@@ -187,14 +195,10 @@ def _verified_processor(request: PerfettoWorkerRequest) -> Iterator[Any]:
             f"Perfetto Trace Processor failed: {type(exc).__name__}",
         ) from exc
     finally:
-        try:
-            if processor is not None:
-                processor.close()
-        finally:
-            if previous_path is None:
-                os.environ.pop("PATH", None)
-            else:
-                os.environ["PATH"] = previous_path
+        if previous_path is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = previous_path
 
 
 def _query(request: PerfettoWorkerRequest) -> PerfettoWorkerResult:

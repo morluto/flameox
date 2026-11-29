@@ -4,10 +4,14 @@ import json
 import os
 import shlex
 import shutil
+import sys
+from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+import psutil
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
@@ -539,4 +543,66 @@ def test_perfetto_binds_reader_before_projection(change: str, tag: int) -> None:
                 analyze()
             assert failure.value.code == "UNAVAILABLE_CAPABILITY"
         finally:
+            runtime.close()
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Exercises POSIX process sessions")
+@pytest.mark.parametrize("failure_mode", ["worker-crash", "request-timeout"])
+@settings(max_examples=3, deadline=None)
+@given(delay_ms=st.integers(0, 30))
+def test_trace_processor_is_settled_when_its_request_fails(
+    failure_mode: str, delay_ms: int
+) -> None:
+    pytest.importorskip("perfetto")
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        pid_path = root / "processor.pid"
+        executable = root / "trace_processor"
+        executable.write_text(
+            f"#!{sys.executable}\n"
+            "import os, time\n"
+            "from pathlib import Path\n"
+            "import psutil\n"
+            "parent = psutil.Process(os.getppid())\n"
+            "assert 'flameox.workers.perfetto' in parent.cmdline()\n"
+            f"Path({str(pid_path)!r}).write_text(str(os.getpid()))\n"
+            f"time.sleep({delay_ms} / 1000)\n"
+            + ("parent.kill()\n" if failure_mode == "worker-crash" else "")
+            + "time.sleep(30)\n"
+        )
+        executable.chmod(0o755)
+        patch.setenv("FLAMEOX_TRACE_PROCESSOR", str(executable))
+        artifact = root / "trace.json"
+        artifact.write_text('{"traceEvents":[]}')
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        # Keep the entire startup and failure between periodic process scans.
+        runtime.workers.runtime = replace(
+            runtime.workers.runtime, resource_sampling_interval_ms=10_000
+        )
+        timed_out = failure_mode == "request-timeout"
+
+        def surviving_processor() -> psutil.Process | None:
+            try:
+                process = psutil.Process(int(pid_path.read_text()))
+                return process if str(executable) in process.cmdline() else None
+            except (FileNotFoundError, psutil.NoSuchProcess):
+                return None
+
+        try:
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze(
+                    "summarize_trace",
+                    [PathSource(path=str(artifact), format="chrome-trace")],
+                    {},
+                    limits=RequestLimits(timeout_seconds=4 if timed_out else 15),
+                )
+            assert failure.value.code == ("EXECUTION_FAILURE" if timed_out else "DECODE_FAILURE")
+            assert pid_path.exists()
+            assert surviving_processor() is None
+        finally:
+            if process := surviving_processor():
+                with suppress(psutil.NoSuchProcess):
+                    process.kill()
             runtime.close()
