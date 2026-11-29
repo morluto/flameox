@@ -128,7 +128,12 @@ class IsolatedWorkerHarness:
     @contextmanager
     def _job_scope(self, name: str) -> Iterator[Path]:
         job_root = self._job_root(name)
-        job_root.mkdir(parents=True, exist_ok=False)
+        try:
+            job_root.mkdir(parents=True, exist_ok=False)
+        except OSError as error:
+            raise DomainError(
+                ErrorCode.IO_FAILURE, f"Could not prepare the {name} worker request."
+            ) from error
         try:
             yield job_root
         finally:
@@ -144,9 +149,14 @@ class IsolatedWorkerHarness:
         maximum_rss_bytes: int | None,
         maximum_writable_growth_bytes: int | None,
     ) -> ResponseT:
-        request_path, response_path, request_id = self._prepare_request(
-            definition, request, job_root
-        )
+        try:
+            request_path, response_path, request_id = self._prepare_request(
+                definition, request, job_root
+            )
+        except OSError as error:
+            raise DomainError(
+                ErrorCode.IO_FAILURE, f"Could not prepare the {definition.name} worker request."
+            ) from error
         outcome = self.broker.run_sync(
             self._execution_request(
                 definition.module,
