@@ -40,9 +40,19 @@ def _array_rows(events: Iterator[Event]) -> Iterator[dict[str, Any]]:
         yield value if isinstance(value, dict) else {"value": value}
 
 
-def _number_events(stream: BinaryIO) -> Iterator[Event]:
+def _preview_events(stream: BinaryIO) -> Iterator[Event]:
     # The float-mode backend also restricts integer tokens to machine width.
+    objects: list[set[str]] = []
     for event, value in ijson.basic_parse(stream):
+        if event == "start_map":
+            objects.append(set())
+        elif event == "map_key":
+            if value in objects[-1]:
+                raise ValueError("Duplicate JSON object key")
+            objects[-1].add(value)
+        elif event == "end_map":
+            objects.pop()
+
         if isinstance(value, Decimal):
             value = float(value)
             if not math.isfinite(value):
@@ -53,7 +63,7 @@ def _number_events(stream: BinaryIO) -> Iterator[Event]:
 def iter_json_rows(path: Path) -> Iterator[dict[str, Any]]:
     """Stream array elements, object sections, or a scalar root in document order."""
     with open_binary(path) as stream:
-        events = _number_events(stream)
+        events = _preview_events(stream)
         first = next(events)
         if first[0] == "start_array":
             yield from _array_rows(events)
