@@ -262,7 +262,7 @@ def main() -> int:
             handler=_handle,
             invalid_failure=WorkerFailureKind.INPUT_MALFORMED,
             invalid_message="Compute Sanitizer XML is unsupported or invalid",
-            caught=(OSError, ET.ParseError, ValueError, KeyError, TypeError),
+            caught=(OSError, ET.ParseError, ValueError, LookupError, TypeError),
         )
     )
 

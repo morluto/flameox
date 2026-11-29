@@ -57,7 +57,8 @@ durable SHA-256 identity derived from the canonical manifest body.
 Direct Python callers close the runtime after their requests settle. Closing expires its handles
 and rescue receipts and releases its scratch. Further requests on the same runtime return
 `SESSION_CLOSED`. Create another runtime pointed at the same repository to read durable evidence.
-Closing during a serialized request or a reserved capture returns `SESSION_BUSY`. Finish or
+Closing during a serialized request, reserved capture, or provider preparation returns
+`SESSION_BUSY`. Concurrent preparations retain scratch until the last one settles. Finish or
 cancel the work and close again. A failed filesystem cleanup can also be retried.
 
 ## Package boundaries

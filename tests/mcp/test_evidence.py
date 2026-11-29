@@ -180,6 +180,18 @@ def test_mcp_rescue_returns_a_restart_safe_next_page(tmp_path: Path, mode: str) 
             assert rescued.is_error is False
             next_page = rescued.structured_content["next_page"]
             (store / "repository.json").unlink(missing_ok=True)
+            if mode == "unpreserved":
+                churn = tmp_path / "churn.txt"
+                for index in range(64):
+                    churn.write_text(str(index))
+                    fresh = await client.call_tool(
+                        "preview_artifact", {"sources": [{"path": str(churn)}]}
+                    )
+                    assert not fresh.is_error
+                expired = await client.call_tool(
+                    "preserve_evidence", {"analysis_id": captured.structured_content["analysis_id"]}
+                )
+                assert expired.structured_content["code"] == "EXPIRED_SESSION_ANALYSIS"
             repeated = await client.call_tool(
                 "rescue_evidence",
                 {
