@@ -101,6 +101,7 @@ def test_sdk_applies_integral_json_benchmark_controls(samples: int, threads: int
         ):
             torch_benchmark("host", workload)
         (host,) = json.loads(output.read_bytes())["benchmarks"]
+    assert host["intra_op_threads"] == threads
     assert observed_threads == {threads}
     assert host["measurement_clock"] == "host_monotonic"
     assert host["synchronization"] == (
@@ -144,6 +145,56 @@ def test_host_samples_include_work_completed_at_the_accelerator_barrier(
     assert min(series["samples"]) >= 1_000_000_000
 
 
+@pytest.mark.parametrize("backend", ["cuda", "hip"])
+def test_event_series_uses_the_active_backend_and_requested_threads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    torch = pytest.importorskip("torch")
+    output = tmp_path / "samples.json"
+    prior = torch.get_num_threads()
+    threads = 2 if prior == 1 else 1
+    monkeypatch.setenv("FLAMEOX_BENCHMARK_OUTPUT", str(output))
+    monkeypatch.setenv(
+        "FLAMEOX_TORCH_BENCHMARK_CONFIG",
+        json.dumps(
+            {
+                "cuda_event_timing": True,
+                "min_run_time_seconds": 0.001,
+                "num_threads": threads,
+                "max_samples": 1,
+            }
+        ),
+    )
+
+    # ROCm and CUDA share the torch.cuda event API. Supply only the device side
+    # so the real Timer and thread-setting behavior also run on CPU-only hosts.
+    class Event:
+        def __init__(self, *, enable_timing: bool) -> None:
+            pass
+
+        def record(self) -> None:
+            pass
+
+        def elapsed_time(self, end: Event) -> float:
+            return 0.125
+
+    monkeypatch.setattr(torch.version, "hip", "6.0" if backend == "hip" else None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    seen: set[int] = set()
+    torch_benchmark("op", lambda: seen.add(torch.get_num_threads()))
+    host, device = json.loads(output.read_bytes())["benchmarks"]
+    assert seen == {threads}
+    assert torch.get_num_threads() == prior
+    assert host["intra_op_threads"] == device["intra_op_threads"] == threads
+    assert device["measurement_clock"] == f"{backend}_event"
+    assert device["name"] == f"op.{backend}_event"
+    assert device["device"]["type"] == backend
+
+
 def test_torch_benchmark_records_distinct_host_and_cuda_event_series(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -169,6 +220,8 @@ def test_torch_benchmark_records_distinct_host_and_cuda_event_series(
         ),
     )
 
+    prior_threads = torch.get_num_threads()
+    observed_threads: set[int] = set()
     device_index = torch.cuda.current_device()
     device = torch.device("cuda", device_index)
     with torch.cuda.device(device):
@@ -177,9 +230,11 @@ def test_torch_benchmark_records_distinct_host_and_cuda_event_series(
         result = torch.empty((256, 256), device=device)
 
         def operation() -> None:
+            observed_threads.add(torch.get_num_threads())
             torch.mm(left, right, out=result)
 
         operation()
+        observed_threads.clear()
         torch.cuda.synchronize()
         expected_stream = str(torch.cuda.current_stream().cuda_stream)
 
@@ -195,19 +250,23 @@ def test_torch_benchmark_records_distinct_host_and_cuda_event_series(
     assert len(document["benchmarks"]) == 2
 
     host, cuda_event = document["benchmarks"]
+    assert observed_threads == {1}
+    assert torch.get_num_threads() == prior_threads
+    assert host["intra_op_threads"] == cuda_event["intra_op_threads"] == 1
     assert host["name"] == "cuda.matmul"
     assert host["measurement_clock"] == "host_monotonic"
     assert host["synchronization"] == "device_synchronize"
     assert host["scope"] == "operator"
     assert host["device"] is None
 
-    assert cuda_event["name"] == "cuda.matmul.cuda_event"
-    assert cuda_event["measurement_clock"] == "cuda_event"
+    backend = "hip" if torch.version.hip else "cuda"
+    assert cuda_event["name"] == f"cuda.matmul.{backend}_event"
+    assert cuda_event["measurement_clock"] == f"{backend}_event"
     assert cuda_event["synchronization"] == "device_synchronize"
     assert cuda_event["scope"] == "device"
     assert cuda_event["loop_count"] == 1
     assert cuda_event["device"] == {
-        "type": "cuda",
+        "type": backend,
         "index": device_index,
         "stream": expected_stream,
     }
