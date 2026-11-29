@@ -59,7 +59,6 @@ from flameox.providers.benchmarks import BenchmarkProvider
 from flameox.providers.capture import (
     CaptureInvocation,
     build_capture_invocation,
-    materialize_capture_support,
     resolve_capture_artifacts,
 )
 from flameox.providers.contracts import (
@@ -1073,9 +1072,8 @@ class AnalysisRuntime:
                     // (24 * total * (1 + has_oracle)),
                 )
                 self._reserve_capture_capacity(
-                    total,
+                    bound_captures,
                     request_scratch=request_scratch,
-                    provider_id=target.provider_id,
                     full_output=full_output,
                     full_oracle_output=has_oracle and full_oracle_output,
                     limits=selected_limits,
@@ -1083,7 +1081,7 @@ class AnalysisRuntime:
                 request_scratch.mkdir()
                 for item in bound_captures:
                     item.directory.mkdir()
-                    materialize_capture_support(target.provider_id, item.directory)
+                    item.invocation.prepare_support()
                 return bound_captures
 
             bound_captures = await self.run_in_request(admit)
@@ -1864,19 +1862,23 @@ class AnalysisRuntime:
 
     def _reserve_capture_capacity(
         self,
-        total: int,
+        captures: Sequence[BoundCapture],
         *,
         request_scratch: Path,
-        provider_id: str,
         full_output: bool,
         full_oracle_output: bool,
         limits: RequestLimits,
     ) -> None:
-        provider_files = 2 if provider_id == "coverage" else int(provider_id != "direct")
-        files_per_capture = 2 * int(full_output) + provider_files + 2 * int(full_oracle_output)
-        bounded_outputs = int(full_output) + int(provider_id != "direct") + int(full_oracle_output)
-        reserved_bytes = total * bounded_outputs * limits.max_output_bytes
-        reserved_files = total * files_per_capture
+        stream_pairs = len(captures) * (int(full_output) + int(full_oracle_output))
+        reserved_bytes = stream_pairs * limits.max_output_bytes
+        reserved_files = 2 * stream_pairs
+        for capture in captures:
+            invocation = capture.invocation
+            if invocation.artifacts:
+                reserved_bytes += limits.max_output_bytes
+                reserved_files += len(invocation.artifacts)
+            reserved_bytes += sum(len(content) for _, content in invocation.support_files)
+            reserved_files += len(invocation.support_files)
         self._prune_scratch(reserved_bytes=reserved_bytes, reserved_files=reserved_files)
         self._capture_reservations[request_scratch] = (reserved_bytes, reserved_files)
 
