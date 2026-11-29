@@ -422,6 +422,8 @@ overrides that registration in a running client.
 Setup and update check the transport of the active Flameox registration for all supported
 clients. Move or remove a remote registration before configuring a local launcher under the same
 name. The check recognizes the client-specific transport fields and both OpenCode layouts.
+Setup and update use the client's document grammar when editing individual keys and values.
+Strict JSON clients accept literal Unicode line and paragraph separators inside strings.
 OpenCode JSON/JSONC files retain their comments and unrelated settings while setup creates or
 updates the active registration. Setup and update recognize both `mcp.flameox` (V1) and
 `mcp.servers.flameox` (V2). Fresh profiles use the V1-compatible form. A profile with both
