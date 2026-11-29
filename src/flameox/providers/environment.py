@@ -9,7 +9,7 @@ from typing import Literal
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
-from packaging.version import InvalidVersion, Version
+from packaging.version import Version
 
 from flameox import __version__
 from flameox.providers.availability import (
@@ -105,23 +105,23 @@ def active_provider_status(providers: list[str]) -> ProviderActivation:
         advertised = {canonicalize_name(name) for name in metadata.get_all("Provides-Extra") or []}
         if not extras.issubset(advertised):
             return ProviderActivation.UNKNOWN
-        requirements = [Requirement(item) for item in distribution.requires or []]
+        requirements = distribution.requires or []
         status = ProviderActivation.READY if requirements else ProviderActivation.UNKNOWN
-        for requirement in requirements:
-            if requirement.marker is not None and not any(
-                requirement.marker.evaluate({"extra": extra}) for extra in extras | {""}
-            ):
-                continue
+        for text in requirements:
             try:
+                requirement = Requirement(text)
+                if requirement.marker is not None and not any(
+                    requirement.marker.evaluate({"extra": extra}) for extra in extras | {""}
+                ):
+                    continue
                 dependency = importlib.metadata.distribution(requirement.name)
                 version = Version(dependency.metadata.get("Version") or "")
+                if not requirement.specifier.contains(version, prereleases=True):
+                    return ProviderActivation.RESTART_REQUIRED
             except importlib.metadata.PackageNotFoundError:
                 return ProviderActivation.RESTART_REQUIRED
-            except InvalidVersion:
+            except ValueError:
                 status = ProviderActivation.UNKNOWN
-                continue
-            if not requirement.specifier.contains(version, prereleases=True):
-                return ProviderActivation.RESTART_REQUIRED
         return status
     except (importlib.metadata.PackageNotFoundError, ValueError):
         return ProviderActivation.UNKNOWN

@@ -22,7 +22,7 @@ from flameox.providers.preparation import PY_SPY_VERSION
 
 
 def _install_metadata(root: Path, name: str, version: str | None, fields: list[str]) -> None:
-    info = root / f"{name}-{version or '0'}.dist-info"
+    info = root / f"{name}-0.dist-info"
     info.mkdir()
     headers = ["Metadata-Version: 2.3", f"Name: {name}"]
     if version is not None:
@@ -65,13 +65,20 @@ def test_active_environment_requires_the_release_extra_and_matching_dependencies
 
 
 @given(
-    versions=st.lists(st.sampled_from([None, "", "bad", "0", "1"]), min_size=1, max_size=3),
+    versions=st.lists(
+        st.sampled_from([None, "", "bad", "long", "bad-requirement", "0", "1"]),
+        min_size=1,
+        max_size=3,
+    ),
     constrained=st.booleans(),
 )
 @example(versions=[""], constrained=False)
 @example(versions=["bad"], constrained=False)
 @example(versions=["bad"], constrained=True)
 @example(versions=["bad", None], constrained=True)
+@example(versions=["long", None], constrained=True)
+@example(versions=[None, "long"], constrained=True)
+@example(versions=["bad-requirement", None], constrained=True)
 def test_active_dependencies_distinguish_invalid_metadata_from_a_known_mismatch(
     versions: list[str | None], constrained: bool
 ) -> None:
@@ -80,15 +87,29 @@ def test_active_dependencies_distinguish_invalid_metadata_from_a_known_mismatch(
         fields = ["Provides-Extra: memory"]
         for i, version in enumerate(versions):
             name = f"flameox_audit_dep{i}"
+            if version == "bad-requirement":
+                fields.append(f"Requires-Dist: {name}>=unusable")
+                continue
             fields.append(f"Requires-Dist: {name}{'>=1' if constrained else ''}; extra == 'memory'")
             if version is not None:
-                _install_metadata(root, name, version or None, [])
+                # Metadata is read from the header, not the dist-info filename.
+                header = (
+                    "9" * (sys.int_info.str_digits_check_threshold + 1)
+                    if version == "long"
+                    else version
+                )
+                _install_metadata(root, name, header or None, [])
         _install_metadata(root, "flameox", __version__, fields)
         patch.syspath_prepend(directory)
-        observed = active_provider_status(["memray"])
+        prior_limit = sys.get_int_max_str_digits()
+        try:
+            sys.set_int_max_str_digits(sys.int_info.str_digits_check_threshold)
+            observed = active_provider_status(["memray"])
+        finally:
+            sys.set_int_max_str_digits(prior_limit)
     if None in versions or (constrained and "0" in versions):
         assert observed is ProviderActivation.RESTART_REQUIRED
-    elif "" in versions or "bad" in versions:
+    elif {"", "bad", "long", "bad-requirement"}.intersection(versions):
         assert observed is ProviderActivation.UNKNOWN
     else:
         assert observed is ProviderActivation.READY
@@ -98,17 +119,30 @@ def test_active_dependencies_distinguish_invalid_metadata_from_a_known_mismatch(
 @pytest.mark.process
 @pytest.mark.skipif(os.name == "nt", reason="POSIX launcher fixture")
 @pytest.mark.parametrize(
-    ("advertises_extra", "initial_status", "necessity"),
-    [(True, "restart_required", "required"), (False, "unknown", "conditional")],
+    ("advertises_extra", "unusable_dependency", "initial_status", "necessity"),
+    [
+        (True, False, "restart_required", "required"),
+        (False, False, "unknown", "conditional"),
+        (True, True, "restart_required", "required"),
+    ],
 )
 def test_stdio_reconnect_preserves_server_limits_and_activates_prepared_dependencies(
-    tmp_path: Path, advertises_extra: bool, initial_status: str, necessity: str
+    tmp_path: Path,
+    advertises_extra: bool,
+    unusable_dependency: bool,
+    initial_status: str,
+    necessity: str,
 ) -> None:
     initial, prepared = tmp_path / "initial", tmp_path / "prepared"
     initial.mkdir()
     prepared.mkdir()
     requirements = ["Provides-Extra: memory", "Requires-Dist: flameox-reconnect-dep>=1"]
-    _install_metadata(initial, "flameox", __version__, requirements if advertises_extra else [])
+    active_requirements = requirements.copy() if advertises_extra else []
+    if unusable_dependency:
+        active_requirements.insert(0, "Requires-Dist: flameox-unusable-dep>=1")
+        version = "9" * (sys.int_info.str_digits_check_threshold + 1)
+        _install_metadata(initial, "flameox_unusable_dep", version, [])
+    _install_metadata(initial, "flameox", __version__, active_requirements)
     _install_metadata(prepared, "flameox", __version__, requirements)
     _install_metadata(prepared, "flameox_reconnect_dep", "1", [])
     artifact = tmp_path / "rows.json"
@@ -136,6 +170,7 @@ def test_stdio_reconnect_preserves_server_limits_and_activates_prepared_dependen
             env={
                 "PATH": str(tmp_path) + os.pathsep + os.environ.get("PATH", ""),
                 "PYTHONPATH": str(initial),
+                "PYTHONINTMAXSTRDIGITS": str(sys.int_info.str_digits_check_threshold),
                 "FLAMEOX_DATA_DIR": str(tmp_path / "store"),
             },
         )

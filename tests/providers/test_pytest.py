@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 import sys
 import venv
 from itertools import product
@@ -26,10 +27,28 @@ from flameox.runtime_contracts import (
 
 
 @pytest.mark.process
-def test_pytest_capture_checks_the_exact_workload_interpreter_dependency(tmp_path: Path) -> None:
+@pytest.mark.parametrize("has_unusable_release", [False, True], ids=["missing", "unusable-version"])
+def test_pytest_capture_checks_the_exact_workload_interpreter_dependency(
+    tmp_path: Path, has_unusable_release: bool
+) -> None:
     environment = tmp_path / "without-pytest"
     venv.EnvBuilder(with_pip=False).create(environment)
     python = environment / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    if has_unusable_release:
+        site = Path(
+            subprocess.check_output(
+                [str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                text=True,
+                timeout=10,
+            ).strip()
+        )
+        (site / "pytest.py").write_text("# importable workload fixture\n")
+        metadata = site / "pytest-0.dist-info"
+        metadata.mkdir()
+        version = "9" * (sys.int_info.str_digits_check_threshold + 1)
+        (metadata / "METADATA").write_text(
+            f"Metadata-Version: 2.3\nName: pytest\nVersion: {version}\n"
+        )
     marker = tmp_path / "collected"
     test_file = tmp_path / "test_marker.py"
     test_file.write_text(
@@ -58,7 +77,12 @@ def test_pytest_capture_checks_the_exact_workload_interpreter_dependency(tmp_pat
         finally:
             runtime.close()
 
-    anyio.run(exercise)
+    prior_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(sys.int_info.str_digits_check_threshold)
+        anyio.run(exercise)
+    finally:
+        sys.set_int_max_str_digits(prior_limit)
 
 
 @pytest.mark.process
