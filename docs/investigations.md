@@ -90,8 +90,10 @@ enough remaining points is inconclusive. Benchmark comparison returns a typed `L
 when pooled totals or derived ratios exceed the finite numeric range. Reordering samples or
 splitting one series into repeated trials with the same identity preserves its mean and ratio. Integer samples from
 Flameox benchmark exports and pyperf keep exact sums through aggregation, including byte and
-count measurements above the JSON safe-integer range. Fractional per-loop byte and count
-measurements in pyperf exports retain their native values in sample rows and pooled comparisons.
+count measurements above the JSON safe-integer range. An integral mean that binary64 would round
+is returned as an exact decimal string, including for mixed integer and floating-point samples.
+Fractional per-loop byte and count measurements in pyperf exports retain their native values in
+sample rows and pooled comparisons.
 
 For a PyTorch benchmark capture, the SDK validates the advertised limits before invoking the
 measured callable. Duplicate configuration keys are invalid even when both values agree.
