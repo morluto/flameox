@@ -153,6 +153,9 @@ Nsight Systems CUDA runtime, driver, and synchronization tables feed `summarize_
 `inspect_gpu_launches` selects device kernel and memory activity; CUDA API calls and profiler overhead
 cannot establish that a GPU launch occurred. The native `CUPTI_ACTIVITY_KIND_*` table family
 contains both host and device evidence and must not be selected as one accelerator population.
+Lifecycle rows include session start, thread scheduling, and GPU context switches. Device inventory,
+target environment, process and thread names, and process streams are available in the general trace
+summary. See the [Nsight Systems export schema](https://docs.nvidia.com/nsight-systems/AnalysisGuide/).
 
 Projection identity includes every non-axis dimension that can distinguish a series, including
 device, dtype, variant, scope, and worker identity where applicable. Providers must not blend those

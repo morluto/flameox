@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
@@ -258,3 +261,56 @@ def test_nsight_systems_rejects_malformed_selected_tables(
     finally:
         runtime.close()
     assert native.read_bytes() == b"not parquet"
+
+
+@given(
+    metadata=st.sets(
+        st.sampled_from(
+            (
+                "TARGET_INFO_GPU",
+                "TARGET_INFO_SYSTEM_ENV",
+                "PROCESSES",
+                "ProcessStreams",
+                "ThreadNames",
+            )
+        ),
+        min_size=1,
+    ),
+    events=st.sets(
+        st.sampled_from(
+            (
+                "TARGET_INFO_SESSION_START_TIME",
+                "SCHED_EVENTS",
+                "GPU_CONTEXT_SWITCH_EVENTS",
+                "PROCESS_LIFECYCLE",
+            )
+        )
+    ),
+    max_rows=st.integers(1, 3),
+)
+@settings(max_examples=24, deadline=None)
+def test_nsight_lifecycle_counts_only_event_tables(
+    metadata: set[str], events: set[str], max_rows: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        export = root / "report.parquetdir"
+        export.mkdir()
+        for name in metadata | events:
+            pq.write_table(pa.table({"id": [1]}), export / f"{name}.parquet")
+        source = [PathSource(path=str(export), format="nsys-parquet")]
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "summarize_trace_lifecycle", source, {}, limits=RequestLimits(max_rows=max_rows)
+            )
+            assert result["blocks"][0]["values"]["lifecycle_row_count"] == len(events)
+            assert [row["table"] for row in result["blocks"][1]["rows"]] == sorted(events)[
+                :max_rows
+            ]
+            assert result["coverage"]["complete"] == (len(events) <= max_rows)
+            assert ("no_lifecycle_activity_observed" in result["limitations"]) == (not events)
+            full = runtime.analyze("summarize_trace", source, {})
+            assert {row["table"] for row in full["blocks"][1]["rows"]} == metadata | events
+        finally:
+            runtime.close()

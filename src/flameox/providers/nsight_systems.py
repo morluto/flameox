@@ -32,13 +32,14 @@ _ACCELERATOR_TABLE_PREFIXES = (
     "CUPTI_ACTIVITY_KIND_MEMCPY",
     "CUPTI_ACTIVITY_KIND_MEMSET",
 )
-_LIFECYCLE_TABLE_PREFIXES = (
-    "PROCESS",
-    "THREAD",
-    "SESSION",
-    "TARGET",
-    "CONTEXT_SWITCH",
-)
+_LIFECYCLE_FAMILIES = ("PROCESS", "THREAD", "SESSION", "CONTEXT_SWITCH")
+_LIFECYCLE_TABLE_PREFIXES = tuple(f"{family}_" for family in _LIFECYCLE_FAMILIES)
+_LIFECYCLE_TABLES = {
+    *_LIFECYCLE_FAMILIES,
+    "TARGET_INFO_SESSION_START_TIME",
+    "SCHED_EVENTS",
+    "GPU_CONTEXT_SWITCH_EVENTS",
+}
 
 
 class NsightSystemsParquetProvider:
@@ -71,7 +72,10 @@ class NsightSystemsParquetProvider:
             ]
         elif operation == "summarize_trace_lifecycle":
             files = [
-                file for file in files if file.stem.upper().startswith(_LIFECYCLE_TABLE_PREFIXES)
+                file
+                for file in files
+                if (name := file.stem.upper()) in _LIFECYCLE_TABLES
+                or name.startswith(_LIFECYCLE_TABLE_PREFIXES)
             ]
         rows: list[dict[str, Any]] = []
         observed = 0
