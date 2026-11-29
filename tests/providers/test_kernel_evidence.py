@@ -11,6 +11,7 @@ from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import PathSource, RequestLimits, RuntimeFailure
+from flameox.source_files import NativeMember
 
 
 def _kernel_document(value: float, *, status: str = "pass") -> dict[str, object]:
@@ -918,6 +919,34 @@ def test_triton_cache_bundle_keeps_distinct_native_paths_and_global_counts(
         for name in ("first", "second")
         for index in (0, 1)
     ][:max_rows]
+
+
+def test_triton_cache_bundle_rejects_oversized_member_before_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = tmp_path / "cache"
+    bundle.mkdir()
+    (bundle / "huge.autotune.json").write_bytes(b"{" + (b"x" * (64 * 1024)) + b"}")
+    reads: list[str] = []
+    original = NativeMember.read_verified
+
+    def wrapped(self: NativeMember, root: Path) -> bytes:
+        reads.append(self.relative_path)
+        return original(self, root)
+
+    monkeypatch.setattr(NativeMember, "read_verified", wrapped)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.raises(RuntimeFailure, match="Triton cache exceeds 64 KiB") as failure:
+            runtime.analyze(
+                "inspect_triton_autotune",
+                [PathSource(path=str(bundle), format="triton-cache")],
+                {},
+            )
+        assert failure.value.code == "LIMIT_EXCEEDED"
+    finally:
+        runtime.close()
+    assert reads == []
 
 
 def test_triton_compilation_without_autotuning_is_not_complete_negative_evidence(
