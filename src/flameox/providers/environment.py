@@ -96,13 +96,11 @@ def active_provider_status(providers: list[str]) -> ProviderActivation:
     """Compare the active distribution against the complete requested release contract."""
     try:
         distribution = importlib.metadata.distribution("flameox")
-        if ReleaseMatch.for_running_release(distribution.version) is not ReleaseMatch.SAME:
+        metadata = distribution.metadata
+        if ReleaseMatch.for_running_release(metadata.get("Version")) is not ReleaseMatch.SAME:
             return ProviderActivation.UNKNOWN
         extras = {MANAGED_PROVIDER_EXTRAS[item] for item in providers}
-        advertised = {
-            canonicalize_name(name)
-            for name in distribution.metadata.get_all("Provides-Extra") or []
-        }
+        advertised = {canonicalize_name(name) for name in metadata.get_all("Provides-Extra") or []}
         if not extras.issubset(advertised):
             return ProviderActivation.UNKNOWN
         requirements = [Requirement(item) for item in distribution.requires or []]
