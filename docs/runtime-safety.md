@@ -9,7 +9,8 @@ safe.
 The MCP runtime has no workspace or project root. Capture requires an existing absolute `cwd` and
 analysis requires explicit absolute inputs; neither falls back to server startup state. Inputs may
 include an expected SHA-256 checked before decoding. Flameox never searches parent directories or
-treats local marker directories as discovery state.
+treats local marker directories as discovery state. Executable binding uses the host’s path syntax.
+A bare name is searched in the request’s `PATH`, and relative paths resolve against its `cwd`.
 
 Environment overrides are bounded by count and length. The subprocess broker retains its
 dangerous-variable and credential-name checks, exact executable binding, selected output ceiling,
