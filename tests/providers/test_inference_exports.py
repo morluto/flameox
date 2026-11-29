@@ -156,6 +156,7 @@ def test_vllm_percentile_rank_identifies_one_aggregate(
 @settings(max_examples=24, deadline=None)
 @given(st.integers(1, 2**62), st.integers(1, 2**62))
 @example(2**53, 2**53 + 1)
+@example(2**54, 2**54)
 def test_vllm_comparison_keeps_native_measurements_and_time_scales(
     baseline: int, candidate: int
 ) -> None:
@@ -164,7 +165,8 @@ def test_vllm_comparison_keeps_native_measurements_and_time_scales(
         for index, value in enumerate((baseline, candidate)):
             path = Path(directory) / f"{index}.json"
             payload = _vllm_payload(throughput=value, input_tokens=value)
-            payload.update(actual_duration=value, time_scale=value)
+            scale = float(value) if index == 1 and float(value) == value else value
+            payload.update(actual_duration=value, time_scale=scale)
             path.write_text(json.dumps(payload))
             sources.append(PathSource(path=str(path), format="vllm-benchmark"))
         runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
