@@ -194,6 +194,16 @@ def test_event_series_uses_the_active_backend_and_requested_threads(
     assert device["name"] == f"op.{backend}_event"
     assert device["device"]["type"] == backend
 
+    def elapsed_failure(self: Event, other: Event) -> float:
+        raise RuntimeError("event timing failed")
+
+    saved = output.read_bytes()
+    monkeypatch.setattr(Event, "elapsed_time", elapsed_failure)
+    with pytest.raises(RuntimeError, match="event timing failed"):
+        torch_benchmark("interrupted", lambda: None)
+    assert torch.get_num_threads() == prior
+    assert output.read_bytes() == saved
+
 
 def test_torch_benchmark_records_distinct_host_and_cuda_event_series(
     tmp_path: Path,
