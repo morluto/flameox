@@ -14,6 +14,7 @@ from flameox.observations import (
     bounded_observation_value,
     validate_observation_label,
 )
+from flameox.providers import pytest_session
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 
 _MAX_LINE_BYTES = 64 * 1024
@@ -44,21 +45,11 @@ class ReliabilityProvider:
 
     def _pytest_fixtures(self, path: Path, *, max_rows: int) -> ProviderAnalysis:
         invocations: dict[str, dict[str, Any]] = {}
-        finished = False
-        interrupted = False
-        exit_status: int | None = None
+        state: pytest_session.SessionState = pytest_session.Running.ACTIVE
         teardown_failures: set[tuple[str, str]] = set()
         for index, event in self._events(path):
+            state = pytest_session.observe(state, event)
             event_name = event.get("event")
-            if event_name == "run_finished":
-                finished = True
-                reported_status = event.get("exitstatus")
-                if isinstance(reported_status, int) and not isinstance(reported_status, bool):
-                    exit_status = reported_status
-                continue
-            if event_name in {"interrupted", "internal_error"}:
-                interrupted = True
-                continue
             if (
                 event_name == "test_phase"
                 and event.get("phase") == "teardown"
@@ -175,12 +166,9 @@ class ReliabilityProvider:
             key=lambda row: (-int(row["known_work_ns"]), str(row["invocation_id"]))
         )
         rows = [*aggregate_rows, *invocation_rows]
-        completion = self._pytest_completion(
-            finished=finished, interrupted=interrupted, exit_status=exit_status
-        )
         incomplete_count = sum(not bool(row["complete"]) for row in invocation_rows)
         metrics: dict[str, Any] = {
-            "completion": completion,
+            **pytest_session.completion_metrics(state),
             "fixture_count": len(aggregate_rows),
             "invocation_count": len(invocation_rows),
             "worker_count": len(worker_work),
@@ -189,8 +177,6 @@ class ReliabilityProvider:
             "summed_fixture_work_ns": sum(worker_work.values()),
             "max_worker_fixture_work_ns": max(worker_work.values(), default=0),
         }
-        if exit_status not in {None, 0}:
-            metrics["exit_status"] = exit_status
         return ProviderAnalysis(
             provider_id="pytest",
             provider_version="event-stream-v2",
@@ -222,10 +208,9 @@ class ReliabilityProvider:
         )
         collection_errors: list[dict[str, Any]] = []
         global_failures: list[dict[str, Any]] = []
-        finished = False
-        interrupted = False
-        exit_status: int | None = None
+        state: pytest_session.SessionState = pytest_session.Running.ACTIVE
         for index, event in self._events(path):
+            state = pytest_session.observe(state, event)
             event_name = event.get("event")
             if event_name == "test_collected" and isinstance(event.get("nodeid"), str):
                 collected.add(event["nodeid"])
@@ -249,13 +234,7 @@ class ReliabilityProvider:
                         "phase_outcomes": {"collection": str(event.get("outcome", "failed"))},
                     }
                 )
-            elif event_name == "run_finished":
-                finished = True
-                reported_status = event.get("exitstatus")
-                if isinstance(reported_status, int) and not isinstance(reported_status, bool):
-                    exit_status = reported_status
             elif event_name in {"interrupted", "internal_error"}:
-                interrupted = True
                 global_failures.append(
                     {"index": index, "classification": str(event_name), "nodeid": None}
                 )
@@ -312,18 +291,13 @@ class ReliabilityProvider:
                 str(row.get("worker_id") or ""),
             )
         )
-        completion = self._pytest_completion(
-            finished=finished, interrupted=interrupted, exit_status=exit_status
-        )
         metrics: dict[str, Any] = {
-            "completion": completion,
+            **pytest_session.completion_metrics(state),
             "collected": len(collected),
             "executed": len(phases),
             "unexecuted": len(unexecuted),
             **outcomes,
         }
-        if exit_status not in {None, 0}:
-            metrics["exit_status"] = exit_status
         return ProviderAnalysis(
             provider_id="pytest",
             provider_version="event-stream-v1",
@@ -344,14 +318,6 @@ class ReliabilityProvider:
                 "Unexecuted IDs were not observed on any worker; replica coverage is unknown.",
             ],
         )
-
-    @staticmethod
-    def _pytest_completion(*, finished: bool, interrupted: bool, exit_status: int | None) -> str:
-        if interrupted:
-            return "interrupted"
-        if exit_status not in {None, 0}:
-            return "failed"
-        return "complete" if finished else "incomplete"
 
     @staticmethod
     def _pytest_classification(reports: dict[str, str]) -> str:

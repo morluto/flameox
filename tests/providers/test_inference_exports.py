@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
@@ -668,16 +671,19 @@ def test_inference_line_bounds_apply_before_whitespace_skipping(
         runtime.close()
 
 
-@pytest.mark.parametrize("changed_prefixes", [False, True])
+@pytest.mark.parametrize(
+    "candidate_prefix", [[1234567, 2345678], [2345678, 1234567], [3456789, 4567890]]
+)
 def test_mooncake_comparison_preserves_prefix_reuse_identity(
-    tmp_path: Path, changed_prefixes: bool
+    tmp_path: Path, candidate_prefix: list[int]
 ) -> None:
     sources = []
+    changed_prefixes = candidate_prefix != [1234567, 2345678]
     for name, prefixes in (
         ("baseline", [[1234567, 2345678], [1234567, 2345678]]),
         (
             "candidate",
-            [[1234567, 2345678], [3456789, 4567890] if changed_prefixes else [1234567, 2345678]],
+            [[1234567, 2345678], candidate_prefix],
         ),
     ):
         trace = tmp_path / f"{name}.jsonl"
@@ -713,3 +719,19 @@ def test_mooncake_comparison_preserves_prefix_reuse_identity(
         assert "1234567" not in json.dumps(comparison)
     finally:
         runtime.close()
+
+
+@given(
+    measurement=st.one_of(
+        st.just(sys.float_info.max), st.floats(min_value=0, allow_infinity=False)
+    ),
+    count=st.integers(2, 16),
+    baseline=st.integers(0, 1),
+)
+def test_repeating_a_measurement_preserves_its_mean_and_ratio(
+    measurement: float, count: int, baseline: int
+) -> None:
+    from flameox.providers.inference_comparison import mean_ratios
+
+    expected = (measurement, 1.0 if measurement else None)
+    assert mean_ratios([[measurement] * count, [measurement]], baseline) == [expected, expected]

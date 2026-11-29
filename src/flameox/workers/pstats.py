@@ -38,7 +38,7 @@ def _handle(request: PstatsWorkerRequest, _job_root: Path) -> PstatsWorkerResult
                 "cumulative_time_seconds": cumulative_time,
             }
         )
-    rows.sort(key=lambda row: (-float(row[request.metric]), str(row["file"]), int(row["line"])))
+    rows.sort(key=lambda row: (-row[request.metric], str(row["file"]), int(row["line"])))
     return PstatsWorkerResult(
         reader_version=".".join(map(str, sys.version_info[:3])),
         metric=request.metric,
@@ -126,7 +126,9 @@ def _matches_edge(
 
 def _edge_values(value: Any) -> tuple[int, int, float | None, float | None]:
     if isinstance(value, tuple) and len(value) == 4:
-        return _measurements(value)
+        # cProfile stores (total, primitive) on an edge, the reverse of a function row.
+        total, primitive, self_time, cumulative_time = _measurements(value)
+        return primitive, total, self_time, cumulative_time
     calls = _call_count(value)
     return calls, calls, None, None
 

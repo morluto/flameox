@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass, field
 from decimal import Decimal
+from enum import Enum, auto
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
@@ -112,11 +113,16 @@ class _Result:
     field_errors: set[str] = field(default_factory=set)
 
 
+class _RootPhase(Enum):
+    UNSEEN = auto()
+    OPEN = auto()
+    CLOSED = auto()
+
+
 @dataclass(slots=True)
 class _Document:
     version: str | None = None
-    root_started: bool = False
-    root_finished: bool = False
+    root: _RootPhase = _RootPhase.UNSEEN
     runs_seen: bool = False
     current_run_index: int = -1
     current_run: _Run | None = None
@@ -126,7 +132,6 @@ class _Document:
     analyzers_omitted_count: int = 0
     analyzer_truncation_count: int = 0
     exit_codes: set[int] = field(default_factory=set)
-    multiple_exit_statuses: bool = False
 
 
 @dataclass(slots=True)
@@ -265,10 +270,10 @@ def _consume_document_event(
     value: object,
 ) -> bool:
     if prefix == () and event == "start_map":
-        document.root_started = True
+        document.root = _RootPhase.OPEN
         return True
     if prefix == () and event == "end_map":
-        document.root_finished = True
+        document.root = _RootPhase.CLOSED
         return True
     if prefix in {("runs",), ("runs", None, "results")}:
         if event not in {"start_array", "end_array"}:
@@ -302,13 +307,13 @@ def _consume_document_event(
         return True
     if prefix == ("runs", None, "invocations", None, "exitCode"):
         exit_code = _integer(value) if event == "number" else None
-        if exit_code is not None and exit_code >= 0 and document.current_run is not None:
-            if exit_code in document.exit_codes:
-                return True
-            if len(document.exit_codes) < 2:
-                document.exit_codes.add(exit_code)
-            else:
-                document.multiple_exit_statuses = True
+        if (
+            exit_code is not None
+            and exit_code >= 0
+            and document.current_run is not None
+            and len(document.exit_codes) < 2
+        ):
+            document.exit_codes.add(exit_code)
         return True
     if prefix == _RESULT_PREFIX and event == "start_map":
         assert document.current_run is not None
@@ -344,11 +349,11 @@ def _normalize_document(
     parse_error: str | None,
 ) -> SarifParseResult:
     limitations: list[str] = []
-    if not document.root_started or document.version != "2.1.0":
+    if document.root is _RootPhase.UNSEEN or document.version != "2.1.0":
         limitations.append("Only provider-native SARIF 2.1.0 reports can be normalized.")
         return SarifParseResult(
             supported=False,
-            complete=parse_error is None and document.root_finished,
+            complete=parse_error is None and document.root is _RootPhase.CLOSED,
             candidates=(),
             analyzers=(),
             exit_status=None,
@@ -363,7 +368,7 @@ def _normalize_document(
         )
     if parse_error is not None:
         limitations.append(f"SARIF parsing stopped before the document ended: {parse_error}")
-    elif not document.root_finished:
+    elif document.root is not _RootPhase.CLOSED:
         limitations.append("SARIF parsing stopped before the document ended.")
     if document.current_result is not None:
         normalization.incomplete()
@@ -391,11 +396,11 @@ def _normalize_document(
             f"fields truncated to {_MAX_ANALYZER_FIELD_LENGTH} characters."
         )
     exit_status = next(iter(document.exit_codes)) if len(document.exit_codes) == 1 else None
-    if document.multiple_exit_statuses or len(document.exit_codes) > 1:
+    if len(document.exit_codes) > 1:
         limitations.append("SARIF runs reported multiple analyzer exit statuses.")
     return SarifParseResult(
         supported=True,
-        complete=parse_error is None and document.root_finished,
+        complete=parse_error is None and document.root is _RootPhase.CLOSED,
         candidates=tuple(normalization.candidates),
         analyzers=tuple(document.analyzers),
         exit_status=exit_status,
@@ -593,7 +598,10 @@ def _relative_source_path(
         return None, "the result has no physical artifact URI"
     if uri_base_id not in {None, "SRCROOT"}:
         return None, "the result uses an unsupported URI base"
-    parsed = urlsplit(uri)
+    try:
+        parsed = urlsplit(uri)
+    except ValueError:
+        return None, "the result has a malformed artifact URI"
     if parsed.scheme not in {"", "file"} or parsed.netloc not in {"", "localhost"}:
         return None, "the result URI is not a local source path"
     if parsed.query or parsed.fragment:

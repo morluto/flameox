@@ -5,6 +5,8 @@ import struct
 from pathlib import Path
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
@@ -323,3 +325,38 @@ def test_nvbench_rejects_nonfinite_state_identity(tmp_path: Path, index: float) 
         assert failure.value.code == "DECODE_FAILURE"
     finally:
         runtime.close()
+
+
+@given(
+    samples=st.lists(
+        st.floats(width=32, min_value=0, allow_infinity=False), min_size=1, max_size=12
+    ),
+    change=st.sampled_from((-1, 0, 1)),
+    leading_zeros=st.integers(0, 32),
+)
+@settings(max_examples=30, deadline=None)
+def test_nvbench_decodes_exact_declared_sidecar_population(
+    samples: list[float], change: int, leading_zeros: int
+) -> None:
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        bundle = _bundle(root / "bundle", samples)
+        metadata = bundle / "results.json"
+        document = json.loads(metadata.read_bytes())
+        fields = document["benchmarks"][0]["states"][0]["summaries"][0]["data"]
+        fields[1]["value"] = "0" * leading_zeros + str(len(samples) + change)
+        metadata.write_text(json.dumps(document))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        source = PathSource(path=str(bundle), format="nvbench")
+        try:
+            if change:
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("summarize_benchmarks", [source], {})
+                assert failure.value.code == "DECODE_FAILURE"
+            else:
+                result = runtime.analyze("summarize_benchmarks", [source], {})
+                assert [row["value_float"] for row in result["blocks"][1]["rows"]] == samples
+        finally:
+            runtime.close()

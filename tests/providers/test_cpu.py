@@ -12,6 +12,8 @@ from typing import Any
 
 import anyio
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
@@ -134,50 +136,65 @@ def test_pstats_rejects_invalid_measurements_before_projection(
         runtime.close()
 
 
-def test_pyspy_speedscope_profile_ranks_typed_frames(tmp_path: Path) -> None:
-    profile = tmp_path / "profile.speedscope.json"
-    profile.write_text(
-        json.dumps(
-            {
-                "$schema": "https://www.speedscope.app/file-format-schema.json",
-                "shared": {
-                    "frames": [
-                        {"name": "main", "file": "app.py", "line": 1},
-                        {"name": "work", "file": "app.py", "line": 4},
-                    ]
-                },
-                "profiles": [
-                    {
-                        "type": "sampled",
-                        "name": "process 1",
-                        "unit": "seconds",
-                        "startValue": 0,
-                        "endValue": 3,
-                        "samples": [[0, 1], [0, 1], [0]],
-                        "weights": [1, 1, 1],
-                    }
-                ],
-            }
-        )
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "rank_cpu_hotspots",
-            [PathSource(path=str(profile), format="py-spy", producer="py-spy")],
-            {},
-        )
-    finally:
-        runtime.close()
+@pytest.mark.process
+@settings(max_examples=12, deadline=None)
+@given(
+    base=st.integers(2**53, 2**60),
+    metric=st.sampled_from(("primitive_calls", "total_calls")),
+)
+@example(base=2**53, metric="total_calls")
+def test_pstats_ranks_exact_counts(base: int, metric: str) -> None:
+    from tempfile import TemporaryDirectory
 
-    assert result["provider"]["id"] == "py-spy-speedscope"
-    assert result["blocks"][0]["values"] == {
-        "frame_count": 2,
-        "sample_count": 3,
-        "weight_unit": "seconds",
-    }
-    assert result["blocks"][1]["rows"][0]["function"] == "work"
-    assert result["blocks"][1]["rows"][0]["self_weight"] == 2
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "profile.pstats"
+        path.write_bytes(
+            marshal.dumps(
+                {
+                    ("a.py", 1, "lower"): (base, base, 0, 0, {}),
+                    ("z.py", 1, "higher"): (base + 1, base + 1, 0, 0, {}),
+                }
+            )
+        )
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            source = PathSource(path=str(path), format="pstats")
+            ranks = runtime.analyze("rank_cpu_hotspots", [source], {"metric": metric})
+            assert [row["function"] for row in ranks["blocks"][1]["rows"]] == ["higher", "lower"]
+
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
+@settings(deadline=None)
+@given(depth=st.integers(2, 9))
+def test_pstats_distinguishes_recursive_edge_counts(depth: int) -> None:
+    from tempfile import TemporaryDirectory
+
+    def recur(n: int) -> None:
+        if n:
+            recur(n - 1)
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "profile.pstats"
+        profiler = cProfile.Profile()
+        profiler.runcall(recur, depth)
+        profiler.dump_stats(path)
+        source = PathSource(path=str(path), format="pstats")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            edges = runtime.analyze("inspect_cpu_callers", [source], {"function": "recur"})
+            edge = next(
+                r
+                for r in edges["blocks"][1]["rows"]
+                if r["caller_function"] == r["callee_function"] == "recur"
+            )
+            assert (edge["total_calls"], edge["primitive_calls"]) == (depth, 1)
+        finally:
+            runtime.close()
 
 
 @pytest.mark.parametrize(
@@ -243,27 +260,18 @@ def test_sampled_callers_preserve_weights_recursion_and_profile_identity(
     assert any("not function invocation counts" in item for item in result["limitations"])
 
 
-def test_speedscope_profiles_with_different_units_are_not_pooled(tmp_path: Path) -> None:
+@pytest.mark.parametrize("units", [("seconds", "none"), ("bytes",)])
+def test_speedscope_rejects_incompatible_or_unsupported_units(
+    tmp_path: Path, units: tuple[str, ...]
+) -> None:
     profile = tmp_path / "mixed-units.speedscope.json"
     profile.write_text(
         json.dumps(
             {
                 "shared": {"frames": [{"name": "work"}]},
                 "profiles": [
-                    {
-                        "type": "sampled",
-                        "name": "time",
-                        "unit": "seconds",
-                        "samples": [[0]],
-                        "weights": [1],
-                    },
-                    {
-                        "type": "sampled",
-                        "name": "allocations",
-                        "unit": "bytes",
-                        "samples": [[0]],
-                        "weights": [1_000],
-                    },
+                    {"type": "sampled", "unit": unit, "samples": [[0]], "weights": [1]}
+                    for unit in units
                 ],
             }
         )
@@ -745,3 +753,78 @@ def test_profile_removed_after_admission_has_a_typed_runtime_failure(
         assert failure.value.code == "DECODE_FAILURE"
     finally:
         runtime.close()
+
+
+@given(
+    unit=st.sampled_from(("none", "seconds")),
+    samples=st.lists(
+        st.tuples(st.lists(st.integers(0, 3), max_size=6), st.integers(0, 2**55)), max_size=16
+    ),
+)
+def test_sampled_stack_weights_and_edges_conserve_attribution(
+    unit: str,
+    samples: list[tuple[list[int], int]],
+) -> None:
+    from itertools import pairwise
+    from tempfile import TemporaryDirectory
+
+    from flameox.providers.cpu import CpuProfileProvider
+
+    # Include one resolved sample, so profiles with an arbitrary number of
+    # unresolved samples always have a rankable frame.
+    if unit == "seconds":
+        samples = [(stack, value % 1024) for stack, value in samples]
+    samples = [([0], 1), *samples]
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "profile.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "shared": {"frames": [{"name": str(i)} for i in range(4)]},
+                    "profiles": [
+                        {
+                            "type": "sampled",
+                            "unit": unit,
+                            "samples": [stack for stack, _ in samples],
+                            "weights": [weight for _, weight in samples],
+                        }
+                    ],
+                }
+            )
+        )
+        cpu = CpuProfileProvider()
+        ranks = cpu.analyze("rank_cpu_hotspots", path, "py-spy", {}, max_rows=4)
+        edges = cpu.analyze("inspect_cpu_callers", path, "py-spy", {}, max_rows=16)
+    assert ranks is not None and edges is not None
+    metrics = ranks.blocks[0]["values"]
+    assert ranks.provider_id == "py-spy-speedscope"
+    assert metrics["frame_count"] == 4
+    assert metrics["weight_unit"] == ("seconds" if unit == "seconds" else "samples")
+    order = [(row["self_weight"], row["function"]) for row in ranks.blocks[1]["rows"]]
+    assert order == sorted(order, key=lambda item: (-item[0], item[1]))
+    assert metrics["sample_count"] == len(samples)
+    assert metrics.get("unresolved_sample_count", 0) == sum(not stack for stack, _ in samples)
+    assert {
+        row["frame_index"]: (row["self_weight"], row["inclusive_weight"])
+        for row in ranks.blocks[1]["rows"]
+    } == {
+        i: (
+            sum(weight for stack, weight in samples if stack and stack[-1] == i),
+            sum(weight for stack, weight in samples if i in stack),
+        )
+        for i in range(4)
+        if any(i in stack for stack, _ in samples)
+    }
+    assert len(ranks.blocks[1]["rows"]) == len({i for stack, _ in samples for i in stack})
+    expected_edges = {edge for stack, _ in samples for edge in pairwise(stack)}
+    assert len(edges.blocks[1]["rows"]) == len(expected_edges)
+    assert {
+        (row["caller_frame_index"], row["callee_frame_index"]): (row["sample_count"], row["weight"])
+        for row in edges.blocks[1]["rows"]
+    } == {
+        edge: (
+            sum(edge in pairwise(stack) for stack, _ in samples),
+            sum(weight for stack, weight in samples if edge in pairwise(stack)),
+        )
+        for edge in expected_edges
+    }

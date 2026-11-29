@@ -98,7 +98,10 @@ def test_direct_memray_capture_uses_typed_argv_and_preserves_native_output(
 
 @pytest.mark.process
 @pytest.mark.requires_memray
-def test_memray_worker_emits_only_frames_referenced_by_bounded_measurements(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("frame_limit", "row_limit"), [(1, 1), (3, 4), (4, 2), (5, 5)])
+def test_memray_worker_emits_only_frames_referenced_by_bounded_measurements(
+    tmp_path: Path, frame_limit: int, row_limit: int
+) -> None:
     memray = pytest.importorskip("memray")
     capture = tmp_path / "many-frames.bin"
     allocators: list[Callable[[], bytearray]] = []
@@ -119,9 +122,9 @@ def test_memray_worker_emits_only_frames_referenced_by_bounded_measurements(tmp_
         limits=MemrayExtractionLimits(
             max_input_bytes=1 << 20,
             max_provider_records=10_000,
-            max_frames=3,
+            max_frames=frame_limit,
             max_stack_depth=100,
-            max_aggregate_rows=4,
+            max_aggregate_rows=row_limit,
             max_output_bytes=1 << 20,
         ),
     )
@@ -129,8 +132,8 @@ def test_memray_worker_emits_only_frames_referenced_by_bounded_measurements(tmp_
     with harness.run_typed_sync_session(MEMRAY_WORKER, request) as (result, job_root):
         frames = pq.read_table(job_root / "frames.parquet").to_pylist()
         measurements = pq.read_table(job_root / "frame_measurements.parquet").to_pylist()
-        assert 0 < len(frames) <= 3
-        assert 0 < len(measurements) <= 4
+        assert 0 < len(frames) <= frame_limit
+        assert 0 < len(measurements) <= row_limit
         assert {row["frame_id"] for row in frames} == {row["frame_id"] for row in measurements}
         assert result.coverage.frame_contributions_dropped > 0
 

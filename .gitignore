@@ -1,6 +1,7 @@
 .diagnostics/
 .mypy_cache/
 .pytest_cache/
+.hypothesis/
 .coverage
 .test-results/
 .test-tmp.*

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from statistics import fmean
+from statistics import mean as arithmetic_mean
 from typing import Any, Literal
 
 from flameox.canonical import canonical_bytes, digest_model
@@ -76,12 +76,7 @@ def mean_ratios(
     series: Sequence[Sequence[float]], baseline_index: int
 ) -> list[tuple[float, float | None]]:
     """Compare arithmetic means while rejecting unrepresentable derived values."""
-    try:
-        means = [fmean(values) for values in series]
-    except OverflowError as error:
-        raise ProviderFailure(
-            "LIMIT_EXCEEDED", "Inference comparison mean exceeds the finite numeric range"
-        ) from error
+    means = [float(arithmetic_mean(values)) for values in series]
     baseline = means[baseline_index]
     comparisons = [(mean, mean / baseline if baseline else None) for mean in means]
     if any(
