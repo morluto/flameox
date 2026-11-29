@@ -31,9 +31,8 @@ class ExecutableResolver:
         if not cwd.is_dir():
             raise self._refused(request.token, "Executable resolution cwd is not a directory.")
 
-        path_like = _is_path_like(request.token)
         matched_path_entry: Path | None = None
-        if path_like:
+        if os.path.dirname(request.token):
             candidate = Path(request.token)
             invocation_path = candidate if candidate.is_absolute() else cwd / candidate
             invocation_path = invocation_path.absolute()
@@ -189,10 +188,6 @@ class ExecutableResolver:
             message,
             details={"executable": resolved.requested_token},
         )
-
-
-def _is_path_like(value: str) -> bool:
-    return "/" in value or "\\" in value or Path(value).is_absolute()
 
 
 def _normalized_search_path(value: str | None, cwd: Path) -> tuple[str, tuple[Path, ...]]:

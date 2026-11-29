@@ -25,14 +25,51 @@
 (check-sat)
 (pop 1)
 
-; With an exact shared budget, accepting two chunks retains the same total for any partition.
-; The computation applies up to exhaustion, where the broker reports an output-limit failure.
+; For any prior observation, splitting the next bytes across streams preserves the retained total.
+; The first chunk that cannot be retained in full takes the observed total above the limit.
 (declare-const second Int)
 (assert (>= second 0))
-(define-fun first-take () Int (smaller chunk limit))
-(define-fun remaining () Int (- limit first-take))
+(define-fun next-seen () Int (+ seen chunk))
+(define-fun second-take () Int (smaller second (positive-part (- limit next-seen))))
 (push 1)
-(assert (or (< remaining 0)
-            (distinct (+ first-take (smaller second remaining)) (smaller (+ chunk second) limit))))
+(assert (or (distinct (+ retained-chunk second-take)
+                      (smaller (+ chunk second) (positive-part (- limit seen))))
+            (and (<= seen limit) (distinct (< retained-chunk chunk) (> next-seen limit)))))
+(check-sat)
+(pop 1)
+
+; During setup, support bytes are written before the provider consumes its output budget.
+; After setup, only provider output above its budget may increase the scratch commitment.
+(declare-const support-size Int)
+(declare-const support-written Int)
+(declare-const output-limit Int)
+(declare-const output-written Int)
+(assert (and (>= support-size 0) (>= support-written 0) (<= support-written support-size)
+             (>= output-limit 0) (>= output-written 0)))
+(assert (=> (> output-written 0) (= support-written support-size)))
+(define-fun reserved () Int (+ support-size output-limit))
+(define-fun allocated () Int (+ support-written output-written))
+(define-fun committed () Int (+ allocated (positive-part (- reserved allocated))))
+(push 1)
+(assert (distinct committed (+ reserved (positive-part (- output-written output-limit)))))
+(check-sat)
+(pop 1)
+
+; A UTF-8 diagnostic re-encodes intact scalar values at their original width.
+; Each U+FFFD can represent one, two, or three retained bytes, including a literal U+FFFD.
+; The empty prefix has encoded = retained = replacements = 0.
+(declare-const encoded Int)
+(declare-const retained Int)
+(declare-const replacements Int)
+(declare-const width Int)
+(declare-const replacement Bool)
+(define-fun possible-bytes ((e Int) (r Int) (n Int)) Bool
+  (and (<= (- e (* 2 n)) r) (<= r e)))
+(push 1)
+(assert (possible-bytes encoded retained replacements))
+(assert (and (<= 1 width) (<= width (ite replacement 3 4))))
+(assert (not (possible-bytes (+ encoded (ite replacement 3 width))
+                             (+ retained width)
+                             (+ replacements (ite replacement 1 0)))))
 (check-sat)
 (pop 1)

@@ -64,8 +64,10 @@ _SLICE_QUERY = f"""
             THEN a.string_value END) AS input_shapes,
         max(CASE WHEN a.flat_key IN ('args.Input Dims', 'args.Input Shapes')
             AND a.key != a.flat_key THEN 1 ELSE 0 END) AS has_indexed_shapes,
-        sum(CASE WHEN a.key IN ('args.Bytes', 'args.Allocation Bytes')
-            THEN a.int_value END) AS allocation_bytes,
+        min(CASE WHEN a.key IN ('args.Bytes', 'args.Allocation Bytes')
+            THEN a.int_value END) AS min_bytes,
+        max(CASE WHEN a.key IN ('args.Bytes', 'args.Allocation Bytes')
+            THEN a.int_value END) AS max_bytes,
         max(CASE WHEN a.key IN ('args.phase', 'args.Phase')
             THEN a.string_value END) AS phase,
         {_slice_identifier("correlation", "correlationId", "Correlation ID")} AS correlation_id,
@@ -103,6 +105,7 @@ _CALL_GRAPH_QUERY = f"""
 
 _SLICE_PAGE = f"""
     SELECT *, count(*) OVER () AS total,
+        CASE WHEN min_bytes = max_bytes THEN min_bytes END AS allocation_bytes,
         CASE WHEN input_shapes IS NOT NULL THEN 'text'
              WHEN has_indexed_shapes THEN 'indexed_only'
              ELSE 'unavailable' END AS input_shapes_status
@@ -120,7 +123,7 @@ _PYTORCH_SELECTION = """
        OR name GLOB 'ProfilerStep#*'
        OR input_shapes IS NOT NULL
        OR has_indexed_shapes
-       OR allocation_bytes IS NOT NULL
+       OR min_bytes IS NOT NULL
 """
 
 
