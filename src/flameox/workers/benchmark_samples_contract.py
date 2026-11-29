@@ -5,11 +5,12 @@ from typing import Annotated, Literal
 from pydantic import Field, JsonValue, TypeAdapter
 
 from flameox.models import ContractModel
+from flameox.workers.input_file import WorkerInputFile
 from flameox.workers.protocol import WorkerDefinition, WorkerOperationId
 
 
 class BenchmarkSamplesWorkerRequest(ContractModel):
-    artifact_path: str = Field(min_length=1, max_length=4_096)
+    source: WorkerInputFile
     max_rows: Annotated[int, Field(gt=0, le=100_000)]
     projection: Literal["samples", "comparison", "scaling"] = "samples"
     metric: str | None = Field(default=None, min_length=1, max_length=200)
@@ -32,5 +33,5 @@ BENCHMARK_SAMPLES_WORKER = WorkerDefinition(
     request=TypeAdapter(BenchmarkSamplesWorkerRequest),
     response=TypeAdapter(BenchmarkSamplesWorkerResult),
     name="benchmark samples",
-    implementation="flameox.workers.benchmark_samples/v3",
+    implementation="flameox.workers.benchmark_samples/v4",
 )
