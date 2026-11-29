@@ -405,33 +405,32 @@ class RequestLimits(StrictModel):
     )
 
     def lowered_against(self, startup: RequestLimits) -> RequestLimits:
-        effective = startup.model_dump()
-        for name in self.model_fields_set:
-            requested = getattr(self, name)
-            ceiling = getattr(startup, name)
-            if requested > ceiling:
-                raise RuntimeFailure(
-                    "LIMIT_EXCEEDED",
-                    f"{name} cannot raise the server limit",
-                    details={
-                        "field": name,
-                        "requested": requested,
-                        "effective_ceiling": ceiling,
-                        "scope": "request_limit",
-                        "mutability": "lower_only",
-                        "safe_retry": {name: ceiling},
-                        "recovery": {
-                            "action": "restart_reconnect",
-                            "startup_setting": name,
-                        },
-                    },
-                    remediation=(
-                        f"Retry with limits.{name}={ceiling}. To raise the server ceiling, "
-                        "restart or reconnect Flameox with the desired --limits setting.",
-                    ),
-                )
-            effective[name] = requested
-        return RequestLimits.model_validate(effective)
+        ceilings = startup.model_dump()
+        overrides = self.model_dump(exclude_unset=True)
+        exceeded = {
+            name: ceilings[name] for name, value in overrides.items() if value > ceilings[name]
+        }
+        if exceeded:
+            first = next(iter(exceeded))
+            adjustments = " and ".join(f"limits.{name}={value}" for name, value in exceeded.items())
+            raise RuntimeFailure(
+                "LIMIT_EXCEEDED",
+                f"{first} cannot raise the server limit",
+                details={
+                    "field": first,
+                    "requested": overrides[first],
+                    "effective_ceiling": ceilings[first],
+                    "scope": "request_limit",
+                    "mutability": "lower_only",
+                    "safe_retry": exceeded,
+                    "recovery": {"action": "restart_reconnect", "startup_setting": first},
+                },
+                remediation=(
+                    f"Retry with {adjustments}. To raise the server ceiling, "
+                    "restart or reconnect Flameox with the desired --limits setting.",
+                ),
+            )
+        return RequestLimits.model_validate(ceilings | overrides)
 
 
 class WorkloadBudget(StrictModel):

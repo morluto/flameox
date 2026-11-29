@@ -9,6 +9,8 @@ from typing import Any
 
 import anyio
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from flameox.canonical import canonical_bytes
 from flameox.runtime import AnalysisRuntime
@@ -254,3 +256,35 @@ def test_rescue_rejects_unresolvable_destination_before_publication(tmp_path: Pa
         assert not (tmp_path / "store").exists()
     finally:
         runtime.close()
+
+
+@given(parts=st.lists(st.text(alphabet="abc012", min_size=1, max_size=8), min_size=1, max_size=5))
+def test_declared_paths_have_one_spelling_through_publication(parts: list[str]) -> None:
+    from pydantic import ValidationError
+
+    from flameox.evidence_models import DataReference
+    from flameox.workers.protocol import WorkerOutputFile
+
+    name = "/".join(parts)
+    for candidate in (name, f"{name}/", f"{name}//child", f"{name}/./child"):
+        artifact = {
+            "path": candidate,
+            "sha256": "0" * 64,
+            "size_bytes": 0,
+            "media_type": "text/plain",
+        }
+        worker = {
+            "relative_path": candidate,
+            "sha256": "sha256:" + "0" * 64,
+            "byte_length": 0,
+            "media_type": "text/plain",
+            "role": "data",
+        }
+        if candidate == name:
+            assert DataReference.model_validate(artifact).path == name
+            assert WorkerOutputFile.model_validate(worker).relative_path == name
+        else:
+            with pytest.raises(ValidationError):
+                DataReference.model_validate(artifact)
+            with pytest.raises(ValidationError):
+                WorkerOutputFile.model_validate(worker)

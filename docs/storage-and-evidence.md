@@ -94,6 +94,9 @@ including nested capture targets, executions, analysis inputs, offsets, and fail
 querying or projecting it. A self-consistent manifest with a correctly recomputed evidence ID but an
 invalid nested request is repository corruption.
 
+Published capture executions carry terminal verdicts. Capture and oracle verdicts must agree
+with their process outcomes, required artifacts and retained failure reasons.
+
 The stored envelope adds `format_version` and `evidence_id`. The canonical manifest remains the
 local repository and CLI contract. The MCP `inspect_evidence` tool exposes a separate redacted
 projection inline so durable provenance is not confused with agent-visible metadata.

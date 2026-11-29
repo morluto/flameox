@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from flameox.canonical import canonical_bytes
 from flameox.runtime import AnalysisRuntime
@@ -475,3 +477,70 @@ def test_obsolete_repository_formats_are_rejected_without_migration(
         assert path.read_bytes() == original
     finally:
         runtime.close()
+
+
+@given(
+    actions=st.lists(
+        st.sampled_from(("capture", "preserve", "edit", "restart", "query")), max_size=18
+    ),
+    page_size=st.integers(1, 4),
+)
+@settings(max_examples=40, deadline=None)
+def test_published_inventory_and_session_handles_have_independent_lifetimes(
+    actions: list[str], page_size: int
+) -> None:
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        store = root / "store"
+        source = root / "native.txt"
+        value = 0
+        source.write_text(str(value))
+        runtime = AnalysisRuntime(evidence_directory=store)
+        handle = ""
+        live, at_capture = False, -1
+        durable: dict[str, str] = {}
+        receipt: str | None = None
+        try:
+            for action in ["capture", "preserve", *actions, "restart", "query"]:
+                if action == "capture":
+                    result = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+                    if result["analysis_id"] != handle:
+                        receipt = None
+                    handle, at_capture, live = result["analysis_id"], value, True
+                elif action == "edit":
+                    value += 1
+                    source.write_text(str(value))
+                elif action == "restart":
+                    runtime.close()
+                    runtime = AnalysisRuntime(evidence_directory=store)
+                    live = False
+                elif action == "preserve":
+                    if not live or (receipt is None and value != at_capture):
+                        with pytest.raises(RuntimeFailure) as failure:
+                            runtime.preserve_evidence(handle)
+                        assert failure.value.code == (
+                            "EXPIRED_SESSION_ANALYSIS" if not live else "MISSING_OR_CHANGED_INPUT"
+                        )
+                    else:
+                        published = runtime.preserve_evidence(handle)["evidence_id"]
+                        assert receipt is None or receipt == published
+                        receipt = published
+                        durable[published] = hashlib.sha256(str(at_capture).encode()).hexdigest()
+                else:
+                    ids: list[str] = []
+                    cursor = None
+                    while True:
+                        page = runtime.query_evidence(limit=page_size, cursor=cursor)
+                        ids.extend(item["evidence_id"] for item in page["evidence"])
+                        cursor = page["continuation"]
+                        if cursor is None:
+                            break
+                        assert 0 < len(ids) < len(durable)
+                    assert ids == sorted(durable)
+                    for evidence_id, digest in durable.items():
+                        body = runtime.read_evidence(evidence_id)["body"]
+                        assert [item["sha256"] for item in body["artifacts"]] == [digest]
+        finally:
+            runtime.close()

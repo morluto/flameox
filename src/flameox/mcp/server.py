@@ -142,26 +142,27 @@ def _runtime_failure(
     if (
         error.details.get("scope") == "request_limit"
         and isinstance(safe_retry, Mapping)
-        and len(safe_retry) == 1
+        and safe_retry
     ):
-        safe_field = next(iter(safe_retry))
-        if isinstance(safe_field, str):
-            field_path = ["limits", safe_field]
-            if (
-                safe_field == "max_rows"
-                and arguments is not None
-                and arguments.get("page_size") is not None
-            ):
-                ceiling = safe_retry[safe_field]
-                field_path = ["page_size"]
-                adjustment = f"page_size={ceiling}"
-                limits = arguments.get("limits")
-                if isinstance(limits, Mapping) and safe_field in limits:
-                    adjustment += f" and limits.{safe_field}={ceiling}"
-                remediation = (
-                    f"Retry with {adjustment}. To raise the server ceiling, restart "
-                    "or reconnect Flameox with the desired --limits setting."
-                )
+        first = next(iter(safe_retry))
+        field_path = ["limits", first]
+        if (
+            "max_rows" in safe_retry
+            and arguments is not None
+            and arguments.get("page_size") is not None
+        ):
+            field_path = ["page_size"]
+            limits = arguments.get("limits")
+            adjustments = [f"page_size={safe_retry['max_rows']}"]
+            adjustments.extend(
+                f"limits.{name}={value}"
+                for name, value in safe_retry.items()
+                if name != "max_rows" or (isinstance(limits, Mapping) and name in limits)
+            )
+            remediation = (
+                f"Retry with {' and '.join(adjustments)}. To raise the server ceiling, restart "
+                "or reconnect Flameox with the desired --limits setting."
+            )
     elif isinstance(source_index, int) and "accepted_formats" in error.details:
         field_path = ["sources", source_index, "format"]
     elif "accepted_provider_ids" in error.details:

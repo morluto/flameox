@@ -21,12 +21,14 @@ CLI results omit process-local `analysis_id` because it cannot survive command e
 An unsupported declared artifact format returns the operation's accepted formats before decoding.
 
 `rescue_evidence` accepts one live session analysis and an agent-selected explicit absolute path
-below an existing parent to a distinct new directory. It stages the normal immutable evidence
+below an existing parent to a distinct new directory outside the configured repository and
+session scratch. It stages the normal immutable evidence
 format beside that destination, publishes it with a filesystem rename, and returns the
 `FLAMEOX_DATA_DIR` restart/reconnect handoff. It does not repair or modify the configured repository,
 change the active runtime store, release the session handle, or make the alternate store available to
 the active server. Repeating the same rescue request during the live session validates the published
-evidence and returns the original handoff. Publication follows ordinary
+evidence and returns the original handoff. If the directory has moved, retrying can republish
+the same immutable episode while its inputs and analysis are still available. Publication follows ordinary
 local filesystem path semantics; Flameox does not impose a workspace or repository-root policy on
 the selected parent.
 
@@ -95,7 +97,7 @@ artifacts; it never reruns the workload. `query_evidence` pagination instead nam
 and returns its exact next query arguments. Preserving a live paginated analysis may release its
 scratch paths, so `preserve_evidence` returns a refreshed evidence-backed `next_page` that
 supersedes the earlier live-path handoff. `rescue_evidence` does the same for the alternate store
-that becomes active after reconnecting.
+that becomes active after reconnecting. Subsequent pages retain the admitted evidence selectors.
 
 For example, a bounded artifact preview uses a named tool and flattened arguments:
 
@@ -365,7 +367,8 @@ For example, `flameox capture --workload-budget
 budget without changing decoder protection. Unspecified analysis limits retain
 their defaults and hard contract
 maxima still apply. MCP tools accept `limits` to lower these ceilings and `page_size` to lower the
-row bound. Raising a server ceiling requires restart or reconnect with new `--limits`.
+row bound. A rejected request receives all exceeded ceilings in one `details.safe_retry` mapping.
+Raising a server ceiling requires restart or reconnect with new `--limits`.
 No workspace configuration is created.
 Paginated `flameox evidence query` output also carries an executable `next_page.argv` with the
 original filters, page size, and snapshot-bound cursor.

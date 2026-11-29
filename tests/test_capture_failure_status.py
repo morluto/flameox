@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
 import anyio
 import psutil
@@ -101,3 +102,91 @@ def test_zero_exit_output_limit_is_preserved_as_failed_capture(
             reopened.close()
 
     anyio.run(exercise)
+
+
+def test_only_consistent_terminal_verdicts_can_be_published() -> None:
+    from itertools import product
+
+    from pydantic import ValidationError
+
+    from flameox.evidence_models import CaptureExecution, OracleOutcome
+
+    for exit_code, code, alleged in product(
+        (None, 0, 1), (None, "LIMIT_EXCEEDED"), ("passed", "failed")
+    ):
+        valid = (alleged == "passed") == (exit_code == 0 and code is None)
+        payload: dict[str, Any] = dict(
+            argv=["oracle"], returncode=exit_code, status=alleged, failure_code=code
+        )
+        if valid:
+            assert OracleOutcome.model_validate(payload).status == alleged
+        else:
+            with pytest.raises(ValidationError):
+                OracleOutcome.model_validate(payload)
+
+    for exit_code, code, missing, rejected, oracle, alleged in product(
+        (None, 0, 1),
+        (
+            None,
+            "LIMIT_EXCEEDED",
+            "CAPTURE_ARTIFACT_MISSING",
+            "CAPTURE_ARTIFACT_REJECTED",
+            "SEMANTIC_ORACLE_FAILED",
+        ),
+        (False, True),
+        (False, True),
+        (None, "passed", "failed"),
+        ("pending", "succeeded", "failed"),
+    ):
+        process_ok = exit_code == 0 and code != "LIMIT_EXCEEDED"
+        eligible = process_ok and not missing and not rejected
+        success = eligible and oracle != "failed"
+        expected_code = (
+            "LIMIT_EXCEEDED"
+            if code == "LIMIT_EXCEEDED"
+            else "CAPTURE_ARTIFACT_MISSING"
+            if process_ok and missing
+            else "CAPTURE_ARTIFACT_REJECTED"
+            if rejected
+            else "SEMANTIC_ORACLE_FAILED"
+            if oracle == "failed"
+            else None
+        )
+        payload = dict(
+            case="base",
+            block=1,
+            argv=["native"],
+            capture_argv=["native"],
+            cwd="/tmp",
+            returncode=exit_code,
+            workload_returncode=exit_code,
+            returncode_scope="workload",
+            status=alleged,
+            failure_code=code,
+            wall_time_ns=0,
+            containment="broker",
+            limit=None,
+            collector_executable_sha256="0" * 64,
+            workload_executable_sha256="1" * 64,
+            missing_artifact_roles=["profile"] if missing else [],
+            artifact_rejections=[{"role": "other", "code": "INVALID_INPUT", "message": "bad input"}]
+            if rejected
+            else [],
+            semantic_oracle=dict(
+                argv=["oracle"],
+                status=oracle,
+                returncode=int(oracle == "failed"),
+                failure_code=None,
+            )
+            if oracle
+            else None,
+        )
+        if (
+            (oracle is None or eligible)
+            and expected_code == code
+            and alleged == ("succeeded" if success else "failed")
+        ):
+            assert CaptureExecution.model_validate(payload).status == alleged
+        else:
+            with pytest.raises(ValidationError):
+                CaptureExecution.model_validate(payload)

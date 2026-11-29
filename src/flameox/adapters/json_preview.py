@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
+from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import ijson
 from ijson.common import ObjectBuilder
@@ -38,10 +40,20 @@ def _array_rows(events: Iterator[Event]) -> Iterator[dict[str, Any]]:
         yield value if isinstance(value, dict) else {"value": value}
 
 
+def _number_events(stream: BinaryIO) -> Iterator[Event]:
+    # The float-mode backend also restricts integer tokens to machine width.
+    for event, value in ijson.basic_parse(stream):
+        if isinstance(value, Decimal):
+            value = float(value)
+            if not math.isfinite(value):
+                raise ValueError("JSON number exceeds finite floating-point range")
+        yield event, value
+
+
 def iter_json_rows(path: Path) -> Iterator[dict[str, Any]]:
     """Stream array elements, object sections, or a scalar root in document order."""
     with open_binary(path) as stream:
-        events = iter(ijson.basic_parse(stream, use_float=True))
+        events = _number_events(stream)
         first = next(events)
         if first[0] == "start_array":
             yield from _array_rows(events)

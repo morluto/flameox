@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import anyio
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from flameox.command_binding import ExecutableResolver
 from flameox.execution import (
@@ -63,27 +67,34 @@ async def test_diagnostics_drains_large_both_streams_without_shared_limit(tmp_pa
     assert outcome.diagnostic_output.stderr_complete
 
 
-@pytest.mark.anyio
-async def test_diagnostics_zero_retention_still_counts_complete_streams(tmp_path: Path) -> None:
-    outcome = await SubprocessBroker().run(
-        request(
-            tmp_path,
-            "-c",
-            "import sys; sys.stdout.write('abc'); sys.stderr.write('de')",
-            diagnostic_bytes=0,
+@settings(max_examples=25, deadline=None)
+@given(st.binary(max_size=90), st.binary(max_size=90), st.integers(0, 64))
+@example(b"abc", b"de", 0)
+def test_diagnostics_account_for_independent_native_streams(
+    stdout: bytes, stderr: bytes, limit: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        outcome = SubprocessBroker().run_sync(
+            request(
+                Path(directory),
+                "-c",
+                "import base64,os,sys; "
+                "os.write(1,base64.b64decode(sys.argv[1])); "
+                "os.write(2,base64.b64decode(sys.argv[2]))",
+                base64.b64encode(stdout).decode(),
+                base64.b64encode(stderr).decode(),
+                diagnostic_bytes=limit,
+            )
         )
-    )
-    assert outcome.stdout == b""
-    assert outcome.stderr == b""
+    assert outcome.stdout == stdout[:limit]
+    assert outcome.stderr == stderr[:limit]
     assert outcome.diagnostic_output is not None
-    assert outcome.diagnostic_output.stdout_observed_bytes == 3
-    assert outcome.diagnostic_output.stderr_observed_bytes == 2
-    assert outcome.diagnostic_output.stdout_retained_bytes == 0
-    assert outcome.diagnostic_output.stderr_retained_bytes == 0
-    assert outcome.diagnostic_output.stdout_omitted_bytes == 3
-    assert outcome.diagnostic_output.stderr_omitted_bytes == 2
-    assert outcome.diagnostic_output.stdout_complete
-    assert outcome.diagnostic_output.stderr_complete
+    details = outcome.diagnostic_output.as_details()
+    for name, content in (("stdout", stdout), ("stderr", stderr)):
+        assert details[f"{name}_observed_bytes"] == len(content)
+        assert details[f"{name}_retained_bytes"] == len(content[:limit])
+        assert details[f"{name}_omitted_bytes"] == len(content[limit:])
+        assert details[f"{name}_complete"] is True
 
 
 @pytest.mark.anyio

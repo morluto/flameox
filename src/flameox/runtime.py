@@ -7,12 +7,9 @@ import csv
 import hashlib
 import json
 import os
-import random
 import re
 import secrets
 import shutil
-import stat
-import statistics
 import sys
 import tempfile
 from collections import OrderedDict
@@ -34,7 +31,9 @@ from packaging.version import InvalidVersion, Version
 from flameox import __version__
 from flameox.adapters.json_preview import iter_json_rows
 from flameox.adapters.text_preview import iter_text_fragments
+from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
+from flameox.capture_outcome import CaptureSucceeded, assess_capture, oracle_status
 from flameox.command_binding import ExecutableResolver
 from flameox.evidence_models import ConsoleDiagnostics, OutputStreams
 from flameox.executable_models import ResolvedExecutable
@@ -46,6 +45,7 @@ from flameox.execution import (
     ResourcePolicy,
     SubprocessBroker,
 )
+from flameox.experiments import capture_sequence, experiment_blocks
 from flameox.filesystem import open_binary, open_text
 from flameox.paths import default_data_directory
 from flameox.process_models import ProcessResult, process_exit_code
@@ -113,6 +113,7 @@ from flameox.runtime_contracts import (
     compatible_capture_providers,
 )
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.scratch_usage import regular_file_sizes
 from flameox.source_files import (
     NativeSource,
     copy_verified_file,
@@ -141,7 +142,7 @@ class CachedAnalysis:
     result: dict[str, Any]
     sources: list[NativeSource]
     manifest_body: dict[str, Any]
-    analysis_sources: list[NativeSource] | None = None
+    replay_sources: list[dict[str, Any]]
     analysis_source_indices: list[int] | None = None
     preserved: dict[str, Any] | None = None
 
@@ -221,7 +222,7 @@ class AnalysisRuntime:
         )
         self.analyses: OrderedDict[str, CachedAnalysis] = OrderedDict()
         self.projections: OrderedDict[str, tuple[ProviderAnalysis, int]] = OrderedDict()
-        self.rescues: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+        self.rescues: OrderedDict[tuple[str, str], str] = OrderedDict()
         self.scratch_artifacts: OrderedDict[tuple[str, str], Path] = OrderedDict()
         self._protected_sources: set[Path] = set()
         self._capture_reservations: dict[Path, tuple[int, int]] = {}
@@ -528,8 +529,20 @@ class AnalysisRuntime:
         default_offset = validated.offset if isinstance(validated, PreviewArguments) else 0
         offset = self._decode_continuation(continuation, identity, default_offset)
         analysis_request = {**identity, "offset": offset}
+        replay_sources = [
+            requested.model_dump(mode="json", exclude_none=True)
+            if isinstance(requested, EvidenceSource)
+            else {
+                "kind": "path",
+                "path": str(item.path),
+                "format": item.format,
+                "producer": item.producer,
+                "expected_sha256": item.sha256,
+            }
+            for requested, item in zip(sources, resolved, strict=True)
+        ]
         analysis_id = hashlib.sha256(
-            self.session_id.encode() + canonical_bytes(analysis_request)
+            self.session_id.encode() + canonical_bytes([analysis_request, replay_sources])
         ).hexdigest()
         if cached := self.analyses.get(analysis_id):
             self.analyses.move_to_end(analysis_id)
@@ -671,7 +684,7 @@ class AnalysisRuntime:
                 validated_result,
                 resolved,
                 body,
-                analysis_sources=resolved,
+                replay_sources=replay_sources,
                 analysis_source_indices=list(range(len(resolved))),
             ),
         )
@@ -907,7 +920,7 @@ class AnalysisRuntime:
         capture_arguments = validated_capture.capture_arguments
         cases = validated_capture.cases
         blocks = validated_capture.blocks
-        sequence = self._capture_sequence(cases, blocks, experiment)
+        sequence = capture_sequence(cases, blocks, experiment)
         total = len(sequence)
         has_oracle = experiment is not None and experiment.semantic_oracle is not None
         full_output = (
@@ -1172,17 +1185,16 @@ class AnalysisRuntime:
                         )
                         captured.append(captured_native)
                         analysis_sources.append(captured_native)
-                exit_code = getattr(process.termination, "exit_code", None) if process else None
-                status = "succeeded" if exit_code == 0 and failure_code is None else "failed"
-                if status == "succeeded" and missing_artifact_roles:
-                    status = "failed"
-                    failure_code = "CAPTURE_ARTIFACT_MISSING"
-                if artifact_rejections:
-                    status = "failed"
-                    failure_code = failure_code or "CAPTURE_ARTIFACT_REJECTED"
+                exit_code = process_exit_code(process.termination) if process else None
+                verdict = assess_capture(
+                    exit_code,
+                    failure_code,
+                    missing_artifacts=bool(missing_artifact_roles),
+                    rejected_artifacts=bool(artifact_rejections),
+                )
                 oracle: dict[str, Any] | None = None
                 if (
-                    status == "succeeded"
+                    isinstance(verdict, CaptureSucceeded)
                     and experiment is not None
                     and experiment.semantic_oracle is not None
                 ):
@@ -1245,16 +1257,16 @@ class AnalysisRuntime:
                         )
                         captured.extend(oracle_sources)
                     oracle_exit_code = (
-                        getattr(oracle_process.termination, "exit_code", None)
+                        process_exit_code(oracle_process.termination)
                         if oracle_process is not None
                         else None
                     )
+                    oracle_verdict = oracle_status(oracle_exit_code, oracle_failure_code)
+                    verdict = verdict.after_oracle(oracle_verdict)
                     oracle = {
                         "argv": oracle_argv,
                         "returncode": oracle_exit_code,
-                        "status": "passed"
-                        if oracle_exit_code == 0 and oracle_failure_code is None
-                        else "failed",
+                        "status": oracle_verdict,
                         "failure_code": oracle_failure_code,
                         "limit": self._terminated_limit(
                             oracle_process, selected_limits, target.budget
@@ -1266,9 +1278,6 @@ class AnalysisRuntime:
                 await self.run_in_request(
                     partial(self._prune_scratch, protected_root=request_scratch)
                 )
-                if oracle is not None and oracle["status"] == "failed":
-                    status = "failed"
-                    failure_code = "SEMANTIC_ORACLE_FAILED"
                 executions.append(
                     {
                         "case": case.name,
@@ -1287,8 +1296,8 @@ class AnalysisRuntime:
                         "workload_returncode": exit_code
                         if invocation.returncode_scope == "workload"
                         else None,
-                        "status": status,
-                        "failure_code": failure_code,
+                        "status": verdict.status,
+                        "failure_code": verdict.failure_code,
                         **console_metadata,
                         "missing_artifact_roles": missing_artifact_roles,
                         "artifact_rejections": artifact_rejections,
@@ -1550,7 +1559,7 @@ class AnalysisRuntime:
                 validated,
                 captured,
                 manifest_body,
-                analysis_sources=analysis_sources,
+                replay_sources=[],
                 analysis_source_indices=analysis_source_indices,
             ),
         )
@@ -1573,10 +1582,8 @@ class AnalysisRuntime:
             "outcome": self._capture_outcome(executions),
         }
         if experiment is not None:
-            experiment_blocks, experiment_limitations = self._experiment_blocks(
-                experiment, executions
-            )
-            result["blocks"].extend(experiment_blocks)
+            comparison_blocks, experiment_limitations = experiment_blocks(experiment, executions)
+            result["blocks"].extend(comparison_blocks)
             result["limitations"].extend(experiment_limitations)
         validated_result = AnalysisResult.model_validate(result).model_dump(
             mode="json", exclude_none=False
@@ -1600,21 +1607,6 @@ class AnalysisRuntime:
             "experiment": experiment.model_dump(mode="json") if experiment else None,
             "executions": list(executions),
         }
-
-    @staticmethod
-    def _capture_sequence(
-        cases: Sequence[ExperimentCase],
-        blocks: int,
-        experiment: ExperimentDesign | None,
-    ) -> list[tuple[int, int, ExperimentCase]]:
-        sequence: list[tuple[int, int, ExperimentCase]] = []
-        for block in range(1, blocks + 1):
-            block_cases = list(cases)
-            if experiment is not None:
-                random.Random(experiment.seed + block - 1).shuffle(block_cases)
-            for case in block_cases:
-                sequence.append((len(sequence) + 1, block, case))
-        return sequence
 
     @staticmethod
     def _pending_capture_execution(
@@ -1945,16 +1937,7 @@ class AnalysisRuntime:
             projection = self.read_evidence_agent_projection(str(preserved["evidence_id"]))
             sources = projection["analysis_sources"]
         else:
-            sources = [
-                {
-                    "kind": "path",
-                    "path": str(item.path),
-                    "format": item.format,
-                    "producer": item.producer,
-                    "expected_sha256": item.sha256,
-                }
-                for item in (cached.analysis_sources or cached.sources)
-            ]
+            sources = cached.replay_sources
         analysis_request = cached.manifest_body["analysis_request"]
         return self._copy_result(
             {
@@ -1988,27 +1971,48 @@ class AnalysisRuntime:
         selected = self._rescue_destination(destination)
         rescue_key = (analysis_id, str(selected))
         rescues = self.rescues
-        previous = rescues.get(rescue_key)
+        previous_id = rescues.get(rescue_key)
         cached = self.analyses.get(analysis_id)
-        if cached is None and previous is None:
-            raise RuntimeFailure(
-                "EXPIRED_SESSION_ANALYSIS",
-                "The session analysis is missing or expired",
-                remediation=_EXPIRED_ANALYSIS_REMEDIATION,
-            )
+        alternate = EvidenceRepository(selected, f"{self.session_id}-rescue")
         protected = self._protected_sources.copy()
         try:
-            if previous is not None:
-                result = self._rescue_to_destination(selected, cached=None, previous=previous)
+            exists = os.path.lexists(selected)
+            if previous_id is not None and exists:
+                result = self._verified_rescue(alternate, previous_id)
+            elif cached is None:
+                raise RuntimeFailure(
+                    "EXPIRED_SESSION_ANALYSIS",
+                    "The session analysis is missing or expired",
+                    remediation=_EXPIRED_ANALYSIS_REMEDIATION,
+                )
             else:
-                if cached is not None and cached.preserved is not None:
+                if exists and not alternate.exists:
+                    raise RuntimeFailure(
+                        "INVALID_INPUT", "Rescue destination must be a new path that does not exist"
+                    )
+                if cached.preserved is not None:
                     self._protected_sources.update(source.path for source in cached.sources)
                     cached = replace(cached, sources=self._preserved_rescue_sources(cached))
-                result = self._rescue_to_destination(selected, cached=cached, previous=None)
+                durable = self._durable_analysis(cached.result)
+                if exists:
+                    evidence_id = alternate.expected_evidence_id(
+                        manifest_body=cached.manifest_body,
+                        sources=cached.sources,
+                        analysis_source_indices=cached.analysis_source_indices,
+                        analysis=durable,
+                    )
+                    result = self._verified_rescue(alternate, evidence_id)
+                else:
+                    result = self._publish_rescue_stage(
+                        selected=selected,
+                        cached=cached,
+                        durable=durable,
+                        previous_id=previous_id,
+                    )
         except RepositoryError as exc:
             raise self._repository_failure(
                 exc,
-                repository=EvidenceRepository(selected, f"{self.session_id}-rescue"),
+                repository=alternate,
                 configuration_source="rescue_destination",
             ) from exc
         except OSError as exc:
@@ -2019,11 +2023,11 @@ class AnalysisRuntime:
             self._protected_sources = protected
         if cached is not None:
             self.analyses.move_to_end(analysis_id)
-        rescues[rescue_key] = result
+        rescues[rescue_key] = result["evidence_id"]
         rescues.move_to_end(rescue_key)
         while len(rescues) > MAX_SESSION_RESCUES:
             rescues.popitem(last=False)
-        return self._copy_result(result)
+        return result
 
     def _preserved_rescue_sources(self, cached: CachedAnalysis) -> list[NativeSource]:
         """Recover publication sources without imposing analysis-reader cardinality or limits."""
@@ -2073,14 +2077,17 @@ class AnalysisRuntime:
         selected = Path(os.path.abspath(supplied))
         configured = self.repository.root
         try:
-            overlaps = self._paths_overlap(selected, configured)
+            overlaps = self._paths_overlap(selected, configured) or self._paths_overlap(
+                selected, self.scratch
+            )
         except (OSError, ValueError, RuntimeError) as error:
             raise RuntimeFailure(
                 "INVALID_INPUT", "Rescue destination cannot be resolved"
             ) from error
         if overlaps:
             raise RuntimeFailure(
-                "INVALID_INPUT", "Rescue destination must be outside the configured repository"
+                "INVALID_INPUT",
+                "Rescue destination must be outside the configured repository and session scratch",
             )
         return selected
 
@@ -2104,61 +2111,17 @@ class AnalysisRuntime:
             or physical_second.is_relative_to(physical_first)
         )
 
-    def _rescue_to_destination(
-        self,
-        selected: Path,
-        *,
-        cached: CachedAnalysis | None,
-        previous: Mapping[str, Any] | None,
-    ) -> dict[str, Any]:
-        destination_exists = os.path.lexists(selected)
-        if destination_exists and previous is None and not (selected / "repository.json").is_file():
-            raise RuntimeFailure(
-                "INVALID_INPUT", "Rescue destination must be a new path that does not exist"
-            )
-        alternate = EvidenceRepository(selected, f"{self.session_id}-rescue")
-        durable = self._durable_analysis(cached.result) if cached is not None else None
-        if cached is not None and durable is not None:
-            expected_id = alternate.expected_evidence_id(
-                manifest_body=cached.manifest_body,
-                sources=cached.sources,
-                analysis_source_indices=cached.analysis_source_indices,
-                analysis=durable,
-            )
-        elif previous is not None:
-            expected_id = str(previous["evidence_id"])
-        else:  # Guarded by rescue_evidence.
-            raise RuntimeFailure(
-                "EXPIRED_SESSION_ANALYSIS", "The session analysis is missing or expired"
-            )
-        if destination_exists:
-            manifest = alternate.read(expected_id)
-            result = self._rescue_result(expected_id, len(manifest["body"]["artifacts"]), selected)
-        else:
-            result = self._publish_rescue_stage(
-                selected=selected,
-                cached=cached,
-                durable=durable,
-            )
-        return result
-
     def _publish_rescue_stage(
         self,
         *,
         selected: Path,
-        cached: CachedAnalysis | None,
-        durable: Mapping[str, Any] | None,
+        cached: CachedAnalysis,
+        durable: Mapping[str, Any],
+        previous_id: str | None,
     ) -> dict[str, Any]:
-        if cached is None or durable is None:
-            raise RuntimeFailure(
-                "EXPIRED_SESSION_ANALYSIS",
-                "The session analysis is missing and the rescued evidence is unavailable",
-                remediation=_EXPIRED_ANALYSIS_REMEDIATION,
-            )
         stage_name = f".flameox-rescue-{secrets.token_hex(12)}"
         stage = selected.parent / stage_name
         stage.mkdir(mode=0o700)
-        published = False
         try:
             rescued = EvidenceRepository(stage, f"{self.session_id}-rescue").preserve(
                 manifest_body=cached.manifest_body,
@@ -2166,28 +2129,26 @@ class AnalysisRuntime:
                 analysis_source_indices=cached.analysis_source_indices,
                 analysis=durable,
             )
-            parent_descriptor = os.open(selected.parent, os.O_RDONLY)
-            try:
-                stage.rename(selected)
-                os.fsync(parent_descriptor)
-            finally:
-                os.close(parent_descriptor)
-            published = True
-            EvidenceRepository(selected, f"{self.session_id}-rescue").read(
-                str(rescued["evidence_id"])
-            )
-            return self._rescue_result(
-                str(rescued["evidence_id"]), int(rescued["artifact_count"]), selected
-            )
+            if previous_id is not None and rescued["evidence_id"] != previous_id:
+                raise RuntimeFailure(
+                    "EXPIRED_SESSION_ANALYSIS",
+                    "The original rescued analysis episode is no longer available.",
+                    remediation=_EXPIRED_ANALYSIS_REMEDIATION,
+                )
+            stage.rename(selected)
+            fsync_directory(selected.parent)
+            alternate = EvidenceRepository(selected, f"{self.session_id}-rescue")
+            return self._verified_rescue(alternate, str(rescued["evidence_id"]))
         finally:
-            if not published:
-                shutil.rmtree(stage, ignore_errors=True)
+            shutil.rmtree(stage, ignore_errors=True)
 
     @staticmethod
-    def _rescue_result(evidence_id: str, artifact_count: int, destination: Path) -> dict[str, Any]:
+    def _verified_rescue(repository: EvidenceRepository, evidence_id: str) -> dict[str, Any]:
+        manifest = repository.read(evidence_id)
+        destination = repository.root
         return {
             "evidence_id": evidence_id,
-            "artifact_count": artifact_count,
+            "artifact_count": len(manifest["body"]["artifacts"]),
             "rescue_destination": str(destination),
             "next_action": {
                 "kind": "restart_reconnect",
@@ -3115,136 +3076,6 @@ class AnalysisRuntime:
             "failed_count": failed,
         }
 
-    @staticmethod
-    def _experiment_blocks(
-        experiment: ExperimentDesign, executions: Sequence[Mapping[str, Any]]
-    ) -> tuple[list[dict[str, Any]], list[str]]:
-        by_case_and_block = {(str(item["case"]), int(item["block"])): item for item in executions}
-        baseline = experiment.cases[0].name
-        rows: list[dict[str, Any]] = []
-        limitations = [
-            "Experiment wall_time_ns measures the complete capture process, including collector "
-            "startup and overhead. Native benchmark sample metrics remain separate."
-        ]
-        if experiment.semantic_oracle is not None and any(
-            item["returncode_scope"] == "collector" for item in executions
-        ):
-            limitations.append(
-                "The semantic oracle receives capture-process console files. Wrapped collectors "
-                "may supply collector-only diagnostics; validate workload-owned results "
-                "when needed."
-            )
-        for candidate_index, candidate in enumerate(experiment.cases[1:], 1):
-            differences: list[float] = []
-            eligible_blocks = 0
-            for block in range(1, experiment.blocks + 1):
-                baseline_execution = by_case_and_block[(baseline, block)]
-                candidate_execution = by_case_and_block[(candidate.name, block)]
-                if (
-                    baseline_execution["status"] != "succeeded"
-                    or candidate_execution["status"] != "succeeded"
-                ):
-                    continue
-                eligible_blocks += 1
-                differences.append(
-                    float(candidate_execution[experiment.metric])
-                    - float(baseline_execution[experiment.metric])
-                )
-            estimate = AnalysisRuntime._experiment_estimate(differences, experiment.estimand)
-            confidence_low, confidence_high, method = AnalysisRuntime._experiment_interval(
-                differences,
-                experiment.estimand,
-                seed=experiment.seed + candidate_index,
-            )
-            if estimate is None:
-                decision = "inconclusive"
-            elif abs(estimate) <= experiment.practical_threshold:
-                decision = "within_threshold"
-            elif estimate < -experiment.practical_threshold:
-                decision = "practically_improved"
-            else:
-                decision = "practically_regressed"
-            if eligible_blocks < experiment.blocks:
-                limitations.append(
-                    f"Experiment comparison {baseline} vs {candidate.name} excluded "
-                    f"{experiment.blocks - eligible_blocks} failed or oracle-invalid blocks."
-                )
-            if len(differences) < 3:
-                limitations.append(
-                    f"Experiment comparison {baseline} vs {candidate.name} has fewer than "
-                    "three eligible blocks; no confidence interval is reported."
-                )
-            rows.append(
-                {
-                    "baseline_case": baseline,
-                    "candidate_case": candidate.name,
-                    "metric": experiment.metric,
-                    "unit": "ns",
-                    "estimand": experiment.estimand,
-                    "estimate": estimate,
-                    "confidence_low": confidence_low,
-                    "confidence_high": confidence_high,
-                    "confidence_level": 0.95 if confidence_low is not None else None,
-                    "method": method,
-                    "practical_threshold": experiment.practical_threshold,
-                    "point_estimate_classification": decision,
-                    "paired_blocks": len(differences),
-                    "declared_blocks": experiment.blocks,
-                }
-            )
-        return (
-            [
-                {
-                    "type": "metrics",
-                    "values": {
-                        "experiment_metric": experiment.metric,
-                        "experiment_estimand": experiment.estimand,
-                        "experiment_timing_scope": "capture_process_wall_time",
-                        "semantic_oracle_input_scope": "capture_process_console"
-                        if experiment.semantic_oracle is not None
-                        else None,
-                        "decision_basis": "descriptive_point_estimate",
-                        "baseline_case": baseline,
-                        "comparison_count": len(rows),
-                    },
-                },
-                {"type": "table", "rows": rows},
-            ],
-            limitations,
-        )
-
-    @staticmethod
-    def _experiment_estimate(values: Sequence[float], estimand: str) -> float | None:
-        if not values:
-            return None
-        if estimand == "median_difference":
-            return float(statistics.median(values))
-        return float(statistics.fmean(values))
-
-    @staticmethod
-    def _experiment_interval(
-        values: Sequence[float], estimand: str, *, seed: int
-    ) -> tuple[float | None, float | None, str]:
-        if len(values) < 3:
-            return None, None, f"descriptive.{estimand}.v1"
-        if all(value == values[0] for value in values):
-            return values[0], values[0], f"analytic.constant.{estimand}.v1"
-        generator = random.Random(seed)
-        estimates = sorted(
-            cast(
-                float,
-                AnalysisRuntime._experiment_estimate(
-                    [values[generator.randrange(len(values))] for _ in values], estimand
-                ),
-            )
-            for _ in range(1_999)
-        )
-        return (
-            estimates[round((len(estimates) - 1) * 0.025)],
-            estimates[round((len(estimates) - 1) * 0.975)],
-            f"bootstrap.percentile.paired.{estimand}.v1",
-        )
-
     def _encode_continuation(self, identity: Mapping[str, Any], offset: int) -> str:
         payload = {
             "request": self._continuation_digest(identity),
@@ -3301,14 +3132,12 @@ class AnalysisRuntime:
         return resolved
 
     def _scratch_commitment(self, *, consuming_root: Path | None = None) -> tuple[int, int]:
-        sizes: dict[Path, int] = {}
-        for item in self.scratch.rglob("*"):
-            try:
-                metadata = item.lstat()
-            except FileNotFoundError:
-                continue  # Active workloads may remove temporary files during this snapshot.
-            if stat.S_ISREG(metadata.st_mode):
-                sizes[item] = metadata.st_size
+        try:
+            sizes = dict(regular_file_sizes(self.scratch))
+        except OSError as error:
+            raise RuntimeFailure(
+                "LIMIT_EXCEEDED", "Session scratch usage could not be measured"
+            ) from error
         used_bytes, used_files = sum(sizes.values()), len(sizes)
         for root, (reserved_bytes, reserved_files) in self._capture_reservations.items():
             if consuming_root is not None and consuming_root.is_relative_to(root):

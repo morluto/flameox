@@ -3,11 +3,26 @@
 from __future__ import annotations
 
 from datetime import datetime
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    field_validator,
+    model_validator,
+)
 
+from flameox.capture_outcome import (
+    CaptureFailureReason,
+    CaptureSucceeded,
+    assess_capture,
+    oracle_status,
+)
+from flameox.paths import normalized_relative_path
 from flameox.runtime_contracts import (
     LOWERCASE_SHA256_PATTERN,
     Argv,
@@ -76,25 +91,10 @@ class Coverage(EvidenceModel):
 
 
 class DataReference(EvidenceModel):
-    path: Nonempty
+    path: Annotated[Nonempty, AfterValidator(normalized_relative_path)]
     sha256: Digest
     size_bytes: Count
     media_type: Nonempty
-
-    @field_validator("path")
-    @classmethod
-    def relative_path(cls, value: str) -> str:
-        path = PurePosixPath(value)
-        if (
-            PureWindowsPath(value).anchor
-            or "\\" in value
-            or "\x00" in value
-            or ".." in path.parts
-            or not path.parts
-            or path.as_posix() != value
-        ):
-            raise ValueError("Evidence paths must be normalized relative POSIX paths")
-        return value
 
 
 class ExecutionLimit(EvidenceModel):
@@ -143,14 +143,31 @@ class ConsoleDiagnostics(EvidenceModel):
         return self
 
 
-class OracleOutcome(EvidenceModel):
+class ExecutionConsole(EvidenceModel):
+    output_streams: OutputStreams | None = None
+    console_diagnostics: ConsoleDiagnostics | None = None
+
+    @model_validator(mode="after")
+    def exclusive_console(self) -> ExecutionConsole:
+        if self.output_streams is not None and self.console_diagnostics is not None:
+            raise ValueError("An execution must use one console retention mode")
+        return self
+
+
+class OracleOutcome(ExecutionConsole):
     argv: Argv
     returncode: int | None
     status: Literal["passed", "failed"]
     failure_code: str | None
-    output_streams: OutputStreams | None = None
-    console_diagnostics: ConsoleDiagnostics | None = None
     limit: ExecutionLimit | None = None
+
+    @model_validator(mode="after")
+    def verdict(self) -> OracleOutcome:
+        if self.limit is not None and self.failure_code is None:
+            raise ValueError("An oracle terminated by a limit requires a failure code")
+        if self.status != oracle_status(self.returncode, self.failure_code):
+            raise ValueError("Oracle status contradicts the observed process outcome")
+        return self
 
 
 class ArtifactRejection(EvidenceModel):
@@ -159,20 +176,18 @@ class ArtifactRejection(EvidenceModel):
     message: Nonempty
 
 
-class CaptureExecution(EvidenceModel):
+class CaptureExecution(ExecutionConsole):
     case: str
     block: Annotated[int, Field(ge=1)]
     argv: Argv
     capture_argv: Argv
     cwd: str
     returncode: int | None
-    status: Literal["pending", "succeeded", "failed"]
+    status: Literal["succeeded", "failed"]
     failure_code: str | None
-    output_streams: OutputStreams | None = None
-    console_diagnostics: ConsoleDiagnostics | None = None
     missing_artifact_roles: list[Nonempty]
     semantic_oracle: OracleOutcome | None
-    wall_time_ns: int | None
+    wall_time_ns: Count | None
     containment: str
     limit: ExecutionLimit | None
     returncode_scope: Literal["workload", "collector"]
@@ -194,6 +209,23 @@ class CaptureExecution(EvidenceModel):
             self.returncode_scope == "workload" and self.workload_returncode != self.returncode
         ):
             raise ValueError("Invalid capture exit attribution")
+        process_failure = None if self.failure_code in CaptureFailureReason else self.failure_code
+        if self.limit is not None and process_failure is None:
+            raise ValueError("A process terminated by a limit requires a failure code")
+        verdict = assess_capture(
+            self.returncode,
+            process_failure,
+            missing_artifacts=bool(self.missing_artifact_roles),
+            rejected_artifacts=bool(self.artifact_rejections),
+        )
+        if self.semantic_oracle is not None:
+            if not isinstance(verdict, CaptureSucceeded):
+                raise ValueError(
+                    "Oracle verdict requires a successful capture process and artifacts"
+                )
+            verdict = verdict.after_oracle(self.semantic_oracle.status)
+        if (self.status, self.failure_code) != (verdict.status, verdict.failure_code):
+            raise ValueError("Capture verdict contradicts the observed execution outcome")
         return self
 
 
@@ -241,7 +273,7 @@ class LogicalSource(InputIdentity):
             if len(paths) != len(members) or len({Path(path) for path in paths}) != len(paths):
                 raise ValueError("Invalid bundle member paths")
             for relative in paths:
-                DataReference.relative_path(relative)
+                normalized_relative_path(relative)
             members_by_path = {Path(relative) for relative in paths}
             if any(
                 parent in members_by_path for path in members_by_path for parent in path.parents

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from types import GenericAlias
 from typing import Annotated, Any, Literal, cast
@@ -14,6 +15,7 @@ from pydantic import (
     ConfigDict,
     Field,
     ValidationInfo,
+    WithJsonSchema,
     create_model,
     field_validator,
     model_validator,
@@ -242,6 +244,27 @@ class RescueArguments(PreserveArguments):
     )
 
 
+_RFC3339 = (
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt]"
+    r"[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})$"
+)
+
+
+def _require_query_timestamp(value: object) -> object:
+    if isinstance(value, datetime) or (isinstance(value, str) and re.fullmatch(_RFC3339, value)):
+        return value
+    raise ValueError("Expected a timezone-aware RFC3339 date and time")
+
+
+_QueryTimestamp = Annotated[
+    AwareDatetime,
+    BeforeValidator(_require_query_timestamp),
+    WithJsonSchema(
+        {"type": "string", "format": "date-time", "pattern": _RFC3339}, mode="validation"
+    ),
+]
+
+
 class QueryArguments(StrictModel):
     evidence_kind: str | None = None
     operation: str | None = Field(
@@ -257,10 +280,10 @@ class QueryArguments(StrictModel):
         ),
     )
     input_sha256: str | None = Field(default=None, pattern=LOWERCASE_SHA256_PATTERN)
-    created_after: AwareDatetime | None = Field(
+    created_after: _QueryTimestamp | None = Field(
         default=None, description="Inclusive lower creation bound as a timezone-aware RFC3339 date."
     )
-    created_before: AwareDatetime | None = Field(
+    created_before: _QueryTimestamp | None = Field(
         default=None, description="Inclusive upper creation bound as a timezone-aware RFC3339 date."
     )
     page_size: int = Field(default=50, ge=1, le=200)
