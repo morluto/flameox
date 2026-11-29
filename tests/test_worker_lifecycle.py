@@ -5,6 +5,7 @@ import signal
 import sys
 from pathlib import Path
 from typing import Annotated
+from uuid import uuid4
 
 import anyio
 import psutil
@@ -105,14 +106,20 @@ def test_worker_session_settles_child_before_releasing_staging(
 
 
 @pytest.mark.parametrize("excess", [-1, 0, 1])
-def test_worker_accepts_request_up_to_byte_bound(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, excess: int
+@pytest.mark.parametrize("operation_matches", [True, False], ids=["same-op", "other-op"])
+@pytest.mark.parametrize("implementation_matches", [True, False], ids=["same-impl", "other-impl"])
+def test_worker_handles_only_addressed_requests_within_byte_bound(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    excess: int,
+    operation_matches: bool,
+    implementation_matches: bool,
 ) -> None:
     definition = worker_definition()
     envelope = WorkerRequestEnvelope(
-        request_id="a" * 32,
-        operation=definition.operation,
-        implementation=definition.implementation,
+        request_id=uuid4().hex,
+        operation=definition.operation if operation_matches else WorkerOperationId.COVERAGE_PARSE,
+        implementation=definition.implementation if implementation_matches else "other",
         payload=1,
     )
     request = tmp_path / "request"
@@ -121,17 +128,30 @@ def test_worker_accepts_request_up_to_byte_bound(
     monkeypatch.setattr(
         sys, "argv", ["worker", "--request", str(request), "--response", str(response)]
     )
+    handled: list[int] = []
+
+    def handle(value: int, _: Path) -> int:
+        handled.append(value)
+        return value + 1
+
     application = WorkerApplication(
         definition=definition,
-        handler=lambda value, _: value,
+        handler=handle,
         invalid_failure=WorkerFailureKind.INVALID_REQUEST,
         invalid_message="Invalid integer",
         caught=(),
     )
     code = run_typed_worker(application)
-    if excess > 0:
+    if excess > 0 or not operation_matches or not implementation_matches:
         assert code == 2 and not response.exists()
+        assert handled == []
     else:
         assert code == 0
+        assert handled == [1]
         result = TYPED_WORKER_RESPONSE.validate_json(response.read_bytes())
-        assert isinstance(result, WorkerSucceeded) and result.payload == 1
+        assert result == WorkerSucceeded(
+            request_id=envelope.request_id,
+            operation=envelope.operation,
+            implementation=envelope.implementation,
+            payload=2,
+        )
