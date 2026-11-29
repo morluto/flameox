@@ -173,6 +173,7 @@ def test_aiperf_verifies_native_bytes_when_normalization_stops_early(
             ),
             max_rows=1,
             max_line_bytes=1024,
+            max_projection_bytes=1024,
         )
         result = harness.run_typed_sync(AIPERF_WORKER, request)
         assert result.truncated and result.row_count == 1
