@@ -400,6 +400,7 @@ def test_v8_heap_profile_reports_unresolved_samples_without_guessing_frames(tmp_
     assert metrics["sample_count"] == 1
     assert result["blocks"][1]["rows"][0]["sample_count"] == 0
     assert result["coverage"]["complete"] is False
+    assert result["truncation"] is None
     assert result["continuation"] is None
     assert any("frame attribution is unavailable" in item for item in result["limitations"])
 

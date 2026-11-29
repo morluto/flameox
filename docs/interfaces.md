@@ -245,6 +245,10 @@ Decoded offsets must be integers within the available bounded population. Negati
 offsets at or beyond the end fail with `INVALID_INPUT`; they never use Python slicing semantics or
 produce empty complete evidence.
 
+A missing native stack or partial source document can leave coverage incomplete after all
+available rows were returned. In that case `truncation` and `continuation` are both null, and
+`limitations` identifies the missing evidence.
+
 Projection providers may expose a bounded prefix when their native reader cannot
 resume safely. Such results keep `coverage.complete=false`, identify
 `truncation.reason=provider_limit`, and do not emit a continuation after the last

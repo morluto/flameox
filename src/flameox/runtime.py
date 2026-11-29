@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from enum import Enum, auto
 from functools import partial
@@ -290,22 +290,13 @@ class AnalysisRuntime:
         if cached is None:
             return None
         projections.move_to_end(key)
-        return self._copy_provider_analysis(cached[0])
+        return deepcopy(cached[0])
 
     def _cache_projection(self, key: str, analysis: ProviderAnalysis) -> None:
         projections = self.projections
-        copied = self._copy_provider_analysis(analysis)
+        copied = deepcopy(analysis)
         size = len(
-            canonical_bytes(
-                {
-                    "provider_id": copied.provider_id,
-                    "provider_version": copied.provider_version,
-                    "blocks": copied.blocks,
-                    "rows_observed": copied.rows_observed,
-                    "complete": copied.complete,
-                    "limitations": copied.limitations,
-                }
-            )
+            canonical_bytes({field.name: getattr(copied, field.name) for field in fields(copied)})
         )
         if size > MAX_SESSION_PROJECTION_BYTES:
             return
@@ -316,17 +307,6 @@ class AnalysisRuntime:
             or sum(item[1] for item in projections.values()) > MAX_SESSION_PROJECTION_BYTES
         ):
             projections.popitem(last=False)
-
-    @staticmethod
-    def _copy_provider_analysis(analysis: ProviderAnalysis) -> ProviderAnalysis:
-        return ProviderAnalysis(
-            provider_id=analysis.provider_id,
-            provider_version=analysis.provider_version,
-            blocks=deepcopy(analysis.blocks),
-            rows_observed=analysis.rows_observed,
-            complete=analysis.complete,
-            limitations=list(analysis.limitations),
-        )
 
     def _evict_oldest_analysis(self, *, protected_roots: Sequence[Path] = ()) -> bool:
         selected = next(
@@ -626,7 +606,7 @@ class AnalysisRuntime:
             if (continuation is not None or offset > 0) and offset >= observed:
                 raise RuntimeFailure("INVALID_INPUT", "Offset is beyond the available evidence")
             continuation_available = not complete
-            truncation_reason = "row_limit"
+            truncation_reason = "row_limit" if continuation_available else None
             blocks: list[dict[str, Any]] = [
                 {
                     "type": "metrics",
@@ -654,8 +634,13 @@ class AnalysisRuntime:
             observed = provider_analysis.rows_observed
             next_offset = offset + len(rows)
             continuation_available = next_offset < len(provider_rows)
-            complete = provider_analysis.complete and not continuation_available
-            truncation_reason = "row_limit" if continuation_available else "provider_limit"
+            if continuation_available:
+                truncation_reason = "row_limit"
+            elif not provider_analysis.complete:
+                truncation_reason = "provider_limit"
+            else:
+                truncation_reason = None
+            complete = truncation_reason is None and provider_analysis.source_complete
             blocks = [*provider_analysis.blocks[:-1], {"type": "table", "rows": rows}]
             provider_identity = {
                 "id": provider_analysis.provider_id,
@@ -691,9 +676,9 @@ class AnalysisRuntime:
             "limitations": limitations,
             "continuation": None,
         }
-        if not complete:
-            if continuation_available:
-                result["continuation"] = self._encode_continuation(identity, offset + len(rows))
+        if continuation_available:
+            result["continuation"] = self._encode_continuation(identity, offset + len(rows))
+        if truncation_reason is not None:
             result["truncation"] = {
                 "reason": truncation_reason,
                 "next_offset": offset + len(rows),
