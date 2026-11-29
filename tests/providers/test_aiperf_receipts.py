@@ -270,3 +270,42 @@ def test_aiperf_worker_checks_projected_utf8_bytes_before_publication(
             assert exit_code == WorkerExitCode.SUCCESS
             assert isinstance(response, WorkerSucceeded)
             assert (candidate / projection_name).read_bytes() == projected
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@pytest.mark.parametrize("has_unprojected_record", [False, True])
+@settings(max_examples=4, deadline=None)
+@given(padding=st.integers(131_072, 196_608), final_newline=st.booleans())
+@example(padding=131_072, final_newline=False)
+def test_aiperf_stops_applying_line_limit_after_filling_projection(
+    has_unprojected_record: bool, padding: int, final_newline: bool
+) -> None:
+    pytest.importorskip("aiperf")
+    tail = b" " * padding
+    if has_unprojected_record:
+        tail += b"unparsed"
+    if final_newline:
+        tail += b"\n"
+    raw = json.dumps(_native_record()).encode() + b"\n" + tail
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        source = root / "profile_export.jsonl"
+        source.write_bytes(raw)
+        request = AIPerfWorkerRequest(
+            source=WorkerInputFile(
+                path=str(source), sha256=hashlib.sha256(raw).hexdigest(), byte_length=len(raw)
+            ),
+            max_rows=1,
+            max_line_bytes=1024,
+            max_projection_bytes=4096,
+        )
+        harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
+        result = harness.run_typed_sync(AIPERF_WORKER, request)
+        assert result.row_count == 1
+        assert result.truncated is has_unprojected_record
+
+        with pytest.raises(DomainError) as failure:
+            harness.run_typed_sync(AIPERF_WORKER, request.model_copy(update={"max_rows": 2}))
+        assert failure.value.code is ErrorCode.DECODE_FAILURE
+        assert not list((root / "artifact-workers").iterdir())

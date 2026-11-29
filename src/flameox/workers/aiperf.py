@@ -8,7 +8,7 @@ import os
 import sys
 from fractions import Fraction
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, BinaryIO, cast
 
 from flameox.canonical import sha256_id, unique_json_object
 from flameox.runtime_errors import DomainError, ErrorCode
@@ -148,6 +148,13 @@ def _projection(record: MetricRecordInfo, line_index: int) -> AIPerfProjectionRo
     )
 
 
+def _has_unprojected_records(stream: BinaryIO) -> bool:
+    while chunk := stream.read(64 * 1024):
+        if chunk.strip():
+            return True
+    return False
+
+
 def _handle(request: AIPerfWorkerRequest, job_root: Path) -> AIPerfWorkerResult:
     try:
         from aiperf.common.models import MetricRecordInfo
@@ -163,22 +170,20 @@ def _handle(request: AIPerfWorkerRequest, job_root: Path) -> AIPerfWorkerResult:
     digest = hashlib.sha256()
     byte_count = 0
     row_count = 0
-    truncated = False
     try:
         with (
             open_verified_worker_input(request.source) as input_stream,
             temporary.open("xb") as output_stream,
         ):
             line_index = 0
-            while raw := input_stream.readline(request.max_line_bytes + 1):
+            while row_count < request.max_rows and (
+                raw := input_stream.readline(request.max_line_bytes + 1)
+            ):
                 if len(raw) > request.max_line_bytes:
                     raise ValueError(f"record line {line_index} exceeds the byte limit")
                 if not raw.strip():
                     line_index += 1
                     continue
-                if row_count >= request.max_rows:
-                    truncated = True
-                    break
                 # Pydantic keeps the last duplicate member; reject ambiguous records first.
                 json.loads(raw, object_pairs_hook=unique_json_object)
                 record = MetricRecordInfo.model_validate_json(raw)
@@ -193,6 +198,7 @@ def _handle(request: AIPerfWorkerRequest, job_root: Path) -> AIPerfWorkerResult:
                 byte_count = next_byte_count
                 row_count += 1
                 line_index += 1
+            truncated = row_count == request.max_rows and _has_unprojected_records(input_stream)
         os.replace(temporary, output)
     finally:
         temporary.unlink(missing_ok=True)
