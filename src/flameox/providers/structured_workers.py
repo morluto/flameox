@@ -135,7 +135,9 @@ class StructuredWorkerProviders:
                         else None
                     ),
                     direction=cast(Any, arguments.get("direction", "both")),
-                    artifact_path=str(path),
+                    source=WorkerInputFile(
+                        path=str(path), sha256=source.sha256, byte_length=source.size_bytes
+                    ),
                     max_rows=max_rows,
                 ),
                 timeout_seconds=timeout_seconds,
@@ -217,7 +219,9 @@ class StructuredWorkerProviders:
             sanitizer_result = self.harness.run_typed_sync(
                 COMPUTE_SANITIZER_WORKER,
                 ComputeSanitizerWorkerRequest(
-                    artifact_path=str(path),
+                    source=WorkerInputFile(
+                        path=str(path), sha256=source.sha256, byte_length=source.size_bytes
+                    ),
                     max_records=max_rows,
                     max_frames=max_rows,
                 ),

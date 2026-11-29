@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, cast
 from uuid import uuid4
@@ -67,7 +68,14 @@ def test_pstats_worker_requires_unambiguous_request_members(
         request_id="a" * 32,
         operation=PSTATS_WORKER.operation,
         implementation=PSTATS_WORKER.implementation,
-        payload={"artifact_path": str(native), "max_rows": 2},
+        payload={
+            "source": {
+                "path": str(native),
+                "sha256": sha256(native.read_bytes()).hexdigest(),
+                "byte_length": native.stat().st_size,
+            },
+            "max_rows": 2,
+        },
     ).model_dump_json()
     request.write_text(wire.replace(*duplicate, 1) if duplicate else wire)
     child = subprocess.run(
