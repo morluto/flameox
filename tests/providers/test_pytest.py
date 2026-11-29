@@ -1063,8 +1063,11 @@ def test_pytest_completion_model_reaches_a_fixed_point() -> None:
 
 
 @pytest.mark.parametrize("format_name", ["pytest", "observations"])
+@pytest.mark.parametrize("malformed", [False, True], ids=["valid", "malformed"])
 @given(value=st.integers(2, 99))
-def test_reliability_reads_admitted_event_bytes(format_name: str, value: int) -> None:
+def test_reliability_reads_admitted_event_bytes(
+    format_name: str, malformed: bool, value: int
+) -> None:
     def report(digit: int) -> bytes:
         events: list[dict[str, object]]
         if format_name == "pytest":
@@ -1084,6 +1087,12 @@ def test_reliability_reads_admitted_event_bytes(format_name: str, value: int) ->
         root = Path(directory)
         artifact = root / "native.jsonl"
         admitted, revised = report(value), report(value ^ 1)
+        if malformed:
+            if format_name == "pytest":
+                nodeid = json.dumps(f"native.py::test_{value}").encode()
+                revised = admitted.replace(nodeid, b"0".ljust(len(nodeid)), 1)
+            else:
+                revised = admitted.replace(b'"phase": null', b'"phase": true', 1)
         assert len(admitted) == len(revised) and admitted != revised
         artifact.write_bytes(admitted)
         runtime = AnalysisRuntime(evidence_directory=root / "store")
@@ -1103,7 +1112,15 @@ def test_reliability_reads_admitted_event_bytes(format_name: str, value: int) ->
                 with pytest.raises(RuntimeFailure) as failure:
                     runtime.analyze("summarize_failures", source, {})
                 assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
-            for payload, expected in ((admitted, value), (revised, value ^ 1)):
+            cases = [(admitted, value)]
+            if malformed:
+                artifact.write_bytes(revised)
+                with pytest.raises(RuntimeFailure) as invalid:
+                    runtime.analyze("summarize_failures", source, {})
+                assert invalid.value.code == "DECODE_FAILURE"
+            else:
+                cases.append((revised, value ^ 1))
+            for payload, expected in cases:
                 artifact.write_bytes(payload)
                 result = runtime.analyze("summarize_failures", source, {})
                 [row] = result["blocks"][1]["rows"]
