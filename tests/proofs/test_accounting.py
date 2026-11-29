@@ -25,6 +25,7 @@ import pytest
         ("sanitizer_population", ["unsat"] * 2),
         ("worker_output_budget", ["unsat"] * 5),
         ("worker_input_rejection", ["sat", "unsat", "unsat", "sat", "unsat"]),
+        ("provider_activation", ["unsat"] * 2),
         ("torch_duration", ["unsat"] * 3),
     ],
 )

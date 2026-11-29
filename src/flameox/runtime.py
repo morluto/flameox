@@ -12,7 +12,7 @@ import tempfile
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
@@ -26,11 +26,10 @@ from typing import Any, cast
 import anyio
 import ijson
 from packaging.specifiers import SpecifierSet
-from packaging.version import InvalidVersion, Version
+from packaging.version import Version
 
 from flameox import __version__
 from flameox.adapters.artifact_preview import iter_preview_rows
-from flameox.adapters.text_preview import iter_text_fragments
 from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
 from flameox.capture_outcome import (
@@ -128,6 +127,8 @@ from flameox.source_files import (
     NativeMember,
     NativeSource,
     copy_verified_file,
+    copy_verified_source,
+    directory_files,
     hash_path_members,
     sha256_file,
     verify_source_identity,
@@ -1720,15 +1721,15 @@ class AnalysisRuntime:
                 )
             )
             version = probe.stdout.decode("utf-8", errors="replace").strip()
-            available = (
-                process_exit_code(probe.process.termination) == 0
-                and bool(version)
-                and Version(version) in SpecifierSet(supported_versions)
-            )
-        except (DomainError, InvalidVersion, OSError, UnicodeError):
-            available = False
-        if available:
-            return
+        except (DomainError, OSError, UnicodeError):
+            pass
+        else:
+            if process_exit_code(probe.process.termination) == 0 and version:
+                try:
+                    if Version(version) in SpecifierSet(supported_versions):
+                        return
+                except ValueError:
+                    pass
         raise RuntimeFailure(
             "UNAVAILABLE_CAPABILITY",
             (
@@ -2497,6 +2498,55 @@ class AnalysisRuntime:
             return members
         return None
 
+    @contextmanager
+    def _preview_rows(
+        self, source: NativeSource, *, text_fragment_chars: int | None
+    ) -> Iterator[Iterator[dict[str, Any]]]:
+        if source.directory_members is not None:
+            yield (
+                {"path": member.relative_path, "size_bytes": member.size_bytes}
+                for member in source.directory_members
+            )
+        elif source.directory_file_count is not None:
+            try:
+                members = directory_files(source.path, max_files=source.directory_file_count)
+            except RuntimeFailure as error:
+                raise RuntimeFailure(
+                    "MISSING_OR_CHANGED_INPUT",
+                    f"Directory changed before preview: {source.path}",
+                ) from error
+            yield (
+                {
+                    "path": item.relative_to(source.path).as_posix(),
+                    "size_bytes": item.stat().st_size,
+                }
+                for item in members
+            )
+        elif source.path.is_dir():
+            raise RuntimeFailure(
+                "MISSING_OR_CHANGED_INPUT", f"Input changed before preview: {source.path}"
+            )
+        elif source.format == "parquet":
+            from flameox.adapters.parquet import open_parquet
+
+            # The Arrow reader seeks, so give it a verified private snapshot.
+            self._prune_scratch(reserved_bytes=source.size_bytes, reserved_files=1)
+            with tempfile.TemporaryDirectory(prefix="parquet-preview-", dir=self.scratch) as job:
+                snapshot = Path(job) / "input.parquet"
+                copy_verified_file(source, snapshot)
+                with open_parquet(snapshot, batch_size=256) as parquet:
+                    yield parquet.rows
+        else:
+            with (
+                source.open_verified() as stream,
+                closing(
+                    iter_preview_rows(
+                        stream, source.format, text_fragment_chars=text_fragment_chars
+                    )
+                ) as rows,
+            ):
+                yield rows
+
     def _read_rows(
         self,
         sources: list[NativeSource],
@@ -2508,20 +2558,16 @@ class AnalysisRuntime:
         rows: list[dict[str, Any]] = []
         observed = 0
         for source in sources:
-            source_rows = (
-                iter_text_fragments(source.path, text_fragment_chars)
-                if text_fragment_chars is not None
-                else iter_preview_rows(source)
-            )
-            for row in source_rows:
-                if observed >= offset and len(rows) < limit:
-                    normalized = canonical_result_value(row)
-                    if "input_sha256" in normalized:
-                        normalized = {"value": normalized}
-                    rows.append({**normalized, "input_sha256": source.sha256})
-                observed += 1
-                if observed >= offset + limit + 1:
-                    return rows, observed, False
+            with self._preview_rows(source, text_fragment_chars=text_fragment_chars) as source_rows:
+                for row in source_rows:
+                    if observed >= offset and len(rows) < limit:
+                        normalized = canonical_result_value(row)
+                        if "input_sha256" in normalized:
+                            normalized = {"value": normalized}
+                        rows.append({**normalized, "input_sha256": source.sha256})
+                    observed += 1
+                    if observed >= offset + limit + 1:
+                        return rows, observed, False
         return rows, observed, True
 
     def _provider_analysis(
@@ -2732,16 +2778,14 @@ class AnalysisRuntime:
                 maximum_output_bytes=limits.max_output_bytes,
             )
         if operation == "inspect_performance_candidates" and source.format == "sarif":
-            return self.source_evidence.sarif(source.path, arguments, max_rows=max_rows)
+            return self.source_evidence.sarif(source, arguments, max_rows=max_rows)
         if source.format in {"pytest", "observations"} and operation in {
             "summarize_failures",
             "inspect_pytest_fixtures",
             "summarize_coverage",
             "inspect_performance_candidates",
         }:
-            return self.reliability.analyze(
-                operation, source.path, source.format, max_rows=max_rows
-            )
+            return self.reliability.analyze(operation, source, max_rows=max_rows)
         return None
 
     def _platform_trace_analysis(
@@ -2755,17 +2799,15 @@ class AnalysisRuntime:
         if len(sources) != 1:
             return None
         source = sources[0]
+        if source.format == "nsys-parquet" and operation in NSYS_OPERATIONS:
+            with self._native_snapshot(source, "input.parquetdir") as staged:
+                return self.nsight_systems.analyze(staged, operation=operation, max_rows=max_rows)
         exporter = TraceExport.for_projection(source.format, operation)
-        if exporter is not None:
-            path, provider_version = self._export_trace(exporter, source, limits)
-            if exporter is TraceExport.XCTRACE_TOC:
-                return self.xctrace.analyze(
-                    path, max_rows=max_rows, provider_version=provider_version
-                )
-        elif source.format == "nsys-parquet" and operation in NSYS_OPERATIONS:
-            path, provider_version = source.path, "parquetdir-v1"
-        else:
+        if exporter is None:
             return None
+        path, provider_version = self._export_trace(exporter, source, limits)
+        if exporter is TraceExport.XCTRACE_TOC:
+            return self.xctrace.analyze(path, max_rows=max_rows, provider_version=provider_version)
         return self.nsight_systems.analyze(
             path, operation=operation, max_rows=max_rows, provider_version=provider_version
         )
@@ -2783,9 +2825,7 @@ class AnalysisRuntime:
         source = sources[0]
         if source.format == "perf-data" and operation == "rank_cpu_hotspots":
             return self._perf_data_hotspots(source, limits, max_rows=max_rows)
-        return self.cpu_profiles.analyze(
-            operation, source.path, source.format, arguments, max_rows=max_rows
-        )
+        return self.cpu_profiles.analyze(operation, source, arguments, max_rows=max_rows)
 
     @staticmethod
     def _conversion_key(
@@ -2795,6 +2835,57 @@ class AnalysisRuntime:
         return (
             source.sha256,
             f"{decoder}:{limits.timeout_seconds}:{limits.max_memory_bytes}:{limits.max_output_bytes}",
+        )
+
+    @contextmanager
+    def _native_snapshot(
+        self, source: NativeSource, input_name: str, *, output_bytes: int = 0
+    ) -> Iterator[Path]:
+        member_count = source.directory_file_count
+        input_files = 1 if member_count is None else member_count
+        self._prune_scratch(
+            reserved_bytes=source.size_bytes + output_bytes,
+            reserved_files=input_files + int(output_bytes > 0),
+        )
+        if shutil.disk_usage(self.scratch).free - source.size_bytes < MINIMUM_FREE_STORAGE_BYTES:
+            raise RuntimeFailure("LIMIT_EXCEEDED", "Insufficient space to stage a native input.")
+        with tempfile.TemporaryDirectory(prefix="native-input-", dir=self.scratch) as directory:
+            staged = Path(directory) / input_name
+            try:
+                copy_verified_source(source, staged)
+            except OSError as error:
+                raise RuntimeFailure(
+                    "IO_FAILURE", "Could not stage the admitted native input."
+                ) from error
+            yield staged
+            try:
+                digest, size, members = hash_path_members(
+                    staged, max_bytes=source.size_bytes, max_files=input_files
+                )
+            except (OSError, RuntimeFailure) as error:
+                raise RuntimeFailure(
+                    "DECODE_FAILURE", "Reader modified its private native input."
+                ) from error
+            unchanged = (
+                members is None and digest == source.sha256
+                if source.directory_members is None
+                else members is not None and set(members) == set(source.directory_members)
+            )
+            if not unchanged or size != source.size_bytes:
+                raise RuntimeFailure("DECODE_FAILURE", "Reader modified its private native input.")
+
+    def _conversion_resource_policy(self, root: Path, limits: RequestLimits) -> ResourcePolicy:
+        file_budget = MAX_SESSION_SCRATCH_FILES - self._scratch_commitment().file_count
+        if file_budget < 1:
+            raise RuntimeFailure("LIMIT_EXCEEDED", "No scratch files are available for conversion.")
+        return ResourcePolicy(
+            filesystem_path=self.scratch,
+            staging_root=self.scratch,
+            writable_roots=(root,),
+            minimum_free_bytes=MINIMUM_FREE_STORAGE_BYTES,
+            maximum_rss_bytes=limits.max_memory_bytes,
+            maximum_writable_growth_bytes=limits.max_output_bytes,
+            max_observed_files=file_budget,
         )
 
     def _perf_data_hotspots(
@@ -2814,31 +2905,30 @@ class AnalysisRuntime:
                 return rank_script_output(stream, max_rows=max_rows, version=provider_version)
         conversion_root = self.scratch / "conversions"
         conversion_root.mkdir(exist_ok=True)
-        request = ExecutionRequest(
-            argv=(
-                str(binding.invocation_path),
-                "script",
-                "--fields",
-                PERF_SCRIPT_FIELDS,
-                "--input",
-                str(source.path),
-            ),
-            executable_binding=binding,
-            cwd=source.path.parent,
-            environment_allowlist=("PATH",),
-            allowed_working_roots=(source.path.parent,),
-            timeout_seconds=limits.timeout_seconds,
-            max_output_bytes=limits.max_output_bytes,
-            resource_policy=ResourcePolicy(
-                filesystem_path=self.scratch,
-                staging_root=self.scratch,
-                writable_roots=(conversion_root,),
-                minimum_free_bytes=MINIMUM_FREE_STORAGE_BYTES,
-                maximum_rss_bytes=limits.max_memory_bytes,
-                maximum_writable_growth_bytes=limits.max_output_bytes,
-            ),
-        )
-        outcome = self.broker.run_sync(request)
+        with (
+            self._native_snapshot(
+                source, "perf.data", output_bytes=limits.max_output_bytes
+            ) as staged,
+            tempfile.TemporaryDirectory(prefix="perf-", dir=conversion_root) as writable,
+        ):
+            request = ExecutionRequest(
+                argv=(
+                    str(binding.invocation_path),
+                    "script",
+                    "--fields",
+                    PERF_SCRIPT_FIELDS,
+                    "--input",
+                    str(staged),
+                ),
+                executable_binding=binding,
+                cwd=source.path.parent,
+                environment_allowlist=("PATH",),
+                allowed_working_roots=(source.path.parent,),
+                timeout_seconds=limits.timeout_seconds,
+                max_output_bytes=limits.max_output_bytes,
+                resource_policy=self._conversion_resource_policy(Path(writable), limits),
+            )
+            outcome = self.broker.run_sync(request)
         exit_code = process_exit_code(outcome.process.termination)
         if exit_code != 0:
             retained_stderr = outcome.stderr[:4096]
@@ -2892,27 +2982,23 @@ class AnalysisRuntime:
         conversions.mkdir(exist_ok=True)
         conversion_root = Path(tempfile.mkdtemp(prefix=f"{exporter.value}-", dir=conversions))
         try:
-            request = ExecutionRequest(
-                argv=(
-                    str(binding.invocation_path),
-                    *exporter.arguments(source.path, conversion_root),
-                ),
-                executable_binding=binding,
-                cwd=source.path.parent,
-                environment_allowlist=("PATH",),
-                allowed_working_roots=(source.path.parent,),
-                timeout_seconds=limits.timeout_seconds,
-                max_output_bytes=min(limits.max_output_bytes, 1024 * 1024),
-                resource_policy=ResourcePolicy(
-                    filesystem_path=self.scratch,
-                    staging_root=self.scratch,
-                    writable_roots=(conversion_root,),
-                    minimum_free_bytes=MINIMUM_FREE_STORAGE_BYTES,
-                    maximum_rss_bytes=limits.max_memory_bytes,
-                    maximum_writable_growth_bytes=limits.max_output_bytes,
-                ),
-            )
-            outcome = self.broker.run_sync(request)
+            with self._native_snapshot(
+                source, exporter.input_name, output_bytes=limits.max_output_bytes
+            ) as staged:
+                request = ExecutionRequest(
+                    argv=(
+                        str(binding.invocation_path),
+                        *exporter.arguments(staged, conversion_root),
+                    ),
+                    executable_binding=binding,
+                    cwd=source.path.parent,
+                    environment_allowlist=("PATH",),
+                    allowed_working_roots=(source.path.parent,),
+                    timeout_seconds=limits.timeout_seconds,
+                    max_output_bytes=min(limits.max_output_bytes, 1024 * 1024),
+                    resource_policy=self._conversion_resource_policy(conversion_root, limits),
+                )
+                outcome = self.broker.run_sync(request)
             if process_exit_code(outcome.process.termination) != 0:
                 raise RuntimeFailure("DECODE_FAILURE", f"{exporter.value} trace export failed")
             output = exporter.output(conversion_root)

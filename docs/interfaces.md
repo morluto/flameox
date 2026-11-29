@@ -187,9 +187,9 @@ Server-import requirements are compared with the active release, its advertised 
 installed dependency versions. Distribution metadata, the prepared server's version output, and the
 PATH CLI advisory use Python package version equality, so equivalent spellings such as `1.2` and
 `1.2.0` identify the same release. The launcher retains its exact version pin.
-A release missing the requested extra has unknown activation status. If an installed dependency
-reports a missing or malformed version, readiness remains unknown unless another required
-dependency is known to be missing or incompatible.
+A release missing the requested extra has unknown activation status. An unreadable requirement
+or dependency version leaves readiness unknown unless a required dependency is known to be
+missing or incompatible. Dependency order does not change that decision.
 `activation_status` is `ready`, `restart_required`, `unknown`, or `not_applicable`. `next_action` is
 null for ready or host-only requests. Otherwise `reconnect_mcp` explicitly says whether reconnection
 is required or conditional and tells the caller to preserve needed session analyses first. The launcher
@@ -226,7 +226,11 @@ record. After preserving a CLI capture, execute the same field. A rescued handof
 the exact `next_page.environment` needed to open its alternate evidence store. An unpreserved CLI capture
 sets continuation to null and reports the exact preservation or rescue rerun because its scratch is
 released at exit. Scratch can be released immediately after preserved evidence is available.
-A changed input cannot reuse a continuation. Preview `offset` counts logical rows: text lines, JSONL
+A changed input cannot reuse a continuation. A successful preview page verifies the admitted
+bytes, including the part of a file beyond the returned rows. Replacing a file after admission
+returns `MISSING_OR_CHANGED_INPUT`. Parquet is read from a verified
+private copy because its decoder seeks within the file. Preview `offset` counts logical rows: text
+lines, JSONL
 records, CSV data records, Parquet records, and projected JSON entries. JSONL and native pytest
 and observation streams split at LF (including CRLF). A carriage return inside a record is JSON
 whitespace between tokens. Parquet map values appear as ordered arrays of

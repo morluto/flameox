@@ -185,10 +185,19 @@ object releases its names. A document that exceeds either bound returns `LIMIT_E
 
 ## Input and output ownership
 
+perf script, Nsight Systems export, and xctrace export read verified private copies of the
+admitted native inputs. Conversion outputs become reusable only after the staged input is
+rechecked. Direct Nsight Systems Parquet analysis also uses a verified private directory
+because its table readers seek.
+
 Kernel validation, Triton and inference exports use the admitted length and digest when reading
 native input. Small documents are decoded from verified byte snapshots. Streaming readers reach
 verified EOF before their results are accepted. Triton cache directory rows use member order
 from admission and verify each referenced cache against its member identity.
+
+Speedscope, collapsed perf stacks, pytest reports, observations, and SARIF also read verified
+native bytes. A partial SARIF projection can still retain usable rows when its native bytes
+match the admitted input.
 
 Handlers receive resolved paths, exact digests, explicit format/producer hints,
 provider arguments, and effective limits. They return typed observed/derived
@@ -210,7 +219,7 @@ budget. The native OTLP decoder and both summaries still run within worker resou
 Trace windows include instants at the start and exclude instants at the end. Positive-duration
 spans and slices match when their intervals overlap. Perfetto counts matching rows before paging. The worker
 verifies the length and digest of the native trace as it streams it to Trace Processor.
-Perfetto and AIPerf finish checking the admitted bytes when a decoder rejects a prefix.
+Perfetto, AIPerf, and collapsed perf stacks finish checking the admitted bytes when a decoder rejects a prefix.
 A size or digest mismatch reports changed input. A decoder error on verified bytes
 reports a decode failure.
 For PyTorch, `source_slice_count` counts all positive-duration slices and `pytorch_event_count`
