@@ -346,7 +346,20 @@ def test_sarif_projects_only_decodable_paths_and_ordered_regions(
         entry = {"physicalLocation": {"artifactLocation": {"uri": uri}, "region": region}}
         run = {
             "tool": {"driver": {"name": "scanner"}},
-            "results": [{"message": {"text": "candidate"}, "locations": [entry]}],
+            "results": [
+                {"message": {"text": "candidate"}, "locations": [entry]},
+                {
+                    "message": {"text": "sibling"},
+                    "locations": [
+                        {
+                            "physicalLocation": {
+                                "artifactLocation": {"uri": "sibling.py"},
+                                "region": {"startLine": 1},
+                            }
+                        }
+                    ],
+                },
+            ],
         }
         artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
         runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
@@ -359,7 +372,8 @@ def test_sarif_projects_only_decodable_paths_and_ordered_regions(
     valid = not invalid_utf8 and (last_line == 7 or start <= end)
     assert result["blocks"][0]["values"]["invalid_count"] == int(not valid)
     rows = result["blocks"][1]["rows"]
-    assert [row["relative_path"] for row in rows] == (["café.py"] if valid else [])
+    assert result["blocks"][0]["values"]["result_count"] == 2
+    assert [row["relative_path"] for row in rows] == (["café.py"] if valid else []) + ["sibling.py"]
 
 
 @pytest.mark.parametrize("number", ["1e3", "1e10000"])
