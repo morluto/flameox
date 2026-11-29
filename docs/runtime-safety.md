@@ -12,8 +12,10 @@ include an expected SHA-256 checked before decoding. Flameox never searches pare
 treats local marker directories as discovery state. Executable binding uses the host’s path syntax.
 A bare name is searched in the request’s `PATH`, and relative paths resolve against its `cwd`.
 
-Environment overrides are bounded by count and length. The subprocess broker retains its
-dangerous-variable and credential-name checks, exact executable binding, selected output ceiling,
+Environment override names and values must be valid UTF-8 and fit their length bounds.
+Capture validates the size of each merged target and case environment before executable binding.
+The subprocess broker retains its dangerous-variable and credential-name checks, exact executable
+binding, selected output ceiling,
 explicit workload timeout,
 resource observation, process-group cleanup, and descendant cleanup behavior. The target remains a
 trusted local process with the operating-system permissions of Flameox; `cwd` is context, not a
@@ -29,7 +31,11 @@ context. Cancellation propagates to the broker, which terminates the process
 group and settles bounded output readers before unwinding. In-progress work cannot be polled or
 resumed after restart. Analysis continuations require available inputs with matching identities
 and analysis arguments; they do not resume execution.
+Post-analysis identity checks use each source’s admitted byte and member counts. Directory
+preview uses the same member bound when enumerating rows.
 
+Root exit and request failures join the same teardown task. Root exit starts teardown while
+the readers are still active because descendants can hold the pipes open.
 The broker settles output readers and closes subprocess transports while the event loop remains
 active. It does not collect an unbounded remainder during recovery: that could exceed diagnostic
 bounds or wait for inherited pipe writers.
@@ -38,7 +44,11 @@ The broker shields asynchronous finalization from AnyIO cancellation scopes; cal
 detach or shield broker work themselves. Worker sessions retain their job directory until their
 child has settled, including when the owning request is cancelled or the consuming code fails.
 The worker harness has one synchronous session boundary; asynchronous requests
-enter it through the runtime's request-owned worker thread.
+enter it through the runtime's request-owned worker thread. For worker-produced data files,
+the harness verifies bounded byte snapshots before exposing them to the provider. The provider
+reads those snapshots even if the original worker files change. Their combined declared bytes
+must fit the request's output limit, and the snapshots close when the provider leaves the read
+scope. AIPerf also stops decoding at the row count admitted by the request and worker receipt.
 
 Ordinary subprocess startup checks for request-scope cancellation before launch.
 Transport acquisition is shielded from repeated scope cancellation so a created
@@ -46,7 +56,8 @@ process reaches broker-owned cleanup; an explicitly configured deadline remains 
 Cancellation before acquisition returns a cleanup receipt with an unreported
 termination, not a fabricated exit code. If the operating system cannot start an admitted executable,
 the capture records a failed attempt with an unreported return code and incomplete console streams.
-Earlier cases retain their native output. A failed oracle records its own launch error alongside the
+If the output sink cannot open, the attempt never starts and has no console receipt. Earlier
+cases retain their native output. A failed oracle records its own launch error alongside the
 workload’s observed exit code.
 
 No-deadline execution passes `None` to the standard
@@ -115,6 +126,8 @@ bytes. Continuation pages reuse the same immutable bounded projection, while eve
 binds the projection to the Flameox implementation and any external decoder executable digest, and
 resolves and hashes its sources before and after analysis. Cached perf, xctrace, and Nsight conversions are reused only when the decoder’s timeout, RSS,
 and output ceilings match. Page size changes can reuse the conversion. Eviction changes latency only.
+Each V8 profile pass verifies the length and digest of the bytes it reads. The pstats and
+Compute Sanitizer workers also verify the admitted input before returning a successful result.
 
 Capture performs compatibility, invocation binding, executable, aggregate scratch, and provenance
 admission before allocating request scratch or executing workload and oracle processes. These

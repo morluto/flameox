@@ -4,9 +4,12 @@ import json
 import os
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from click import unstyle
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from typer.testing import CliRunner
 
 from flameox import __version__
@@ -99,6 +102,51 @@ def test_capture_rejects_invalid_destinations_before_running_target(
     assert not (tmp_path / "rescue").exists()
 
 
+@given(
+    surrogate=st.characters(min_codepoint=0xD800, max_codepoint=0xDFFF),
+    in_name=st.booleans(),
+)
+@example(surrogate="\udcff", in_name=False)
+@example(surrogate="\ud800", in_name=True)
+@settings(max_examples=12, deadline=None)
+def test_capture_rejects_non_utf8_environment_before_starting(
+    surrogate: str, in_name: bool
+) -> None:
+    name = f"EXAMPLE{surrogate}" if in_name else "EXAMPLE"
+    value = "workload" if in_name else f"workload{surrogate}"
+    experiment = {
+        "cases": [{"name": "baseline", "environment": {name: value}}, {"name": "candidate"}],
+        "blocks": 1,
+        "seed": 0,
+        "metric": "wall_time_ns",
+        "estimand": "mean_difference",
+        "practical_threshold": 0,
+    }
+    with TemporaryDirectory() as directory:
+        marker = Path(directory) / "executed"
+        result = CliRunner().invoke(
+            app,
+            [
+                "capture",
+                "--provider",
+                "direct",
+                "--cwd",
+                directory,
+                "--experiment",
+                json.dumps(experiment),
+                "--",
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(marker)!r}).touch()",
+            ],
+        )
+        assert result.exit_code == 1
+        failure = json.loads(result.stderr)
+        assert failure["code"] == "INVALID_INPUT"
+        assert failure["field_path"] == ["cases", 0, "environment"]
+        assert not marker.exists()
+
+
 def test_setup_requires_an_explicit_client_without_a_tty(tmp_path: Path) -> None:
     result = CliRunner().invoke(app, ["setup", "--json"])
 
@@ -167,3 +215,24 @@ def test_client_configuration_decode_errors_have_a_cli_diagnostic(
     assert result.exit_code == 2
     assert "Could not read" in result.output
     assert configuration.read_bytes() == b'{"bad":"\xff"}'
+
+
+def test_cli_analyze_without_a_complete_handoff_names_subset_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from flameox.runtime import AnalysisRuntime
+
+    def empty_handoff(self: AnalysisRuntime, evidence_id: str) -> dict[str, object]:
+        return {"analysis_sources": []}
+
+    monkeypatch.setattr(AnalysisRuntime, "read_evidence_agent_projection", empty_handoff)
+    result = CliRunner().invoke(app, ["analyze", "preview_artifact", "--evidence", "ev-test"])
+    assert result.exit_code == 1
+    payload = json.loads(result.stderr)
+    assert payload["code"] == "INVALID_INPUT"
+    assert payload["message"] == "Evidence has no complete handoff for one analysis request."
+    assert payload["remediation"] == [
+        "Subset replay requires MCP or Python. Call inspect_evidence, choose a "
+        "bounded subset from logical_sources, and pass those sources to a named "
+        "analysis tool or AnalysisRuntime.analyze."
+    ]

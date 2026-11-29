@@ -20,6 +20,8 @@ class OtlpOperation(StrEnum):
 
 class OtlpWorkerRequest(ContractModel):
     artifact_path: str = Field(min_length=1, max_length=4_096)
+    artifact_size_bytes: int = Field(strict=True, ge=0, le=1024**3)
+    artifact_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     operation: OtlpOperation
     row_limit: Annotated[int, Field(gt=0, le=100_000_000)]
     start_ns: Annotated[int, Field(ge=0)] | None = None
@@ -46,6 +48,7 @@ class OtlpInventoryCounts(ContractModel):
     events_count: Count
     links_count: Count
     counts_are_lower_bounds: bool
+    spans_without_valid_interval: Count | None = None
 
     @property
     def rows_observed(self) -> int:
@@ -96,5 +99,5 @@ OTLP_WORKER = WorkerDefinition(
     request=TypeAdapter(OtlpWorkerRequest),
     response=TypeAdapter(OtlpWorkerResult),
     name="OTLP",
-    implementation="flameox.workers.otlp/v4",
+    implementation="flameox.workers.otlp/v5",
 )

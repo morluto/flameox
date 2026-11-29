@@ -12,6 +12,13 @@ from typing import TextIO
 from flameox.runtime_errors import DomainError, ErrorCode
 
 
+def resolve_directory(path: Path) -> Path:
+    """Check native traversal before canonicalization can collapse a parent segment."""
+    if not stat.S_ISDIR(path.stat().st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, "Path must be a directory.")
+    return path.resolve(strict=True)
+
+
 class BoundedFileSystem:
     """Descriptor-bound regular-file access beneath explicit trusted roots."""
 

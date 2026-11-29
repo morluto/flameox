@@ -77,8 +77,8 @@ class PerfettoSliceRow(ContractModel):
 class PerfettoCallGraphRow(ContractModel):
     parent: str
     child: str
-    sample_count: int
-    inclusive_duration_ns: int
+    sample_count: Annotated[int, Field(gt=0)]
+    inclusive_duration_ns: Annotated[int, Field(gt=0)]
 
 
 class PerfettoWindowRow(ContractModel):
