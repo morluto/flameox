@@ -54,6 +54,12 @@ restart and can be passed to `preserve_evidence` or the bounded
 `rescue_evidence` recovery operation. `evidence_id` is a
 durable SHA-256 identity derived from the canonical manifest body.
 
+Direct Python callers close the runtime after their requests settle. Closing expires its handles
+and rescue receipts and releases its scratch. Further requests on the same runtime return
+`SESSION_CLOSED`. Create another runtime pointed at the same repository to read durable evidence.
+Closing during a serialized request or a reserved capture returns `SESSION_BUSY`. Finish or
+cancel the work and close again. A failed filesystem cleanup can also be retried.
+
 ## Package boundaries
 
 - `runtime_contracts.py` owns public models and the operation/capture-provider registries.

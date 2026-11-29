@@ -588,7 +588,7 @@ def test_published_inventory_and_session_handles_have_independent_lifetimes(
         durable: dict[str, str] = {}
         receipt: str | None = None
         try:
-            for action in ["capture", "preserve", *actions, "restart", "query"]:
+            for action in ["capture", "preserve", *actions, "restart", "preserve", "query"]:
                 if action == "capture":
                     result = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
                     if result["analysis_id"] != handle:
@@ -599,6 +599,10 @@ def test_published_inventory_and_session_handles_have_independent_lifetimes(
                     source.write_text(str(value))
                 elif action == "restart":
                     runtime.close()
+                    runtime.close()
+                    with pytest.raises(RuntimeFailure) as closed:
+                        runtime.preserve_evidence(handle)
+                    assert closed.value.code == "SESSION_CLOSED"
                     runtime = AnalysisRuntime(evidence_directory=store)
                     live = False
                 elif action == "preserve":

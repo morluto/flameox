@@ -19,6 +19,7 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from enum import Enum, auto
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
@@ -171,6 +172,12 @@ class BoundCapture:
     oracle_binding: ResolvedExecutable | None
 
 
+class _SessionState(Enum):
+    ACTIVE = auto()
+    CLOSING = auto()
+    CLOSED = auto()
+
+
 class AnalysisRuntime:
     """Own registry, broker, scratch artifacts, and the session analysis cache."""
 
@@ -180,6 +187,7 @@ class AnalysisRuntime:
         evidence_directory: Path | None = None,
         limits: RequestLimits | None = None,
     ) -> None:
+        self._session_state = _SessionState.ACTIVE
         self.limits = limits or RequestLimits()
         self.session_id = f"{os.getpid()}-{secrets.token_hex(8)}"
         self._temporary = tempfile.TemporaryDirectory(prefix="flameox-session-")
@@ -238,6 +246,7 @@ class AnalysisRuntime:
         async def execute() -> None:
             try:
                 async with self._request_lock:
+                    self._require_active_session()
                     result.set_result(await anyio.to_thread.run_sync(operation))
             except BaseException as error:
                 # Preserve domain exceptions without adding an ExceptionGroup envelope.
@@ -250,7 +259,23 @@ class AnalysisRuntime:
         return result.result()
 
     def close(self) -> None:
+        """Expire the session after its requests settle. A failed cleanup can be retried."""
+        if self._session_state is _SessionState.CLOSED:
+            return
+        if self._request_lock.statistics().locked or self._capture_reservations:
+            raise RuntimeFailure("SESSION_BUSY", "Finish or cancel active requests before closing")
+        self._session_state = _SessionState.CLOSING
+        self.analyses.clear()
+        self.projections.clear()
+        self.rescues.clear()
+        self.scratch_artifacts.clear()
+        self._protected_sources.clear()
         self._temporary.cleanup()
+        self._session_state = _SessionState.CLOSED
+
+    def _require_active_session(self) -> None:
+        if self._session_state is not _SessionState.ACTIVE:
+            raise RuntimeFailure("SESSION_CLOSED", "Open a new runtime to start another session")
 
     def _cache_analysis(self, analysis_id: str, cached: CachedAnalysis) -> None:
         self.analyses[analysis_id] = cached
@@ -417,6 +442,7 @@ class AnalysisRuntime:
         limits: RequestLimits | None = None,
         continuation: str | None = None,
     ) -> dict[str, Any]:
+        self._require_active_session()
         protected = self._protected_sources.copy()
         retained_artifacts = set(self.scratch_artifacts)
         try:
@@ -901,6 +927,7 @@ class AnalysisRuntime:
         preserve: bool = False,
         include_next_request: bool,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        self._require_active_session()
         validated_capture = self._validate_capture_request(
             target, operation, experiment=experiment, limits=limits
         )
@@ -1843,6 +1870,7 @@ class AnalysisRuntime:
         self._capture_reservations[request_scratch] = (reserved_bytes, reserved_files)
 
     def preserve_evidence(self, analysis_id: str) -> dict[str, Any]:
+        self._require_active_session()
         cached = self.analyses.get(analysis_id)
         if cached is None:
             raise RuntimeFailure(
@@ -1919,6 +1947,7 @@ class AnalysisRuntime:
     ) -> dict[str, Any] | None:
         """Return the complete replayable request for a result's next evidence page."""
 
+        self._require_active_session()
         continuation = result.get("continuation")
         analysis_id = result.get("analysis_id")
         if not isinstance(continuation, str) or not isinstance(analysis_id, str):
@@ -1947,6 +1976,7 @@ class AnalysisRuntime:
 
     def preflight_rescue_destination(self, destination: str) -> str:
         """Validate a new rescue store before an expensive request begins."""
+        self._require_active_session()
         selected = self._rescue_destination(destination)
         try:
             parent_is_directory = selected.parent.is_dir()
@@ -1964,6 +1994,7 @@ class AnalysisRuntime:
         return str(selected)
 
     def rescue_evidence(self, analysis_id: str, destination: str) -> dict[str, Any]:
+        self._require_active_session()
         selected = self._rescue_destination(destination)
         rescue_key = (analysis_id, str(selected))
         rescues = self.rescues
@@ -2239,6 +2270,7 @@ class AnalysisRuntime:
         limit: int = 50,
         cursor: str | None = None,
     ) -> dict[str, Any]:
+        self._require_active_session()
         try:
             return self.repository.query(
                 evidence_kind=evidence_kind,
@@ -2258,6 +2290,7 @@ class AnalysisRuntime:
             ) from exc
 
     def read_evidence(self, evidence_id: str) -> dict[str, Any]:
+        self._require_active_session()
         try:
             return self.repository.read(evidence_id)
         except RepositoryError as exc:
@@ -2268,6 +2301,7 @@ class AnalysisRuntime:
             ) from exc
 
     def read_evidence_agent_projection(self, evidence_id: str) -> dict[str, Any]:
+        self._require_active_session()
         try:
             return self.repository.read_agent_projection(evidence_id)
         except RepositoryError as exc:
