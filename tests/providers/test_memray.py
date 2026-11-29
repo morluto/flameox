@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import errno
 import os
 import shutil
 import subprocess
@@ -16,11 +17,13 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from flameox.execution import ExecutionOutcome, ExecutionRequest
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     CaptureTarget,
     PathSource,
     RequestLimits,
+    RuntimeFailure,
 )
 from flameox.source_files import NativeSource, sha256_file
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
@@ -29,6 +32,69 @@ from flameox.workers.memray_contract import (
     MemrayExtractionLimits,
     MemrayWorkerRequest,
 )
+
+
+@pytest.mark.process
+@pytest.mark.requires_memray
+@pytest.mark.parametrize("table", ["frames", "frame_measurements"])
+@settings(max_examples=4, deadline=None)
+@given(pages=st.integers(1, 8), failure_errno=st.sampled_from([errno.ENOSPC, errno.EACCES]))
+def test_memray_table_publication_failure_preserves_input_and_allows_retry(
+    table: str, pages: int, failure_errno: int
+) -> None:
+    memray = pytest.importorskip("memray")
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        artifact = root / "native.bin"
+        with memray.Tracker(artifact):
+            retained = bytearray(pages * 8_192)
+        original = artifact.read_bytes()
+        pending = root / "pending"
+        pending.touch()
+        worker = f"""
+from pathlib import Path
+import pyarrow.parquet as parquet
+from flameox.workers.memray import main
+
+real_writer = parquet.ParquetWriter
+
+def open_writer(where, *args, **kwargs):
+    path = Path(where)
+    if path.name == {table + ".parquet"!r}:
+        if {table == "frame_measurements"!r}:
+            assert path.with_name("frames.parquet").is_file()
+        Path({str(pending)!r}).unlink()
+        raise OSError({failure_errno}, "test Memray table creation failure")
+    return real_writer(where, *args, **kwargs)
+
+parquet.ParquetWriter = open_writer
+raise SystemExit(main())
+"""
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        sources = [PathSource(path=str(artifact), format="memray")]
+        run = runtime.broker.run_sync
+
+        def run_with_fault(request: ExecutionRequest) -> ExecutionOutcome:
+            assert request.argv[1:3] == ("-m", "flameox.workers.memray")
+            return run(
+                request.model_copy(
+                    update={"argv": (request.argv[0], "-c", worker, *request.argv[3:])}
+                )
+            )
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime.broker, "run_sync", run_with_fault)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("rank_retained_memory", sources, {})
+                assert not pending.exists()
+                assert failure.value.code == "IO_FAILURE"
+            assert artifact.read_bytes() == original
+            assert not list((runtime.scratch / "artifact-workers").iterdir())
+            result = runtime.analyze("rank_retained_memory", sources, {})
+            assert result["blocks"][0]["values"]["retained_end_bytes"] >= len(retained)
+        finally:
+            runtime.close()
 
 
 @pytest.mark.integration
