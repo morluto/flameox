@@ -55,6 +55,65 @@ def test_capture_unwinds_scratch_when_progress_fails(tmp_path: Path, cancelled: 
     anyio.run(exercise)
 
 
+@pytest.mark.parametrize("fail_close", [False, True])
+@settings(max_examples=5, deadline=None)
+@given(row_limit=st.integers(1, 8))
+def test_capture_cancelled_before_admission_keeps_cancellation_during_shutdown(
+    fail_close: bool, row_limit: int
+) -> None:
+    async def exercise(root: Path) -> None:
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        marker = root / "started"
+        target = CaptureTarget(
+            argv=[
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(marker)!r}).touch()",
+            ],
+            cwd=str(root),
+            provider_id="direct",
+        )
+        loop = asyncio.get_running_loop()
+        shutdown_result: asyncio.Future[None] = loop.create_future()
+
+        def interrupt_cleanup(_directory: TemporaryDirectory[str]) -> None:
+            raise OSError("shutdown cleanup interrupted")
+
+        def shutdown() -> None:
+            try:
+                with pytest.MonkeyPatch.context() as patch:
+                    if fail_close:
+                        patch.setattr(TemporaryDirectory, "cleanup", interrupt_cleanup)
+                    runtime.close()
+            except BaseException as failure:
+                shutdown_result.set_exception(failure)
+            else:
+                shutdown_result.set_result(None)
+
+        try:
+            with anyio.CancelScope() as caller:
+                caller.cancel()
+                loop.call_soon(shutdown)
+                await runtime.capture_and_analyze(
+                    target, "preview_artifact", limits=RequestLimits(max_rows=row_limit)
+                )
+                pytest.fail("Cancelled capture unexpectedly returned a result.")
+            assert caller.cancelled_caught
+            if fail_close:
+                with pytest.raises(OSError, match="shutdown cleanup interrupted"):
+                    await shutdown_result
+            else:
+                await shutdown_result
+            assert not marker.exists()
+        finally:
+            await asyncio.gather(shutdown_result, return_exceptions=True)
+            runtime.close()
+        assert not runtime.scratch.exists()
+
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory))
+
+
 @pytest.mark.process
 @pytest.mark.serial
 def test_cancelled_capture_settles_child_and_removes_scratch(tmp_path: Path) -> None:

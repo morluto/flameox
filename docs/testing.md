@@ -89,6 +89,8 @@ after cancellation the capture retains its reservation until the state boundary
 allows cleanup. The generated capture test sends repeated caller cancellations
 while a sibling request owns the boundary, then verifies that a new capture
 can use the released budget and shutdown removes the scratch directory.
+A second generated case cancels before admission and races with either a
+completed or retryable shutdown, checking that cancellation remains primary.
 
 The [group settlement model](../tests/proofs/process_group_settlement.smt2) checks
 that a graceful root exit or a pending signal alone cannot yield complete cleanup.

@@ -33,3 +33,29 @@
 (assert (and reserved state_lock_available (not completed)))
 (check-sat)
 (pop 1)
+
+; An active reservation prevents shutdown from taking scratch ownership.
+(declare-const session_active Bool)
+(declare-const caller_cancelled Bool)
+(assert (=> reserved session_active))
+(define-fun old_cleanup_rejects () Bool (not session_active))
+(define-fun perform_capture_cleanup () Bool session_active)
+(define-fun cleanup_rejects () Bool (and perform_capture_cleanup (not session_active)))
+
+; Closing could overwrite cancellation when capture admission never ran.
+(push 1)
+(assert (and caller_cancelled (not reserved) old_cleanup_rejects))
+(check-sat)
+(pop 1)
+
+; The locked cleanup selection leaves the cancellation intact.
+(push 1)
+(assert (and caller_cancelled (not session_active) cleanup_rejects))
+(check-sat)
+(pop 1)
+
+; Cleanup is still selected for every reserved capture.
+(push 1)
+(assert (and reserved (not perform_capture_cleanup)))
+(check-sat)
+(pop 1)

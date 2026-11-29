@@ -144,6 +144,8 @@ session ceiling, admission fails before evicting any analysis or native scratch.
 roots cannot be evicted. The capture scope releases the reservation and removes unretained scratch
 on every exit, including cancellation and progress-callback failure. Its cleanup stays owned while
 waiting for the state lock, even if the caller is cancelled again during that wait.
+When cancellation wins before admission and shutdown has already taken ownership of scratch,
+the capture propagates cancellation and leaves scratch removal to shutdown.
 
 Before a workload or semantic oracle starts, the runtime counts regular files in the writable
 case directory as part of session usage. The broker scans that entire directory, so its file
