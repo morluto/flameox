@@ -39,7 +39,9 @@ do not advertise that field and reject experiments before a target starts. The
 CLI accepts the same `ExperimentDesign` object through `capture --experiment JSON` when the chosen
 operation supports it. An experiment declares cases, blocks, seed, metric, estimand, practical
 threshold, and an optional semantic oracle. Cases are bounded and execute through the same broker
-as a single capture.
+as a single capture. Each block shuffles a fresh copy of the case list using the design seed
+plus the zero-based block index. Negative block seeds use their signed decimal text as the RNG
+seed. Nonnegative block seeds retain their historical integer-seeded order.
 
 For GPU kernel work, the agent normally compiles and edits with its native coding tools, records
 correctness through `inspect_kernel_validation` and `compare_kernel_validation` analysis, checks hazards with an
@@ -88,8 +90,10 @@ enough remaining points is inconclusive. Benchmark comparison returns a typed `L
 when pooled totals or derived ratios exceed the finite numeric range. Reordering samples or
 splitting one series into repeated trials with the same identity preserves its mean and ratio. Integer samples from
 Flameox benchmark exports and pyperf keep exact sums through aggregation, including byte and
-count measurements above the JSON safe-integer range. Fractional per-loop byte and count
-measurements in pyperf exports retain their native values in sample rows and pooled comparisons.
+count measurements above the JSON safe-integer range. An integral mean that binary64 would round
+is returned as an exact decimal string, including for mixed integer and floating-point samples.
+Fractional per-loop byte and count measurements in pyperf exports retain their native values in
+sample rows and pooled comparisons.
 
 For a PyTorch benchmark capture, the SDK validates the advertised limits before invoking the
 measured callable. Duplicate configuration keys are invalid even when both values agree.
@@ -140,7 +144,9 @@ Missing identity axes produce `partial`, not a
 claim of compatibility. Prompts, generations, endpoints, and raw model or dataset names remain
 excluded from normalized evidence. Failed or cancelled AIPerf records may omit token metrics;
 unknown token totals remain null, and incomplete token populations do not establish a workload
-identity. Successful records still require their token metrics. The workload identity includes each request’s relative schedule and token counts, including repeated requests.
+identity. Successful records still require their token metrics. AIPerf computes median time to first token from integer nanoseconds.
+An even population can have a half-nanosecond median. The result uses exact decimal text when
+binary64 would round away that half. The workload identity includes each request’s relative schedule and token counts, including repeated requests.
 It is independent of JSONL arrival order. AIPerf's `request_metrics_scope` identifies whether
 counts, totals and latency statistics describe all native requests or only a projected prefix.
 A truncated native projection leaves the workload identity unavailable. A smaller response page
@@ -202,4 +208,8 @@ Kernel-validation producers retain authority over their declared verdicts, but F
 internal consistency. Structurally ambiguous documents, including duplicate semantic measurements,
 are rejected. Status or comparator contradictions remain visible as bounded consistency failures and
 make the derived summary inconclusive; producer statuses and native JSON remain unchanged. Cases with
-no outputs still produce case evidence rows.
+no outputs still produce case evidence rows. Kernel summaries and comparisons report incomplete
+coverage when any contributing producer omits its coverage declaration or sets it to false.
+Matching metrics retain each producer's value and verdict, including exact agreement reported as
+positive infinity and unavailable measurements reported as null. Deltas and ratios require two
+finite measurements, and ratios also require a nonzero baseline.

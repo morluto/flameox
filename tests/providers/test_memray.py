@@ -148,49 +148,74 @@ def test_memray_worker_emits_only_frames_referenced_by_bounded_measurements(
 
 @pytest.mark.process
 @pytest.mark.requires_memray
+@settings(max_examples=4, deadline=None)
+@given(
+    retained_pages=st.integers(4, 24),
+    extra_pages=st.integers(1, 24),
+    aggregated=st.booleans(),
+)
+@example(retained_pages=4, extra_pages=8, aggregated=False)
+@example(retained_pages=8, extra_pages=4, aggregated=True)
 def test_memray_retained_projection_uses_its_own_bounds_and_preserves_totals(
-    tmp_path: Path,
+    retained_pages: int, extra_pages: int, aggregated: bool
 ) -> None:
-    import gc
+    import json
+    import mmap
 
     memray = pytest.importorskip("memray")
-    capture = tmp_path / "mixed.bin"
 
-    def transient_leaf() -> list[bytearray]:
-        return [bytearray(65_536) for _ in range(64)]
+    def transient_leaf() -> None:
+        with mmap.mmap(-1, (retained_pages + extra_pages) * mmap.PAGESIZE):
+            pass
 
-    def retained_leaf() -> bytearray:
-        return bytearray(16_384)
+    def retained_leaf() -> mmap.mmap:
+        return mmap.mmap(-1, retained_pages * mmap.PAGESIZE)
 
-    with memray.Tracker(str(capture)):
-        transient = transient_leaf()
-        del transient
-        gc.collect()
-        retained = retained_leaf()
-    assert retained
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        source = PathSource(path=str(capture), format="memray")
-        peak = runtime.analyze(
-            "rank_allocation_hotspots", [source], {}, limits=RequestLimits(max_rows=1)
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        capture = root / "mixed.bin"
+        file_format = (
+            memray.FileFormat.AGGREGATED_ALLOCATIONS
+            if aggregated
+            else memray.FileFormat.ALL_ALLOCATIONS
         )
-        end = runtime.analyze(
-            "rank_retained_memory", [source], {}, limits=RequestLimits(max_rows=1)
-        )
-        assert end["blocks"][1]["rows"][0]["function"] == "retained_leaf"
-        for name in (
-            "total_allocated_bytes",
-            "allocation_operations",
-            "retained_end_bytes",
-            "peak_memory_bytes",
-        ):
-            assert peak["blocks"][0]["values"][name] == end["blocks"][0]["values"][name]
+        with memray.Tracker(str(capture), file_format=file_format):
+            transient_leaf()
+            retained = retained_leaf()
+        retained.close()
+
+        with memray.FileReader(str(capture)) as native:
+            expected_peak = native.metadata.peak_memory
+            expected_end = sum(record.size for record in native.get_leaked_allocation_records())
+        expected_totals: tuple[int, int] | tuple[None, None] = (None, None)
+        if not aggregated:
+            stats = root / "stats.json"
+            subprocess.run(
+                [sys.executable, "-m", "memray", "stats", "--json", "-o", str(stats), str(capture)],
+                check=True,
+                capture_output=True,
+            )
+            reported = json.loads(stats.read_bytes())
+            expected_totals = reported["total_bytes_allocated"], reported["total_num_allocations"]
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            sources = [PathSource(path=str(capture), format="memray")]
+            limits = RequestLimits(max_rows=1)
+            peak = runtime.analyze("rank_allocation_hotspots", sources, {}, limits=limits)
+            end = runtime.analyze("rank_retained_memory", sources, {}, limits=limits)
+        finally:
+            runtime.close()
+
+    assert end["blocks"][1]["rows"][0]["function"] == "retained_leaf"
+    for result in (peak, end):
+        metrics = result["blocks"][0]["values"]
         assert (
-            peak["blocks"][0]["values"]["peak_memory_bytes"]
-            > end["blocks"][0]["values"]["retained_end_bytes"]
-        )
-    finally:
-        runtime.close()
+            metrics["total_allocated_bytes"],
+            metrics["allocation_operations"],
+        ) == expected_totals
+        assert metrics["peak_memory_bytes"] == expected_peak
+        assert metrics["retained_end_bytes"] == expected_end
+    assert expected_peak > expected_end > 0
 
 
 @pytest.fixture(scope="module")

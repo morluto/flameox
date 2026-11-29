@@ -118,6 +118,10 @@ Native heap samples can reference nodes absent from the exported call tree. Thos
 remain in the total counts and estimated bytes, with separate `unresolved_sample_count` and
 `unresolved_sampled_bytes` metrics, incomplete coverage, and an explicit attribution limitation.
 
+Triton listener summaries count all malformed or unavailable records and retain the first four
+distinct native unavailability messages. Unusable records and incomplete selections leave coverage
+incomplete. Truncation describes only selections withheld by a page or provider row limit.
+
 `inspect_triton_autotune` reads native `*.autotune.json` caches (`triton-cache`) emitted
 by Triton's `cache_results=True`, and listener events. Listener rows retain the reported candidate
 population, truncation flags, and nullable millisecond timings. A missing measurement or a
@@ -195,6 +199,10 @@ contains the exported string. With `indexed_only`, Perfetto exposes dimensions b
 empty arrays, so full argument shapes and scalar positions require the native trace.
 With `unavailable`, Perfetto exposes no shape values. This includes both absent arguments
 and arrays made up entirely of empty arrays.
+
+Perfetto slice rows preserve native `correlation_id` and `external_id` independently as text.
+Kineto can export a CUDA correlation ID and the ID of a linked CPU activity on the same slice.
+An absent ID or disagreement between spellings of the same ID yields null for that field.
 
 Nsight Systems CUDA runtime, driver, and synchronization tables feed `summarize_trace_operations`.
 MPI rank and communicator mappings, OS runtime callchains and arguments, NVTX schema and scope
@@ -317,9 +325,10 @@ without shell parsing, but its startup is included in each command measurement; 
 capture provenance remains authoritative for the requested argv.
 
 Memray frame extraction applies record, frame, and aggregate bounds to the requested high-watermark
-or retained-end population. Allocation history contributes scalar byte/operation totals without
-producing unrelated frame rows; temporary-allocation projections are not computed. Summary totals
-remain independent of which supported frame population was requested.
+or retained-end population. Allocation history counts bytes and operations for native allocations.
+Releases, including sized unmaps, contribute to neither total. Pre-aggregated captures and
+unknown allocator kinds leave the history totals unavailable. The reader streams the totals
+independently of the selected frame population. Temporary-allocation projections are not computed.
 
 OTLP encoding comes from native content rather than the artifact filename, including after
 preservation relocates JSON into an extensionless payload. Ambiguous protobuf prefixes are

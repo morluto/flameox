@@ -310,6 +310,7 @@ def test_kernel_compare_requires_complete_semantic_identity(
         "status": "consistent",
         "input_count": 2,
         "compatible_metric_count": 0,
+        "incomplete_coverage_inputs": [],
         "unmatched_identity_count": 2,
         "consistency_failure_count": 0,
         "consistency_failures": [],
@@ -405,22 +406,87 @@ def test_kernel_validation_preserves_outputless_cases(tmp_path: Path) -> None:
     ]
 
 
-def test_kernel_validation_defaults_omitted_coverage_to_incomplete(tmp_path: Path) -> None:
-    artifact = tmp_path / "validation.json"
-    document = _kernel_document(0.0)
-    del document["coverage_complete"]
-    artifact.write_text(json.dumps(document))
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "inspect_kernel_validation",
-            [PathSource(path=str(artifact), format="kernel-validation")],
-            {},
-        )
-    finally:
-        runtime.close()
+@settings(max_examples=12, deadline=None)
+@given(flags=st.lists(st.sampled_from((True, False, None)), min_size=2, max_size=3))
+@example(flags=[True, None])
+def test_kernel_coverage_requires_each_producer_to_declare_it_complete(
+    flags: list[bool | None],
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = []
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            for index, flag in enumerate(flags):
+                document = _kernel_document(0)
+                if flag is None:
+                    del document["coverage_complete"]
+                else:
+                    document["coverage_complete"] = flag
+                path = root / f"{index}.json"
+                path.write_text(json.dumps(document))
+                sources.append(PathSource(path=str(path), format="kernel-validation"))
+                summary = runtime.analyze("inspect_kernel_validation", sources[-1:], {})
+                assert summary["blocks"][0]["values"]["coverage_complete"] is bool(flag)
+                assert summary["coverage"]["complete"] is bool(flag)
+                assert summary["truncation"] is None
+            compared = runtime.analyze("compare_kernel_validation", sources, {})
+            assert compared["blocks"][0]["values"]["incomplete_coverage_inputs"] == [
+                i for i, flag in enumerate(flags) if not flag
+            ]
+            assert compared["coverage"]["complete"] is all(flags)
+            assert compared["truncation"] is None
+        finally:
+            runtime.close()
 
-    assert result["blocks"][0]["values"]["coverage_complete"] is False
+
+@settings(max_examples=20, deadline=None)
+@given(
+    values=st.lists(st.sampled_from((None, "positive_infinity", 0, 7)), min_size=3, max_size=3),
+    baseline=st.integers(0, 2),
+)
+@example(values=[7, "positive_infinity", None], baseline=1)
+def test_kernel_measurement_identity_survives_absent_and_infinite_values(
+    values: list[int | str | None], baseline: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = []
+        for index, value in enumerate(values):
+            status = "inconclusive" if value is None else "pass"
+            document: Any = _kernel_document(0, status=status)
+            metric = document["cases"][0]["outputs"][0]["metrics"][0]
+            metric.update(name="psnr", unit="dB", comparator=">=", threshold=0)
+            if value == "positive_infinity":
+                metric["value"] = {"kind": value, "reason": "zero_mse_exact_agreement"}
+            elif value is None:
+                metric["value"] = None
+            else:
+                metric["value"] = {"kind": "finite", "value": value}
+            path = root / f"{index}.json"
+            path.write_text(json.dumps(document))
+            sources.append(PathSource(path=str(path), format="kernel-validation"))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            compared = runtime.analyze(
+                "compare_kernel_validation", sources, {"baseline_index": baseline}
+            )
+        finally:
+            runtime.close()
+    metrics = compared["blocks"][0]["values"]
+    assert (metrics["compatible_metric_count"], metrics["unmatched_identity_count"]) == (1, 0)
+    rows = compared["blocks"][1]["rows"]
+    assert [row["candidate_index"] for row in rows] == [i for i in range(3) if i != baseline]
+    left = values[baseline]
+    for row in rows:
+        right = values[row["candidate_index"]]
+        assert (row["baseline_value"], row["candidate_value"]) == (left, right)
+        assert row["candidate_status"] == ("inconclusive" if right is None else "pass")
+        if isinstance(left, int) and isinstance(right, int):
+            assert row["delta"] == right - left
+            assert row["ratio"] == (right / left if left else None)
+        else:
+            assert row["delta"] is None and row["ratio"] is None
 
 
 @pytest.mark.parametrize("kind", ["finite", "infinite_pass", "infinite_fail"])
@@ -584,25 +650,27 @@ def test_listener_retains_declared_candidate_population_and_partial_timings(
     assert row["candidates"][0]["timings_ms"] == native_timings
     assert row["candidates"][0]["mean_ms"] == (None if truncated or missing_time else 2)
     assert result["coverage"]["complete"] is (not (extra or truncated or missing_time))
+    assert result["truncation"] is None
 
 
 def test_triton_listener_counts_cover_events_beyond_the_returned_population(tmp_path: Path) -> None:
     artifact = tmp_path / "triton.jsonl"
     event = {**_triton_event(), "cache_hit": True, "duration_ms": None}
-    artifact.write_text((json.dumps(event) + "\n") * 1_002)
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    artifact.write_text((json.dumps(event) + "\n") * 1_002 + '{"listener_unavailable":"offline"}\n')
+    limits = RequestLimits(max_rows=1_000)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store", limits=limits)
     try:
         first = runtime.analyze(
             "inspect_triton_autotune",
             [PathSource(path=str(artifact), format="triton")],
             {},
-            limits=RequestLimits(max_rows=1),
+            limits=limits,
         )
         second = runtime.analyze(
             "inspect_triton_autotune",
             [PathSource(path=str(artifact), format="triton")],
             {},
-            limits=RequestLimits(max_rows=1),
+            limits=limits,
             continuation=first["continuation"],
         )
     finally:
@@ -612,48 +680,67 @@ def test_triton_listener_counts_cover_events_beyond_the_returned_population(tmp_
         "cache_hit_count": 1_002,
     }
     assert second["blocks"][0] == first["blocks"][0]
-    assert first["coverage"] == {"rows_returned": 1, "rows_observed": 1_002, "complete": False}
+    assert first["coverage"] == {"rows_returned": 1_000, "rows_observed": 1_002, "complete": False}
+    assert first["truncation"] == {"reason": "row_limit", "next_offset": 1_000}
+    assert second["coverage"] == {"rows_returned": 1, "rows_observed": 1_002, "complete": False}
+    assert second["truncation"] == {"reason": "provider_limit", "next_offset": 1_001}
+    assert second["continuation"] is None
 
 
-@pytest.mark.parametrize(
-    "unusable_record",
-    ["{bad json}", json.dumps({"listener_unavailable": "Listener was unavailable"})],
+@settings(max_examples=20, deadline=None)
+@given(
+    reasons=st.lists(st.integers(0, 9), max_size=20), invalid=st.integers(0, 3), valid=st.booleans()
 )
-def test_triton_listener_retains_valid_selections_without_claiming_complete_coverage(
-    unusable_record: str,
+@example(reasons=[0, 0, 1, 2, 3, 4, 5], invalid=0, valid=True)
+@example(reasons=[0, 0, 1, 2, 3, 4, 5], invalid=1, valid=False)
+@example(reasons=[], invalid=1, valid=True)
+@example(reasons=[], invalid=0, valid=False)
+def test_listener_reports_all_source_gaps_with_bounded_reason_examples(
+    reasons: list[int], invalid: int, valid: bool
 ) -> None:
-    result = _inspect_listener(json.dumps(_triton_event()), unusable_record)
-    assert result["blocks"][0]["values"] == {"selection_count": 1, "cache_hit_count": 0}
-    assert result["blocks"][1]["rows"][0]["function_name"] == "workload.kernel"
-    assert result["coverage"] == {"rows_returned": 1, "rows_observed": 1, "complete": False}
-    assert result["continuation"] is None
-    assert result["limitations"]
-
-
-@pytest.mark.parametrize(
-    ("native", "expected_code"),
-    [
-        ("{bad json}\n", "DECODE_FAILURE"),
-        (json.dumps({"listener_unavailable": "Listener was unavailable"}), "UNSUPPORTED_FORMAT"),
-        ("", "UNSUPPORTED_FORMAT"),
-    ],
-)
-def test_triton_listener_without_usable_selections_reports_typed_failure(
-    tmp_path: Path, native: str, expected_code: str
-) -> None:
-    artifact = tmp_path / "triton.jsonl"
-    artifact.write_text(native)
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(
-                "inspect_triton_autotune", [PathSource(path=str(artifact), format="triton")], {}
-            )
-        assert failure.value.code == expected_code
-        assert "no usable autotune selections" in failure.value.message
-        assert artifact.read_text() == native
-    finally:
-        runtime.close()
+    messages = [f"listener reason {reason}" for reason in reasons]
+    records = [json.dumps({"listener_unavailable": message}) for message in messages]
+    records.extend(["{bad json}"] * invalid)
+    if valid:
+        records.append(json.dumps(_triton_event()))
+    native = "\n".join(records)
+    with TemporaryDirectory() as directory:
+        artifact = Path(directory) / "triton.jsonl"
+        artifact.write_text(native)
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        sources = [PathSource(path=str(artifact), format="triton")]
+        try:
+            if valid:
+                result = runtime.analyze("inspect_triton_autotune", sources, {})
+                assert result["blocks"][0]["values"] == {"selection_count": 1, "cache_hit_count": 0}
+                assert result["blocks"][1]["rows"][0]["function_name"] == "workload.kernel"
+                assert result["coverage"] == {
+                    "rows_returned": 1,
+                    "rows_observed": 1,
+                    "complete": not (reasons or invalid),
+                }
+                assert result["continuation"] is None and result["truncation"] is None
+                limitations = result["limitations"]
+            else:
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("inspect_triton_autotune", sources, {})
+                assert failure.value.code == ("DECODE_FAILURE" if invalid else "UNSUPPORTED_FORMAT")
+                assert "no usable autotune selections" in failure.value.message
+                assert failure.value.details["unavailable_event_count"] == len(reasons)
+                assert failure.value.details["invalid_event_count"] == invalid
+                limitations = failure.value.details["limitations"]
+            assert artifact.read_text() == native
+        finally:
+            runtime.close()
+    assert [msg for msg in limitations if msg.startswith("listener reason")] == list(
+        dict.fromkeys(messages)
+    )[:4]
+    if reasons:
+        assert (
+            f"{len(reasons)} event(s) reported unavailable Triton listener evidence." in limitations
+        )
+    if invalid:
+        assert f"{invalid} invalid Triton event(s) were omitted." in limitations
 
 
 @pytest.mark.parametrize(

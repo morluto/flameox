@@ -5,7 +5,7 @@ import multiprocessing
 import os
 import subprocess
 import sys
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from multiprocessing.synchronize import Event
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -111,6 +111,14 @@ def test_capture_analyzes_real_sdk_observations(tmp_path: Path) -> None:
     assert rejected.returncode == 1
     assert rejected.stdout == ""
     assert json.loads(rejected.stderr)["code"] == "DECODE_FAILURE"
+
+
+def _read_observation_values(path: Path) -> list[object]:
+    with closing(AnalysisRuntime(evidence_directory=path.parent / "evidence")) as runtime:
+        result = runtime.analyze(
+            "summarize_failures", [PathSource(path=str(path), format="observations")], {}
+        )
+        return [row["values"] for row in result["blocks"][1]["rows"]]
 
 
 # Envelope accepted by the workload SDK before the provider and SDK shared a model.
@@ -251,15 +259,51 @@ def test_imported_observations_enforce_the_sdk_bounds(
     event = {"name": "event", "phase": None, "monotonic_ns": 1, "values": {}, **invalid_field}
     artifact = tmp_path / "invalid.jsonl"
     artifact.write_text(json.dumps(event) + "\n")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "evidence")
-    try:
+    with pytest.raises(RuntimeFailure) as rejected:
+        _read_observation_values(artifact)
+    assert rejected.value.code == "DECODE_FAILURE"
+
+
+@pytest.mark.parametrize("shape", ["array", "object", "nesting"])
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_observation_writer_and_reader_enforce_collection_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str, offset: int
+) -> None:
+    value: object
+    if shape == "array":
+        value = list(range(256 + offset))
+    elif shape == "object":
+        value = {str(i): i for i in range(256 + offset)}
+    else:
+        # The outer values object is at depth zero; its child is at depth one.
+        value = "leaf"
+        for _ in range(7 + offset):
+            value = [value]
+    values = {"sample": value}
+    event = {"name": "sample", "phase": None, "monotonic_ns": 1, "values": values}
+    native_bytes = (json.dumps(event) + "\n").encode()
+    imported = tmp_path / "imported.jsonl"
+    imported.write_bytes(native_bytes)
+    written = tmp_path / "sdk.jsonl"
+    monkeypatch.setenv("FLAMEOX_OBSERVATIONS_PATH", str(written))
+    observe("before")
+    before = written.read_bytes()
+
+    if offset > 0:
+        with pytest.raises(ValueError):
+            observe("sample", **values)
+        assert written.read_bytes() == before
         with pytest.raises(RuntimeFailure) as rejected:
-            runtime.analyze(
-                "summarize_failures", [PathSource(path=str(artifact), format="observations")], {}
-            )
+            _read_observation_values(imported)
         assert rejected.value.code == "DECODE_FAILURE"
-    finally:
-        runtime.close()
+    else:
+        observe("sample", **values)
+        assert [json.loads(line)["values"] for line in written.read_bytes().splitlines()] == [
+            {},
+            values,
+        ]
+        assert _read_observation_values(imported) == [values]
+    assert imported.read_bytes() == native_bytes
 
 
 @given(

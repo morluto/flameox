@@ -6,7 +6,7 @@ import importlib.metadata
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import duckdb
 import pyarrow as pa
@@ -29,6 +29,9 @@ from flameox.workers.protocol import (
     WorkerOutputFile,
     run_typed_worker,
 )
+
+if TYPE_CHECKING:
+    from memray import FileReader
 
 
 def _normalize_filename(filename: str) -> str:
@@ -342,6 +345,40 @@ def _write_table(
     )
 
 
+def _allocation_history_totals(reader: FileReader) -> tuple[int, int] | tuple[None, None]:
+    from memray import AllocatorType, FileFormat
+
+    if reader.metadata.file_format != FileFormat.ALL_ALLOCATIONS:
+        return None, None
+    allocations = {
+        AllocatorType.PYMALLOC_MALLOC,
+        AllocatorType.PYMALLOC_CALLOC,
+        AllocatorType.PYMALLOC_REALLOC,
+        AllocatorType.MALLOC,
+        AllocatorType.REALLOC,
+        AllocatorType.CALLOC,
+        AllocatorType.POSIX_MEMALIGN,
+        AllocatorType.ALIGNED_ALLOC,
+        AllocatorType.MEMALIGN,
+        AllocatorType.VALLOC,
+        AllocatorType.PVALLOC,
+        AllocatorType.MMAP,
+    }
+    releases = {AllocatorType.PYMALLOC_FREE, AllocatorType.FREE, AllocatorType.MUNMAP}
+    allocated_bytes = operations = 0
+    try:
+        for record in reader.get_allocation_records():
+            if record.allocator in releases:
+                continue
+            if record.allocator not in allocations:
+                return None, None
+            allocated_bytes += record.size
+            operations += record.n_allocations
+    except NotImplementedError:
+        return None, None
+    return allocated_bytes, operations
+
+
 def _handle(request: MemrayWorkerRequest, job_root: Path) -> MemrayWorkerResult:
     try:
         import memray
@@ -362,7 +399,6 @@ def _handle(request: MemrayWorkerRequest, job_root: Path) -> MemrayWorkerResult:
         try:
             with memray.FileReader(request.artifact_path) as reader:
                 metadata = reader.metadata
-                has_allocation_history = metadata.file_format == memray.FileFormat.ALL_ALLOCATIONS
                 if request.metric == "memory.high_watermark":
                     _, metric_coverage = _aggregate(
                         reader.get_high_watermark_allocation_records(),
@@ -378,18 +414,7 @@ def _handle(request: MemrayWorkerRequest, job_root: Path) -> MemrayWorkerResult:
                         metric=request.metric,
                         state=state,
                     )
-                allocation_operations: int | None = None
-                allocated_bytes: int | None = None
-                if has_allocation_history:
-                    try:
-                        allocated_bytes = allocation_operations = 0
-                        for record in reader.get_allocation_records():
-                            size = int(record.size)
-                            if size > 0:
-                                allocated_bytes += size
-                                allocation_operations += int(record.n_allocations)
-                    except NotImplementedError:
-                        allocated_bytes = allocation_operations = None
+                allocated_bytes, allocation_operations = _allocation_history_totals(reader)
                 projection = state.finalize()
         finally:
             state.close()

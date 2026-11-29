@@ -687,21 +687,23 @@ def test_capture_and_plain_analysis_own_their_evidence(tmp_path: Path, plain_fir
         replay.close()
 
 
-@pytest.mark.parametrize("format_name", ["pytest", "observations"])
+@pytest.mark.parametrize("format_name", ["jsonl", "pytest", "observations"])
 @given(
     labels=st.lists(st.text(alphabet="abcδ", min_size=1, max_size=8), min_size=2, max_size=6),
     page_size=st.integers(1, 3),
+    eol=st.sampled_from(["\n", "\r\n"]),
 )
 @settings(max_examples=10, deadline=None)
 def test_preserved_event_stream_preview_keeps_native_records_across_pages(
     format_name: str,
     labels: list[str],
     page_size: int,
+    eol: str,
 ) -> None:
     from tempfile import TemporaryDirectory
 
     records: list[dict[str, object]]
-    if format_name == "pytest":
+    if format_name != "observations":
         records = [{"event": "test_collected", "nodeid": label} for label in labels]
     else:
         records = [
@@ -711,15 +713,20 @@ def test_preserved_event_stream_preview_keeps_native_records_across_pages(
 
     with TemporaryDirectory() as directory:
         path = Path(directory) / "events.jsonl"
-        path.write_text(
-            "\n\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8"
+        separator = eol if format_name == "jsonl" else eol * 2
+        path.write_bytes(
+            separator.join(
+                json.dumps(record, separators=(",\r", ":")) for record in records
+            ).encode()
         )
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         store = Path(directory) / "store"
         runtime = AnalysisRuntime(evidence_directory=store)
         try:
             analysis = runtime.analyze(
-                "summarize_failures", [PathSource(path=str(path), format=format_name)], {}
+                "preview_artifact" if format_name == "jsonl" else "summarize_failures",
+                [PathSource(path=str(path), format=format_name)],
+                {},
             )
             evidence_id = runtime.preserve_evidence(analysis["analysis_id"])["evidence_id"]
         finally:

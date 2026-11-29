@@ -37,7 +37,10 @@ def capture_sequence(
     sequence: list[tuple[int, int, ExperimentCase]] = []
     for block in range(1, experiment.blocks + 1):
         cases = list(experiment.cases)
-        random.Random(experiment.seed + block - 1).shuffle(cases)
+        seed = experiment.seed + block - 1
+        # Random treats integer seeds with the same magnitude identically. Preserve the
+        # historical nonnegative sequence and give negative seeds distinct seed material.
+        random.Random(str(seed) if seed < 0 else seed).shuffle(cases)
         for case in cases:
             sequence.append((len(sequence) + 1, block, case))
     return tuple(sequence)

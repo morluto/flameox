@@ -226,7 +226,9 @@ the exact `next_page.environment` needed to open its alternate evidence store. A
 sets continuation to null and reports the exact preservation or rescue rerun because its scratch is
 released at exit. Scratch can be released immediately after preserved evidence is available.
 A changed input cannot reuse a continuation. Preview `offset` counts logical rows: text lines, JSONL
-records, CSV data records, Parquet records, and projected JSON entries. Parquet map values appear as ordered arrays of
+records, CSV data records, Parquet records, and projected JSON entries. JSONL and native pytest
+and observation streams split at LF (including CRLF). A carriage return inside a record is JSON
+whitespace between tokens. Parquet map values appear as ordered arrays of
 key/value pairs, preserving repeated keys and null values.
 Parquet times of day and timestamps stored at nanosecond precision retain all nine fractional
 digits in generic previews and Nsight table rows. A timezone-aware timestamp includes its offset.
@@ -422,7 +424,8 @@ OpenCode JSON/JSONC files retain their comments and unrelated settings while set
 updates the active registration. Setup and update recognize both `mcp.flameox` (V1) and
 `mcp.servers.flameox` (V2). Fresh profiles use the V1-compatible form. A profile with both
 registrations requires choosing one before setup or update. OpenCode JSONC accepts JSON5 whitespace, including U+FEFF between
-tokens. Ambiguous duplicate JSON or JSONC keys and configuration nesting beyond
+tokens and its native numeric constants. Clients using strict JSON reject unquoted
+`NaN`, `Infinity`, and `-Infinity` during setup and update planning. Ambiguous duplicate JSON or JSONC keys and configuration nesting beyond
 parser limits are rejected before provider preparation or writes. Setup and update also validate
 the saved Flameox environment during planning, including dry runs. Escaped Unicode characters in environment names
 and values have the same meaning as their literal spellings. Unpaired surrogates and duplicate

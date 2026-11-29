@@ -9,7 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Never
 
 import json5
 import tomlkit
@@ -32,6 +32,7 @@ from flameox.providers.availability import MANAGED_PROVIDER_EXTRAS
 from flameox.providers.environment import (
     DEFAULT_PREPARATION_TIMEOUT_SECONDS,
     MAX_PREPARATION_TIMEOUT_SECONDS,
+    UVX_RELEASE_PREFIX,
     ProviderActivation,
     ProviderPreparation,
     ReleaseMatch,
@@ -188,13 +189,14 @@ class ClientInstallation:
     def plan_update(self, version: str) -> ClientUpdatePlan:
         extras = f"[{','.join(sorted(self.requirement.extras))}]" if self.requirement.extras else ""
         target = Version(version)
+        pin_index = len(UVX_RELEASE_PREFIX)
         requirement = (
-            self.command_line[6]
+            self.command_line[pin_index]
             if Version(self.version) == target
             else f"flameox{extras}=={target}"
         )
         updated = [*self.command_line]
-        updated[6] = requirement
+        updated[pin_index] = requirement
         action: Literal["update", "already_current"] = (
             "already_current" if updated == self.command_line else "update"
         )
@@ -203,7 +205,7 @@ class ClientInstallation:
         elif self.client is SetupClient.CODEX:
             document = deepcopy(self.document)
             args = document[self.client.server_section]["flameox"]["args"]
-            args[5] = requirement
+            args[pin_index - 1] = requirement
             content = tomlkit.dumps(document)
         else:
             fields: dict[str, object] = (
@@ -330,6 +332,10 @@ def _read_client_configuration(
     return source, _parse_client_configuration(client, path, source)
 
 
+def _reject_json_constant(token: str) -> Never:
+    raise ValueError(f"{token} is not a JSON number")
+
+
 def _parse_client_configuration(
     client: SetupClient, path: Path, source: str
 ) -> MutableMapping[str, Any]:
@@ -339,7 +345,9 @@ def _parse_client_configuration(
             if client is SetupClient.CODEX
             else json5.loads(source, allow_duplicate_keys=False)
             if client is SetupClient.OPENCODE
-            else json.loads(source, object_pairs_hook=unique_json_object)
+            else json.loads(
+                source, object_pairs_hook=unique_json_object, parse_constant=_reject_json_constant
+            )
         )
     except (ValueError, RecursionError, TOMLKitError) as error:
         raise SetupFailure(f"Could not read {client.display_name} configuration: {path}") from error
@@ -583,14 +591,15 @@ def _installed_launcher_requirement(command_line: object, path: Path) -> Require
     message = f"Unrecognized Flameox launcher in {path}; update it manually or rerun setup."
     if not isinstance(command_line, list) or not all(isinstance(arg, str) for arg in command_line):
         raise SetupFailure(message)
-    if (
-        len(command_line) < 10
-        or command_line[0] != "uvx"
-        or command_line[1:6] != ["--no-config", "--no-sources", "--python", "3.12", "--from"]
-        or command_line[7:10] != ["flameox", "mcp", "serve"]
-    ):
+    pin_index = len(UVX_RELEASE_PREFIX)
+    if tuple(command_line[:pin_index]) != UVX_RELEASE_PREFIX:
         raise SetupFailure(message)
-    match command_line[10:]:
+    match command_line[pin_index:]:
+        case [pin, "flameox", "mcp", "serve", *options]:
+            pass
+        case _:
+            raise SetupFailure(message)
+    match options:
         case []:
             limits_json = None
         case ["--limits", value]:
@@ -607,7 +616,7 @@ def _installed_launcher_requirement(command_line: object, path: Path) -> Require
         except (ValueError, RecursionError) as error:
             raise SetupFailure(f"Invalid --limits in the Flameox launcher in {path}.") from error
     try:
-        requirement = Requirement(command_line[6])
+        requirement = Requirement(pin)
         pins = list(requirement.specifier)
         if (
             requirement.name != "flameox"
