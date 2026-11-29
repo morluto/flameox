@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -114,6 +115,92 @@ def test_sarif_decodes_escaped_path_delimiters_once_in_relative_and_file_uris(
         (0, filename),
         (4, filename),
     ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Uses native source names containing ASCII controls")
+@given(control=st.sampled_from(["\t", "\r", "\n"]), stem=st.text("abc", min_size=1, max_size=8))
+@example(control="\t", stem="src")
+def test_sarif_uri_controls_require_percent_encoding(control: str, stem: str) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        artifact = root / "native.sarif"
+        filename = f"{stem}{control}work.py"
+        prefix = root.as_uri() + "/"
+        uris = [prefix + quote(filename), prefix + filename, " " + prefix + quote(filename)]
+        run = {
+            "tool": {"driver": {"name": "scanner"}},
+            "results": [
+                {
+                    "message": {"text": "candidate"},
+                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
+                }
+                for uri in uris
+            ],
+        }
+        artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "inspect_performance_candidates", [PathSource(path=str(artifact))], {}
+            )
+        finally:
+            runtime.close()
+    values = result["blocks"][0]["values"]
+    assert (values["normalized_count"], values["invalid_count"]) == (1, 2)
+    assert [row["relative_path"] for row in result["blocks"][1]["rows"]] == [filename]
+
+
+@given(first=st.sampled_from([None, False, 7, "bad", []]))
+@example(first=[])
+def test_sarif_never_promotes_a_later_location_over_a_malformed_first(first: object) -> None:
+    location = {"physicalLocation": {"artifactLocation": {"uri": "work.py"}}}
+    run = {
+        "tool": {"driver": {"name": "scanner"}},
+        "results": [
+            {"message": {"text": "invalid first"}, "locations": [first, location]},
+            {"message": {"text": "valid first"}, "locations": [location, first]},
+        ],
+    }
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "native.sarif"
+        artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "inspect_performance_candidates", [PathSource(path=str(artifact))], {}
+            )
+        finally:
+            runtime.close()
+    values = result["blocks"][0]["values"]
+    assert (values["normalized_count"], values["invalid_count"]) == (1, 1)
+    assert [row["result_index"] for row in result["blocks"][1]["rows"]] == [1]
+
+
+@pytest.mark.parametrize("native_value", ["native_excerpt_marker", "1e9999999999999999999"])
+def test_sarif_partial_diagnostics_keep_rows_without_backend_excerpts(
+    tmp_path: Path, native_value: str
+) -> None:
+    artifact = tmp_path / "native.sarif"
+    finding = {
+        "message": {"text": "candidate"},
+        "locations": [{"physicalLocation": {"artifactLocation": {"uri": "work.py"}}}],
+    }
+    prefix = json.dumps(
+        {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "scan"}}, "results": [finding]}]}
+    )
+    artifact.write_text(prefix[:-1] + ',"properties":{"nativeOnly":' + native_value + "}}")
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        result = runtime.analyze(
+            "inspect_performance_candidates", [PathSource(path=str(artifact))], {}
+        )
+    finally:
+        runtime.close()
+    assert result["coverage"]["complete"] is False
+    assert [row["relative_path"] for row in result["blocks"][1]["rows"]] == ["work.py"]
+    assert "parsing stopped" in " ".join(result["limitations"])
+    assert native_value not in json.dumps(result)
 
 
 @pytest.mark.golden

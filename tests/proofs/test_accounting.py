@@ -10,24 +10,26 @@ import pytest
 @pytest.mark.optional
 @pytest.mark.process
 @pytest.mark.parametrize(
-    ("problem", "obligations"),
+    ("problem", "verdicts"),
     [
-        ("accounting", 6),
-        ("recursive_attribution", 2),
-        ("request_limits", 1),
-        ("query_pagination", 2),
-        ("scratch_files", 1),
-        ("trace_window", 2),
-        ("int96_range", 1),
-        ("allocation_aliases", 2),
-        ("perfetto_duration", 2),
-        ("sanitizer_population", 2),
+        ("accounting", ["unsat"] * 6),
+        ("recursive_attribution", ["unsat"] * 2),
+        ("request_limits", ["unsat"]),
+        ("query_pagination", ["unsat"] * 2),
+        ("scratch_files", ["unsat"]),
+        ("trace_window", ["unsat"] * 2),
+        ("int96_range", ["unsat"]),
+        ("allocation_aliases", ["unsat"] * 2),
+        ("perfetto_duration", ["unsat"] * 2),
+        ("sanitizer_population", ["unsat"] * 2),
+        ("worker_output_budget", ["unsat"] * 5),
+        ("worker_input_rejection", ["sat", "unsat", "unsat", "sat", "unsat"]),
     ],
 )
-def test_accounting_has_no_counterexample(problem: str, obligations: int) -> None:
+def test_model_verdicts_match(problem: str, verdicts: list[str]) -> None:
     solver = shutil.which("z3")
     if solver is None:
-        pytest.skip("The integer accounting proofs require the Z3 executable")
+        pytest.skip("The model checks require the Z3 executable")
     result = subprocess.run(
         [solver, str(Path(__file__).with_name(f"{problem}.smt2"))],
         capture_output=True,
@@ -35,4 +37,4 @@ def test_accounting_has_no_counterexample(problem: str, obligations: int) -> Non
         timeout=10,
         check=True,
     )
-    assert result.stdout.splitlines() == ["unsat"] * obligations
+    assert result.stdout.splitlines() == verdicts

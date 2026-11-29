@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from fractions import Fraction
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
 
 import pytest
 from hypothesis import example, given, settings
@@ -14,6 +16,46 @@ from flameox.runtime_contracts import (
     RequestLimits,
     RuntimeFailure,
 )
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@pytest.mark.parametrize("revision", ["unchanged", "longer", "shorter", "same_size"])
+@settings(max_examples=5, deadline=None)
+@given(padding=st.integers(1, 24))
+def test_otlp_worker_requires_the_admitted_source_identity(revision: str, padding: int) -> None:
+    pytest.importorskip("opentelemetry.proto")
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        path = root / "trace.json"
+        original = b"{}" + b" " * padding
+        revised = {
+            "unchanged": original,
+            "longer": original + b" ",
+            "shorter": original[:-1],
+            "same_size": original[:-1] + b"\t",
+        }[revision]
+        path.write_bytes(original)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            provider = runtime.otlp.analyze
+
+            def analyze_revised_source(*args: Any, **kwargs: Any) -> Any:
+                path.write_bytes(revised)
+                return provider(*args, **kwargs)
+
+            patch.setattr(runtime.otlp, "analyze", analyze_revised_source)
+            sources = [PathSource(path=str(path), format="otlp")]
+            if revision == "unchanged":
+                result = runtime.analyze("summarize_trace", sources, {})
+                assert result["coverage"]["rows_observed"] == 0
+            else:
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("summarize_trace", sources, {})
+                assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+                assert failure.value.message == "The OTLP artifact changed after source admission."
+        finally:
+            runtime.close()
 
 
 def _write_otlp_trace(

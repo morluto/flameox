@@ -5,13 +5,14 @@ import os
 import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import PathSource, RequestLimits
+from flameox.runtime_contracts import PathSource, RequestLimits, RuntimeFailure
 
 
 def _trace_processor() -> str | None:
@@ -19,6 +20,64 @@ def _trace_processor() -> str | None:
     if configured:
         return shutil.which(configured)
     return shutil.which("trace_processor_shell") or shutil.which("trace_processor")
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@pytest.mark.parametrize("operation", ["summarize_trace", "inspect_trace_window"])
+@pytest.mark.parametrize("revision", ["tail", "invalid_prefix"])
+@settings(max_examples=4, deadline=None)
+@given(duration=st.integers(1, 100))
+@example(duration=5)
+def test_perfetto_uses_the_admitted_bytes_for_each_query(
+    operation: str, revision: str, duration: int
+) -> None:
+    pytest.importorskip("perfetto")
+    if _trace_processor() is None:
+        pytest.skip("Trace Processor executable unavailable")
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        path = root / "trace"
+        events = [{"name": "work", "ph": "X", "pid": 1, "tid": 1, "ts": 1, "dur": duration}]
+        if revision == "invalid_prefix":
+            original = json.dumps(
+                {"traceEvents": events, "metadata": {"fixture": "x" * (2 * 1024 * 1024)}}
+            ).encode()
+            invalid = b"not a supported native trace"
+            revised = invalid + original[len(invalid) :]
+        else:
+            written = json.dumps({"traceEvents": events}).encode()
+            original = written + b" "
+            revised = written + b"\t"
+        path.write_bytes(original)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        dispatch = runtime.workers.run_typed_sync_session
+
+        def revise_source(*args: Any, **kwargs: Any) -> Any:
+            path.write_bytes(revised)
+            return dispatch(*args, **kwargs)
+
+        args = {"start_ns": 0, "end_ns": 200_000} if operation == "inspect_trace_window" else {}
+        source = PathSource(path=str(path), format="chrome-trace")
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime.workers, "run_typed_sync_session", revise_source)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, [source], args)
+            assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            assert failure.value.message == "The worker input changed after admission."
+            if revision == "invalid_prefix":
+                with pytest.raises(RuntimeFailure) as decode:
+                    runtime.analyze(operation, [source], args)
+                assert decode.value.code == "DECODE_FAILURE"
+
+            path.write_bytes(original)
+            result = runtime.analyze(operation, [source], args)
+            (row,) = result["blocks"][1]["rows"]
+            assert row["name"] == "work"
+            assert row["dur"] == duration * 1_000
+        finally:
+            runtime.close()
 
 
 @pytest.mark.golden

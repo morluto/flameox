@@ -9,6 +9,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -121,32 +122,120 @@ def test_missing_repository_metadata_does_not_hide_preserved_evidence(tmp_path: 
         runtime.close()
 
 
-@pytest.mark.parametrize("directory_first", [False, True])
-def test_source_kind_changed_after_decoding_cannot_return_successful_analysis(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory_first: bool
+@pytest.mark.parametrize("mutation", ["file-to-dir", "dir-to-file", "remove", "add-member"])
+def test_source_changed_after_decoding_cannot_return_successful_analysis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
 ) -> None:
     source = tmp_path / "native"
-    if directory_first:
+    if mutation in {"dir-to-file", "add-member"}:
         source.mkdir()
+        if mutation == "add-member":
+            (source / "original").write_bytes(b"")
     else:
         source.write_bytes(b"")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    store = tmp_path / "store"
+    runtime = AnalysisRuntime(evidence_directory=store)
 
     def replaced(admitted: NativeSource) -> Iterator[dict[str, Any]]:
         yield from iter_preview_rows(admitted)
         path = admitted.path
-        if directory_first:
+        if mutation == "dir-to-file":
             path.rmdir()
             path.write_bytes(b"")
-        else:
+        elif mutation == "file-to-dir":
             path.unlink()
             path.mkdir()
+        elif mutation == "remove":
+            path.unlink()
+        else:
+            (path / "new").write_bytes(b"")
 
     monkeypatch.setattr("flameox.runtime.iter_preview_rows", replaced)
     try:
         with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze("preview_artifact", [PathSource(path=str(source), format="text")], {})
+            runtime.analyze(
+                "preview_artifact",
+                [PathSource(path=str(source), format="text")],
+                {},
+                limits=RequestLimits(max_input_files=1),
+            )
         assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+        assert not store.exists()
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("growth", [1, 512, 513])
+def test_source_revalidation_does_not_read_bytes_beyond_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, growth: int
+) -> None:
+    first = tmp_path / "first.txt"
+    changed = tmp_path / "changed.txt"
+    for path in (first, changed):
+        path.write_bytes(b"x" * 511 + b"\n")
+    grew = False
+    revalidated_sizes: list[int] = []
+    open_regular = BoundedFileSystem.open_regular
+
+    def grows_after_decode(admitted: NativeSource) -> Iterator[dict[str, Any]]:
+        nonlocal grew
+        yield from iter_preview_rows(admitted)
+        if admitted.path == changed:
+            with changed.open("ab") as stream:
+                stream.write(b"y" * growth)
+            grew = True
+
+    @contextmanager
+    def observe_open(fs: BoundedFileSystem, path: Path, **options: Any) -> Iterator[int]:
+        with open_regular(fs, path, **options) as descriptor:
+            if grew:
+                revalidated_sizes.append(os.fstat(descriptor).st_size)
+            yield descriptor
+
+    monkeypatch.setattr("flameox.runtime.iter_preview_rows", grows_after_decode)
+    monkeypatch.setattr(BoundedFileSystem, "open_regular", observe_open)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze(
+                "preview_artifact",
+                [PathSource(path=str(first)), PathSource(path=str(changed))],
+                {},
+                limits=RequestLimits(max_input_bytes=1_024),
+            )
+        assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+        assert all(size <= 512 for size in revalidated_sizes)
+        assert sum(revalidated_sizes) <= 1_024
+    finally:
+        runtime.close()
+
+
+def test_directory_preview_rejects_members_added_after_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "bundle"
+    source.mkdir()
+    (source / "original").write_bytes(b"")
+    rows: list[dict[str, Any]] = []
+
+    def grows_before_preview(admitted: NativeSource) -> Iterator[dict[str, Any]]:
+        (admitted.path / "new").write_bytes(b"")
+        for row in iter_preview_rows(admitted):
+            rows.append(row)
+            yield row
+
+    monkeypatch.setattr("flameox.runtime.iter_preview_rows", grows_before_preview)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze(
+                "preview_artifact",
+                [PathSource(path=str(source), format="text")],
+                {},
+                limits=RequestLimits(max_input_files=1),
+            )
+        assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+        assert rows == []
     finally:
         runtime.close()
 
@@ -1124,3 +1213,53 @@ def test_published_inventory_and_session_handles_have_independent_lifetimes(
                         assert [item["sha256"] for item in body["artifacts"]] == [digest]
         finally:
             runtime.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses native symlink and parent traversal")
+@pytest.mark.parametrize("prefix", ["symlink", "missing", "regular-file"])
+def test_configured_store_uses_native_parent_traversal_at_first_use(
+    tmp_path: Path, prefix: str
+) -> None:
+    lexical = tmp_path / "lexical"
+    lexical.mkdir()
+    physical = tmp_path / "physical"
+    child = physical / "child"
+    child.mkdir(parents=True)
+    entry = lexical / "entry"
+    if prefix == "symlink":
+        entry.symlink_to(child, target_is_directory=True)
+    elif prefix == "regular-file":
+        entry.write_text("not a directory")
+    configured = entry / ".." / "new" / "store"
+    expected = physical / "new" / "store"
+    artifact = tmp_path / "native.txt"
+    artifact.write_text("native bytes\n")
+    runtime = AnalysisRuntime(evidence_directory=configured)
+    try:
+        page = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
+        assert not (physical / "new").exists()
+        if prefix != "symlink":
+            with pytest.raises(RuntimeFailure) as error:
+                runtime.preserve_evidence(page["analysis_id"])
+            assert error.value.code == "REPOSITORY_IO_FAILURE"
+            assert not (physical / "new").exists()
+            assert not (lexical / "new").exists()
+            return
+
+        preserved = runtime.preserve_evidence(page["analysis_id"])
+        assert (expected / "repository.json").is_file()
+        assert not (lexical / "new").exists()
+    finally:
+        runtime.close()
+
+    artifact.unlink()
+    reopened = AnalysisRuntime(evidence_directory=expected)
+    try:
+        replay = reopened.analyze(
+            "preview_artifact",
+            [EvidenceSource(kind="evidence", evidence_id=preserved["evidence_id"])],
+            {},
+        )
+        assert replay["blocks"] == page["blocks"]
+    finally:
+        reopened.close()

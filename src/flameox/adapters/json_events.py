@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from decimal import InvalidOperation
 from typing import Any, BinaryIO
 
 import ijson
@@ -67,25 +68,28 @@ def checked_json_events(stream: BinaryIO) -> Iterator[tuple[str, Any]]:
     # across all still-open objects, releasing its entire budget on end_map.
     objects: list[tuple[set[str], int, int]] = []
     live_entries = live_chars = 0
-    for event, value in ijson.basic_parse(_UnicodeScalarReader(stream)):
-        if event == "start_map":
-            objects.append((set(), live_entries, live_chars))
-            live_entries += 1
-        elif event == "map_key":
-            names = objects[-1][0]
-            if value in names:
-                raise DuplicateJsonKeyError("Duplicate JSON object key")
-            live_entries += 1
-            live_chars += len(value)
-            names.add(value)
-        elif event == "end_map":
-            _, live_entries, live_chars = objects.pop()
-        if live_entries > _MAX_LIVE_NAMES_AND_OBJECTS or live_chars > _MAX_LIVE_NAME_CHARS:
-            raise DomainError(
-                ErrorCode.LIMIT_EXCEEDED, "JSON input exceeds its live object-name budget"
-            )
+    try:
+        for event, value in ijson.basic_parse(_UnicodeScalarReader(stream)):
+            if event == "start_map":
+                objects.append((set(), live_entries, live_chars))
+                live_entries += 1
+            elif event == "map_key":
+                names = objects[-1][0]
+                if value in names:
+                    raise DuplicateJsonKeyError("Duplicate JSON object key")
+                live_entries += 1
+                live_chars += len(value)
+                names.add(value)
+            elif event == "end_map":
+                _, live_entries, live_chars = objects.pop()
+            if live_entries > _MAX_LIVE_NAMES_AND_OBJECTS or live_chars > _MAX_LIVE_NAME_CHARS:
+                raise DomainError(
+                    ErrorCode.LIMIT_EXCEEDED, "JSON input exceeds its live object-name budget"
+                )
 
-        yield event, value
+            yield event, value
+    except (InvalidOperation, OverflowError) as error:
+        raise ijson.JSONError("JSON number is outside the decoder range") from error
 
 
 def parse_json_events(stream: BinaryIO) -> Iterator[tuple[JsonLocation, str, Any]]:
