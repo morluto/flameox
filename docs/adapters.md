@@ -200,7 +200,8 @@ Nsight Systems CUDA runtime, driver, and synchronization tables feed `summarize_
 MPI rank and communicator mappings, OS runtime callchains and arguments, NVTX schema and scope
 metadata, and Vulkan memory type entries remain available in `summarize_trace`. They do not
 contribute to operation counts. An empty event table contributes zero observed events.
-`inspect_gpu_launches` selects device kernel and memory activity; CUDA API calls and profiler overhead
+`inspect_gpu_launches` includes device-side graph execution, host-launch device records,
+kernels, memory transfers, and memory decompression; CUDA API calls and profiler overhead
 cannot establish that a GPU launch occurred. The native `CUPTI_ACTIVITY_KIND_*` table family
 contains both host and device evidence and must not be selected as one accelerator population.
 Lifecycle rows include session start, thread scheduling, and GPU context switches. Device inventory,
