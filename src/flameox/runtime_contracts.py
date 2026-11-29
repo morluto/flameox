@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -525,6 +526,14 @@ class CaptureTarget(DirectTarget):
     analysis_arguments: dict[str, Any] = Field(default_factory=dict)
 
 
+# pyperf strips Python whitespace from names. Spell out that set so JSON Schema
+# validators in other languages enforce the same boundary.
+_PYPERF_WHITESPACE = (
+    r"\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000"
+)
+_PYPERF_INVALID_NAME = rf"[\u0000\r\n]|^[{_PYPERF_WHITESPACE}]|[{_PYPERF_WHITESPACE}]$"
+
+
 class PyperfCaptureArguments(StrictModel):
     processes: _JsonInteger = Field(
         default=1, description="Number of worker processes used by pyperf.", ge=1, le=32
@@ -546,11 +555,18 @@ class PyperfCaptureArguments(StrictModel):
     )
     name: str = Field(
         default="command",
-        description="Benchmark name recorded in the pyperf suite.",
+        description="Single-line benchmark name, without leading or trailing whitespace.",
         min_length=1,
         max_length=120,
-        pattern=r"^[^\x00]*$",
+        json_schema_extra={"not": {"pattern": _PYPERF_INVALID_NAME}},
     )
+
+    @field_validator("name")
+    @classmethod
+    def native_benchmark_name(cls, value: str) -> str:
+        if re.search(_PYPERF_INVALID_NAME, value):
+            raise ValueError("pyperf benchmark names must be single-line and trim-stable")
+        return value
 
 
 class PySpyCaptureArguments(StrictModel):

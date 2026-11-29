@@ -82,7 +82,10 @@ class NsightSystemsParquetProvider:
             raise ProviderFailure(
                 "UNSUPPORTED_FORMAT", "Nsight Systems Parquet evidence must be a directory"
             )
-        files = sorted(path.glob("*.parquet"))
+        files = sorted(
+            (item for item in path.glob("*.parquet", case_sensitive=False) if item.is_file()),
+            key=lambda item: item.name,
+        )
         if not files:
             raise ProviderFailure(
                 "UNSUPPORTED_FORMAT", "Nsight Systems Parquet directory contains no tables"
