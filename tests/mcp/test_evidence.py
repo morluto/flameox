@@ -14,7 +14,28 @@ from mcp_types import TextContent
 from flameox.mcp.server import FlameoxServer
 from flameox.repository import EvidenceRepository
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import MAX_ROWS, EvidenceSource
+from flameox.runtime_contracts import MAX_ROWS, EvidenceSource, RequestLimits
+
+
+@pytest.mark.anyio
+async def test_embedded_server_keeps_its_startup_ceiling_across_connections(tmp_path: Path) -> None:
+    artifact = tmp_path / "values.json"
+    artifact.write_text("[1,2]")
+    startup = RequestLimits(max_rows=1)
+    original = FlameoxServer(evidence_directory=tmp_path / "store", limits=startup)
+    startup.max_rows = 2
+    replacement = FlameoxServer(evidence_directory=tmp_path / "store", limits=startup)
+    arguments = {"sources": [{"path": str(artifact)}], "page_size": 2}
+    for server in (original, replacement, original):
+        async with Client(server, raise_exceptions=True) as client:
+            page = await client.call_tool("preview_artifact", arguments)
+            if server is original:
+                assert page.is_error
+                assert page.structured_content["code"] == "LIMIT_EXCEEDED"
+                assert page.structured_content["details"]["safe_retry"]["max_rows"] == 1
+            else:
+                assert not page.is_error
+                assert page.structured_content["coverage"]["rows_returned"] == 2
 
 
 @pytest.mark.process
@@ -511,3 +532,41 @@ def test_query_distinguishes_unavailable_empty_and_no_matches(tmp_path: Path) ->
     assert no_matches["inventory_status"] == "available"
     assert no_matches["inventory_size"] == 1
     assert no_matches["match_status"] == "no_matches"
+
+
+@pytest.mark.parametrize("source_kind", ["report", "directory"])
+def test_preview_handoff_reopens_inferred_native_sources(tmp_path: Path, source_kind: str) -> None:
+    expected: list[dict[str, Any]]
+    if source_kind == "report":
+        artifact = tmp_path / "report.sarif"
+        artifact.write_text(
+            json.dumps({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "tool"}}}]})
+        )
+        expected = [
+            {"key": "version", "value": "2.1.0"},
+            {"section": "runs", "tool": {"driver": {"name": "tool"}}},
+        ]
+    else:
+        artifact = tmp_path / "bundle"
+        artifact.mkdir()
+        for filename in ("a", "b"):
+            (artifact / filename).write_bytes(b"x")
+        expected = [{"path": filename, "size_bytes": 1} for filename in ("a", "b")]
+
+    async def exercise() -> None:
+        async with Client(
+            FlameoxServer(evidence_directory=tmp_path / "store"), raise_exceptions=True
+        ) as client:
+            first = await client.call_tool(
+                "preview_artifact",
+                {"sources": [{"kind": "path", "path": str(artifact)}], "page_size": 1},
+            )
+            next_page = first.structured_content["next_page"]
+            second = await client.call_tool(next_page["tool"], next_page["arguments"])
+            assert not second.is_error, second.structured_content
+            assert second.structured_content["next_page"] is None
+            rows = [page.structured_content["blocks"][1]["rows"][0] for page in (first, second)]
+            digest = next_page["arguments"]["sources"][0]["expected_sha256"]
+            assert rows == [{**row, "input_sha256": digest} for row in expected]
+
+    anyio.run(exercise)

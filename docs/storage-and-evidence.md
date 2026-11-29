@@ -87,15 +87,27 @@ Evidence identity is SHA-256 of the RFC 8785 canonical manifest body. The body
 contains operation/provider identity, input digests, effective capture and
 analysis requests, the evidence-episode timestamp, data-file digests, coverage,
 and limitations. Process-local handles such as `analysis_id` and continuation
-tokens are excluded from preserved data.
+tokens are excluded from preserved data. A capture and a separate analysis of its native
+files have distinct session handles. Preserving the capture records the execution, while
+preserving the analysis records the projection of those files.
 
 Content identity does not establish schema validity. Readers parse the complete manifest shape,
 including nested capture targets, executions, analysis inputs, offsets, and failure records, before
 querying or projecting it. A self-consistent manifest with a correctly recomputed evidence ID but an
-invalid nested request is repository corruption.
+invalid nested request is repository corruption. Each JSON object in repository metadata must have
+unique member names. Inventory operation and kind must agree with the recorded requests, and
+returned row counts cannot exceed observed counts. Successful analyses inventory their ordered
+analysis inputs. Failed capture analyses inventory every retained source, including console files
+that were outside the requested analysis.
 
 Published capture executions carry terminal verdicts. Capture and oracle verdicts must agree
-with their process outcomes, required artifacts and retained failure reasons.
+with their process outcomes, required artifacts and retained failure reasons. Each workload argv
+must match the case override or the target default. An oracle receipt must identify the declared
+oracle command, and every successful execution with a declared oracle must have its receipt.
+
+Format 4 requires one reference to `data/analysis.json` with media type
+`application/vnd.flameox.evidence+json;version=4`. Declared data paths are unique, and each
+native artifact reference carries the same format version as its manifest.
 
 The stored envelope adds `format_version` and `evidence_id`. The canonical manifest remains the
 local repository and CLI contract. The MCP `inspect_evidence` tool exposes a separate redacted
@@ -153,12 +165,14 @@ with an ordered mapping for
 the original analysis inputs. Empty directories retain their metadata without inventing a native
 payload, and re-preserving a selected member retains its file identity. Readers validate membership,
 digests, sizes, and analysis mappings. Layouts and relative paths are required; readers never infer
-membership from role strings. Missing or ambiguous selectors identify the evidence ID for enumeration
-through `inspect_evidence`.
+membership from role strings. Omitting the selector chooses the sole recorded analysis input.
+Records with zero or several analysis inputs require an explicit selector from `inspect_evidence`.
 
 Member paths are normalized relative POSIX paths, with no drive, root, backslash, or parent
-traversal. Members must be distinct and prefix-free: a bundle cannot contain both a file `a` and
-another file `a/b`. Readers reject impossible layouts as repository corruption before materialization.
+traversal. Analysis rejects a native directory containing an unsupported member path with
+`INVALID_INPUT` before it hashes member contents. Members must be distinct and prefix-free.
+A bundle cannot contain both a file `a` and another file `a/b`. Readers reject impossible
+layouts as repository corruption before materialization.
 
 Analysis first selects manifest metadata and admits the aggregate input and scratch budgets.
 Only then does it verify the selected payloads and materialize directory members. Unselected
@@ -175,8 +189,9 @@ restart/reconnect. Before restarting a live process that still owns needed sessi
 validated, atomic evidence publication without changing the active configured repository. A live
 session can also rescue an already-preserved bundle whose store metadata becomes unusable: its
 recorded evidence ID pins the independently verified manifest, derived data, and native artifacts.
-Corrupt bundle contents still fail closed. Repeated rescues validate the destination without
-requiring the original store. Switching
+An existing rescue destination is verified against the session’s recorded evidence ID, even if
+the original store is offline. Publishing a new destination releases directory copies acquired
+for the rescue on success and failure. Live analyses keep their scratch inputs. Switching
 stores does not recover evidence that was not preserved or rescued. Do not delete existing data or
 synthesize replacement metadata.
 

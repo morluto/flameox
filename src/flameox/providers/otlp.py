@@ -175,11 +175,13 @@ class OtlpProvider:
                     "operation": event["name"],
                 }
             )
+        transition_order = {"span_started": 0, "span_event": 1, "span_ended": 2}
         rows.sort(
             key=lambda row: (
                 int(row["time_unix_nano"]),
                 str(row["span_id"]),
-                str(row["transition"]),
+                str(row["trace_id"]),
+                transition_order[row["transition"]],
             )
         )
         if response.row_limit_exceeded:
