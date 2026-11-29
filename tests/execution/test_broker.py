@@ -15,7 +15,7 @@ from typing import Any
 import anyio
 import psutil
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.command_binding import ExecutableResolver
@@ -821,3 +821,48 @@ sys.exit(7)
             assert probes >= 3
     finally:
         _settle_group_fixture(pid_path)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX process groups and reparenting")
+@settings(max_examples=4, deadline=None)
+@example(mebibytes=112)
+@given(mebibytes=st.integers(112, 144))
+def test_memory_budget_counts_reparented_group_members(mebibytes: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        (root / "launch").touch()
+        pid_path = root / "reparented.pid"
+        budget = 80 * 1024**2
+        allocate = f"""
+retained = bytearray({mebibytes} * 1024**2)
+for index in range(0, len(retained), 4096):
+    retained[index] = 1
+"""
+        execution = request(
+            root,
+            "-c",
+            _REPARENTED_GROUP_PROGRAM,
+            "",
+            allocate,
+            timeout_seconds=4,
+            resource_policy=ResourcePolicy(
+                filesystem_path=root,
+                minimum_free_bytes=0,
+                sampling_interval_ms=25,
+                maximum_rss_bytes=budget,
+            ),
+        )
+        try:
+            with pytest.raises(ProcessExecutionError) as stopped:
+                SubprocessBroker().run_sync(execution)
+            assert pid_path.exists()
+            assert stopped.value.code is ErrorCode.LIMIT_EXCEEDED
+            process = stopped.value.process
+            assert process.cancellation_cause is ProcessCancellationCause.MEMORY_LIMIT_EXCEEDED
+            assert process.resources is not None
+            assert process.resources.peak_rss_bytes is not None
+            assert process.resources.peak_rss_bytes > budget
+            assert process.cleanup_complete
+            assert not process_is_alive(int(pid_path.read_text()))
+        finally:
+            _settle_group_fixture(pid_path)

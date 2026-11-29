@@ -69,6 +69,11 @@ that a graceful root exit or a pending signal alone cannot yield complete cleanu
 The broker test reparents a group member between polls and generates root exit statuses.
 The model treats the OS observation of live group members as authoritative.
 
+The [process population model](../tests/proofs/process_population.smt2) checks the
+union of current descendants, process-group membership, and retained identities.
+It finds counterexamples for tree-only sampling and summing overlapping populations.
+Generated workloads allocate memory after reparenting to exercise the process budget.
+
 ## Evidence and limits
 
 Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with

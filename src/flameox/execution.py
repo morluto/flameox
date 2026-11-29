@@ -7,7 +7,7 @@ import signal
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from concurrent.futures import CancelledError as FutureCancelledError
 from contextlib import suppress
 from dataclasses import dataclass
@@ -971,7 +971,7 @@ class SubprocessBroker:
         interval = 0.1 if policy is None else policy.sampling_interval_ms / 1_000
         if policy is None:
             while process.returncode is None and not stop.is_set():
-                self._track_current_descendants(process.pid, tracked_descendants)
+                self._remember_descendants(self._descendants(process.pid), tracked_descendants)
                 with suppress(TimeoutError):
                     await asyncio.wait_for(stop.wait(), timeout=interval)
             return None
@@ -981,7 +981,6 @@ class SubprocessBroker:
         # Check persistent output even if the child exits before the first sample,
         # and once more when the stop notification arrives between samples.
         while True:
-            self._track_current_descendants(process.pid, tracked_descendants)
             try:
                 free = shutil.disk_usage(policy.filesystem_path).free
             except OSError:
@@ -991,7 +990,7 @@ class SubprocessBroker:
                 minimum_free = free if minimum_free is None else min(minimum_free, cast(int, free))
             rss = None
             if process.returncode is None:
-                rss, access_denied = self._tree_rss(process.pid)
+                rss, access_denied = self._sample_rss(process.pid, tracked_descendants)
                 if access_denied:
                     unavailable.add("peak_rss_bytes")
                 if rss is not None:
@@ -1044,21 +1043,36 @@ class SubprocessBroker:
             termination=None,
         )
 
-    @staticmethod
-    def _tree_rss(pid: int) -> tuple[int | None, bool]:
-        """Return observed bytes and whether a permissions failure hid part of this sample."""
-        processes: list[psutil.Process] = []
-        access_denied = False
+    def _sample_rss(
+        self, pid: int, tracked_descendants: dict[int, float | None]
+    ) -> tuple[int | None, bool]:
+        """Observe the process family that the broker owns and can still identify."""
         try:
-            parent = psutil.Process(pid)
-            processes.append(parent)
-            processes.extend(parent.children(recursive=True))
+            root = psutil.Process(pid)
         except psutil.NoSuchProcess:
             return None, False
+
+        current: list[psutil.Process] = []
+        access_denied = False
+        try:
+            current = root.children(recursive=True)
+        except psutil.NoSuchProcess:
+            pass
         except psutil.AccessDenied:
             access_denied = True
+
+        descendants = {
+            member.pid: member
+            for member in self._tracked_processes(current, tracked_descendants, root_pid=pid)
+        }
+        if os.name == "posix":
+            for member in self._group_members(pid):
+                if member.pid != pid:
+                    descendants.setdefault(member.pid, member)
+        self._remember_descendants(descendants.values(), tracked_descendants)
+
         rss: int | None = None
-        for observed in processes:
+        for observed in (root, *descendants.values()):
             try:
                 measured = observed.memory_info().rss
             except psutil.NoSuchProcess:
@@ -1200,13 +1214,17 @@ class SubprocessBroker:
                 os.killpg(group_id, 0)
             except ProcessLookupError:
                 return False
+        return any(
+            not SubprocessBroker._process_stopped(member)
+            for member in SubprocessBroker._group_members(group_id)
+        )
+
+    @staticmethod
+    def _group_members(group_id: int) -> Iterator[psutil.Process]:
         for pid in psutil.pids():
             with suppress(ProcessLookupError, PermissionError, psutil.NoSuchProcess):
-                if os.getpgid(pid) == group_id and not SubprocessBroker._process_stopped(
-                    psutil.Process(pid)
-                ):
-                    return True
-        return False
+                if os.getpgid(pid) == group_id:
+                    yield psutil.Process(pid)
 
     @staticmethod
     async def _wait_root_exit(process: asyncio.subprocess.Process) -> None:
@@ -1224,11 +1242,11 @@ class SubprocessBroker:
             return ()
 
     @staticmethod
-    def _track_current_descendants(
-        root_pid: int,
+    def _remember_descendants(
+        current: Iterable[psutil.Process],
         tracked_descendants: dict[int, float | None],
     ) -> None:
-        for descendant in SubprocessBroker._descendants(root_pid):
+        for descendant in current:
             try:
                 tracked_descendants[descendant.pid] = descendant.create_time()
             except psutil.NoSuchProcess:
@@ -1248,21 +1266,18 @@ class SubprocessBroker:
 
     @staticmethod
     def _tracked_processes(
-        current: tuple[psutil.Process, ...],
+        current: Iterable[psutil.Process],
         tracked_descendants: dict[int, float | None],
         *,
         root_pid: int,
     ) -> tuple[psutil.Process, ...]:
         processes = {item.pid: item for item in current if item.pid != root_pid}
         for pid, expected_create_time in tracked_descendants.items():
-            if pid == root_pid or pid in processes:
+            if pid == root_pid or pid in processes or expected_create_time is None:
                 continue
             try:
                 candidate = psutil.Process(pid)
-                if (
-                    expected_create_time is not None
-                    and candidate.create_time() != expected_create_time
-                ):
+                if candidate.create_time() != expected_create_time:
                     continue
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
