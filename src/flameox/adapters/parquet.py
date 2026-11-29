@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -50,7 +50,9 @@ def _projection_type(dtype: pa.DataType) -> pa.DataType:
     return dtype
 
 
-def parquet_rows(reader: pq.ParquetFile, *, batch_size: int) -> Iterator[dict[str, Any]]:
+def parquet_rows(
+    reader: pq.ParquetFile, *, batch_size: int
+) -> Generator[dict[str, Any], None, None]:
     schema = reader.schema_arrow
     projected = pa.schema([field.with_type(_projection_type(field.type)) for field in schema])
     try:

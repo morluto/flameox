@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,7 +18,6 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from flameox.adapters.artifact_preview import iter_preview_rows
 from flameox.canonical import canonical_bytes
 from flameox.filesystem import BoundedFileSystem
 from flameox.runtime import AnalysisRuntime
@@ -106,8 +106,14 @@ def test_source_kind_changed_after_decoding_cannot_return_successful_analysis(
         source.write_bytes(b"")
     runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
 
-    def replaced(admitted: NativeSource) -> Iterator[dict[str, Any]]:
-        yield from iter_preview_rows(admitted)
+    preview_rows = runtime._preview_rows
+
+    @contextmanager
+    def replaced(
+        admitted: NativeSource, *, text_fragment_chars: int | None
+    ) -> Iterator[Iterator[dict[str, Any]]]:
+        with preview_rows(admitted, text_fragment_chars=text_fragment_chars) as rows:
+            yield rows
         path = admitted.path
         if directory_first:
             path.rmdir()
@@ -116,7 +122,7 @@ def test_source_kind_changed_after_decoding_cannot_return_successful_analysis(
             path.unlink()
             path.mkdir()
 
-    monkeypatch.setattr("flameox.runtime.iter_preview_rows", replaced)
+    monkeypatch.setattr(runtime, "_preview_rows", replaced)
     try:
         with pytest.raises(RuntimeFailure) as failure:
             runtime.analyze("preview_artifact", [PathSource(path=str(source), format="text")], {})

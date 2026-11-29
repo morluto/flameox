@@ -3,55 +3,52 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
-from collections.abc import Iterator
-from typing import Any
+from collections.abc import Generator
+from typing import Any, BinaryIO
 
 from flameox.adapters.json_preview import iter_json_rows, project_json_decimal
+from flameox.adapters.text_preview import iter_text_fragments
 from flameox.canonical import unique_json_object
-from flameox.filesystem import open_binary, open_text
-from flameox.source_files import NativeSource
+
+_JSON_OBJECT_FORMATS = {"json", "sarif", "pyperf", "nvbench", "kernel-validation", "coverage"}
 
 
-def iter_preview_rows(source: NativeSource) -> Iterator[dict[str, Any]]:
-    path, format_name = source.path, source.format
-    if source.directory_members is not None:
-        for member in source.directory_members:
-            yield {"path": member.relative_path, "size_bytes": member.size_bytes}
-    elif format_name == "parquet":
-        from flameox.adapters.parquet import open_parquet, parquet_rows
-
-        with open_parquet(path) as parquet:
-            yield from parquet_rows(parquet, batch_size=256)
+def iter_preview_rows(
+    stream: BinaryIO, format_name: str, *, text_fragment_chars: int | None = None
+) -> Generator[dict[str, Any], None, None]:
+    if format_name in {"jsonl", "pytest", "observations"}:
+        for record in stream:
+            if format_name != "jsonl" and not record.strip():
+                continue
+            value = json.loads(
+                record.decode("utf-8"),
+                parse_float=project_json_decimal,
+                object_pairs_hook=unique_json_object,
+            )
+            yield value if isinstance(value, dict) else {"value": value}
+    elif format_name in _JSON_OBJECT_FORMATS:
+        yield from iter_json_rows(stream)
     elif format_name == "csv":
-        with open_text(path, newline="", encoding="utf-8") as stream:
-            reader = csv.reader(stream, strict=True)
+        text = io.TextIOWrapper(stream, newline="", encoding="utf-8")
+        try:
+            reader = csv.reader(text, strict=True)
             headers = next(reader, [])
             if len(headers) != len(set(headers)):
                 raise ValueError("CSV headers must be distinct")
             for row in reader:
                 yield dict(zip(headers, row, strict=True))
-    elif format_name in {"jsonl", "pytest", "observations"}:
-        with open_binary(path) as records:
-            for record in records:
-                if format_name != "jsonl" and not record.strip():
-                    continue
-                value = json.loads(
-                    record.decode("utf-8"),
-                    parse_float=project_json_decimal,
-                    object_pairs_hook=unique_json_object,
-                )
-                yield value if isinstance(value, dict) else {"value": value}
-    elif format_name in {
-        "json",
-        "sarif",
-        "pyperf",
-        "nvbench",
-        "kernel-validation",
-        "coverage",
-    }:
-        yield from iter_json_rows(path)
+        finally:
+            text.detach()
     else:
-        with open_text(path, encoding="utf-8", errors="replace") as stream:
-            for number, line in enumerate(stream, 1):
-                yield {"line": number, "text": line.rstrip("\n")}
+        newline = "\n" if text_fragment_chars is not None else None
+        text = io.TextIOWrapper(stream, encoding="utf-8", errors="replace", newline=newline)
+        try:
+            if text_fragment_chars is not None:
+                yield from iter_text_fragments(text, text_fragment_chars)
+            else:
+                for number, line in enumerate(text, 1):
+                    yield {"line": number, "text": line.rstrip("\n")}
+        finally:
+            text.detach()

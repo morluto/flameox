@@ -5,6 +5,7 @@ import json
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -13,7 +14,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import EvidenceSource, PathSource, RuntimeFailure
+from flameox.runtime_contracts import EvidenceSource, PathSource, RequestLimits, RuntimeFailure
 
 
 @given(
@@ -207,3 +208,64 @@ def test_jsonl_preview_rejects_records_without_valid_framing(tmp_path: Path, dat
         assert failure.value.code == "DECODE_FAILURE"
     finally:
         runtime.close()
+
+
+@pytest.mark.parametrize("kind", ["json", "jsonl", "csv", "text", "fragments", "parquet"])
+@settings(max_examples=8, deadline=None)
+@given(value=st.integers(1, 8), changed_tail=st.booleans())
+def test_preview_pages_verify_even_bytes_beyond_the_page(
+    kind: str, value: int, changed_tail: bool
+) -> None:
+    def encode(first: int, last: int) -> bytes:
+        records = [{"value": first}, {"value": 0}, {"value": last}]
+        if kind == "json":
+            return json.dumps(records).encode()
+        if kind == "jsonl":
+            return ("\n".join(map(json.dumps, records)) + "\n").encode()
+        if kind == "csv":
+            return f"value\n{first}\n0\n{last}\n".encode()
+        if kind == "parquet":
+            output = pa.BufferOutputStream()
+            pq.write_table(
+                pa.Table.from_pylist(records),
+                output,
+                compression="none",
+                use_dictionary=False,
+                write_statistics=False,
+            )
+            return output.getvalue().to_pybytes()
+        # Exercise decoding and verification across more than one buffer.
+        return (f"{first}\n0\n" + "x" * 200_000 + f"{last}\n").encode()
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "native"
+        original = encode(1, value)
+        revised = encode(1, value + 1) if changed_tail else encode(2, value)
+        assert len(original) == len(revised) and original != revised
+        artifact.write_bytes(original)
+        source = [PathSource(path=str(artifact), format="text" if kind == "fragments" else kind)]
+        arguments = {"text_fragment_chars": 8} if kind == "fragments" else {}
+        limits = RequestLimits(max_rows=1)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        read_rows = runtime._read_rows
+
+        def substitute(*args: Any, **kwargs: Any) -> Any:
+            artifact.write_bytes(revised)
+            try:
+                return read_rows(*args, **kwargs)
+            finally:
+                artifact.write_bytes(original)
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime, "_read_rows", substitute)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("preview_artifact", source, arguments, limits=limits)
+                assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            result = runtime.analyze("preview_artifact", source, arguments, limits=limits)
+            assert result["inputs"][0]["sha256"] == hashlib.sha256(original).hexdigest()
+            assert result["continuation"] is not None
+            assert artifact.read_bytes() == original
+        finally:
+            runtime.close()
