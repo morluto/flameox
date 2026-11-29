@@ -1489,13 +1489,18 @@ class SubprocessBroker:
         live: asyncio.Task[_ResourceReadings | None],
         final: asyncio.Task[RuntimeResourceSummary] | None,
     ) -> RuntimeResourceSummary | None:
-        if final is not None:
-            (summary,) = await asyncio.gather(final, return_exceptions=True)
-            return summary if isinstance(summary, RuntimeResourceSummary) else None
-        (readings,) = await asyncio.gather(live, return_exceptions=True)
-        if baseline is None or not isinstance(readings, _ResourceReadings):
+        (measurement,) = await asyncio.gather(
+            final if final is not None else live, return_exceptions=True
+        )
+        if isinstance(measurement, _ResourcePolicyExceeded):
+            return measurement.summary
+        if isinstance(measurement, RuntimeResourceSummary):
+            return measurement
+        if baseline is None or not isinstance(measurement, _ResourceReadings):
             return None
-        pending = asyncio.create_task(asyncio.to_thread(self._resource_summary, baseline, readings))
+        pending = asyncio.create_task(
+            asyncio.to_thread(self._resource_summary, baseline, measurement)
+        )
         return await _wait_for_owned_task(pending)
 
     async def _settle_task(self, task: asyncio.Task[Any] | None) -> None:

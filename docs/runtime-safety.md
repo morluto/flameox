@@ -79,6 +79,8 @@ After launch, storage polling and the final tree sample run off the broker event
 Process cleanup can signal the child during a pending sample and joins the sample before
 returning the receipt. Live polling can trigger a limit. The final sample starts after the
 scope is settled and supplies both enforcement and the reported writable growth.
+If cancellation interrupts the final sample, the receipt retains the completed measurements
+while reporting cancellation as its primary cause.
 Enforcement is sampled, not an atomic filesystem snapshot or strict disk
 quota. When a process exits before its RSS can be read, the broker keeps the other readings
 from that sample. A permission failure during enumeration or measurement marks `peak_rss_bytes`

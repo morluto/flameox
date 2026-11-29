@@ -1193,18 +1193,25 @@ async def test_cancellation_settles_a_reparented_group_member(exit_code: int) ->
 @pytest.mark.anyio
 @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX group signals")
 @pytest.mark.parametrize("by_file_count", [False, True], ids=["bytes", "files"])
+@pytest.mark.parametrize("cancel_final", [False, True], ids=["enforce", "cancel-final"])
 @settings(max_examples=4, deadline=None)
 @given(limit=st.integers(1, 8))
 async def test_writable_ceiling_applies_to_output_written_during_group_cleanup(
-    by_file_count: bool, limit: int
+    by_file_count: bool, cancel_final: bool, limit: int
 ) -> None:
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
         root = Path(directory).resolve()
         writable = root / "output"
         writable.mkdir()
+        staging = root / "stage"
+        staging.mkdir()
         loop = asyncio.get_running_loop()
         live_sample_started = asyncio.Event()
+        final_sample_started = asyncio.Event()
+        release_final = threading.Event()
+        scope = anyio.CancelScope()
         samples = 0
+        staging_samples = 0
         group_id: int | None = None
         killpg = os.killpg
         sizes = [0] * (limit + 1) if by_file_count else [limit + 1]
@@ -1225,11 +1232,17 @@ sys.exit(7)
         def sample(
             path: Path, *, max_files: int, exclude: tuple[Path, ...] = ()
         ) -> int | TreeScanFailure:
-            nonlocal samples
+            nonlocal samples, staging_samples
             if path == writable:
                 samples += 1
                 if samples == 2:
                     loop.call_soon_threadsafe(live_sample_started.set)
+            if cancel_final and path == staging:
+                staging_samples += 1
+                if staging_samples == 2:
+                    loop.call_soon_threadsafe(final_sample_started.set)
+                    if not release_final.wait(4):
+                        raise TimeoutError("test final sample was not released")
             return bounded_tree_size(path, max_files=max_files, exclude=exclude)
 
         def defer_group_signal(pid: int, sig: int) -> None:
@@ -1251,6 +1264,14 @@ sys.exit(7)
             await live_sample_started.wait()
             (root / "launch").touch()
 
+        async def interrupt_final_sample() -> None:
+            await final_sample_started.wait()
+            try:
+                scope.cancel()
+                await anyio.wait_all_tasks_blocked()
+            finally:
+                release_final.set()
+
         patch.setattr("flameox.execution.bounded_tree_size", sample)
         patch.setattr(os, "killpg", defer_group_signal)
         work = request(
@@ -1264,6 +1285,7 @@ sys.exit(7)
             output_root=root,
             resource_policy=ResourcePolicy(
                 filesystem_path=root,
+                staging_root=staging,
                 writable_roots=(writable,),
                 minimum_free_bytes=0,
                 max_observed_files=limit,
@@ -1272,17 +1294,28 @@ sys.exit(7)
             ),
         )
         try:
-            failure: ProcessExecutionError | None = None
+            failure: ProcessExecutionError | ProcessCancelledError | None = None
             async with anyio.create_task_group() as tasks:
                 tasks.start_soon(release_group_fixture)
-                try:
-                    await SubprocessBroker().run(work, on_started=observe_root)
-                except ProcessExecutionError as rejected:
-                    failure = rejected
+                tasks.start_soon(interrupt_final_sample)
+                with scope:
+                    try:
+                        await SubprocessBroker().run(work, on_started=observe_root)
+                    except (ProcessExecutionError, ProcessCancelledError) as rejected:
+                        failure = rejected
+                    finally:
+                        tasks.cancel_scope.cancel()
             assert (root / "written").exists()
             assert not process_is_alive(int((root / "reparented.pid").read_text()))
             assert failure is not None
-            assert failure.code is ErrorCode.LIMIT_EXCEEDED
+            if cancel_final:
+                assert isinstance(failure, ProcessCancelledError)
+                assert (
+                    failure.process.cancellation_cause is ProcessCancellationCause.CALLER_CANCELLED
+                )
+            else:
+                assert isinstance(failure, ProcessExecutionError)
+                assert failure.code is ErrorCode.LIMIT_EXCEEDED
             assert failure.process.cleanup_complete
             assert failure.process.termination == ExitedProcessTermination(exit_code=7)
             assert failure.stdout == b"finished root\n"
@@ -1291,8 +1324,14 @@ sys.exit(7)
             assert failure.process.resources is not None
             if by_file_count:
                 assert failure.process.resources.observed_file_limit == limit
+                assert failure.process.resources.policy_termination is (
+                    ProcessCancellationCause.WRITABLE_FILE_LIMIT_EXCEEDED
+                )
             else:
                 assert failure.process.resources.triggering_writable_growth_bytes == limit + 1
+                assert failure.process.resources.policy_termination is (
+                    ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED
+                )
         finally:
             _settle_group_fixture(root / "reparented.pid")
 
