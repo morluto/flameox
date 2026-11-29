@@ -38,7 +38,10 @@ def test_memray_workers_require_the_admitted_capture_bytes(pages: int) -> None:
 
         def replace_after_admission(*args: Any, **kwargs: Any) -> Any:
             path.write_bytes(revised)
-            return analyze(*args, **kwargs)
+            try:
+                return analyze(*args, **kwargs)
+            finally:
+                path.write_bytes(original)
 
         source = PathSource(path=str(path), format="memray")
         try:
@@ -52,7 +55,9 @@ def test_memray_workers_require_the_admitted_capture_bytes(pages: int) -> None:
             for content in captures:
                 path.write_bytes(content)
                 result = runtime.analyze("rank_retained_memory", [source], {})
-                assert result["blocks"][0]["values"]["retained_end_bytes"] > 0
+                with memray.FileReader(path) as reader:
+                    retained = sum(record.size for record in reader.get_leaked_allocation_records())
+                assert result["blocks"][0]["values"]["retained_end_bytes"] == retained
                 assert path.read_bytes() == content
         finally:
             runtime.close()
