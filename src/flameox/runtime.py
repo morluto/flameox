@@ -805,6 +805,10 @@ class AnalysisRuntime:
         self, operation: str, sources: Sequence[NativeSource]
     ) -> dict[str, str]:
         identity = {"flameox": __version__}
+        if operation in NSYS_OPERATIONS and any(
+            source.format in {"nsys-parquet", "nsys-rep"} for source in sources
+        ):
+            identity["nsys_table_order"] = "filename-v1"
         required_tools: list[tuple[str, NativeSource]] = []
         for source in sources:
             if source.format == "perf-data" and operation in {

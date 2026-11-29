@@ -268,6 +268,10 @@ sample. Failed or ambiguous decoder output is never installed in the session
 conversion cache. A nonzero decoder exit reports at most 4 KiB of replacement-decoded stderr with
 retained and omitted byte counts, plus its typed exit or signal termination.
 
+Nsight Systems reads top-level Parquet files in filename order, matching the extension
+case-insensitively. This order also applies after preservation. Restart pages issued before
+this ordering change from the first page.
+
 Nsight Systems prefers `parquetdir` export. Flameox does not read or create a
 Nsight SQLite export. Memray aggregation streams bounded records or uses
 session-local in-memory DuckDB; it does not create a temporary SQLite database.

@@ -240,27 +240,37 @@ def test_nsight_systems_trace_projections_select_semantic_table_families(
 
 
 @pytest.mark.golden
-def test_nsight_parquetdir_is_analyzed_without_sqlite_or_repository(tmp_path: Path) -> None:
+@pytest.mark.parametrize("page_size", [1, 2, 3])
+def test_nsight_parquetdir_pages_follow_native_filenames(tmp_path: Path, page_size: int) -> None:
     export = tmp_path / "report.parquetdir"
     export.mkdir()
-    pq.write_table(
-        pa.table({"start_ns": [1, 2, 3], "kernel": ["a", "b", "c"]}),
-        export / "CUDA_GPU_KERN_SUM.parquet",
-    )
+    tables = ("CUDA_GPU_Z.parquet", "cuda_gpu_a.PARQUET", "cuda_gpu_b.Parquet")
+    for name in reversed(tables):
+        pq.write_table(pa.table({"start_ns": [1]}), export / name)
+    (export / "CUDA_GPU_directory.parquet").mkdir()
+    source = [PathSource(path=str(export), format="nsys-parquet")]
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
-        result = runtime.analyze(
-            "inspect_gpu_launches",
-            [PathSource(path=str(export), format="nsys-parquet")],
-            {},
-            limits=RequestLimits(max_rows=2),
-        )
+        names: list[str] = []
+        token = None
+        while True:
+            page = runtime.analyze(
+                "inspect_gpu_launches",
+                source,
+                {},
+                limits=RequestLimits(max_rows=page_size),
+                continuation=token,
+            )
+            assert page["provider"]["id"] == "nsight-systems-parquetdir"
+            assert page["coverage"]["rows_observed"] == len(tables)
+            names.extend(row["table"] for row in page["blocks"][1]["rows"])
+            token = page["continuation"]
+            if token is None:
+                break
     finally:
         runtime.close()
 
-    assert result["provider"]["id"] == "nsight-systems-parquetdir"
-    assert result["coverage"] == {"rows_returned": 2, "rows_observed": 3, "complete": False}
-    assert result["continuation"]
+    assert names == [Path(name).stem for name in tables]
     assert not (tmp_path / ".flameox").exists()
 
 
