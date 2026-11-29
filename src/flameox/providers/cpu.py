@@ -294,7 +294,7 @@ def _sample_weight(value: object, decimal_places: int | None) -> int | Fraction:
 
 def _weight_in_seconds(value: int | Decimal, decimal_places: int) -> float:
     if isinstance(value, int):
-        return value / 10**decimal_places
+        return value / cast(int, 10**decimal_places)
     if not decimal_places:
         return float(value)
     # Format the exact coefficient and shift its exponent without applying the
