@@ -157,8 +157,10 @@ membership from role strings. Missing or ambiguous selectors identify the eviden
 through `inspect_evidence`.
 
 Member paths are normalized relative POSIX paths, with no drive, root, backslash, or parent
-traversal. Members must be distinct and prefix-free: a bundle cannot contain both a file `a` and
-another file `a/b`. Readers reject impossible layouts as repository corruption before materialization.
+traversal. Analysis rejects a native directory containing an unsupported member path with
+`INVALID_INPUT` before it hashes member contents. Members must be distinct and prefix-free.
+A bundle cannot contain both a file `a` and another file `a/b`. Readers reject impossible
+layouts as repository corruption before materialization.
 
 Analysis first selects manifest metadata and admits the aggregate input and scratch budgets.
 Only then does it verify the selected payloads and materialize directory members. Unselected

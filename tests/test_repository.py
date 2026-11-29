@@ -24,6 +24,40 @@ from flameox.runtime_contracts import (
 )
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Uses literal backslash and colon in filenames")
+@settings(max_examples=30, deadline=None)
+@given(
+    stem=st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=8),
+    template=st.sampled_from(["C:{}", r"reports/{}\sample", "reports/{}.csv", "samples:{}"]),
+)
+def test_directory_admission_agrees_with_persistable_member_names(stem: str, template: str) -> None:
+    relative = template.format(stem)
+    with TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        directory = root / "input"
+        member = directory / relative
+        member.parent.mkdir(parents=True)
+        member.write_bytes(b"sample")
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            inputs = [PathSource(path=str(directory))]
+            if relative.startswith("C:") or "\\" in relative:
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("preview_artifact", inputs, {})
+                assert failure.value.code == "INVALID_INPUT"
+                assert not store.exists()
+            else:
+                analysis = runtime.analyze("preview_artifact", inputs, {})
+                saved = runtime.preserve_evidence(analysis["analysis_id"])
+                manifest = runtime.read_evidence(saved["evidence_id"])
+                assert manifest["body"]["source_layout"]["sources"][0]["relative_paths"] == [
+                    relative
+                ]
+        finally:
+            runtime.close()
+
+
 def test_missing_repository_metadata_does_not_hide_preserved_evidence(tmp_path: Path) -> None:
     artifact = tmp_path / "samples.json"
     artifact.write_text('[{"value":1}]')
