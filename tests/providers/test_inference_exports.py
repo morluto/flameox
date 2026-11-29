@@ -156,26 +156,39 @@ def test_vllm_percentile_rank_identifies_one_aggregate(
 
 @settings(max_examples=24, deadline=None)
 @given(st.integers(1, 2**62), st.integers(1, 2**62))
-@example(2**53 + 1, 2**53 + 2)
-def test_token_count_comparison_uses_the_native_counts(baseline: int, candidate: int) -> None:
+@example(2**53, 2**53 + 1)
+@example(2**54, 2**54)
+def test_vllm_comparison_keeps_native_measurements_and_time_scales(
+    baseline: int, candidate: int
+) -> None:
     with TemporaryDirectory() as directory:
         sources = []
         for index, value in enumerate((baseline, candidate)):
             path = Path(directory) / f"{index}.json"
-            path.write_text(json.dumps(_vllm_payload(input_tokens=value)))
+            payload = _vllm_payload(throughput=value, input_tokens=value)
+            scale = float(value) if index == 1 and float(value) == value else value
+            payload.update(actual_duration=value, time_scale=scale)
+            path.write_text(json.dumps(payload))
             sources.append(PathSource(path=str(path), format="vllm-benchmark"))
         runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
         try:
-            result = runtime.analyze(
-                "compare_inference",
-                sources,
-                {"metric": "vllm.total_input_tokens", "allow_heterogeneous": True},
-            )
+            for metric in ("total_input_tokens", "request_throughput", "duration_seconds"):
+                result = runtime.analyze(
+                    "compare_inference",
+                    sources,
+                    {"metric": f"vllm.{metric}", "allow_heterogeneous": True},
+                )
+                row = result["blocks"][1]["rows"][0]
+                assert (int(row["baseline_mean"]), int(row["candidate_mean"])) == (
+                    baseline,
+                    candidate,
+                )
+                assert row["ratio"] == float(Fraction(candidate, baseline))
+                assert ("workload.time_scale" in row["identity_differences"]) == (
+                    baseline != candidate
+                )
         finally:
             runtime.close()
-    row = result["blocks"][1]["rows"][0]
-    assert (int(row["baseline_mean"]), int(row["candidate_mean"])) == (baseline, candidate)
-    assert row["ratio"] == float(Fraction(candidate, baseline))
 
 
 def test_inference_comparison_rejects_unrepresentable_derived_ratio(tmp_path: Path) -> None:
