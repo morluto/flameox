@@ -711,6 +711,21 @@ def _analyze_pytest_events(operation: str, events: list[dict[str, Any]]) -> dict
             {"event": []},
             {"event": "collection_error"},
             {"event": "test_collected", "nodeid": 7},
+            {"event": "test_collected", "nodeid": "suite::case\ud800"},
+            {"event": "collection_error", "nodeid": "suite\udfff"},
+            {
+                "event": "test_phase",
+                "nodeid": "suite::case\ud800",
+                "phase": "call",
+                "outcome": "passed",
+            },
+            {
+                "event": "test_phase",
+                "nodeid": "suite::case",
+                "worker_id": "gw\udfff",
+                "phase": "call",
+                "outcome": "passed",
+            },
             {"event": "test_phase", "phase": "teardown", "outcome": "failed"},
             {"event": "test_phase", "nodeid": "case", "phase": "call"},
             {"event": "test_phase", "nodeid": "case", "phase": "teardown", "outcome": "unknown"},
@@ -725,6 +740,10 @@ def _analyze_pytest_events(operation: str, events: list[dict[str, Any]]) -> dict
         ]
     ),
     after_finish=st.booleans(),
+)
+@example(
+    malformed={"event": "test_phase", "nodeid": "case\ud800", "phase": "call", "outcome": "passed"},
+    after_finish=False,
 )
 def test_malformed_pytest_reports_cannot_disappear_from_a_completed_run(
     operation: str, malformed: dict[str, Any], after_finish: bool

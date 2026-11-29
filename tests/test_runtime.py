@@ -4,14 +4,19 @@ import asyncio
 import json
 import os
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import anyio
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from flameox.execution import ExecutionOutcome, ExecutionRequest
+from flameox.filesystem import BoundedFileSystem
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     CaptureTarget,
@@ -379,6 +384,69 @@ def test_direct_capture_reports_progress_and_preserves_native_output(
             runtime.close()
 
     anyio.run(exercise)
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("growth", [1, 20_480])
+def test_capture_never_hashes_a_stream_larger_than_its_settled_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: str, growth: int
+) -> None:
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    broker_run = runtime.broker.run
+    native_open = BoundedFileSystem.open_regular
+    grown_path: Path | None = None
+    opened_for_hashing = False
+
+    async def grow_after_settlement(
+        request: ExecutionRequest, **callbacks: Any
+    ) -> ExecutionOutcome:
+        nonlocal grown_path
+        result = await broker_run(request, **callbacks)
+        output = result.output_sink
+        assert output is not None
+        grown_path, settled = (
+            (output.stdout_path, output.stdout_bytes)
+            if stream == "stdout"
+            else (output.stderr_path, output.stderr_bytes)
+        )
+        assert grown_path.stat().st_size == settled == 3
+        with grown_path.open("ab") as handle:
+            handle.write(b"x" * growth)
+        return result
+
+    @contextmanager
+    def observe_input(fs: BoundedFileSystem, path: Path, **options: Any) -> Iterator[int]:
+        nonlocal opened_for_hashing
+        with native_open(fs, path, **options) as descriptor:
+            if path == grown_path:
+                opened_for_hashing = True
+            yield descriptor
+
+    monkeypatch.setattr(runtime.broker, "run", grow_after_settlement)
+    monkeypatch.setattr(BoundedFileSystem, "open_regular", observe_input)
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            anyio.run(
+                runtime.capture_and_analyze,
+                CaptureTarget(
+                    argv=[
+                        sys.executable,
+                        "-c",
+                        "import sys; sys.stdout.buffer.write(b'ok\\n'); "
+                        "sys.stderr.buffer.write(b'ok\\n')",
+                    ],
+                    cwd=str(tmp_path),
+                    provider_id="direct",
+                    console_output="full",
+                ),
+                "preview_artifact",
+            )
+        assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+        assert grown_path is not None
+        assert not opened_for_hashing
+    finally:
+        runtime.close()
 
 
 @pytest.mark.process
@@ -805,7 +873,6 @@ def test_live_scratch_file_churn_does_not_interrupt_other_analysis(tmp_path: Pat
 def test_projection_cache_and_continuations_bind_external_reader_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, symlink: bool
 ) -> None:
-    from typing import Any
 
     from flameox.providers.contracts import ProviderAnalysis
     from flameox.providers.nsight_compute import NsightComputeProvider
