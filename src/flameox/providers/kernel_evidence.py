@@ -10,7 +10,12 @@ from pathlib import Path
 from statistics import mean
 from typing import Any, cast
 
-from flameox.canonical import canonical_identity_bytes, content_id, unique_json_object
+from flameox.canonical import (
+    canonical_identity_bytes,
+    content_id,
+    finite_json_float,
+    unique_json_object,
+)
 from flameox.filesystem import open_binary, read_regular_bytes
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.providers.kernel_verdicts import KernelContradictions
@@ -74,6 +79,8 @@ class KernelEvidenceProvider:
             value = json.loads(
                 read_regular_bytes(path, max_bytes=_MAX_KERNEL_BYTES),
                 object_pairs_hook=unique_json_object,
+                parse_float=finite_json_float,
+                parse_constant=finite_json_float,
             )
         except ProviderFailure:
             raise
@@ -88,13 +95,15 @@ class KernelEvidenceProvider:
                 "Kernel validation schema must be flameox.kernel-validation.v2",
             )
         _status(document.get("status"), "Kernel validation status")
-        cases = document.get("cases")
-        if not isinstance(cases, list) or len(cases) > _MAX_CASES:
-            raise ProviderFailure("LIMIT_EXCEEDED", "Kernel validation case count is invalid")
+        _bounded_list(document.get("cases"), "cases", _MAX_CASES)
         if "coverage_complete" in document and not isinstance(document["coverage_complete"], bool):
             raise ProviderFailure(
                 "DECODE_FAILURE", "Kernel validation coverage_complete must be a boolean"
             )
+        document["limitations"] = [
+            _text(item, "limitations")
+            for item in _bounded_list(document.get("limitations", []), "limitations", 100)
+        ]
         document.setdefault("coverage_complete", False)
         return document
 
@@ -122,9 +131,7 @@ class KernelEvidenceProvider:
             contradictions.check_child(
                 f"{case_path}.status", document["status"], status, "document_pass"
             )
-            outputs = case.get("outputs")
-            if not isinstance(outputs, list) or len(outputs) > _MAX_OUTPUTS_PER_CASE:
-                raise ProviderFailure("LIMIT_EXCEEDED", "Kernel validation output count is invalid")
+            outputs = _bounded_list(case.get("outputs"), "outputs", _MAX_OUTPUTS_PER_CASE)
             if not outputs:
                 append(
                     {
@@ -156,14 +163,14 @@ class KernelEvidenceProvider:
                     )
                 ):
                     raise ProviderFailure("DECODE_FAILURE", "Kernel output shape is invalid")
-                metrics = output.get("metrics", [])
-                failures = output.get("representative_failures", [])
-                if not isinstance(metrics, list) or len(metrics) > _MAX_METRICS_PER_OUTPUT:
-                    raise ProviderFailure("LIMIT_EXCEEDED", "Kernel metric count is invalid")
-                if not isinstance(failures, list) or len(failures) > _MAX_FAILURES_PER_OUTPUT:
-                    raise ProviderFailure(
-                        "LIMIT_EXCEEDED", "Kernel failure witness count is invalid"
-                    )
+                metrics = _bounded_list(
+                    output.get("metrics", []), "metrics", _MAX_METRICS_PER_OUTPUT
+                )
+                failures = _bounded_list(
+                    output.get("representative_failures", []),
+                    "representative_failures",
+                    _MAX_FAILURES_PER_OUTPUT,
+                )
                 output_identity = canonical_identity_bytes(
                     {"name": output_name, "dtype": output_dtype, "shape": shape}
                 )
@@ -247,7 +254,7 @@ class KernelEvidenceProvider:
 
     def _summarize_kernel(self, document: Mapping[str, Any], *, max_rows: int) -> ProviderAnalysis:
         rows, contradictions = self._kernel_rows(document)
-        limitations = _string_list(document.get("limitations", []), "limitations", maximum=100)
+        limitations = document["limitations"]
         if contradictions.count:
             limitations = [
                 *limitations,
@@ -752,7 +759,9 @@ def _metric_value(value: object) -> int | float | str | None:
     raise ProviderFailure("DECODE_FAILURE", "Kernel metric value is invalid")
 
 
-def _string_list(value: object, subject: str, *, maximum: int) -> list[str]:
-    if not isinstance(value, list) or len(value) > maximum:
+def _bounded_list(value: object, subject: str, maximum: int) -> list[object]:
+    if not isinstance(value, list):
+        raise ProviderFailure("DECODE_FAILURE", f"{subject} must be an array")
+    if len(value) > maximum:
         raise ProviderFailure("LIMIT_EXCEEDED", f"{subject} exceeds its bound")
-    return [_text(item, subject) for item in value]
+    return value
