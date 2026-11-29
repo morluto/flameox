@@ -131,6 +131,10 @@ returns argv, environment values, working directories, input paths, or scratch p
 
 ## Publication
 
+Preservation and rescue retain the file count measured for each native directory at admission.
+If a directory gains enough files to exceed that count, publication reports
+`MISSING_OR_CHANGED_INPUT` before hashing its members.
+
 Artifact and evidence directories are assembled beneath the same-filesystem
 `.staging` tree. Files are flushed and fsynced, the complete staged bundle is
 validated, then its directory is renamed into its content-addressed destination.

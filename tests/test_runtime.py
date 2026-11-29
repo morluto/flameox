@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import anyio
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
@@ -570,7 +574,16 @@ def test_experiment_retains_completed_capture_when_later_executable_changes(tmp_
 
 
 @pytest.mark.process
-def test_experiment_retains_capture_when_oracle_cannot_admit_more_files(tmp_path: Path) -> None:
+@settings(max_examples=5, deadline=None)
+@given(root_files=st.integers(5, 18), growth_slots=st.integers(-1, 2), added=st.integers(0, 2))
+@example(root_files=8, growth_slots=-1, added=0)
+@example(root_files=8, growth_slots=0, added=0)
+@example(root_files=5, growth_slots=1, added=0)
+@example(root_files=8, growth_slots=1, added=1)
+@example(root_files=8, growth_slots=1, added=2)
+def test_oracle_file_allowance_counts_each_scratch_file_once(
+    root_files: int, growth_slots: int, added: int
+) -> None:
     payload = {
         "schema_version": "flameox.benchmark-samples.v1",
         "producer": "bounded-workload",
@@ -587,12 +600,33 @@ def test_experiment_retains_capture_when_oracle_cannot_admit_more_files(tmp_path
     code = (
         "import os,pathlib; p=pathlib.Path(os.environ['FLAMEOX_BENCHMARK_OUTPUT']); "
         f"p.write_text({json.dumps(payload)!r}); "
-        "[(p.parent/str(i)).touch() for i in range(8187)]"
+        f"[(p.parent/str(i)).touch() for i in range({root_files - 1})]; print(p.parent)"
+    )
+    oracle = (
+        "import os,pathlib; P=pathlib.Path; "
+        "root=P(P(os.environ['FLAMEOX_CAPTURE_STDOUT']).read_text().strip()); "
+        f"[(root / f'new-{{i}}').touch() for i in range({added})]"
     )
 
-    async def exercise() -> None:
+    async def exercise(tmp_path: Path) -> None:
         runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+        ready = asyncio.Event()
+
+        async def hold_peer(current: int, total: int, message: str) -> None:
+            ready.set()
+            await anyio.sleep_forever()
+
+        peer = asyncio.create_task(
+            runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=[sys.executable, "-c", "pass"], cwd=str(tmp_path), provider_id="direct"
+                ),
+                "preview_artifact",
+                progress=hold_peer,
+            )
+        )
         try:
+            await asyncio.wait_for(ready.wait(), 5)
             result = await runtime.capture_and_analyze(
                 CaptureTarget(
                     argv=[sys.executable, "-c", code],
@@ -601,31 +635,47 @@ def test_experiment_retains_capture_when_oracle_cannot_admit_more_files(tmp_path
                 ),
                 "summarize_benchmarks",
                 experiment=ExperimentDesign(
-                    cases=[ExperimentCase(name="a"), ExperimentCase(name="b")],
+                    cases=[
+                        ExperimentCase(name="files"),
+                        ExperimentCase(name="empty", argv=[sys.executable, "-c", "pass"]),
+                    ],
                     blocks=1,
                     seed=0,
                     metric="wall_time_ns",
                     estimand="mean_difference",
                     practical_threshold=0,
-                    semantic_oracle=[sys.executable, "-c", "pass"],
+                    semantic_oracle=[sys.executable, "-c", oracle],
                 ),
                 preserve=True,
             )
             first, second = result["capture"]["executions"]
             assert first["returncode"] == 0
-            assert first["failure_code"] == "SEMANTIC_ORACLE_FAILED"
-            assert first["semantic_oracle"]["failure_code"] == "LIMIT_EXCEEDED"
-            assert first["semantic_oracle"]["returncode"] is None
-            assert second["returncode"] is None
-            assert second["failure_code"] == "LIMIT_EXCEEDED"
-            assert result["capture"]["outcome"]["failed_count"] == 2
+            oracle_result = first["semantic_oracle"]
+            if growth_slots < 0:
+                assert oracle_result["returncode"] is None and oracle_result["limit"] is None
+                assert second["returncode"] is None and second["failure_code"] == "LIMIT_EXCEEDED"
+                assert result["capture"]["outcome"]["failed_count"] == 2
+            elif added > growth_slots:
+                assert oracle_result["limit"]["kind"] == "writable_file_limit_exceeded"
+                assert oracle_result["limit"]["configured"] == root_files + growth_slots
+            if added > growth_slots:
+                assert first["failure_code"] == "SEMANTIC_ORACLE_FAILED"
+                assert oracle_result["failure_code"] == "LIMIT_EXCEEDED"
+            else:
+                assert oracle_result["status"] == "passed" and first["status"] == "succeeded"
             manifest = runtime.read_evidence(result["preserved"]["evidence_id"])["body"]
             assert manifest["evidence_kind"] == "capture"
             assert any(item["format"] == "samples" for item in manifest["inputs"])
+            assert manifest["capture_request"]["executions"][0] == first
         finally:
+            peer.cancel()
+            await asyncio.gather(peer, return_exceptions=True)
             runtime.close()
 
-    anyio.run(exercise)
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        # Two workload console files, two reserved by the peer, and four slots of headroom.
+        patch.setattr("flameox.runtime.MAX_SESSION_SCRATCH_FILES", root_files + 8 + growth_slots)
+        anyio.run(exercise, Path(directory))
 
 
 @pytest.mark.process

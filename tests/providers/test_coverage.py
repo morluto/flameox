@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
 from coverage import CoverageData
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
@@ -49,6 +52,71 @@ def test_coverage_data_uses_isolated_reader_and_continuation(tmp_path: Path) -> 
     assert [row["line_from"] for row in first["blocks"][1]["rows"]] == [1, 2]
     assert [row["line_from"] for row in second["blocks"][1]["rows"]] == [3]
     assert not (tmp_path / ".flameox").exists()
+
+
+@pytest.mark.process
+@given(
+    additional=st.sets(st.tuples(st.integers(1, 8), st.integers(1, 8)), max_size=5),
+    page_size=st.integers(3, 10),
+)
+@settings(max_examples=8, deadline=None)
+def test_coverage_returns_each_native_line_and_arc_context_across_pages(
+    additional: set[tuple[int, int]], page_size: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / ".coverage"
+        data = CoverageData(basename=str(path))
+        samples = {
+            "test.red": {"a.py": {(-1, 1), (1, 2), (2, 4), *additional}},
+            "test[red]": {"a.py": {(-1, 1), (1, 3), (2, 4)}},
+            "": {"z.py": {(2, -1)}},
+            "sentinel": {"a.py": {(-3, -3)}},
+        }
+        for context, by_file in samples.items():
+            data.set_context(context)
+            data.add_arcs(by_file)
+        data.write()
+        native = CoverageData(basename=str(path))
+        native.read()
+        expected: set[tuple[str, str, int, int | None, str | None]] = set()
+        for context in native.measured_contexts():
+            native.set_query_context(context)
+            for filename in native.measured_files():
+                for line in native.lines(filename) or []:
+                    expected.add(("line_hit", filename, line, None, context or None))
+                for start, end in native.arcs(filename) or []:
+                    expected.add(("branch_arc", filename, start, end, context or None))
+
+        source = PathSource(path=str(path), format="coverage")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        continuation = None
+        rows: list[dict[str, Any]] = []
+        try:
+            while True:
+                page = runtime.analyze(
+                    "summarize_coverage",
+                    [source],
+                    {},
+                    limits=RequestLimits(max_rows=page_size),
+                    continuation=continuation,
+                )
+                rows.extend(page["blocks"][1]["rows"])
+                continuation = page["continuation"]
+                if continuation is None:
+                    break
+        finally:
+            runtime.close()
+
+    actual = [(r["kind"], r["file"], r["line_from"], r["line_to"], r["context"]) for r in rows]
+    assert set(actual) == expected and len(actual) == len(expected)
+    assert page["blocks"][0]["values"] == {
+        "file_count": 2,
+        "line_count": sum(kind == "line_hit" for kind, *_ in expected),
+        "arc_count": sum(kind == "branch_arc" for kind, *_ in expected),
+    }
+    assert page["coverage"]["rows_observed"] == len(expected)
+    assert page["coverage"]["complete"] is True
 
 
 @pytest.mark.process

@@ -187,6 +187,13 @@ class BoundCapture:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class _ScratchCommitment:
+    size_bytes: int
+    file_count: int
+    writable_root_files: int
+
+
 class _SessionState(Enum):
     ACTIVE = auto()
     CLOSING = auto()
@@ -431,18 +438,18 @@ class AnalysisRuntime:
             raise RuntimeFailure(
                 "LIMIT_EXCEEDED", "Reservations exceed the session scratch ceiling"
             )
-        used_bytes, used_files = self._scratch_commitment()
+        usage = self._scratch_commitment()
         protected = (
             self._protected_sources
             | self._capture_reservations.keys()
             | ({protected_root} if protected_root is not None else set())
         )
         while (
-            used_bytes + reserved_bytes > MAX_SESSION_SCRATCH_BYTES
-            or used_files + reserved_files > MAX_SESSION_SCRATCH_FILES
+            usage.size_bytes + reserved_bytes > MAX_SESSION_SCRATCH_BYTES
+            or usage.file_count + reserved_files > MAX_SESSION_SCRATCH_FILES
         ):
             if self._evict_oldest_analysis(protected_roots=tuple(protected)):
-                used_bytes, used_files = self._scratch_commitment()
+                usage = self._scratch_commitment()
                 continue
             removable = next(
                 (
@@ -453,14 +460,11 @@ class AnalysisRuntime:
                 None,
             )
             if removable is None:
-                break
+                raise RuntimeFailure(
+                    "LIMIT_EXCEEDED", "Request exceeded the session scratch ceiling"
+                )
             self._remove_scratch_artifact(self.scratch_artifacts.pop(removable))
-            used_bytes, used_files = self._scratch_commitment()
-        if (
-            used_bytes + reserved_bytes > MAX_SESSION_SCRATCH_BYTES
-            or used_files + reserved_files > MAX_SESSION_SCRATCH_FILES
-        ):
-            raise RuntimeFailure("LIMIT_EXCEEDED", "Request exceeded the session scratch ceiling")
+            usage = self._scratch_commitment()
 
     def analyze(
         self,
@@ -697,15 +701,15 @@ class AnalysisRuntime:
             }
             limitations = provider_analysis.limitations
         for source in resolved:
-            current_digest, current_size, _ = hash_path(
+            current_identity = hash_path(
                 source.path,
                 max_bytes=selected_limits.max_input_bytes,
                 max_files=selected_limits.max_input_files,
             )
-            if (current_digest, current_size, source.path.is_dir()) != (
+            if current_identity != (
                 source.sha256,
                 source.size_bytes,
-                source.is_directory,
+                source.directory_file_count,
             ):
                 raise RuntimeFailure(
                     "MISSING_OR_CHANGED_INPUT", f"Input changed during analysis: {source.path}"
@@ -1146,14 +1150,7 @@ class AnalysisRuntime:
                     )
                 else:
                     for native in resolved_artifacts:
-                        captured_native = NativeSource(
-                            native.path,
-                            native.sha256,
-                            native.size_bytes,
-                            native.format,
-                            native.producer,
-                            role_prefix + native.role,
-                        )
+                        captured_native = replace(native, role=role_prefix + native.role)
                         captured.append(captured_native)
                         analysis_sources.append(captured_native)
                 returncode = process_returncode(process.termination) if process else None
@@ -2269,13 +2266,13 @@ class AnalysisRuntime:
                     raise RuntimeFailure(
                         "MISSING_OR_CHANGED_INPUT", f"Source could not be resolved: {source.path}"
                     ) from exc
-                digest, size, file_count = hash_path(
+                digest, size, directory_count = hash_path(
                     path,
                     max_bytes=limits.max_input_bytes - total_size,
                     max_files=limits.max_input_files - total_files,
                 )
                 total_size += size
-                total_files += file_count
+                total_files += 1 if directory_count is None else directory_count
                 if source.expected_sha256 and digest != source.expected_sha256:
                     raise RuntimeFailure(
                         "MISSING_OR_CHANGED_INPUT", f"SHA-256 mismatch: {source.path}"
@@ -2288,6 +2285,7 @@ class AnalysisRuntime:
                         source.format or self._sniff(path),
                         source.producer,
                         "input" if len(sources) == 1 else f"input-{source_index + 1:04d}",
+                        directory_file_count=directory_count,
                     )
                 )
         # Admit the entire request before allocating any bundle. Pin every source so
@@ -2389,6 +2387,7 @@ class AnalysisRuntime:
             source.format,
             source.producer,
             source.role,
+            directory_file_count=len(selection.members),
         )
 
     def _stage_evidence_bundle(self, selection: EvidenceSelection, destination: Path) -> None:
@@ -2844,9 +2843,11 @@ class AnalysisRuntime:
     def _capture_resource_policy(
         self, limits: RequestLimits, *, budget: WorkloadBudget, writable_root: Path
     ) -> ResourcePolicy:
-        _used_bytes, used_files = self._scratch_commitment(consuming_root=writable_root)
-        remaining_files = MAX_SESSION_SCRATCH_FILES - used_files - 4
-        if remaining_files < 1:
+        usage = self._scratch_commitment(consuming_root=writable_root)
+        remaining_files = MAX_SESSION_SCRATCH_FILES - usage.file_count - 4
+        # The broker scans every regular file in the root, including those already charged.
+        root_file_limit = usage.writable_root_files + remaining_files
+        if remaining_files < 0 or root_file_limit < 1:
             raise RuntimeFailure(
                 "LIMIT_EXCEEDED", "Capture would exceed the session scratch file ceiling"
             )
@@ -2855,7 +2856,7 @@ class AnalysisRuntime:
             writable_roots=(writable_root,),
             minimum_free_bytes=MINIMUM_FREE_STORAGE_BYTES,
             maximum_rss_bytes=budget.max_memory_bytes,
-            max_observed_files=remaining_files,
+            max_observed_files=root_file_limit,
             maximum_writable_growth_bytes=limits.max_output_bytes,
         )
 
@@ -2881,7 +2882,7 @@ class AnalysisRuntime:
             raise RuntimeFailure("INVALID_INPUT", "cwd must be a directory")
         return resolved
 
-    def _scratch_commitment(self, *, consuming_root: Path | None = None) -> tuple[int, int]:
+    def _scratch_commitment(self, *, consuming_root: Path | None = None) -> _ScratchCommitment:
         try:
             sizes = dict(regular_file_sizes(self.scratch))
         except OSError as error:
@@ -2895,7 +2896,12 @@ class AnalysisRuntime:
             allocated = [size for path, size in sizes.items() if path.is_relative_to(root)]
             used_bytes += max(0, reserved_bytes - sum(allocated))
             used_files += max(0, reserved_files - len(allocated))
-        return used_bytes, used_files
+        root_files = (
+            sum(path.is_relative_to(consuming_root) for path in sizes)
+            if consuming_root is not None
+            else 0
+        )
+        return _ScratchCommitment(used_bytes, used_files, root_files)
 
     @asynccontextmanager
     async def _capture_scope(self) -> AsyncIterator[Path]:

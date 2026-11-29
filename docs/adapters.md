@@ -166,9 +166,14 @@ Memray attributes selected allocation records to their recorded Python frames. S
 without a Python stack contribute to native byte totals and mark frame attribution incomplete.
 The metrics report both the number of these records and their bytes for the requested ranking.
 
+For coverage.py, `line_count` and `arc_count` count distinct line and branch-arc observations
+per file and measurement context. An arc executed under two contexts produces two rows carrying
+their native context names. Rows from the default unnamed context use `null`. The counts cover
+the full input when only a page of rows is returned.
 The Speedscope, NVBench, kernel, inference-export and reliability readers reject duplicate JSON
 members. Streaming previews, SARIF and V8 CPU profiles check each object as its member names
-arrive. Across open objects, the streaming reader
+arrive. These readers reject unpaired UTF-16 surrogate escapes in JSON keys and values.
+Across open objects, the streaming reader
 retains up to 65,536 names and object scopes and 1,048,576 characters of member names. Closing an
 object releases its names. A document that exceeds either bound returns `LIMIT_EXCEEDED`.
 
@@ -229,6 +234,9 @@ even when their decoded numeric dimensions match.
 Numeric aggregation requires compatible semantic units. Providers normalize convertible units to
 one declared output unit before pooling and reject incompatible dimensions; for example, seconds
 and nanoseconds may become seconds, while bytes and elapsed time cannot share a CPU-hotspot total.
+Speedscope sample counts written with integral decimal or exponent notation retain their integer precision during aggregation.
+Fractional sampled weights are accumulated without intermediate rounding. Reordering samples
+therefore preserves frame and caller-edge totals.
 Rows and metrics expose the normalized unit so consumers never have to infer it from the format.
 
 Native selectors such as table families, event categories, and field names require a representative
