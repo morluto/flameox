@@ -62,7 +62,10 @@ The first explicit preservation creates exactly:
 `repository.json` contains only `format_version` and `created_at`. It does not bind the repository
 to a project path and is not mutable lifecycle state. The default follows the platform user-data
 location. Empty or relative platform data directories fall back to the user profile.
-`FLAMEOX_DATA_DIR` overrides the platform default. Flameox never creates or edits project Git files.
+`FLAMEOX_DATA_DIR` overrides the platform default. Parent traversal in that directory follows the
+native filesystem. Traversal through a missing entry or non-directory prevents durable access to
+that store. Session-only analysis remains available.
+Flameox never creates or edits project Git files.
 
 Stored capture working directories retain the recording host’s POSIX or Windows spelling.
 Reading and replaying preserved inputs does not require that directory to exist on the reader.
