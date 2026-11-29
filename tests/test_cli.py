@@ -215,3 +215,24 @@ def test_client_configuration_decode_errors_have_a_cli_diagnostic(
     assert result.exit_code == 2
     assert "Could not read" in result.output
     assert configuration.read_bytes() == b'{"bad":"\xff"}'
+
+
+def test_cli_analyze_without_a_complete_handoff_names_subset_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from flameox.runtime import AnalysisRuntime
+
+    def empty_handoff(self: AnalysisRuntime, evidence_id: str) -> dict[str, object]:
+        return {"analysis_sources": []}
+
+    monkeypatch.setattr(AnalysisRuntime, "read_evidence_agent_projection", empty_handoff)
+    result = CliRunner().invoke(app, ["analyze", "preview_artifact", "--evidence", "ev-test"])
+    assert result.exit_code == 1
+    payload = json.loads(result.stderr)
+    assert payload["code"] == "INVALID_INPUT"
+    assert payload["message"] == "Evidence has no complete handoff for one analysis request."
+    assert payload["remediation"] == [
+        "Subset replay requires MCP or Python. Call inspect_evidence, choose a "
+        "bounded subset from logical_sources, and pass those sources to a named "
+        "analysis tool or AnalysisRuntime.analyze."
+    ]

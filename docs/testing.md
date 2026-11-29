@@ -52,6 +52,11 @@ Hypothesis reports minimized counterexamples. Replay a generated run with
 and request-limit recovery. The scaling accounting proof checks that splitting measurements at the same coordinate preserves the omission count, assuming the reader supplies accurate native and positive counts. Generated native suites exercise that assumption. The Compute Sanitizer proof checks the prefix length and per-class
 counts after every record, assuming each parsed record has exactly one class. Generated XML
 tests connect that model to the worker and runtime. The architecture CI job also runs those proofs.
+The native input proof checks the unread budget from admission through EOF and verified state.
+It assumes each descriptor read returns at most the requested byte count. Generated native
+reader tests confirm that replacing a payload and restoring it before the final runtime check
+cannot produce a successful result for the replacement.
+
 The Perfetto duration model proves integer carry bounds and ordering for the three-part sums.
 
 The Perfetto allocation proof checks the empty aggregate and each additional slice argument.

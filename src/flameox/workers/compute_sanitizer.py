@@ -4,7 +4,7 @@ import re
 import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
-from typing import cast
+from typing import BinaryIO, cast
 
 from defusedxml.ElementTree import iterparse  # type: ignore[import-untyped]
 from pydantic import JsonValue
@@ -14,6 +14,7 @@ from flameox.workers.compute_sanitizer_contract import (
     ComputeSanitizerWorkerRequest,
     ComputeSanitizerWorkerResult,
 )
+from flameox.workers.input_file import open_verified_worker_input
 from flameox.workers.protocol import (
     WorkerApplication,
     WorkerFailureKind,
@@ -187,12 +188,19 @@ def _record(
 def _handle(
     request: ComputeSanitizerWorkerRequest, _job_root: Path
 ) -> ComputeSanitizerWorkerResult:
+    with open_verified_worker_input(request.source) as stream:
+        return _parse_report(request, stream)
+
+
+def _parse_report(
+    request: ComputeSanitizerWorkerRequest, stream: BinaryIO
+) -> ComputeSanitizerWorkerResult:
     records: list[dict[str, object]] = []
     limitations: dict[str, None] = {}
     ancestors: list[ET.Element] = []
     classifications: Counter[str] = Counter()
     frames_truncated = False
-    for event, element in iterparse(request.artifact_path, events=("start", "end")):
+    for event, element in iterparse(stream, events=("start", "end")):
         if event == "start":
             if not ancestors and element.tag != "ComputeSanitizerOutput":
                 raise ValueError("root element is not ComputeSanitizerOutput")

@@ -17,12 +17,14 @@ import pytest
         ("request_limits", ["unsat"]),
         ("query_pagination", ["unsat"] * 2),
         ("scratch_files", ["unsat"]),
+        ("native_input", ["unsat"] * 4),
         ("trace_window", ["unsat"] * 2),
         ("int96_range", ["unsat"]),
         ("allocation_aliases", ["unsat"] * 2),
         ("perfetto_duration", ["unsat"] * 2),
         ("sanitizer_population", ["unsat"] * 2),
         ("worker_output_budget", ["unsat"] * 5),
+        ("worker_input_rejection", ["sat", "unsat", "unsat", "sat", "unsat"]),
         ("client_config_creation", ["sat", "unsat", "unsat", "unsat", "sat"]),
         ("client_config_selection", ["sat", "unsat", "unsat"]),
         ("cooperating_publication", ["sat", "unsat", "sat"]),
@@ -32,7 +34,7 @@ import pytest
 def test_model_verdicts_match(problem: str, verdicts: list[str]) -> None:
     solver = shutil.which("z3")
     if solver is None:
-        pytest.skip("The integer accounting proofs require the Z3 executable")
+        pytest.skip("The model checks require the Z3 executable")
     result = subprocess.run(
         [solver, str(Path(__file__).with_name(f"{problem}.smt2"))],
         capture_output=True,

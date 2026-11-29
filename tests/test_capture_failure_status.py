@@ -133,6 +133,8 @@ async def test_launch_failure_preserves_completed_work_and_unreported_exit(
             assert failure["failure_code"] == "EXECUTION_FAILURE"
             assert failure["returncode"] is None
             assert failure["limit"] is None
+            if failed_launch != "oracle":
+                assert failure["containment"] == "broker"
             if failed_launch == "console":
                 assert failure.get("output_streams") is None
                 assert failure.get("console_diagnostics") is None
@@ -225,6 +227,9 @@ def test_zero_exit_output_limit_is_preserved_as_failed_capture(
             for execution in result["capture"]["executions"]:
                 assert execution["returncode"] == 0
                 assert execution["status"] == "failed"
+                assert execution["containment"] == (
+                    "process_group" if os.name == "posix" else "process"
+                )
                 if noisy_oracle:
                     assert execution["failure_code"] == "SEMANTIC_ORACLE_FAILED"
                     oracle = execution["semantic_oracle"]
