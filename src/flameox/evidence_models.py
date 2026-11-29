@@ -371,17 +371,21 @@ class LogicalSource(InputIdentity):
     def validate_members(self, members: list[ArtifactReference]) -> None:
         if self.is_directory:
             paths = self.relative_paths
-            if len(paths) != len(members) or len({Path(path) for path in paths}) != len(paths):
+            if len(paths) != len(members) or len(set(paths)) != len(paths):
                 raise ValueError("Invalid bundle member paths")
             for relative in paths:
                 normalized_relative_path(relative)
-            members_by_path = {Path(relative) for relative in paths}
+            members_by_path = {PurePosixPath(relative) for relative in paths}
             if any(
                 parent in members_by_path for path in members_by_path for parent in path.parents
             ):
                 raise ValueError("Bundle members cannot contain another member")
             expected_digest = bundle_digest(
-                (relative, member.sha256) for relative, member in zip(paths, members, strict=True)
+                (
+                    (relative, member.sha256)
+                    for relative, member in zip(paths, members, strict=True)
+                ),
+                expected=self.sha256,
             )
         else:
             if len(members) != 1 or members[0].role != self.role or self.relative_paths:
