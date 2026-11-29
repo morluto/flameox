@@ -13,15 +13,19 @@ class TestAttempts:
 
     phase_order = ("setup", "call", "teardown")
 
-    def __init__(self, first_index: int, phase: str, outcome: str) -> None:
+    def __init__(self, first_index: int) -> None:
         self.first_index = first_index
-        self._reports = [(phase, outcome)]
+        self._reports: list[tuple[str, str]] = []
         self._attempt_start = 0
         self.retry_count = 0
 
+    def unfinished_subtest(self, outcome: str) -> None:
+        self._reports.append(("subtest", outcome))
+
     def observe(self, phase: str, outcome: str) -> None:
-        active_phase, _ = self._reports[-1]
-        if self.phase_order.index(phase) <= self.phase_order.index(active_phase):
+        if self._reports and self.phase_order.index(phase) <= self.phase_order.index(
+            self._reports[-1][0]
+        ):
             self._attempt_start = len(self._reports)
             self.retry_count += 1
         self._reports.append((phase, outcome))
@@ -29,11 +33,17 @@ class TestAttempts:
     def outcome_row(self, nodeid: str) -> dict[str, Any]:
         final = dict(self._reports[self._attempt_start :])
         failing_phase = next(
-            (phase for phase in ("setup", "teardown", "call") if final.get(phase) in _FAILURES),
+            (
+                phase
+                for phase in ("setup", "teardown", "call", "subtest")
+                if final.get(phase) in _FAILURES
+            ),
             None,
         )
         if failing_phase is not None:
-            classification = "failed" if failing_phase == "call" else "errored"
+            classification = "failed" if failing_phase in ("call", "subtest") else "errored"
+        elif final.get("subtest") == "incomplete":
+            classification = "errored"
         elif "skipped" in final.values():
             classification = "skipped"
         elif final.get("call") == "passed":
