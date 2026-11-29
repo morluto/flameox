@@ -512,6 +512,7 @@ def test_aiperf_workload_identity_requires_the_full_request_population(last_toke
             },
         }
         native = json.dumps(record) + "\n"
+        record["metadata"]["credit_issued_ns"] = 1
         record["metrics"]["input_sequence_length"]["value"] = last_tokens
         suffix = json.dumps(record) + "\n"
         population = MAX_ROWS + 2
@@ -537,6 +538,14 @@ def test_aiperf_workload_identity_requires_the_full_request_population(last_toke
             assert page["continuation"] is not None
             assert metrics["request_metrics_scope"] == "all_requests"
             assert metrics["input_tokens"] == 1 + last_tokens
+            identity = metrics["comparison_identity"]["workload"]
+            export.write_text(suffix + native)
+            reordered = runtime.analyze("summarize_inference", [source], {})
+            assert [r["input_tokens"] for r in reordered["blocks"][1]["rows"]] == [last_tokens, 1]
+            assert reordered["blocks"][0]["values"]["comparison_identity"]["workload"] == identity
+            export.write_text(suffix + native + native)
+            repeated = runtime.analyze("summarize_inference", [source], {})
+            assert repeated["blocks"][0]["values"]["comparison_identity"]["workload"] != identity
             assert "workload" in metrics["comparison_identity"]
             assert "workload" not in metrics["comparison_identity_unavailable"]
         finally:
