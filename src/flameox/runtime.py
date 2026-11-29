@@ -1335,6 +1335,9 @@ class AnalysisRuntime:
                     cached.analysis_source_indices = self._captured_source_indices(
                         captured, analysis_sources
                     )
+                    cached.manifest_body["capture_request"] = self._capture_request_body(
+                        target, mode, experiment, executions
+                    )
                 result = self._finalize_capture_result(
                     result,
                     cached,
