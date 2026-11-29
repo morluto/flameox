@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import signal
@@ -34,6 +35,7 @@ from flameox.execution import (
 from flameox.process_models import (
     ExitedProcessTermination,
     ProcessCancellationCause,
+    SignalledProcessTermination,
     UnreportedProcessTermination,
 )
 from flameox.runtime_errors import DomainError, ErrorCode
@@ -1589,6 +1591,65 @@ async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
         finally:
             if candidate.poll() is None:
                 candidate.kill()
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX group signals")
+@pytest.mark.parametrize("root_denied", [False, True], ids=["owned-root", "signals-denied"])
+@settings(max_examples=3, deadline=None)
+@given(output_size=st.integers(1_200, 3_000))
+async def test_signal_denial_keeps_the_primary_execution_receipt(
+    root_denied: bool, output_size: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        child: psutil.Process | None = None
+        original_killpg, original_kill = os.killpg, os.kill
+
+        async def started(pid: int) -> None:
+            nonlocal child
+            child = psutil.Process(pid)
+
+        def signal_group(pid: int, signum: int) -> None:
+            if child is not None and pid == child.pid and signum:
+                raise PermissionError(errno.EPERM, "test group signal refused")
+            original_killpg(pid, signum)
+
+        def signal_process(pid: int, signum: int) -> None:
+            if root_denied and child is not None and pid == child.pid and signum:
+                raise PermissionError(errno.EPERM, "test root signal refused")
+            original_kill(pid, signum)
+
+        patch.setattr(os, "killpg", signal_group)
+        patch.setattr(os, "kill", signal_process)
+        try:
+            with pytest.raises(ProcessExecutionError) as failed:
+                await SubprocessBroker().run(
+                    request(
+                        root,
+                        "-c",
+                        f"import sys, time; print('x' * {output_size}, flush=True); time.sleep(5)",
+                        graceful_shutdown_seconds=0.15,
+                    ),
+                    on_started=started,
+                )
+            receipt = failed.value
+            assert receipt.code is ErrorCode.LIMIT_EXCEEDED
+            assert receipt.process.cancellation_cause is ProcessCancellationCause.OUTPUT_LIMIT
+            assert receipt.process.observed_output_bytes == output_size + 1
+            assert receipt.process.cleanup_complete is not root_denied
+            if root_denied:
+                assert isinstance(receipt.process.termination, UnreportedProcessTermination)
+            else:
+                assert isinstance(receipt.process.termination, SignalledProcessTermination)
+        finally:
+            patch.undo()
+            if child is not None:
+                with suppress(psutil.NoSuchProcess):
+                    child.kill()
+                with anyio.fail_after(2):
+                    while process_is_alive(child.pid):
+                        await anyio.sleep(0.01)
 
 
 @pytest.mark.anyio
