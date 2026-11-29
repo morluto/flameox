@@ -83,7 +83,8 @@ both logical and expanded artifact roles. If either collides, it assigns determi
 `source-NNNN/` namespaces to the source groups together. Relative paths are explicit layout fields,
 not parsed from newly published roles. Analysis inputs retain their original roles and identities.
 
-Evidence identity is SHA-256 of the RFC 8785 canonical manifest body. The body
+Evidence identity is SHA-256 of the RFC 8785 canonical manifest body. Readers verify the stored
+body and its validated projection against that identity, including the JSON types of nested fields. The body
 contains operation/provider identity, input digests, effective capture and
 analysis requests, the evidence-episode timestamp, data-file digests, coverage,
 and limitations. Process-local handles such as `analysis_id` and continuation

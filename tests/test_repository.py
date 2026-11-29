@@ -408,6 +408,19 @@ def test_persisted_capture_records_bind_each_workload_and_oracle_to_its_design(l
             valid = reopened.read_evidence(evidence_id)["body"]["capture_request"]["executions"]
             assert {e["case"]: e["argv"] for e in valid} == {"default": argv, "override": override}
             assert all(e["semantic_oracle"]["status"] == "passed" for e in valid)
+            manifest_path = bundle / "manifest.json"
+            for field, replacement in (
+                ("blocks", "1"),
+                ("blocks", True),
+                ("practical_threshold", "0"),
+            ):
+                changed = json.loads(original)
+                changed["body"]["capture_request"]["experiment"][field] = replacement
+                manifest_path.write_bytes(canonical_bytes(changed))
+                with pytest.raises(RuntimeFailure) as changed_type:
+                    reopened.read_evidence(evidence_id)
+                assert changed_type.value.code == "REPOSITORY_CORRUPTION"
+            manifest_path.write_bytes(original)
             for change in (
                 "default",
                 "override",

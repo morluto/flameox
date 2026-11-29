@@ -15,6 +15,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any
@@ -38,7 +39,11 @@ from flameox.evidence_models import (
 )
 from flameox.evidence_query import EvidenceQueryFilters, creation_bounds_reversed
 from flameox.filesystem import BoundedFileSystem
-from flameox.runtime_contracts import LOWERCASE_SHA256_PATTERN, RuntimeFailure
+from flameox.runtime_contracts import (
+    LOWERCASE_SHA256_PATTERN,
+    MAX_SAFE_JSON_INTEGER,
+    RuntimeFailure,
+)
 from flameox.runtime_errors import DomainError
 from flameox.source_files import (
     NativeSource,
@@ -56,6 +61,17 @@ class RepositoryError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+def _manifest_integer(token: str) -> int | float:
+    number = int(token)
+    if abs(number) <= MAX_SAFE_JSON_INTEGER:
+        return number
+    # RFC 8785 sometimes emits a wide binary64 measurement without an exponent.
+    value = float(token)
+    if Decimal(canonical_bytes(value).decode("ascii")) != number:
+        raise ValueError("Manifest integer is not an exact canonical binary64 spelling")
+    return value
 
 
 def artifact_selector(evidence_id: str, collection: str, index: int) -> str:
@@ -760,7 +776,11 @@ class EvidenceRepository:
                 BoundedFileSystem((self.root,)).open_regular(path) as descriptor,
                 os.fdopen(descriptor, "rb", closefd=False) as stream,
             ):
-                value = json.load(stream, object_pairs_hook=unique_json_object)
+                value = json.load(
+                    stream,
+                    object_pairs_hook=unique_json_object,
+                    parse_int=_manifest_integer if model is EvidenceManifest else int,
+                )
             header = VersionHeader.model_validate(value)
             if header.format_version != REPOSITORY_FORMAT:
                 raise RepositoryError(
