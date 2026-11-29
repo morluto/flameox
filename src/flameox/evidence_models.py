@@ -22,6 +22,7 @@ from flameox.capture_outcome import (
     assess_capture,
     oracle_status,
 )
+from flameox.capture_plan import capture_sequence
 from flameox.paths import normalized_relative_path
 from flameox.runtime_contracts import (
     LOWERCASE_SHA256_PATTERN,
@@ -234,6 +235,20 @@ class CaptureRequest(EvidenceModel):
     mode: Literal["single", "experiment"]
     experiment: ExperimentDesign | None
     executions: list[CaptureExecution]
+
+    @model_validator(mode="after")
+    def recorded_order_matches_schedule(self) -> CaptureRequest:
+        observed = [(execution.block, execution.case) for execution in self.executions]
+        # Format 4 records realized order. Negative designs may have been written by
+        # either generator, but every block in the same capture used one generator.
+        variants = (
+            (False, True) if self.experiment is not None and self.experiment.seed < 0 else (False,)
+        )
+        for legacy in variants:
+            planned = capture_sequence(self.experiment, legacy_integer_seeds=legacy)
+            if observed == [(block, case.name) for _, block, case in planned]:
+                return self
+        raise ValueError("Recorded execution order differs from the experiment schedule")
 
 
 class AnalysisInput(EvidenceModel):

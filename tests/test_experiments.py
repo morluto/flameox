@@ -1,14 +1,89 @@
 from __future__ import annotations
 
+import sys
 from itertools import product
+from pathlib import Path
 from typing import Literal
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
+from pydantic import ValidationError
 
 from flameox.capture_plan import capture_sequence
+from flameox.evidence_models import CaptureRequest
 from flameox.experiments import experiment_blocks
-from flameox.runtime_contracts import ExperimentCase, ExperimentDesign
+from flameox.runtime import AnalysisRuntime
+from flameox.runtime_contracts import CaptureTarget, ExperimentCase, ExperimentDesign, RequestLimits
+
+
+@given(st.permutations(list("ABCDE")))
+def test_signed_block_seed_orders_are_reproducible_across_zero(labels: list[str]) -> None:
+    design = ExperimentDesign(
+        cases=[ExperimentCase(name=label) for label in labels],
+        blocks=5,
+        seed=-2,
+        metric="wall_time_ns",
+        estimand="mean_difference",
+        practical_threshold=0,
+    )
+    # Positions in declaration order. Blocks 3 through 5 pin the historical nonnegative orders.
+    expected = ["30142", "24310", "21043", "23401", "21340"]
+    blocks: list[list[str]] = [[] for _ in expected]
+    for _, block, case in capture_sequence(design):
+        blocks[block - 1].append(str(labels.index(case.name)))
+    assert ["".join(order) for order in blocks] == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.process
+async def test_reader_accepts_only_complete_current_or_historical_experiment_orders(
+    tmp_path: Path,
+) -> None:
+    design = ExperimentDesign(
+        cases=[ExperimentCase(name=name) for name in "ABCDE"],
+        blocks=2,
+        seed=-2,
+        metric="wall_time_ns",
+        estimand="mean_difference",
+        practical_threshold=0,
+    )
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        captured = await runtime.capture_and_analyze(
+            CaptureTarget(
+                argv=[sys.executable, "-c", "pass"], provider_id="direct", cwd=str(tmp_path)
+            ),
+            "preview_artifact",
+            limits=RequestLimits(max_output_bytes=1024),
+            experiment=design,
+            preserve=True,
+        )
+        request = runtime.read_evidence(captured["preserved"]["evidence_id"])["body"][
+            "capture_request"
+        ]
+    finally:
+        runtime.close()
+
+    receipts = {(r["block"], r["case"]): r for r in request["executions"]}
+    for orders, valid in (
+        (("DABEC", "CEDBA"), True),
+        (("CBDEA", "CDEAB"), True),
+        (("DABEC", "CDEAB"), False),
+        (("CBDEA", "CEDBA"), False),
+        (("ABCDE", "ABCDE"), False),
+    ):
+        ordered = [
+            receipts[(block, case)] for block, cases in enumerate(orders, 1) for case in cases
+        ]
+        document = {**request, "executions": ordered}
+        if valid:
+            assert [r.case for r in CaptureRequest.model_validate(document).executions] == list(
+                "".join(orders)
+            )
+        else:
+            with pytest.raises(ValidationError):
+                CaptureRequest.model_validate(document)
 
 
 @given(

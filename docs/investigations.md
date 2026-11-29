@@ -39,7 +39,9 @@ do not advertise that field and reject experiments before a target starts. The
 CLI accepts the same `ExperimentDesign` object through `capture --experiment JSON` when the chosen
 operation supports it. An experiment declares cases, blocks, seed, metric, estimand, practical
 threshold, and an optional semantic oracle. Cases are bounded and execute through the same broker
-as a single capture.
+as a single capture. Each block shuffles a fresh copy of the case list using the design seed
+plus the zero-based block index. Negative block seeds use their signed decimal text as the RNG
+seed. Nonnegative block seeds retain their historical integer-seeded order.
 
 For GPU kernel work, the agent normally compiles and edits with its native coding tools, records
 correctness through `inspect_kernel_validation` and `compare_kernel_validation` analysis, checks hazards with an
