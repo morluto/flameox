@@ -80,6 +80,11 @@ requested count. Filesystem tests exercise size changes between the descriptor c
 read, and verify that later writes leave the consumer's byte snapshot unchanged. The snapshot
 accounting checks that all retained bytes fit the admitted bundle total.
 
+The [rescue publication model](../tests/proofs/rescue_publication.smt2) checks that
+a successful rename retains the evidence identity across failed directory syncs. A retry
+requires the recorded bundle to verify and the directory sync to finish before success.
+Generated tests remove the input, expire the analysis, and resume from the rescued handoff.
+
 ## Evidence and limits
 
 Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with
