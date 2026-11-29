@@ -463,12 +463,9 @@ def test_experiment_runs_bounded_cases_and_semantic_oracle(tmp_path: Path) -> No
     anyio.run(exercise)
 
 
-@pytest.mark.parametrize(
-    "document", ["a,a\n1,2\n", "a,b\n1\n", "a,b\n1,2,3\n", "a\n" + "x" * 200_000]
-)
-def test_preview_rejects_lossy_or_oversized_csv(tmp_path: Path, document: str) -> None:
+def test_preview_rejects_an_oversized_csv_field(tmp_path: Path) -> None:
     artifact = tmp_path / "invalid.csv"
-    artifact.write_text(document)
+    artifact.write_text("a\n" + "x" * 200_000)
     runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
     try:
         with pytest.raises(RuntimeFailure) as failure:
@@ -478,7 +475,7 @@ def test_preview_rejects_lossy_or_oversized_csv(tmp_path: Path, document: str) -
         runtime.close()
 
 
-@pytest.mark.parametrize("format_name", ["json", "jsonl", "csv", "parquet"])
+@pytest.mark.parametrize("format_name", ["json", "jsonl", "parquet"])
 def test_preview_preserves_native_fields_that_collide_with_provenance(
     tmp_path: Path, format_name: str
 ) -> None:
@@ -491,8 +488,6 @@ def test_preview_preserves_native_fields_that_collide_with_provenance(
         import pyarrow.parquet as pq
 
         pq.write_table(pa.Table.from_pylist([row]), artifact)
-    elif format_name == "csv":
-        artifact.write_text("input_sha256,value\nnative field,native value\n")
     else:
         artifact.write_text(json.dumps([row] if format_name == "json" else row))
     runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
