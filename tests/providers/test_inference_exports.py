@@ -604,6 +604,19 @@ def test_aiperf_export_is_projected_without_prompts_or_repository(
             [PathSource(path=str(export), format="aiperf", producer="aiperf")],
             {},
         )
+        if mode == "exact":
+            candidate = tmp_path / "candidate.jsonl"
+            metrics["input_sequence_length"]["value"] = 2**53 + 3
+            candidate.write_text(json.dumps(payload) + "\n")
+            compared = runtime.analyze(
+                "compare_inference",
+                [PathSource(path=str(path), format="aiperf") for path in (export, candidate)],
+                {"metric": "input_tokens", "allow_heterogeneous": True},
+            )
+            compared_row = compared["blocks"][1]["rows"][0]
+            assert compared_row["baseline_mean"] == str(2**53 + 1)
+            assert compared_row["candidate_mean"] == str(2**53 + 3)
+            assert compared_row["ratio"] == float(Fraction(2**53 + 3, 2**53 + 1))
         if mode == "giant_tokens":
             with pytest.raises(RuntimeFailure) as failure:
                 runtime.analyze(

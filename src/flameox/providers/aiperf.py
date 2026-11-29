@@ -233,20 +233,15 @@ class AIPerfProvider:
         )
 
     @staticmethod
-    def _metric_values(analysis: ProviderAnalysis, metric: str) -> list[float]:
+    def _metric_values(analysis: ProviderAnalysis, metric: str) -> list[int | float]:
         rows = analysis.blocks[1].get("rows", [])
         if not isinstance(rows, list):
             return []
-        values: list[float] = []
+        values: list[int | float] = []
         for row in rows:
             if not isinstance(row, dict) or row.get("outcome") != "succeeded":
                 continue
             value = row.get(metric)
             if isinstance(value, int | float) and not isinstance(value, bool):
-                try:
-                    values.append(float(value))
-                except OverflowError as error:
-                    raise ProviderFailure(
-                        "LIMIT_EXCEEDED", "Inference metric exceeds the finite numeric range"
-                    ) from error
+                values.append(value)
         return values

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from typing import Any, Literal
@@ -75,9 +76,15 @@ def mean_ratios(
     series: Sequence[Sequence[int | float]], baseline_index: int
 ) -> list[tuple[int | float, float | None]]:
     """Round only the final projections so a small nonzero mean remains a valid divisor."""
-    means = [sum(map(Fraction, values), Fraction()) / len(values) for values in series]
-    baseline = means[baseline_index]
     try:
+        # Comparisons admit native numbers in the finite float range. The range
+        # check never substitutes the rounded value into the arithmetic.
+        if any(not math.isfinite(value) for values in series for value in values):
+            raise ProviderFailure(
+                "LIMIT_EXCEEDED", "Inference metric exceeds the finite numeric range"
+            )
+        means = [sum(map(Fraction, values), Fraction()) / len(values) for values in series]
+        baseline = means[baseline_index]
         return [
             (
                 mean.numerator
