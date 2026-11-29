@@ -132,7 +132,7 @@ class AsyncOutputSink:
         self.directory = directory
         directory.mkdir(parents=True, exist_ok=True)
         if directory.is_symlink():
-            raise ValueError("output sink directory cannot be a symlink")
+            raise OSError("output sink directory cannot be a symlink")
         self.stdout_path = directory / "stdout"
         self.stderr_path = directory / "stderr"
         self._streams: dict[str, IO[bytes]] = {}
