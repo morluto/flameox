@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sys
 import venv
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -577,6 +578,40 @@ def test_pytest_interrupted_retry_metrics_match_diagnostic_classification(
     row = next(row for row in result["blocks"][1]["rows"] if row["nodeid"] == "test_retry")
     assert row["classification"] == classification
     assert row["failing_phase"] == phase
+
+
+def test_pytest_attempt_boundaries_for_sparse_worker_reports() -> None:
+    phases = ("setup", "call", "teardown")
+    workers = {f"{first}-{second}": (first, second) for first, second in product(phases, repeat=2)}
+    events = [
+        {
+            "event": "test_phase",
+            "nodeid": "same-test",
+            "worker_id": worker,
+            "phase": sequence[step],
+            "outcome": outcome,
+        }
+        for step, outcome in enumerate(("rerun", "failed"))
+        for worker, sequence in workers.items()
+    ]
+    result = _analyze_pytest_events("summarize_failures", events)
+    metrics = result["blocks"][0]["values"]
+    assert metrics["executed"] == 9
+    assert metrics["retried"] == 6
+    rows = result["blocks"][1]["rows"]
+    assert len(rows) == len(workers)
+    assert {row["worker_id"] for row in rows} == workers.keys()
+    same_attempt = {("setup", "call"), ("setup", "teardown"), ("call", "teardown")}
+    for row in rows:
+        first, second = workers[row["worker_id"]]
+        if (first, second) in same_attempt:
+            assert row["phase_outcomes"] == {first: "rerun", second: "failed"}
+            assert "phase_attempts" not in row
+        else:
+            assert row["phase_outcomes"] == {second: "failed"}
+            history = {first: ["rerun"]}
+            history.setdefault(second, []).append("failed")
+            assert row["phase_attempts"] == history
 
 
 def _analyze_pytest_events(operation: str, events: list[dict[str, Any]]) -> dict[str, Any]:
