@@ -57,6 +57,10 @@ The Perfetto allocation proof checks the empty aggregate and each additional sli
 Given SQL integer extrema that ignore nulls, the projection reports a byte count exactly when
 all observed counts agree. The trace tests exercise that assumption with the native reader.
 
+The Memray proof checks first-visit attribution for an arbitrary source location, record weight
+and bounded stack prefix. Native recursive profiles check both byte and allocation-count weights
+against Memray’s high-watermark and retained records.
+
 For a fixed inventory and predicate, the pagination proof checks the initial state and each
 scan transition. The emitted count stays within capacity and equals the number of matches
 consumed. A continuation starts at the first unread match and advances beyond the previous
