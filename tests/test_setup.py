@@ -209,7 +209,7 @@ def test_setup_and_update_admit_only_launchable_client_environment_entries(
 
 @pytest.mark.process
 @pytest.mark.skipif(os.name != "posix", reason="Version probe shim requires POSIX")
-@pytest.mark.parametrize("mode", ["different", "matching", "output", "timeout"])
+@pytest.mark.parametrize("mode", ["different", "matching", "malformed", "output", "timeout"])
 def test_path_cli_advisory_is_bounded_nonfatal_and_settles_children(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
@@ -233,7 +233,8 @@ def test_path_cli_advisory_is_bounded_nonfatal_and_settles_children(
         "        os._exit(0)\n"
         "    time.sleep(30)\n"
         "elif mode == 'output':\n    print('x' * 8192)\n"
-        f"else:\n    print({__version__!r} if mode == 'matching' else '0.0.1')\n"
+        "elif mode == 'malformed':\n    print('build unknown')\n"
+        f"else:\n    print('v{__version__}' if mode == 'matching' else '0.0.1')\n"
     )
     executable.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path))
