@@ -15,6 +15,7 @@ from flameox.models import ContractModel
 from flameox.paths import normalized_relative_path
 from flameox.runtime_errors import DomainError, ErrorCode
 
+WORKER_NATIVE_INPUT = "native-input"
 _MAX_REQUEST_BYTES = 4 * 1024 * 1024
 WORKER_TRANSPORT: Literal["flameox.artifact-worker/v1"] = "flameox.artifact-worker/v1"
 

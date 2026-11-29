@@ -13,11 +13,19 @@ from flameox.workers.coverage_contract import (
     CoverageWorkerRequest,
     CoverageWorkerResult,
 )
-from flameox.workers.protocol import WorkerApplication, WorkerFailureKind, run_typed_worker
+from flameox.workers.protocol import (
+    WORKER_NATIVE_INPUT,
+    WorkerApplication,
+    WorkerFailureKind,
+    run_typed_worker,
+)
 
 
-def _handle(request: CoverageWorkerRequest, _job_root: Path) -> CoverageWorkerResult:
-    data = CoverageData(basename=request.artifact_path)
+def _handle(request: CoverageWorkerRequest, job_root: Path) -> CoverageWorkerResult:
+    artifact = job_root / WORKER_NATIVE_INPUT
+    if artifact.stat().st_size == 0:
+        raise ValueError("Empty coverage data")
+    data = CoverageData(basename=str(artifact))
     data.read()
     measured_files = sorted(data.measured_files())
     rows: list[dict[str, Any]] = []

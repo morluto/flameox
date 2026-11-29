@@ -2607,32 +2607,11 @@ class AnalysisRuntime:
             ):
                 return benchmark
             if len(sources) == 1 and (
-                source_evidence := self.source_evidence.analyze(
-                    operation,
-                    sources[0].path,
-                    sources[0].format,
-                    arguments,
-                    max_rows=max_rows,
-                    timeout_seconds=limits.timeout_seconds,
-                    maximum_rss_bytes=limits.max_memory_bytes,
-                    maximum_output_bytes=limits.max_output_bytes,
+                reliability := self._reliability_analysis(
+                    operation, sources[0], arguments, max_rows=max_rows, limits=limits
                 )
             ):
-                return source_evidence
-            if (
-                len(sources) == 1
-                and sources[0].format in {"pytest", "observations"}
-                and operation
-                in {
-                    "summarize_failures",
-                    "inspect_pytest_fixtures",
-                    "summarize_coverage",
-                    "inspect_performance_candidates",
-                }
-            ):
-                return self.reliability.analyze(
-                    operation, sources[0].path, sources[0].format, max_rows=max_rows
-                )
+                return reliability
             if (
                 len(sources) == 1
                 and sources[0].format == "otlp"
@@ -2772,6 +2751,37 @@ class AnalysisRuntime:
                 details={},
                 remediation=error.remediation,
             ) from error
+
+    def _reliability_analysis(
+        self,
+        operation: str,
+        source: NativeSource,
+        arguments: Mapping[str, Any],
+        *,
+        max_rows: int,
+        limits: RequestLimits,
+    ) -> ProviderAnalysis | None:
+        if operation == "summarize_coverage" and source.format == "coverage":
+            self._prune_scratch(reserved_bytes=source.size_bytes, reserved_files=1)
+            return self.source_evidence.coverage(
+                source,
+                max_rows=max_rows,
+                timeout_seconds=limits.timeout_seconds,
+                maximum_rss_bytes=limits.max_memory_bytes,
+                maximum_output_bytes=limits.max_output_bytes,
+            )
+        if operation == "inspect_performance_candidates" and source.format == "sarif":
+            return self.source_evidence.sarif(source.path, arguments, max_rows=max_rows)
+        if source.format in {"pytest", "observations"} and operation in {
+            "summarize_failures",
+            "inspect_pytest_fixtures",
+            "summarize_coverage",
+            "inspect_performance_candidates",
+        }:
+            return self.reliability.analyze(
+                operation, source.path, source.format, max_rows=max_rows
+            )
+        return None
 
     def _platform_trace_analysis(
         self,

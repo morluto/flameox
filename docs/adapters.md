@@ -187,8 +187,9 @@ bounding or preservation. Native integers outside JSON's interoperable safe
 integer range are represented as exact decimal strings; they are never rounded
 or allowed to fail later during canonicalization.
 
-Native inputs remain byte-for-byte unchanged. Capture outputs stay in bounded
-session scratch until explicit preservation. Large derived tables are immutable
+Native inputs remain byte-for-byte unchanged. The coverage.py reader opens a verified scratch
+copy because the upstream library can initialize an unrecognized file during a read.
+Capture outputs stay in bounded session scratch until explicit preservation. Large derived tables are immutable
 files inside an evidence bundle, not rows in a durable database.
 
 When capture-time preservation is requested, native outputs are published independently of

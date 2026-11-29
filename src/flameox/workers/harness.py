@@ -24,8 +24,10 @@ from flameox.execution import ExecutionRequest, ResourcePolicy, SubprocessBroker
 from flameox.filesystem import BoundedFileSystem
 from flameox.process_models import process_exit_code
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.source_files import NativeSource, copy_verified_file, sha256_file
 from flameox.workers.protocol import (
     TYPED_WORKER_RESPONSE,
+    WORKER_NATIVE_INPUT,
     WorkerDefinition,
     WorkerFailed,
     WorkerOutputFile,
@@ -79,6 +81,7 @@ class IsolatedWorkerHarness:
         definition: WorkerDefinition[RequestT, ResponseT],
         request: RequestT,
         *,
+        native_input: NativeSource | None = None,
         timeout_seconds: float | None = None,
         maximum_rss_bytes: int | None = None,
         maximum_writable_growth_bytes: int | None = None,
@@ -87,6 +90,16 @@ class IsolatedWorkerHarness:
         job_root = self._job_root(definition.name)
         job_root.mkdir(parents=True, exist_ok=False)
         try:
+            staged = job_root / WORKER_NATIVE_INPUT
+            if native_input is not None:
+                free = shutil.disk_usage(job_root).free
+                if free - native_input.size_bytes < self.runtime.minimum_free_bytes:
+                    raise DomainError(
+                        ErrorCode.LIMIT_EXCEEDED, "Insufficient space to stage native input"
+                    )
+                copy_verified_file(native_input, staged)
+                if os.name == "posix":
+                    staged.chmod(0o400)
             request_path, response_path, request_id = self._prepare_request(
                 definition, request, job_root
             )
@@ -110,6 +123,13 @@ class IsolatedWorkerHarness:
                 definition=definition,
                 request_id=request_id,
             )
+            if native_input is not None and (
+                staged.stat().st_size != native_input.size_bytes
+                or sha256_file(staged, max_bytes=native_input.size_bytes)[0] != native_input.sha256
+            ):
+                raise DomainError(
+                    ErrorCode.DECODE_FAILURE, "Reader modified its private native input"
+                )
             yield response, job_root
         finally:
             shutil.rmtree(job_root, ignore_errors=True)
@@ -119,6 +139,7 @@ class IsolatedWorkerHarness:
         definition: WorkerDefinition[RequestT, ResponseT],
         request: RequestT,
         *,
+        native_input: NativeSource | None = None,
         timeout_seconds: float | None = None,
         maximum_rss_bytes: int | None = None,
         maximum_writable_growth_bytes: int | None = None,
@@ -126,6 +147,7 @@ class IsolatedWorkerHarness:
         with self.run_typed_sync_session(
             definition,
             request,
+            native_input=native_input,
             timeout_seconds=timeout_seconds,
             maximum_rss_bytes=maximum_rss_bytes,
             maximum_writable_growth_bytes=maximum_writable_growth_bytes,

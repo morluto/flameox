@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +13,7 @@ from flameox.runtime_contracts import (
     MAX_ROWS,
     PathSource,
     RequestLimits,
+    RuntimeFailure,
 )
 
 
@@ -22,24 +25,26 @@ def test_coverage_data_uses_isolated_reader_and_continuation(tmp_path: Path) -> 
     data = CoverageData(basename=str(artifact))
     data.add_lines({str(source): {1, 2, 3}})
     data.write()
+    original = artifact.read_bytes()
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
         first = runtime.analyze(
             "summarize_coverage",
             [PathSource(path=str(artifact))],
             {},
-            limits=RequestLimits(max_rows=2),
+            limits=RequestLimits(max_rows=2, max_output_bytes=16_384),
         )
         second = runtime.analyze(
             "summarize_coverage",
             [PathSource(path=str(artifact))],
             {},
-            limits=RequestLimits(max_rows=2),
+            limits=RequestLimits(max_rows=2, max_output_bytes=16_384),
             continuation=first["continuation"],
         )
     finally:
         runtime.close()
 
+    assert artifact.read_bytes() == original
     assert first["provider"]["id"] == "coverage.py"
     assert first["blocks"][0]["values"] == {
         "file_count": 1,
@@ -90,3 +95,36 @@ def test_provider_continuation_stops_at_a_truthfully_reported_bounded_prefix(
     }
     assert pages[-1]["truncation"] == {"reason": "provider_limit", "next_offset": 1_001}
     assert any("truncated to 1001" in item for item in pages[0]["limitations"])
+
+
+@pytest.mark.process
+@pytest.mark.parametrize(
+    "prefix_length", [0, 16, 512, None], ids=["empty", "header", "partial-page", "other-database"]
+)
+def test_rejected_coverage_preserves_native_bytes_across_retries(
+    tmp_path: Path,
+    prefix_length: int | None,
+) -> None:
+    artifact = tmp_path / ".coverage"
+    if prefix_length is None:
+        cli = shutil.which("sqlite3")
+        if cli is None:
+            pytest.skip("Creating the unrelated native database requires the sqlite3 CLI")
+        subprocess.run([cli, str(artifact), "CREATE TABLE unrelated (n INTEGER)"], check=True)
+    else:
+        data = CoverageData(basename=str(artifact))
+        data.add_lines({"unit.py": {1}})
+        data.write()
+        artifact.write_bytes(artifact.read_bytes()[:prefix_length])
+    original = artifact.read_bytes()
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        for _ in range(2):
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze(
+                    "summarize_coverage", [PathSource(path=str(artifact), format="coverage")], {}
+                )
+            assert artifact.read_bytes() == original
+            assert failure.value.code == "DECODE_FAILURE"
+    finally:
+        runtime.close()
