@@ -49,13 +49,23 @@ and npm checks are defined there; contributor commands are in
 Hypothesis reports minimized counterexamples. Replay a generated run with
 `uv run pytest --hypothesis-seed=<seed>` and the same test selection. With Z3 on `PATH`,
 `uv run pytest -o addopts='' -q tests/proofs` checks stream accounting, paired differences
-and request-limit recovery. The Compute Sanitizer proof checks the prefix length and per-class
+and request-limit recovery. The scaling accounting proof checks that splitting measurements at the same coordinate preserves the omission count, assuming the reader supplies accurate native and positive counts. Generated native suites exercise that assumption. The Compute Sanitizer proof checks the prefix length and per-class
 counts after every record, assuming each parsed record has exactly one class. Generated XML
 tests connect that model to the worker and runtime. The architecture CI job also runs those proofs.
+The native input proof checks the unread budget from admission through EOF and verified state.
+It assumes each descriptor read returns at most the requested byte count. Generated native
+reader tests confirm that replacing a payload and restoring it before the final runtime check
+cannot produce a successful result for the replacement.
+
+The Perfetto duration model proves integer carry bounds and ordering for the three-part sums.
 
 The Perfetto allocation proof checks the empty aggregate and each additional slice argument.
 Given SQL integer extrema that ignore nulls, the projection reports a byte count exactly when
 all observed counts agree. The trace tests exercise that assumption with the native reader.
+
+The Memray proof checks first-visit attribution for an arbitrary source location, record weight
+and bounded stack prefix. Native recursive profiles check both byte and allocation-count weights
+against Memray’s high-watermark and retained records.
 
 For a fixed inventory and predicate, the pagination proof checks the initial state and each
 scan transition. The emitted count stays within capacity and equals the number of matches
@@ -107,6 +117,12 @@ output during its final sample. It finds the missed limit when settlement is che
 live sample or assumed from the root's exit. Generated broker cases write files beyond either
 ceiling before the in-flight sample returns and while a descendant still lives during cleanup.
 
+Worker output verification checks the declared-length budget at initialization, after every read,
+and at the one-byte EOF probe. The model assumes each descriptor read returns at most the
+requested count. Filesystem tests exercise size changes between the descriptor check and the first
+read, and verify that later writes leave the consumer's byte snapshot unchanged. The snapshot
+accounting checks that all retained bytes fit the admitted bundle total.
+
 ## Evidence and limits
 
 Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with
@@ -145,3 +161,9 @@ whose nodes aggregate to a single frame. They use lowered worker budgets.
 Other proof gaps include resource-baseline races and unavailable metrics. Vendor hardware,
 permissions, and other platforms require matching host workflows. A skipped provider test is
 not provider verification.
+
+The INT96 integer model proves that a signed low-64-bit nanosecond reading and the native
+timestamp have the same whole second exactly when the native timestamp fits in 64 signed bits.
+Parquet reader properties exercise these two decodes on native files. A writer that
+already encoded the wrong instant consistently at both resolutions cannot be diagnosed by
+this check. The original artifact remains available for inspection.

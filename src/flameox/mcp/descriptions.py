@@ -36,8 +36,8 @@ TOOL_DESCRIPTIONS = {
     ),
     "inspect_evidence": (
         "Read one preserved evidence ID. Returns validated, redacted manifest metadata and "
-        "ordered analysis_sources inline. Pass those sources unchanged to a named analysis tool "
-        "to replay the saved artifacts without recapturing. Native payload bytes stay local."
+        "ordered analysis_sources inline when the input set fits in one request. Otherwise "
+        "use logical_sources to select a bounded subset. Native payload bytes stay local."
     ),
     "query_evidence": (
         "Find preserved evidence after a session ends. Search immutable manifest metadata with "

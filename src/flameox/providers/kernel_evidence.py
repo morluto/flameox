@@ -6,7 +6,6 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from pathlib import Path
 from statistics import mean
 from typing import Any, Literal, cast
 
@@ -16,10 +15,9 @@ from flameox.canonical import (
     finite_json_float,
     unique_json_object,
 )
-from flameox.filesystem import open_binary, read_regular_bytes
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.providers.kernel_verdicts import KernelContradictions
-from flameox.source_files import directory_files
+from flameox.source_files import NativeSource
 
 _MAX_LINE_BYTES = 64 * 1024
 _MAX_KERNEL_BYTES = 64 * 1024 * 1024
@@ -51,7 +49,13 @@ class _KernelMeasurement:
                 return value - previous, value / previous if previous else None
             # Preserve native integer precision in mixed arithmetic until final projection.
             left, right = Fraction(value), Fraction(previous)
-            return float(left - right), float(left / right) if right else None
+            delta = left - right
+            projected = (
+                delta.numerator
+                if delta.denominator == 1 and (isinstance(value, int) or isinstance(previous, int))
+                else float(delta)
+            )
+            return projected, float(left / right) if right else None
         except OverflowError as error:
             raise ProviderFailure(
                 "LIMIT_EXCEEDED", "Kernel comparison exceeds finite numeric bounds"
@@ -64,39 +68,38 @@ class KernelEvidenceProvider:
     def analyze(
         self,
         operation: str,
-        paths: Sequence[Path],
-        formats: Sequence[str],
+        sources: Sequence[NativeSource],
         arguments: Mapping[str, Any],
         *,
         max_rows: int,
     ) -> ProviderAnalysis | None:
-        if not paths:
+        if not sources:
             return None
-        if all(format_name == "kernel-validation" for format_name in formats):
-            documents = [self._kernel_document(path) for path in paths]
+        if all(source.format == "kernel-validation" for source in sources):
+            documents = [self._kernel_document(source) for source in sources]
             if operation == "compare_kernel_validation":
                 return self._compare_kernel(documents, arguments, max_rows=max_rows)
             if operation == "inspect_kernel_validation" and len(documents) == 1:
                 return self._summarize_kernel(documents[0], max_rows=max_rows)
-        if operation == "inspect_triton_autotune" and len(paths) == 1 and formats[0] == "triton":
-            return self._triton(paths[0], max_rows=max_rows)
-        if (
-            operation == "inspect_triton_autotune"
-            and len(paths) == 1
-            and formats[0] == "triton-cache"
-        ):
-            if paths[0].is_dir():
-                return _triton_cache_directory(paths[0], max_rows=max_rows)
-            return _triton_cache(paths[0], max_rows=max_rows)
+        if operation != "inspect_triton_autotune" or len(sources) != 1:
+            return None
+        source = sources[0]
+        if source.format == "triton":
+            return self._triton(source, max_rows=max_rows)
+        if source.format == "triton-cache":
+            if source.directory_members is not None:
+                return _triton_cache_directory(source, max_rows=max_rows)
+            _check_triton_cache_size(source.size_bytes)
+            return _triton_cache(source.read_verified(), max_rows=max_rows)
         return None
 
     @staticmethod
-    def _kernel_document(path: Path) -> dict[str, Any]:
+    def _kernel_document(source: NativeSource) -> dict[str, Any]:
         try:
-            if path.stat().st_size > _MAX_KERNEL_BYTES:
+            if source.size_bytes > _MAX_KERNEL_BYTES:
                 raise ProviderFailure("LIMIT_EXCEEDED", "Kernel validation document exceeds 64 MiB")
             value = json.loads(
-                read_regular_bytes(path, max_bytes=_MAX_KERNEL_BYTES),
+                source.read_verified(),
                 object_pairs_hook=unique_json_object,
                 parse_float=finite_json_float,
                 parse_constant=finite_json_float,
@@ -428,7 +431,7 @@ class KernelEvidenceProvider:
         )
 
     @staticmethod
-    def _triton(path: Path, *, max_rows: int) -> ProviderAnalysis:
+    def _triton(source: NativeSource, *, max_rows: int) -> ProviderAnalysis:
         rows: list[dict[str, Any]] = []
         observed = 0
         skipped = 0
@@ -438,7 +441,7 @@ class KernelEvidenceProvider:
         event_count = 0
         limitations: list[str] = []
         try:
-            with open_binary(path) as stream:
+            with source.open_verified() as stream:
                 while raw := stream.readline(_MAX_LINE_BYTES + 1):
                     if len(raw) > _MAX_LINE_BYTES:
                         raise ProviderFailure(
@@ -517,29 +520,41 @@ class KernelEvidenceProvider:
         )
 
 
-def _triton_cache_directory(path: Path, *, max_rows: int) -> ProviderAnalysis:
+_TRITON_CACHE_LIMITATIONS = (
+    "Native cache records do not identify the function, device, tuning duration, "
+    "or whether a later execution used a cache hit.",
+    "Best configuration is derived using Triton's lexicographic timing comparison. "
+    "It is not an independently observed execution or semantic validation.",
+    "Timing values are preserved in producer order, not averaged as repetitions. "
+    "Triton's default benchmark emits millisecond quantiles (0.5, 0.2, 0.8), "
+    "but custom benchmark callbacks can change their meaning and units.",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _TritonCache:
+    key_digest: str
+    rows: list[dict[str, Any]]
+    best_index: int
+
+
+def _triton_cache_directory(source: NativeSource, *, max_rows: int) -> ProviderAnalysis:
+    members = source.directory_members
+    assert members is not None
     rows: list[dict[str, Any]] = []
     observed = 0
     caches = 0
-    limitations: list[str] = []
-    for member in directory_files(path, max_files=4096):
-        if not member.name.endswith(".autotune.json"):
+    for member in members:
+        if not member.relative_path.endswith(".autotune.json"):
             continue
-        result = _triton_cache(member, max_rows=max_rows)
-        metrics = result.blocks[0]["values"]
-        for row in result.blocks[1]["rows"]:
-            if len(rows) < max_rows:
-                rows.append(
-                    {
-                        **row,
-                        "cache_path": member.relative_to(path).as_posix(),
-                        "key_digest": metrics["key_digest"],
-                        "derived_best": row["config_id"] == metrics["derived_best_config_id"],
-                    }
-                )
-        observed += result.rows_observed
+        _check_triton_cache_size(member.size_bytes)
+        cache = _read_triton_cache(member.read_verified(source.path), member.size_bytes)
+        rows.extend(
+            {**row, "cache_path": member.relative_path, "key_digest": cache.key_digest}
+            for row in cache.rows[: max_rows - len(rows)]
+        )
+        observed += len(cache.rows)
         caches += 1
-        limitations = list(result.limitations)
     if not caches:
         raise ProviderFailure("UNSUPPORTED_FORMAT", "No native Triton autotune caches were emitted")
     return ProviderAnalysis(
@@ -552,7 +567,7 @@ def _triton_cache_directory(path: Path, *, max_rows: int) -> ProviderAnalysis:
         rows_observed=observed,
         complete=observed <= len(rows),
         limitations=[
-            *limitations,
+            *_TRITON_CACHE_LIMITATIONS,
             "The native bundle includes compilation artifacts; "
             "only autotune caches contribute analysis rows. Capture starts with "
             "a fresh cache, so its wall time includes compilation and tuning.",
@@ -560,15 +575,39 @@ def _triton_cache_directory(path: Path, *, max_rows: int) -> ProviderAnalysis:
     )
 
 
-def _triton_cache(path: Path, *, max_rows: int) -> ProviderAnalysis:
-    if path.stat().st_size > _MAX_LINE_BYTES:
+def _check_triton_cache_size(size_bytes: int) -> None:
+    if size_bytes > _MAX_LINE_BYTES:
         raise ProviderFailure("LIMIT_EXCEEDED", "Triton cache exceeds 64 KiB")
+
+
+def _triton_cache(payload: bytes, *, max_rows: int) -> ProviderAnalysis:
+    cache = _read_triton_cache(payload, len(payload))
+    return ProviderAnalysis(
+        provider_id="triton-autotune-cache",
+        provider_version="configs-timings",
+        blocks=[
+            {
+                "type": "metrics",
+                "values": {
+                    "candidate_count": len(cache.rows),
+                    "key_digest": cache.key_digest,
+                    "derived_best_config_id": cache.rows[cache.best_index]["config_id"],
+                    "derived_best_candidate_index": cache.best_index,
+                },
+            },
+            {"type": "table", "rows": cache.rows[:max_rows]},
+        ],
+        rows_observed=len(cache.rows),
+        complete=len(cache.rows) <= max_rows,
+        limitations=list(_TRITON_CACHE_LIMITATIONS),
+    )
+
+
+def _read_triton_cache(payload: bytes, size_bytes: int) -> _TritonCache:
+    _check_triton_cache_size(size_bytes)
     try:
         document = _object(
-            json.loads(
-                read_regular_bytes(path, max_bytes=_MAX_LINE_BYTES),
-                object_pairs_hook=unique_json_object,
-            ),
+            json.loads(payload, object_pairs_hook=unique_json_object),
             "Triton cache",
         )
     except (OSError, ValueError, RecursionError) as error:
@@ -614,33 +653,10 @@ def _triton_cache(path: Path, *, max_rows: int) -> ProviderAnalysis:
                 ],
             }
         )
-    best = min(range(len(rows)), key=lambda index: ranks[index])
-    return ProviderAnalysis(
-        provider_id="triton-autotune-cache",
-        provider_version="configs-timings",
-        blocks=[
-            {
-                "type": "metrics",
-                "values": {
-                    "candidate_count": len(rows),
-                    "key_digest": key_digest,
-                    "derived_best_config_id": rows[best]["config_id"],
-                },
-            },
-            {"type": "table", "rows": rows[:max_rows]},
-        ],
-        rows_observed=len(rows),
-        complete=len(rows) <= max_rows,
-        limitations=[
-            "Native cache records do not identify the function, device, tuning duration, "
-            "or whether a later execution used a cache hit.",
-            "Best configuration is derived using Triton's lexicographic timing comparison. "
-            "It is not an independently observed execution or semantic validation.",
-            "Timing values are preserved in producer order, not averaged as repetitions. "
-            "Triton's default benchmark emits millisecond quantiles (0.5, 0.2, 0.8), "
-            "but custom benchmark callbacks can change their meaning and units.",
-        ],
-    )
+    best = min(range(len(rows)), key=ranks.__getitem__)
+    for index, row in enumerate(rows):
+        row["derived_best"] = index == best
+    return _TritonCache(key_digest, rows, best)
 
 
 def _elapsed_ms(value: object, subject: str) -> int | float | None:
