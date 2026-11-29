@@ -14,6 +14,7 @@ from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
+    MAX_ROWS,
     PathSource,
     RequestLimits,
     RuntimeFailure,
@@ -420,6 +421,62 @@ def test_mooncake_summary_aggregates_beyond_returned_rows(tmp_path: Path) -> Non
     assert result["blocks"][0]["values"]["request_count"] == 3
     assert result["blocks"][0]["values"]["max_input_length"] == 999
     assert result["coverage"]["complete"] is False
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@settings(max_examples=3, deadline=None)
+@given(last_tokens=st.integers(min_value=2, max_value=10_000))
+@example(last_tokens=2)
+def test_aiperf_workload_identity_requires_the_full_request_population(last_tokens: int) -> None:
+    pytest.importorskip("aiperf")
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        export = root / "profile_export.jsonl"
+        record: dict[str, Any] = {
+            "metadata": {
+                "session_num": 1,
+                "request_start_ns": 1,
+                "request_end_ns": 2,
+                "worker_id": "0",
+                "record_processor_id": "0",
+                "benchmark_phase": "profiling",
+            },
+            "metrics": {
+                "input_sequence_length": {"value": 1, "unit": "tokens"},
+                "output_sequence_length": {"value": 1, "unit": "tokens"},
+            },
+        }
+        native = json.dumps(record) + "\n"
+        record["metrics"]["input_sequence_length"]["value"] = last_tokens
+        suffix = json.dumps(record) + "\n"
+        population = MAX_ROWS + 2
+        export.write_text(native * (population - 1) + suffix)
+        source = PathSource(path=str(export), format="aiperf")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            clipped = runtime.analyze(
+                "summarize_inference", [source], {}, limits=RequestLimits(max_rows=1)
+            )
+            metrics = clipped["blocks"][0]["values"]
+            projected = metrics["request_count"]
+            assert 0 < projected < population
+            assert metrics["comparison_identity"] == {}
+            assert "workload" in metrics["comparison_identity_unavailable"]
+            assert metrics["request_metrics_scope"] == "projected_requests"
+            assert metrics["input_tokens"] == projected
+            export.write_text(native + suffix)
+            page = runtime.analyze(
+                "summarize_inference", [source], {}, limits=RequestLimits(max_rows=1)
+            )
+            metrics = page["blocks"][0]["values"]
+            assert page["continuation"] is not None
+            assert metrics["request_metrics_scope"] == "all_requests"
+            assert metrics["input_tokens"] == 1 + last_tokens
+            assert "workload" in metrics["comparison_identity"]
+            assert "workload" not in metrics["comparison_identity_unavailable"]
+        finally:
+            runtime.close()
 
 
 @pytest.mark.optional

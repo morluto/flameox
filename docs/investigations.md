@@ -118,7 +118,10 @@ Missing identity axes produce `partial`, not a
 claim of compatibility. Prompts, generations, endpoints, and raw model or dataset names remain
 excluded from normalized evidence. Failed or cancelled AIPerf records may omit token metrics;
 unknown token totals remain null, and incomplete token populations do not establish a workload
-identity. Successful records still require their token metrics.
+identity. Successful records still require their token metrics. AIPerf's `request_metrics_scope` identifies whether
+counts, totals and latency statistics describe all native requests or only a projected prefix.
+A truncated native projection leaves the workload identity unavailable. A smaller response page
+can still carry metrics and identity for the entire input when the reader processed every request.
 
 ## Pytest fixture work
 
