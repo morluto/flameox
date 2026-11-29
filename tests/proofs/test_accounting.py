@@ -26,7 +26,7 @@ import pytest
         ("worker_output_budget", ["unsat"] * 5),
         ("worker_input_rejection", ["sat", "unsat", "unsat", "sat", "unsat"]),
         ("process_group_settlement", ["sat", "sat", "unsat", "sat", "unsat"]),
-        ("process_signal_denial", ["sat", "unsat", "unsat", "sat"]),
+        ("process_signal_denial", ["sat", "unsat", "unsat", "sat", "sat", "unsat"]),
         ("process_population", ["sat", "sat", "unsat", "unsat", "sat", "unsat", "sat", "unsat"]),
         ("writable_tree", ["sat", "unsat", "sat"]),
         ("scratch_commitment", ["unsat"] * 4),
