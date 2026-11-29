@@ -138,6 +138,45 @@ def test_pstats_rejects_invalid_measurements_before_projection(
 
 
 @pytest.mark.process
+@settings(max_examples=5, deadline=None)
+@given(
+    bad_key=st.sampled_from(
+        [
+            ("app.py", 1.5, "work"),
+            ("app.py", True, "work"),
+            ("app.py", "1", "work"),
+            (7, 1, "work"),
+            ("app.py", 1, 7),
+            "abc",
+        ]
+    )
+)
+@example(bad_key=("app.py", True, "work"))
+def test_pstats_rejects_malformed_function_and_caller_identities(bad_key: object) -> None:
+    from tempfile import TemporaryDirectory
+
+    good = ("app.py", 1, "work")
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "profile.pstats"
+        source = PathSource(path=str(path), format="pstats")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            profiles: list[dict[object, Any]] = [
+                {bad_key: (1, 1, 0.1, 0.2, {})},
+                {good: (1, 1, 0.1, 0.2, {bad_key: 1})},
+            ]
+            for stats in profiles:
+                path.write_bytes(marshal.dumps(stats))
+                for operation in ("rank_cpu_hotspots", "inspect_cpu_callers"):
+                    with pytest.raises(RuntimeFailure) as failure:
+                        runtime.analyze(operation, [source], {})
+                    assert failure.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
 @given(total=st.integers(0, 2**54), excess=st.integers(1, 255))
 @settings(max_examples=8, deadline=None)
 def test_pstats_rejects_primitive_calls_exceeding_total(total: int, excess: int) -> None:
