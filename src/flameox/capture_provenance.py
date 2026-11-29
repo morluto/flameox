@@ -25,6 +25,10 @@ _LIMIT_GUIDANCE = {
         "bytes",
         "Adjust target.budget.max_memory_bytes only if the workload is trusted.",
     ),
+    "writable_file_limit_exceeded": (
+        "files",
+        "Reduce the number of regular files produced in each writable root.",
+    ),
     "writable_limit_exceeded": (
         "bytes",
         "Reduce capture artifacts or raise limits.max_output_bytes within the server ceiling. "

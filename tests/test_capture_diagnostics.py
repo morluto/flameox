@@ -8,7 +8,14 @@ import anyio
 import pytest
 
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import CaptureTarget, ExperimentCase, ExperimentDesign, RequestLimits
+from flameox.runtime_contracts import (
+    CaptureTarget,
+    EvidenceSource,
+    ExperimentCase,
+    ExperimentDesign,
+    RequestLimits,
+    RuntimeFailure,
+)
 
 
 def _workload(*, size: int) -> str:
@@ -123,12 +130,36 @@ def test_native_capture_can_explicitly_preserve_full_console_output(tmp_path: Pa
             "stderr_complete": True,
             "io_error": False,
         }
-        payloads = [
-            path.read_bytes()
-            for path in (runtime.repository.root / "artifacts" / "sha256").rglob("payload")
+        evidence_id = result["preserved"]["evidence_id"]
+        replay = runtime.analyze(
+            "summarize_coverage", [EvidenceSource(kind="evidence", evidence_id=evidence_id)], {}
+        )
+        assert replay["blocks"] == result["blocks"]
+
+        projection = runtime.read_evidence_agent_projection(evidence_id)
+        streams = [
+            EvidenceSource.model_validate(artifact["source"])
+            for artifact in projection["body"]["artifacts"]
+            if artifact["format"] == "text"
         ]
-        assert stdout in payloads
-        assert stderr in payloads
+        observed = []
+        for stream in streams:
+            selected = runtime.analyze("preview_artifact", [stream], {})
+            saved = runtime.preserve_evidence(selected["analysis_id"])
+            default = EvidenceSource(kind="evidence", evidence_id=saved["evidence_id"])
+            (row,) = runtime.analyze("preview_artifact", [default], {})["blocks"][1]["rows"]
+            observed.append(row["text"].encode())
+        assert sorted(observed) == sorted([stdout, stderr])
+
+        both = runtime.analyze("preview_artifact", streams, {})
+        saved = runtime.preserve_evidence(both["analysis_id"])
+        with pytest.raises(RuntimeFailure) as ambiguous:
+            runtime.analyze(
+                "preview_artifact",
+                [EvidenceSource(kind="evidence", evidence_id=saved["evidence_id"])],
+                {},
+            )
+        assert ambiguous.value.code == "INVALID_INPUT"
     finally:
         runtime.close()
 
@@ -296,6 +327,13 @@ def test_missing_native_artifact_keeps_capture_diagnostics_for_recovery(
             manifest = reopened.read_evidence(str(preserved["evidence_id"]))
             assert manifest["body"]["analysis_request"]["inputs"] == []
             assert manifest["body"]["source_layout"]["analysis_sources"] == []
+            with pytest.raises(RuntimeFailure) as missing:
+                reopened.analyze(
+                    "preview_artifact",
+                    [EvidenceSource(kind="evidence", evidence_id=preserved["evidence_id"])],
+                    {},
+                )
+            assert missing.value.code == "INVALID_INPUT"
             stored = manifest["body"]["capture_request"]["executions"][0]
             if console_output == "diagnostics":
                 assert stored["console_diagnostics"]["stdout"] == "failure-output"

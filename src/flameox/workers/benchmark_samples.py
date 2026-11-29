@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import math
 from pathlib import Path
 from statistics import mean
 from typing import Any, cast
 
 from pydantic import JsonValue
 
-from flameox.benchmark_samples import BenchmarkSamplesV1, BenchmarkSeries
+from flameox.benchmark_samples import BenchmarkSampleSum, BenchmarkSamplesV1, BenchmarkSeries
 from flameox.workers.benchmark_samples_contract import (
     BENCHMARK_SAMPLES_WORKER,
     BenchmarkSamplesWorkerRequest,
@@ -16,14 +15,7 @@ from flameox.workers.benchmark_samples_contract import (
 from flameox.workers.protocol import WorkerApplication, WorkerFailureKind, run_typed_worker
 
 
-def _row(
-    series: BenchmarkSeries,
-    *,
-    series_index: int,
-    value_index: int,
-    value: int | float,
-    is_warmup: bool,
-) -> dict[str, Any]:
+def _series_fields(series: BenchmarkSeries, series_index: int) -> dict[str, Any]:
     dimensions = {
         **series.dimensions,
         "measurement_clock": series.measurement_clock,
@@ -35,18 +27,13 @@ def _row(
             dimensions["device.index"] = str(series.device.index)
         if series.device.stream is not None:
             dimensions["device.stream"] = series.device.stream
-    integer_unit = series.unit in {"ns", "bytes", "count"}
     return {
         "benchmark": series.name,
         "unit": series.unit,
-        "value_int": int(value) if integer_unit else None,
-        "value_float": float(value) if not integer_unit else None,
         "series_index": series_index,
-        "value_index": value_index,
         "loop_count": series.loop_count,
-        "is_warmup": is_warmup,
         "scope": series.scope,
-        "phase": "warmup" if is_warmup else series.phase,
+        "phase": series.phase,
         "worker_id": series.worker_id,
         "worker_run_index": series.worker_run_index,
         "trial_id": series.trial_id,
@@ -57,30 +44,24 @@ def _row(
     }
 
 
-def _series_row(series: BenchmarkSeries, *, series_index: int) -> dict[str, Any]:
-    row = _row(
-        series,
-        series_index=series_index,
-        value_index=0,
-        value=series.samples[0],
-        is_warmup=False,
-    )
-    row.pop("value_index")
-    row["value_int"] = None
-    row["value_float"] = None
-    row["sample_sum"] = sum(series.samples)
-    row["sample_sum_overflow"] = isinstance(row["sample_sum"], float) and not math.isfinite(
-        row["sample_sum"]
-    )
-    row["sample_count"] = len(series.samples)
+def _comparison_totals(series: BenchmarkSeries) -> dict[str, Any]:
+    sample_sum = BenchmarkSampleSum()
+    for value in series.samples:
+        sample_sum.add(value)
+    total = sample_sum.total()
+    fields = {"sample_sum": total.numerator, "sample_count": len(series.samples)}
+    if not isinstance(total, int):
+        fields["sample_sum_denominator"] = total.denominator
+    return fields
+
+
+def _scaling_totals(series: BenchmarkSeries) -> dict[str, Any]:
     positive_samples = [value for value in series.samples if value > 0]
-    row["positive_sample_sum"] = sum(positive_samples)
-    row["positive_sample_count"] = len(positive_samples)
     try:
-        row["positive_sample_mean"] = mean(positive_samples) if positive_samples else None
+        positive_mean = mean(positive_samples) if positive_samples else None
     except OverflowError:
-        row["positive_sample_mean"] = None
-    return row
+        positive_mean = None
+    return {"positive_sample_count": len(positive_samples), "positive_sample_mean": positive_mean}
 
 
 def _handle(
@@ -101,11 +82,17 @@ def _handle(
                 f"{series.name} uses asynchronous device timing with "
                 f"synchronization={series.synchronization}."
             )
-        if request.projection == "series":
+        fields = _series_fields(series, series_index)
+        if request.projection != "samples":
             measurement_count += len(series.samples)
             warmup_count += len(series.warmups)
             if request.metric in {None, series.name} and len(rows) < request.max_rows:
-                rows.append(_series_row(series, series_index=series_index))
+                totals = (
+                    _comparison_totals(series)
+                    if request.projection == "comparison"
+                    else _scaling_totals(series)
+                )
+                rows.append({**fields, **totals})
             continue
         for is_warmup, values in ((True, series.warmups), (False, series.samples)):
             for value_index, value in enumerate(values):
@@ -115,13 +102,14 @@ def _handle(
                     measurement_count += 1
                 if len(rows) < request.max_rows:
                     rows.append(
-                        _row(
-                            series,
-                            series_index=series_index,
-                            value_index=value_index,
-                            value=value,
-                            is_warmup=is_warmup,
-                        )
+                        {
+                            **fields,
+                            "value_index": value_index,
+                            "is_warmup": is_warmup,
+                            "phase": "warmup" if is_warmup else series.phase,
+                            "value_int": value if isinstance(value, int) else None,
+                            "value_float": value if isinstance(value, float) else None,
+                        }
                     )
     observed = measurement_count + warmup_count
     selected_series_count = sum(
@@ -129,11 +117,11 @@ def _handle(
     )
     truncated = (
         selected_series_count > len(rows)
-        if request.projection == "series"
+        if request.projection != "samples"
         else observed > len(rows)
     )
     if truncated:
-        subject = "series" if request.projection == "series" else "rows"
+        subject = "series" if request.projection != "samples" else "rows"
         limitations.append(f"Benchmark {subject} were truncated to {request.max_rows} entries.")
     return BenchmarkSamplesWorkerResult(
         producer=payload.producer,

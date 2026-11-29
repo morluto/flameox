@@ -153,6 +153,7 @@ class CpuProfileProvider:
             ],
             rows_observed=len(rows),
             complete=len(rows) <= max_rows,
+            source_complete=unresolved_sample_count == 0,
             limitations=limitations,
         )
 
