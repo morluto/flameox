@@ -479,6 +479,7 @@ class InferenceExportProvider:
         rows: list[dict[str, Any]] = []
         limitations: list[str] = []
         observed = 0
+        timestamp_regressions = 0
         previous_timestamp: int | None = None
         first_timestamp: int | None = None
         max_input_length = 0
@@ -498,9 +499,11 @@ class InferenceExportProvider:
                     if first_timestamp is None:
                         first_timestamp = int(row["timestamp_ms"])
                     if previous_timestamp is not None and row["timestamp_ms"] < previous_timestamp:
-                        limitations.append(
-                            f"Request {line_index} timestamp regressed below the prior row."
-                        )
+                        if timestamp_regressions == 0:
+                            limitations.append(
+                                f"The first timestamp regression occurs at line index {line_index}."
+                            )
+                        timestamp_regressions += 1
                     previous_timestamp = int(row["timestamp_ms"])
                     observed += 1
                     max_input_length = max(max_input_length, int(row["input_length"]))
@@ -535,6 +538,7 @@ class InferenceExportProvider:
                     "type": "metrics",
                     "values": {
                         "request_count": observed,
+                        "timestamp_regressions": timestamp_regressions,
                         "max_input_length": max_input_length,
                         "max_output_length": max_output_length,
                         "comparison_identity": {"workload": sha256_id(workload_digest.hexdigest())},

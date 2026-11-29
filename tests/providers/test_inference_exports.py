@@ -391,35 +391,47 @@ def test_mooncake_trace_is_streamed_without_sensitive_payloads(tmp_path: Path) -
     assert not (tmp_path / ".flameox").exists()
 
 
-def test_mooncake_summary_aggregates_beyond_returned_rows(tmp_path: Path) -> None:
-    trace = tmp_path / "trace.jsonl"
-    trace.write_text(
-        "\n".join(
-            json.dumps(
-                {
-                    "timestamp": index,
-                    "input_length": input_length,
-                    "output_length": input_length // 2,
-                }
+@settings(max_examples=20, deadline=None)
+@given(st.lists(st.integers(0, 100), min_size=2, max_size=40))
+@example([0, 8, 7, 6, 5])
+def test_mooncake_summary_counts_all_requests_and_bounds_timestamp_diagnostics(
+    timestamps: list[int],
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        trace = root / "trace.jsonl"
+        # Empty lines are valid separators. Report native line indices so the
+        # first regression can be located even when it falls outside the page.
+        trace.write_text(
+            "\n\n".join(
+                json.dumps({"timestamp": stamp, "input_length": i, "output_length": i * 2})
+                for i, stamp in enumerate(timestamps)
             )
-            for index, input_length in enumerate((10, 20, 999))
         )
-        + "\n"
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "summarize_inference",
-            [PathSource(path=str(trace), format="mooncake-trace")],
-            {},
-            limits=RequestLimits(max_rows=1),
-        )
-    finally:
-        runtime.close()
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "summarize_inference",
+                [PathSource(path=str(trace), format="mooncake-trace")],
+                {},
+                limits=RequestLimits(max_rows=1),
+            )
+        finally:
+            runtime.close()
 
-    assert result["blocks"][0]["values"]["request_count"] == 3
-    assert result["blocks"][0]["values"]["max_input_length"] == 999
+    regressions = [i for i in range(1, len(timestamps)) if timestamps[i] < timestamps[i - 1]]
+    metrics = result["blocks"][0]["values"]
+    assert metrics["request_count"] == len(timestamps)
+    assert metrics["max_input_length"] == len(timestamps) - 1
+    assert metrics["max_output_length"] == 2 * (len(timestamps) - 1)
     assert result["coverage"]["complete"] is False
+    warnings = [item for item in result["limitations"] if "regress" in item]
+    if regressions:
+        assert len(warnings) == 1
+        assert f"line index {2 * regressions[0]}." in warnings[0]
+    else:
+        assert warnings == []
+    assert metrics["timestamp_regressions"] == len(regressions)
 
 
 @pytest.mark.optional
