@@ -679,6 +679,31 @@ def test_aiperf_retains_empty_metric_failures_without_inventing_counts(
         runtime.close()
 
 
+def _aiperf_record() -> dict[str, Any]:
+    return {
+        "metadata": {
+            "session_num": 7,
+            "x_request_id": "request-7",
+            "conversation_id": "conversation-a",
+            "turn_index": 2,
+            "request_start_ns": 125,
+            "request_end_ns": 10_000_125,
+            "worker_id": "worker-0",
+            "record_processor_id": "processor-0",
+            "benchmark_phase": "profiling",
+            "was_cancelled": False,
+        },
+        "metrics": {
+            "input_sequence_length": {"value": 20, "unit": "tokens"},
+            "output_sequence_length": {"value": 3, "unit": "tokens"},
+            "time_to_first_token": {"value": 2, "unit": "ms"},
+            "request_latency": {"value": 10, "unit": "ms"},
+        },
+        "error": None,
+        "raw_prompt": "must never leave the isolated reader",
+    }
+
+
 @pytest.mark.optional
 @pytest.mark.process
 def test_aiperf_runtime_comparison_uses_prompt_free_request_metrics(tmp_path: Path) -> None:
@@ -687,30 +712,17 @@ def test_aiperf_runtime_comparison_uses_prompt_free_request_metrics(tmp_path: Pa
     def write_export(path: Path, latencies_ms: tuple[int, int]) -> None:
         records = []
         for index, latency_ms in enumerate(latencies_ms):
-            records.append(
-                {
-                    "metadata": {
-                        "session_num": index + 1,
-                        "x_request_id": f"request-{index}",
-                        "conversation_id": f"conversation-{index}",
-                        "turn_index": index,
-                        "request_start_ns": 1_000 + index,
-                        "request_end_ns": 1_000_000 + latency_ms * 1_000_000,
-                        "worker_id": "worker-0",
-                        "record_processor_id": "processor-0",
-                        "benchmark_phase": "profiling",
-                        "was_cancelled": False,
-                    },
-                    "metrics": {
-                        "input_sequence_length": {"value": 20, "unit": "tokens"},
-                        "output_sequence_length": {"value": 3, "unit": "tokens"},
-                        "time_to_first_token": {"value": 2, "unit": "ms"},
-                        "request_latency": {"value": latency_ms, "unit": "ms"},
-                    },
-                    "error": None,
-                    "raw_prompt": "must never leave the isolated reader",
-                }
+            record = _aiperf_record()
+            record["metadata"].update(
+                session_num=index + 1,
+                x_request_id=f"request-{index}",
+                conversation_id=f"conversation-{index}",
+                turn_index=index,
+                request_start_ns=1_000 + index,
+                request_end_ns=1_000_000 + latency_ms * 1_000_000,
             )
+            record["metrics"]["request_latency"]["value"] = latency_ms
+            records.append(record)
         path.write_text("\n".join(json.dumps(record) for record in records) + "\n")
 
     baseline = tmp_path / "baseline.aiperf.jsonl"
@@ -752,28 +764,7 @@ def test_aiperf_runtime_comparison_uses_prompt_free_request_metrics(tmp_path: Pa
 
 def test_aiperf_rejects_records_with_duplicate_members(tmp_path: Path) -> None:
     pytest.importorskip("aiperf")
-    record = {
-        "metadata": {
-            "session_num": 1,
-            "x_request_id": "request-0",
-            "conversation_id": "conversation-0",
-            "turn_index": 0,
-            "request_start_ns": 1_000,
-            "request_end_ns": 11_000_000,
-            "worker_id": "worker-0",
-            "record_processor_id": "processor-0",
-            "benchmark_phase": "profiling",
-            "was_cancelled": False,
-        },
-        "metrics": {
-            "input_sequence_length": {"value": 20, "unit": "tokens"},
-            "output_sequence_length": {"value": 3, "unit": "tokens"},
-            "time_to_first_token": {"value": 2, "unit": "ms"},
-            "request_latency": {"value": 10, "unit": "ms"},
-        },
-        "error": None,
-    }
-    text = json.dumps(record).replace(
+    text = json.dumps(_aiperf_record()).replace(
         '"request_latency": {"value": 10, "unit": "ms"}',
         '"request_latency": {"value": 10, "unit": "ms"}, '
         '"request_latency": {"value": 99, "unit": "ms"}',
@@ -802,20 +793,7 @@ def test_aiperf_analysis_reports_missing_optional_package_as_unavailable(
         pytest.skip("AIPerf is installed; its successful analysis path is covered separately")
 
     export = tmp_path / "missing-reader.aiperf.jsonl"
-    export.write_text(
-        json.dumps(
-            {
-                "metadata": {"session_num": 1, "request_start_ns": 1},
-                "metrics": {
-                    "input_sequence_length": {"value": 20, "unit": "tokens"},
-                    "output_sequence_length": {"value": 3, "unit": "tokens"},
-                    "request_latency": {"value": 10, "unit": "ms"},
-                },
-                "error": None,
-            }
-        )
-        + "\n"
-    )
+    export.write_text(json.dumps(_aiperf_record()) + "\n")
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
         with pytest.raises(RuntimeFailure) as failure:
@@ -829,31 +807,6 @@ def test_aiperf_analysis_reports_missing_optional_package_as_unavailable(
 
     assert failure.value.code == "UNAVAILABLE_CAPABILITY"
     assert "uv sync --extra inference" in failure.value.message
-
-
-def _aiperf_record() -> dict[str, Any]:
-    return {
-        "metadata": {
-            "session_num": 7,
-            "x_request_id": "request-7",
-            "conversation_id": "conversation-a",
-            "turn_index": 2,
-            "request_start_ns": 125,
-            "request_end_ns": 10_000_125,
-            "worker_id": "worker-0",
-            "record_processor_id": "processor-0",
-            "benchmark_phase": "profiling",
-            "was_cancelled": False,
-        },
-        "metrics": {
-            "input_sequence_length": {"value": 20, "unit": "tokens"},
-            "output_sequence_length": {"value": 3, "unit": "tokens"},
-            "time_to_first_token": {"value": 2, "unit": "ms"},
-            "request_latency": {"value": 10, "unit": "ms"},
-        },
-        "error": None,
-        "raw_prompt": "must never leave the isolated reader",
-    }
 
 
 @pytest.mark.optional
