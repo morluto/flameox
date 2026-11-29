@@ -80,7 +80,7 @@ def test_coverage_support_bytes_must_fit_before_launch(
             else:
                 result = await capture
                 assert result["capture"]["outcome"]["status"] == "succeeded"
-                assert "analysis_failure" not in result
+                assert result.get("analysis_failure") is None
                 assert result["blocks"][0]["values"]["line_count"] == 5
                 assert (tmp_path / "workload-runs.txt").read_text() == "run\n"
         finally:
