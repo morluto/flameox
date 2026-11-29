@@ -12,7 +12,7 @@ import pytest
 @pytest.mark.parametrize(
     ("problem", "obligations"),
     [
-        ("accounting", 3),
+        ("accounting", 4),
         ("request_limits", 1),
         ("query_pagination", 2),
         ("trace_window", 2),

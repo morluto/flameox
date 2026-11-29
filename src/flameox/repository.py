@@ -383,7 +383,15 @@ class EvidenceRepository:
     def select_source(self, evidence_id: str, *, selector: str | None) -> EvidenceSelection:
         """Resolve validated metadata without reading payloads before runtime admission."""
         manifest = self._parse_evidence(self._require_evidence_path(evidence_id))
-        logical = manifest.body.source_layout.sources
+        layout = manifest.body.source_layout
+        if selector is None:
+            if len(layout.analysis_sources) != 1:
+                raise RepositoryError(
+                    "INVALID_INPUT",
+                    "A selector is required unless evidence has one analysis source.",
+                )
+            return self._source_selection(manifest, layout.sources[layout.analysis_sources[0]])
+
         files = [
             LogicalSource(
                 role=item.role,
@@ -397,30 +405,15 @@ class EvidenceRepository:
             )
             for index, item in enumerate(manifest.body.artifacts)
         ]
-        selected = None
-        if selector is not None:
-            selected = next(
-                (
-                    item
-                    for collection, items in (("artifact", files), ("logical", logical))
-                    for index, item in enumerate(items)
-                    if artifact_selector(evidence_id, collection, index) == selector
-                ),
-                None,
-            )
-        else:
-            candidates = [
+        selected = next(
+            (
                 item
-                for item in logical
-                if not item.role.endswith(
-                    ("/stdout", "/stderr", "/oracle_stdout", "/oracle_stderr")
-                )
-            ]
-            if len(candidates) != 1:
-                raise RepositoryError(
-                    "INVALID_INPUT", "A selector is required for multiple logical sources."
-                )
-            selected = candidates[0]
+                for collection, items in (("artifact", files), ("logical", layout.sources))
+                for index, item in enumerate(items)
+                if artifact_selector(evidence_id, collection, index) == selector
+            ),
+            None,
+        )
         if selected is None:
             raise RepositoryError("MISSING_EVIDENCE", "The requested evidence source is absent.")
         return self._source_selection(manifest, selected)

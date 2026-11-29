@@ -59,7 +59,6 @@ from flameox.providers.benchmarks import BenchmarkProvider
 from flameox.providers.capture import (
     CaptureInvocation,
     build_capture_invocation,
-    materialize_capture_support,
     resolve_capture_artifacts,
 )
 from flameox.providers.contracts import (
@@ -76,7 +75,7 @@ from flameox.providers.nsight_compute import NsightComputeProvider
 from flameox.providers.nsight_systems import NsightSystemsParquetProvider
 from flameox.providers.nvbench import NvbenchProvider
 from flameox.providers.otlp import OtlpProvider
-from flameox.providers.perf import rank_script_output
+from flameox.providers.perf import PERF_SCRIPT_FIELDS, rank_script_output
 from flameox.providers.perfetto import PerfettoProvider
 from flameox.providers.preparation import ProviderDependencies
 from flameox.providers.reliability import ReliabilityProvider
@@ -189,7 +188,7 @@ class AnalysisRuntime:
         limits: RequestLimits | None = None,
     ) -> None:
         self._session_state = _SessionState.ACTIVE
-        self.limits = limits or RequestLimits()
+        self._limits = RequestLimits.startup_snapshot(limits)
         self.session_id = f"{os.getpid()}-{secrets.token_hex(8)}"
         self._temporary = tempfile.TemporaryDirectory(prefix="flameox-session-")
         self.scratch = Path(self._temporary.name)
@@ -239,6 +238,11 @@ class AnalysisRuntime:
         self.dependencies = ProviderDependencies(
             self.broker, self.scratch, state_lock=self._request_lock
         )
+
+    @property
+    def limits(self) -> RequestLimits:
+        """Return a detached copy of this session's startup ceilings."""
+        return self._limits.model_copy(deep=True)
 
     async def run_in_request[T](self, operation: Callable[[], T]) -> T:
         """Join blocking state work before releasing its ownership to another request."""
@@ -478,7 +482,14 @@ class AnalysisRuntime:
                     "recovery": "Run `flameox mcp inspect` to select an operation.",
                 },
             )
-        spec.validate_source_count(len(sources))
+        spec.validate_source_count(
+            len(sources),
+            formats=(
+                source.format
+                for source in sources
+                if isinstance(source, PathSource) and source.format is not None
+            ),
+        )
         selected_limits = limits.lowered_against(self.limits) if limits else self.limits
         options = dict(arguments) if isinstance(arguments, Mapping) else arguments
         validated = spec.model.model_validate(options, strict=True)
@@ -1066,9 +1077,8 @@ class AnalysisRuntime:
                     // (24 * total * (1 + has_oracle)),
                 )
                 self._reserve_capture_capacity(
-                    total,
+                    bound_captures,
                     request_scratch=request_scratch,
-                    provider_id=target.provider_id,
                     full_output=full_output,
                     full_oracle_output=has_oracle and full_oracle_output,
                     limits=selected_limits,
@@ -1076,7 +1086,7 @@ class AnalysisRuntime:
                 request_scratch.mkdir()
                 for item in bound_captures:
                     item.directory.mkdir()
-                    materialize_capture_support(target.provider_id, item.directory)
+                    item.invocation.prepare_support()
                 return bound_captures
 
             bound_captures = await self.run_in_request(admit)
@@ -1857,19 +1867,23 @@ class AnalysisRuntime:
 
     def _reserve_capture_capacity(
         self,
-        total: int,
+        captures: Sequence[BoundCapture],
         *,
         request_scratch: Path,
-        provider_id: str,
         full_output: bool,
         full_oracle_output: bool,
         limits: RequestLimits,
     ) -> None:
-        provider_files = 2 if provider_id == "coverage" else int(provider_id != "direct")
-        files_per_capture = 2 * int(full_output) + provider_files + 2 * int(full_oracle_output)
-        bounded_outputs = int(full_output) + int(provider_id != "direct") + int(full_oracle_output)
-        reserved_bytes = total * bounded_outputs * limits.max_output_bytes
-        reserved_files = total * files_per_capture
+        stream_pairs = len(captures) * (int(full_output) + int(full_oracle_output))
+        reserved_bytes = stream_pairs * limits.max_output_bytes
+        reserved_files = 2 * stream_pairs
+        for capture in captures:
+            invocation = capture.invocation
+            if invocation.artifacts:
+                reserved_bytes += limits.max_output_bytes
+                reserved_files += len(invocation.artifacts)
+            reserved_bytes += sum(len(content) for _, content in invocation.support_files)
+            reserved_files += len(invocation.support_files)
         self._prune_scratch(reserved_bytes=reserved_bytes, reserved_files=reserved_files)
         self._capture_reservations[request_scratch] = (reserved_bytes, reserved_files)
 
@@ -2824,7 +2838,7 @@ class AnalysisRuntime:
             "perf", cwd=source.path.parent, environment=dict(os.environ)
         )
         provider_version = binding.identity.sha256
-        key = (source.sha256, f"perf-script:{provider_version}")
+        key = (source.sha256, f"perf-script:{PERF_SCRIPT_FIELDS}:{provider_version}")
         cached = self.scratch_artifacts.get(key)
         if cached is not None and cached.is_file():
             self.scratch_artifacts.move_to_end(key)
@@ -2833,7 +2847,14 @@ class AnalysisRuntime:
         conversion_root = self.scratch / "conversions"
         conversion_root.mkdir(exist_ok=True)
         request = ExecutionRequest(
-            argv=(str(binding.invocation_path), "script", "--input", str(source.path)),
+            argv=(
+                str(binding.invocation_path),
+                "script",
+                "--fields",
+                PERF_SCRIPT_FIELDS,
+                "--input",
+                str(source.path),
+            ),
             executable_binding=binding,
             cwd=source.path.parent,
             environment_allowlist=("PATH",),

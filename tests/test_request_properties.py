@@ -27,6 +27,32 @@ from flameox.runtime_contracts import (
 )
 
 
+@pytest.mark.parametrize(
+    ("operation", "single_formats", "multiple_format"),
+    [
+        ("rank_cpu_hotspots", ("pstats", "py-spy", "perf", "perf-data"), "cpuprofile"),
+        ("rank_allocation_hotspots", ("memray",), "heapprofile"),
+    ],
+)
+def test_profile_schema_reserves_multiple_sources_for_compatible_formats(
+    operation: str, single_formats: tuple[str, ...], multiple_format: str
+) -> None:
+    schema = analysis_arguments(OPERATION_BY_NAME[operation]).model_json_schema()
+    validator = Draft202012Validator(schema)
+    single_only = [{"path": "/input", "format": name} for name in single_formats]
+    candidates = (
+        *single_only,
+        {"path": "/input", "format": multiple_format},
+        {"path": "/input", "format": None},
+        {"path": "/input"},
+        {"evidence_id": "0" * 64},
+    )
+    for count in (1, 2, 3):
+        for sources in product(candidates, repeat=count):
+            expected = count == 1 or all(source not in single_only for source in sources)
+            assert validator.is_valid({"sources": list(sources)}) == expected, sources
+
+
 @pytest.mark.parametrize("entry", ["analysis", "captured_analysis", "collector"])
 @given(value=st.one_of(st.just(True), st.integers(min_value=1, max_value=10).map(str)))
 def test_runtime_rejects_coercible_nonintegers_in_raw_options(

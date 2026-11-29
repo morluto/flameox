@@ -165,8 +165,8 @@ with an ordered mapping for
 the original analysis inputs. Empty directories retain their metadata without inventing a native
 payload, and re-preserving a selected member retains its file identity. Readers validate membership,
 digests, sizes, and analysis mappings. Layouts and relative paths are required; readers never infer
-membership from role strings. Missing or ambiguous selectors identify the evidence ID for enumeration
-through `inspect_evidence`.
+membership from role strings. Omitting the selector chooses the sole recorded analysis input.
+Records with zero or several analysis inputs require an explicit selector from `inspect_evidence`.
 
 Member paths are normalized relative POSIX paths, with no drive, root, backslash, or parent
 traversal. Analysis rejects a native directory containing an unsupported member path with

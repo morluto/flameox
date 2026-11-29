@@ -62,6 +62,9 @@ during a scan.
 
 ## Evidence and limits
 
+Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with
+a simulated executable. Native recording and symbol resolution require a Linux perf host.
+
 The maintained workflows cover these boundaries:
 
 | Surface | Evidence exercised | Limit of that proof |

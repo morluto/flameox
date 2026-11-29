@@ -100,7 +100,9 @@ class EvidenceSource(StrictModel):
     )
     artifact_selector: str | None = Field(
         default=None,
-        description="Opaque artifact selector returned by inspect_evidence; pass unchanged.",
+        description=(
+            "Opaque selector from inspect_evidence. Omit to use the sole recorded analysis input."
+        ),
         pattern=LOWERCASE_SHA256_PATTERN,
     )
 
@@ -413,6 +415,13 @@ class RequestLimits(StrictModel):
         le=64 * 1024 * 1024,
     )
 
+    @classmethod
+    def startup_snapshot(cls, limits: RequestLimits | None) -> RequestLimits:
+        """Capture and validate every effective ceiling at the owner's startup boundary."""
+        return cls.model_validate(
+            limits.model_dump(exclude_unset=True) if limits is not None else {}
+        )
+
     def lowered_against(self, startup: RequestLimits) -> RequestLimits:
         ceilings = startup.model_dump()
         overrides = self.model_dump(exclude_unset=True)
@@ -706,13 +715,14 @@ class TorchBenchmarkRuntimeArguments(StrictModel):
         default=1, description="PyTorch intra-op threads used by the benchmark.", ge=1, le=256
     )
     cuda_event_timing: bool = Field(
-        default=False, description="Use synchronized CUDA events instead of host wall-clock timing."
+        default=False, description="Also record a separate synchronized CUDA-event series."
     )
 
 
 class BenchmarkSamplesCaptureArguments(StrictModel):
     torch_benchmark: TorchBenchmarkRuntimeArguments | None = Field(
-        default=None, description="Run the target through the torch.utils.benchmark timing harness."
+        default=None,
+        description="Configure calls to flameox.sdk.torch_benchmark() in the workload.",
     )
 
 

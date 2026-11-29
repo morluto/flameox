@@ -552,10 +552,14 @@ def test_wrapped_capture_revalidates_workload_after_admission(
 
 @pytest.mark.process
 @settings(max_examples=8, deadline=None)
-@example(["a;b", "a:b", "[unknown]"])
+@example(["hot", "hot", "[unknown]", "fn (inlined)", "fn+0x1"])
 @given(
     st.lists(
-        st.sampled_from(["a;b", "a:b", "ns::fn(int, int)", "[unknown]"]), min_size=1, max_size=12
+        st.sampled_from(
+            ["a;b", "a:b", "ns::fn(void (*)(int, int))", "fn+0x1", "fn (inlined)", "[unknown]"]
+        ),
+        min_size=1,
+        max_size=12,
     )
 )
 def test_perf_data_counts_native_leaf_symbols_without_aliasing(symbols: list[str]) -> None:
@@ -565,16 +569,29 @@ def test_perf_data_counts_native_leaf_symbols_without_aliasing(symbols: list[str
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
         root = Path(directory)
         native = root / "perf.data"
-        native.write_text(
-            "".join(
-                f"app 1 [000] 1.000: cycles:\n   7f01 {leaf}+0x10 (/app)\n   7f02 caller (/app)\n\n"
-                for leaf in symbols
-            )
-        )
+        dsos = ["/app", "/lib (deleted)", "/build (v2)/mod(ule"]
+        frames = []
+        for index, symbol in enumerate(symbols):
+            text = symbol if symbol == "[unknown]" else f"{symbol}+0x{index:x}"
+            frames.append((text, dsos[index % len(dsos)], index % 4 == 3 and symbol != "[unknown]"))
+        native.write_text(json.dumps(frames))
         decoder = root / "perf"
         decoder.write_text(
-            f"#!{sys.executable}\nfrom pathlib import Path\nimport sys\n"
-            "sys.stdout.buffer.write(Path(sys.argv[-1]).read_bytes())\n"
+            f"#!{sys.executable}\nfrom pathlib import Path\nimport json, sys\n"
+            "fields = (sys.argv[sys.argv.index('--fields') + 1].split(',')\n"
+            "          if '--fields' in sys.argv else ['ip', 'sym', 'symoff', 'dso'])\n"
+            "samples = json.loads(Path(sys.argv[-1]).read_text())\n"
+            "caller = 'caller+0x0' + (' (/app)' if 'dso' in fields else '')\n"
+            "for i, (symbol, dso, inlined) in enumerate(samples):\n"
+            "    suffix = ' (inlined)' if inlined else f' ({dso})' if 'dso' in fields else ''\n"
+            "    header = 'app cycles:' if '--fields' not in sys.argv else ''\n"
+            "    if i % 4 in (1, 2):\n"
+            "        print(f'{header} {0x7f01:16x} {symbol}{suffix}')\n"
+            "    else:\n"
+            "        print(header)\n"
+            "        print(f'\\t{0x7f01:16x} {symbol}{suffix}')\n"
+            "        print(f'\\t{0x7f02:16x} {caller}')\n"
+            "        print()\n"
         )
         decoder.chmod(0o755)
         patch.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])

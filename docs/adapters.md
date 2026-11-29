@@ -89,7 +89,11 @@ arguments without rerunning capture.
 V8 CPU and heap hotspot rows include their extracted function, file, frame identity,
 symbolization state, and native zero-based line/column coordinates. Omitted coordinates
 use `-1` for unavailable; explicitly exported zero remains a valid first line or column.
-Source maps are not resolved. CPU counts use exported sample node IDs rather than optional
+Frames aggregate repeated call paths from the same script. If a function, URL, line and column
+match across different native script IDs, each script gets a separate row. A missing script ID
+at that location remains unattributed to any specific script. Script-disambiguated frame IDs
+are scoped to the artifact because a different V8 isolate can reuse a script ID. Unambiguous
+URL-based frame IDs can still match across captures. Source maps are not resolved. CPU counts use exported sample node IDs rather than optional
 `hitCount` metadata. Inclusive CPU counts sum call-tree occurrences and can repeat recursive
 frames. Heap `sample_count` counts native allocation sample records per
 frame, including records from multiple call-tree nodes with the same identity. `self_value`
@@ -169,6 +173,11 @@ Trace windows include instants at the start and exclude instants at the end. Pos
 spans and slices match when their intervals overlap. Perfetto counts matching rows before paging.
 For PyTorch, `source_slice_count` counts all positive-duration slices and `pytorch_event_count`
 counts the subset matching the PyTorch selection.
+Trace and PyTorch slice rows report `input_shapes_status`. With `text`, `input_shapes`
+contains the exported string. With `indexed_only`, Perfetto exposes dimensions but drops
+empty arrays, so full argument shapes and scalar positions require the native trace.
+With `unavailable`, Perfetto exposes no shape values. This includes both absent arguments
+and arrays made up entirely of empty arrays.
 
 Nsight Systems CUDA runtime, driver, and synchronization tables feed `summarize_trace_operations`.
 `inspect_gpu_launches` selects device kernel and memory activity; CUDA API calls and profiler overhead
@@ -226,9 +235,11 @@ descriptor-bound reads. Workers receive only declared inputs and budgets.
 Conversions are cached for the server session by input digest and provider
 version.
 
-Perf conversion accepts output only after `perf script` exits successfully. Native reports use the perf executable digest as the provider version. Their callchain parser
-preserves complete demangled symbol text and explicit unknown frames, so unresolved leaves do not
-transfer samples to callers. Failed or ambiguous decoder output is never installed in the session
+Perf conversion accepts output only after `perf script` exits successfully. Native reports use
+the perf executable digest as the provider version. Flameox requests instruction pointers, symbols, and offsets.
+Each standalone instruction pointer or first callchain frame contributes one sample. Keeping library names out of the decoder output preserves exact
+demangled symbols when a library path contains parentheses. An explicit unknown leaf keeps its
+sample. Failed or ambiguous decoder output is never installed in the session
 conversion cache. A nonzero decoder exit reports at most 4 KiB of replacement-decoded stderr with
 retained and omitted byte counts, plus its typed exit or signal termination.
 
@@ -290,5 +301,8 @@ OTLP nonfinite double attributes remain distinguishable from strings as tagged
 `{"type":"double","value":"NaN"}` (with `"Infinity"` or `"-Infinity"` for infinite values). Nested
 attributes use the same projection; native integer attributes retain exact values.
 
-SARIF candidate coordinates index the native result within each run. Compute Sanitizer marks
+SARIF candidate coordinates index the native result within each run. Signed invocation exit
+codes are preserved when all reported codes agree. An explicitly unsuccessful invocation or
+invalid `executionSuccessful` flag marks candidate coverage incomplete. Findings already
+present in the export remain available. Compute Sanitizer marks
 coverage incomplete when host-stack frames are omitted, separately from omitted record counts.

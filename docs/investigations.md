@@ -87,6 +87,10 @@ splitting one series into repeated trials with the same identity preserves its m
 Flameox benchmark exports and pyperf keep exact sums through aggregation, including byte and
 count measurements above the JSON safe-integer range.
 
+For a PyTorch benchmark capture, the SDK reads the same limits advertised by the capture tool.
+Integral JSON numbers such as `2.0` are valid sample and thread counts. Enabling CUDA-event
+timing adds a device series alongside the host series.
+
 Comparison and scaling aggregate native samples into per-series summaries inside their
 bounded readers. The sample population may therefore exceed the result-row page size without being
 silently clipped. The independent native sample and semantic-series safety ceilings still apply.
@@ -123,7 +127,10 @@ Missing identity axes produce `partial`, not a
 claim of compatibility. Prompts, generations, endpoints, and raw model or dataset names remain
 excluded from normalized evidence. Failed or cancelled AIPerf records may omit token metrics;
 unknown token totals remain null, and incomplete token populations do not establish a workload
-identity. Successful records still require their token metrics.
+identity. Successful records still require their token metrics. AIPerf's `request_metrics_scope` identifies whether
+counts, totals and latency statistics describe all native requests or only a projected prefix.
+A truncated native projection leaves the workload identity unavailable. A smaller response page
+can still carry metrics and identity for the entire input when the reader processed every request.
 
 ## Pytest fixture work
 

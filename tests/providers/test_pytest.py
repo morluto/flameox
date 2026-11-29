@@ -490,63 +490,54 @@ def test_pytest_capture_does_not_instrument_nested_pytest_processes(tmp_path: Pa
 
 
 @pytest.mark.golden
-def test_pytest_interruption_is_not_overwritten_by_session_finish(tmp_path: Path) -> None:
-    events = tmp_path / "pytest.jsonl"
-    events.write_text(
-        "\n".join(
-            json.dumps(event)
-            for event in (
-                {"event": "run_started", "run_started_at_ns": 1},
+@pytest.mark.parametrize("operation", ["summarize_failures", "inspect_pytest_fixtures"])
+@pytest.mark.parametrize(
+    ("reports", "completion", "exit_status"),
+    [
+        ([], "incomplete", None),
+        ([{"event": "run_finished"}], "complete", None),
+        ([{"event": "run_finished", "exitstatus": 5}], "failed", 5),
+        (
+            [{"event": "interrupted"}, {"event": "run_finished", "exitstatus": 2}],
+            "interrupted",
+            2,
+        ),
+        (
+            [{"event": "run_finished", "exitstatus": 5}, {"event": "internal_error"}],
+            "interrupted",
+            5,
+        ),
+        (
+            [
                 {"event": "interrupted"},
-                {"event": "run_finished", "exitstatus": 2},
-            )
-        )
-        + "\n"
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "summarize_failures", [PathSource(path=str(events), format="pytest")], {}
-        )
-        fixtures = runtime.analyze(
-            "inspect_pytest_fixtures", [PathSource(path=str(events), format="pytest")], {}
-        )
-    finally:
-        runtime.close()
-
-    assert result["blocks"][0]["values"]["completion"] == "interrupted"
-    assert fixtures["blocks"][0]["values"]["completion"] == "interrupted"
-
-
-@pytest.mark.golden
-def test_pytest_nonzero_session_exit_remains_visible(tmp_path: Path) -> None:
-    events = tmp_path / "pytest.jsonl"
-    events.write_text(
-        "\n".join(
-            json.dumps(event)
-            for event in (
-                {"event": "run_started", "run_started_at_ns": 1},
                 {"event": "run_finished", "exitstatus": 5},
-            )
-        )
-        + "\n"
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "summarize_failures", [PathSource(path=str(events), format="pytest")], {}
-        )
-        fixtures = runtime.analyze(
-            "inspect_pytest_fixtures", [PathSource(path=str(events), format="pytest")], {}
-        )
-    finally:
-        runtime.close()
-
+                {"event": "run_finished", "exitstatus": 0},
+            ],
+            "interrupted",
+            None,
+        ),
+        (
+            [
+                {"event": "run_finished", "exitstatus": 5},
+                {"event": "run_finished", "exitstatus": 1},
+                {"event": "run_finished"},
+            ],
+            "failed",
+            1,
+        ),
+    ],
+)
+def test_pytest_projections_preserve_session_completion(
+    operation: str, reports: list[dict[str, Any]], completion: str, exit_status: int | None
+) -> None:
+    events = [{"event": "run_started", "run_started_at_ns": 1}, *reports]
+    result = _analyze_pytest_events(operation, events)
     metrics = result["blocks"][0]["values"]
-    assert metrics["completion"] == "failed"
-    assert metrics["exit_status"] == 5
-    assert fixtures["blocks"][0]["values"]["completion"] == "failed"
-    assert fixtures["blocks"][0]["values"]["exit_status"] == 5
+    assert metrics["completion"] == completion
+    if exit_status is None:
+        assert "exit_status" not in metrics
+    else:
+        assert metrics["exit_status"] == exit_status
 
 
 @pytest.mark.golden
