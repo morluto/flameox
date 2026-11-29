@@ -294,6 +294,7 @@ def _registration_section(
         raise SetupFailure(
             f"{client.display_name} configuration {name!r} must be an object: {path}"
         )
+    section_path: tuple[str, ...] = (name,)
     if client is SetupClient.OPENCODE and "servers" in section:
         servers = section["servers"]
         if not isinstance(servers, MutableMapping):
@@ -306,8 +307,15 @@ def _registration_section(
             if "flameox" in section and "flameox" in servers:
                 raise SetupFailure(f"Flameox is registered in both OpenCode MCP sections: {path}")
             if "flameox" not in section:
-                return (name, "servers"), servers
-    return (name,), section
+                section_path, section = (name, "servers"), servers
+    entry = section.get("flameox")
+    if isinstance(entry, MutableMapping) and _uses_remote_transport(client, entry):
+        raise SetupFailure(
+            f"The {client.display_name} Flameox registration contains HTTP transport settings "
+            f"in {path}. "
+            "Move or remove that registration before configuring the local stdio launcher."
+        )
+    return section_path, section
 
 
 def _read_configuration(path: Path) -> str:
@@ -355,15 +363,6 @@ def _parse_client_configuration(
         raise SetupFailure(
             f"{client.display_name} configuration must contain a JSON object: {path}"
         )
-    section = document.get(client.server_section)
-    if isinstance(section, MutableMapping):
-        entry = section.get("flameox")
-        if isinstance(entry, MutableMapping) and _uses_remote_transport(client, entry):
-            raise SetupFailure(
-                f"The {client.display_name} Flameox registration contains HTTP transport settings "
-                f"in {path}. "
-                "Move or remove that registration before configuring the local stdio launcher."
-            )
     return document
 
 
@@ -377,12 +376,15 @@ def _uses_remote_transport(client: SetupClient, entry: MutableMapping[str, Any])
             "bearer_token_env_var",
             "oauth_resource",
         }.isdisjoint(entry)
+    if client is SetupClient.OPENCODE:
+        return entry.get("type") == "remote" or "url" in entry
+    if client is SetupClient.CURSOR:
+        return "url" in entry
+    if client is SetupClient.ANTIGRAVITY:
+        return "url" in entry or "serverUrl" in entry
     if client is SetupClient.GEMINI and ("url" in entry or "httpUrl" in entry):
         return True
-    return client in (SetupClient.CLAUDE, SetupClient.GEMINI) and entry.get("type") in (
-        "http",
-        "sse",
-    )
+    return entry.get("type") in ("http", "sse")
 
 
 def _environment_text(value: str) -> str:
@@ -451,12 +453,10 @@ def _codex_plan(
     args: list[str],
 ) -> tuple[str | None, str, Literal["create", "update", "already_current"]]:
     source, document = _read_client_configuration(SetupClient.CODEX, path)
-    servers = document.get("mcp_servers")
-    if servers is None:
+    _, servers = _registration_section(SetupClient.CODEX, document, path)
+    if "mcp_servers" not in document:
         servers = tomlkit.table()
         document["mcp_servers"] = servers
-    if not isinstance(servers, MutableMapping):
-        raise SetupFailure(f"Codex configuration 'mcp_servers' must be a table: {path}")
     entry = servers.get("flameox")
     expected = {"command": command, "args": args}
     if entry is not None:
