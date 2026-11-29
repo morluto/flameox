@@ -89,6 +89,10 @@ Comparison and scaling aggregate native samples into per-series summaries inside
 bounded readers. The sample population may therefore exceed the result-row page size without being
 silently clipped. The independent native sample and semantic-series safety ceilings still apply.
 
+Benchmark sample rows preserve each observation’s native numeric type. An integer ratio appears in
+`value_int` and a floating-point ratio appears in `value_float`. Integer values outside the JSON
+safe-integer range use exact decimal strings in the public result.
+
 ## Comparison compatibility
 
 Benchmark and kernel comparisons join only complete semantic identities. Units, dimensions,
