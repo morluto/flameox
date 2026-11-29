@@ -320,30 +320,45 @@ def test_native_otlp_window_returns_exactly_overlapping_spans(
 
 
 @pytest.mark.process
-@given(trace_id=st.binary(min_size=16, max_size=16), span_ids=st.binary(min_size=16, max_size=16))
+@given(
+    trace_ids=st.lists(
+        st.binary(min_size=16, max_size=16).filter(any), min_size=2, max_size=2, unique=True
+    ),
+    span_ids=st.lists(
+        st.binary(min_size=8, max_size=8).filter(any), min_size=3, max_size=3, unique=True
+    ),
+)
 @settings(max_examples=10, deadline=None)
 def test_native_json_and_protobuf_preserve_the_same_otlp_identities(
-    trace_id: bytes, span_ids: bytes
+    trace_ids: list[bytes], span_ids: list[bytes]
 ) -> None:
+    import base64
     import json
     from tempfile import TemporaryDirectory
 
     from google.protobuf.json_format import MessageToDict, MessageToJson
     from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
+    trace_id, linked_trace_id = trace_ids
+    span_id, parent_id, linked_span_id = span_ids
     request = ExportTraceServiceRequest()
-    span = request.resource_spans.add().scope_spans.add().spans.add()
-    span.trace_id = trace_id
-    span.span_id, span.parent_span_id = span_ids[:8], span_ids[8:]
-    link = span.links.add(trace_id=trace_id[::-1], span_id=span.parent_span_id)
+    scope = request.resource_spans.add().scope_spans.add()
+    span = scope.spans.add(
+        trace_id=trace_id,
+        span_id=span_id,
+        parent_span_id=parent_id,
+        start_time_unix_nano=1,
+        end_time_unix_nano=2,
+    )
+    span.links.add(trace_id=linked_trace_id, span_id=linked_span_id)
     span.attributes.add(key="traceId").value.bytes_value = trace_id
     document = MessageToDict(request)
     json_span = document["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
     json_span.update(
         traceId=trace_id.hex().upper(),
-        spanId=span.span_id.hex(),
-        parentSpanId=span.parent_span_id.hex().upper(),
-        links=[{"traceId": link.trace_id.hex(), "spanId": link.span_id.hex().upper()}],
+        spanId=span_id.hex(),
+        parentSpanId=parent_id.hex().upper(),
+        links=[{"traceId": linked_trace_id.hex(), "spanId": linked_span_id.hex().upper()}],
     )
 
     with TemporaryDirectory() as directory:
@@ -351,16 +366,35 @@ def test_native_json_and_protobuf_preserve_the_same_otlp_identities(
         path = root / "trace"
         source = PathSource(path=str(path), format="otlp")
         runtime = AnalysisRuntime(evidence_directory=root / "store")
+        projections = []
         try:
-            path.write_bytes(request.SerializeToString())
-            expected = runtime.analyze("summarize_trace", [source], {})
-            for payload in (json.dumps(document), MessageToJson(request)):
-                path.write_text(payload)
+            for payload in (
+                request.SerializeToString(),
+                json.dumps(document).encode(),
+                MessageToJson(request).encode(),
+            ):
+                path.write_bytes(payload)
                 observed = runtime.analyze("summarize_trace", [source], {})
-                assert observed["blocks"] == expected["blocks"]
-                assert observed["limitations"] == expected["limitations"]
+                assert observed["limitations"] == []
+                projections.append(observed["blocks"])
         finally:
             runtime.close()
+
+    protobuf, native_json, proto_json = projections
+    assert protobuf == native_json == proto_json
+    rows = protobuf[1]["rows"]
+    (span_row,) = [row for row in rows if row["table"] == "spans"]
+    (link_row,) = [row for row in rows if row["table"] == "links"]
+    for row in (span_row, link_row):
+        assert (row["trace_id"], row["span_id"]) == (trace_id.hex(), span_id.hex())
+    assert span_row["parent_span_id"] == parent_id.hex()
+    assert (link_row["linked_trace_id"], link_row["linked_span_id"]) == (
+        linked_trace_id.hex(),
+        linked_span_id.hex(),
+    )
+    assert json.loads(span_row["attributes_json"]) == {
+        "traceId": {"type": "bytes", "base64": base64.b64encode(trace_id).decode("ascii")}
+    }
 
 
 @pytest.mark.process

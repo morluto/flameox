@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from flameox.canonical import digest_model, sha256_id
 from flameox.filesystem import open_binary, read_regular_bytes
@@ -49,22 +49,24 @@ class _VllmMetrics(_Model):
     std_e2el_ms: float = Field(ge=0)
     percentiles_e2el_ms: list[list[int | float]] = Field(default_factory=list)
 
+    @field_validator(
+        "percentiles_ttft_ms", "percentiles_tpot_ms", "percentiles_itl_ms", "percentiles_e2el_ms"
+    )
+    @classmethod
+    def distinct_percentiles(cls, pairs: list[list[int | float]]) -> list[list[int | float]]:
+        by_rank: dict[int | float, list[int | float]] = {}
+        for pair in pairs:
+            if len(pair) != 2 or not 0 <= pair[0] <= 100 or not 0 <= pair[1] <= sys.float_info.max:
+                raise ValueError("percentiles must contain a rank from 0 to 100 and a value >= 0")
+            if by_rank.setdefault(pair[0], pair)[1] != pair[1]:
+                raise ValueError("a percentile rank has conflicting values for the same metric")
+        return list(by_rank.values())
+
     @model_validator(mode="after")
     def numbers_are_finite(self) -> _VllmMetrics:
         for name, value in self:
             if isinstance(value, float) and not math.isfinite(value):
                 raise ValueError(f"{name} must contain only finite numbers")
-        for pairs in (
-            self.percentiles_ttft_ms,
-            self.percentiles_tpot_ms,
-            self.percentiles_itl_ms,
-            self.percentiles_e2el_ms,
-        ):
-            if any(
-                len(pair) != 2 or not 0 <= pair[0] <= 100 or not 0 <= pair[1] <= sys.float_info.max
-                for pair in pairs
-            ):
-                raise ValueError("percentiles must contain a rank from 0 to 100 and a value >= 0")
         return self
 
 
@@ -479,6 +481,7 @@ class InferenceExportProvider:
         rows: list[dict[str, Any]] = []
         limitations: list[str] = []
         observed = 0
+        timestamp_regressions = 0
         previous_timestamp: int | None = None
         first_timestamp: int | None = None
         max_input_length = 0
@@ -498,9 +501,11 @@ class InferenceExportProvider:
                     if first_timestamp is None:
                         first_timestamp = int(row["timestamp_ms"])
                     if previous_timestamp is not None and row["timestamp_ms"] < previous_timestamp:
-                        limitations.append(
-                            f"Request {line_index} timestamp regressed below the prior row."
-                        )
+                        if timestamp_regressions == 0:
+                            limitations.append(
+                                f"The first timestamp regression occurs at line index {line_index}."
+                            )
+                        timestamp_regressions += 1
                     previous_timestamp = int(row["timestamp_ms"])
                     observed += 1
                     max_input_length = max(max_input_length, int(row["input_length"]))
@@ -535,6 +540,7 @@ class InferenceExportProvider:
                     "type": "metrics",
                     "values": {
                         "request_count": observed,
+                        "timestamp_regressions": timestamp_regressions,
                         "max_input_length": max_input_length,
                         "max_output_length": max_output_length,
                         "comparison_identity": {"workload": sha256_id(workload_digest.hexdigest())},

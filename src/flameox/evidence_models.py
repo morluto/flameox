@@ -31,6 +31,10 @@ from flameox.runtime_contracts import (
 )
 from flameox.source_files import bundle_digest
 
+REPOSITORY_FORMAT = "4"
+ANALYSIS_DATA_PATH = "data/analysis.json"
+EVIDENCE_MEDIA_TYPE = f"application/vnd.flameox.evidence+json;version={REPOSITORY_FORMAT}"
+
 type Digest = Annotated[str, Field(pattern=LOWERCASE_SHA256_PATTERN)]
 type Nonempty = Annotated[str, Field(min_length=1)]
 type Count = Annotated[int, Field(ge=0)]
@@ -241,6 +245,24 @@ class CaptureRequest(EvidenceModel):
     experiment: ExperimentDesign | None
     executions: list[CaptureExecution]
 
+    @model_validator(mode="after")
+    def execution_commands_match_design(self) -> CaptureRequest:
+        workloads = (
+            {case.name: case.argv or self.target.argv for case in self.experiment.cases}
+            if self.experiment is not None
+            else {"single": self.target.argv}
+        )
+        oracle = self.experiment.semantic_oracle if self.experiment is not None else None
+        for execution in self.executions:
+            if execution.argv != workloads.get(execution.case):
+                raise ValueError("Recorded workload command differs from its declared case")
+            if execution.semantic_oracle is not None:
+                if execution.semantic_oracle.argv != oracle:
+                    raise ValueError("Recorded oracle command differs from the experiment design")
+            elif execution.status == "succeeded" and oracle is not None:
+                raise ValueError("A successful execution requires its declared oracle result")
+        return self
+
 
 class AnalysisInput(EvidenceModel):
     sha256: Digest
@@ -318,6 +340,16 @@ class ManifestBody(EvidenceModel):
     data_files: Annotated[list[DataReference], Field(min_length=1)]
     source_layout: SourceLayout
 
+    @field_validator("data_files")
+    @classmethod
+    def analysis_data_is_declared_once(cls, files: list[DataReference]) -> list[DataReference]:
+        media_types = {item.path: item.media_type for item in files}
+        if len(files) != len(media_types):
+            raise ValueError("Evidence data paths must be unique")
+        if media_types.get(ANALYSIS_DATA_PATH) != EVIDENCE_MEDIA_TYPE:
+            raise ValueError("Evidence must declare its analysis data and media type")
+        return files
+
     @model_validator(mode="after")
     def membership(self) -> ManifestBody:
         if len({item.role for item in self.artifacts}) != len(self.artifacts):
@@ -393,3 +425,9 @@ class EvidenceManifest(EvidenceModel):
     format_version: str
     evidence_id: Digest
     body: ManifestBody
+
+    @model_validator(mode="after")
+    def artifact_versions_match_manifest(self) -> EvidenceManifest:
+        if any(artifact.format_version != self.format_version for artifact in self.body.artifacts):
+            raise ValueError("Artifact references must match the evidence format")
+        return self

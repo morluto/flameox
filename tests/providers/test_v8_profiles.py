@@ -3,9 +3,11 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, Literal
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
@@ -14,6 +16,9 @@ from flameox.runtime_contracts import (
     RequestLimits,
     RuntimeFailure,
 )
+from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
+from flameox.workers.v8_profiles_contract import V8_PROFILE_WORKER, V8ProfileRequest
 
 
 @pytest.mark.process
@@ -56,7 +61,7 @@ def test_v8_profiles_rank_globally_without_merging_artifact_weights(
         path = tmp_path / f"profile-{weight}.{format_name}"
         data = json.dumps(payload).encode()
         path.write_bytes(data)
-        sources.append(PathSource(path=str(path), format=format_name))
+        sources.append(PathSource(path=str(path)))
         digests.append(hashlib.sha256(data).hexdigest())
 
     runtime = AnalysisRuntime(
@@ -70,7 +75,7 @@ def test_v8_profiles_rank_globally_without_merging_artifact_weights(
             runtime.analyze(
                 operation,
                 [
-                    sources[0],
+                    PathSource(path=str(tmp_path / "missing")),
                     sources[1].model_copy(update={"format": "pstats" if cpu else "memray"}),
                 ],
                 {},
@@ -338,38 +343,83 @@ def test_cpu_profile_rejects_samples_for_unknown_nodes(tmp_path: Path) -> None:
 
 
 @pytest.mark.process
-def test_heap_sample_count_aggregates_records_for_repeated_frame_identity(
-    tmp_path: Path,
+@pytest.mark.parametrize("kind", ["cpu", "heap"])
+@given(
+    script_ids=st.lists(st.integers(1, 999), min_size=2, max_size=2, unique=True),
+    samples=st.lists(st.integers(2, 5), min_size=1, max_size=12),
+    sizes=st.lists(st.integers(1, 1024), min_size=4, max_size=4),
+)
+@settings(max_examples=6, deadline=None)
+def test_v8_assigns_repeated_locations_to_their_native_scripts(
+    kind: str, script_ids: list[int], samples: list[int], sizes: list[int]
 ) -> None:
-    frame = {"functionName": "allocate", "url": "app.js", "lineNumber": 3, "columnNumber": 2}
-    profile = tmp_path / "memory.heapprofile"
-    profile.write_text(
-        json.dumps(
-            {
-                "head": {
-                    "callFrame": {"functionName": "root", "url": "app.js"},
-                    "selfSize": 0,
-                    "id": 1,
-                    "children": [
-                        {"callFrame": frame, "selfSize": 64, "id": 2, "children": []},
-                        {"callFrame": frame, "selfSize": 128, "id": 3, "children": []},
-                    ],
-                },
-                "samples": [{"size": 64, "nodeId": node} for node in [2, 2, 3, 3, 3]],
-            }
-        )
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        result = runtime.analyze("rank_allocation_hotspots", [PathSource(path=str(profile))], {})
-    finally:
-        runtime.close()
+    from tempfile import TemporaryDirectory
 
-    allocation = next(row for row in result["blocks"][1]["rows"] if row["function"] == "allocate")
-    assert allocation["sample_count"] == 5
-    assert allocation["self_value"] == 192
-    assert (allocation["line"], allocation["column"]) == (3, 2)
-    assert result["blocks"][0]["values"]["sample_count"] == 5
+    # Two call paths use the first script, one uses the second, and one has no ID.
+    scripts = [str(script_ids[0]), str(script_ids[0]), str(script_ids[1]), None]
+    locations = [
+        {
+            "id": node,
+            "callFrame": {
+                "functionName": "work",
+                "url": "app.js",
+                "lineNumber": 3,
+                "columnNumber": 2,
+                **({"scriptId": script} if script is not None else {}),
+            },
+            "children": [],
+            "selfSize": size,
+        }
+        for node, (script, size) in enumerate(zip(scripts, sizes, strict=True), start=2)
+    ]
+    expected = {}
+    for script in set(scripts):
+        ids = [node for node, assigned in enumerate(scripts, start=2) if assigned == script]
+        count = sum(samples.count(node) for node in ids)
+        value = count if kind == "cpu" else sum(sizes[node - 2] for node in ids)
+        expected[f"v8-script:{script}" if script else None] = (count, value)
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = []
+        for capture in (1, 2):
+            root_node = {
+                "id": 1,
+                "callFrame": {"functionName": "root", "url": "app.js", "scriptId": str(capture)},
+                "selfSize": 0,
+            }
+            if kind == "cpu":
+                body = {
+                    "nodes": [{**root_node, "children": [2, 3, 4, 5]}, *locations],
+                    "samples": samples,
+                }
+                operation, suffix = "rank_cpu_hotspots", "cpuprofile"
+            else:
+                body = {
+                    "head": {**root_node, "children": locations},
+                    "samples": [{"size": 64, "nodeId": node} for node in samples],
+                }
+                operation, suffix = "rank_allocation_hotspots", "heapprofile"
+            path = root / f"{capture}.{suffix}"
+            path.write_text(json.dumps(body))
+            sources.append(PathSource(path=str(path)))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(operation, sources, {})
+        finally:
+            runtime.close()
+    rows = result["blocks"][1]["rows"]
+    assert result["blocks"][0]["values"]["sample_count"] == 2 * len(samples)
+    assert len({row["frame_id"] for row in rows if row["function"] == "root"}) == 1
+    work = [row for row in rows if row["function"] == "work"]
+    assert len({row["frame_id"] for row in work}) == len(work) == 6
+    for artifact in {row["artifact_id"] for row in work}:
+        assert {
+            row["module"]: (row["sample_count"], row["self_value"])
+            for row in work
+            if row["artifact_id"] == artifact
+        } == expected
+    assert all((row["line"], row["column"]) == (3, 2) for row in work)
 
 
 @pytest.mark.process
@@ -400,6 +450,7 @@ def test_v8_heap_profile_reports_unresolved_samples_without_guessing_frames(tmp_
     assert metrics["sample_count"] == 1
     assert result["blocks"][1]["rows"][0]["sample_count"] == 0
     assert result["coverage"]["complete"] is False
+    assert result["truncation"] is None
     assert result["continuation"] is None
     assert any("frame attribution is unavailable" in item for item in result["limitations"])
 
@@ -627,7 +678,6 @@ def test_native_v8_tree_attributes_each_sample_to_its_call_path(
     data: st.DataObject, node_count: int
 ) -> None:
     from collections import Counter
-    from tempfile import TemporaryDirectory
 
     parents = [data.draw(st.integers(0, child - 1)) for child in range(1, node_count)]
     names = data.draw(
@@ -676,3 +726,52 @@ def test_native_v8_tree_attributes_each_sample_to_its_call_path(
         row["function"]: (row["self_value"], row["inclusive_value"])
         for row in result["blocks"][1]["rows"]
     } == {name: (self_counts[name], inclusive[name]) for name in names}
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("profile_kind", ["cpu", "heap"])
+@settings(max_examples=4, deadline=None)
+@given(
+    parents=st.lists(st.integers(0, 9), min_size=1, max_size=8),
+    samples=st.lists(st.integers(0, 9), min_size=2, max_size=10),
+)
+@example(parents=[0, 0, 1], samples=[3, 1])
+def test_v8_reader_enforces_node_and_sample_budgets_before_frame_aggregation(
+    profile_kind: Literal["cpu", "heap"], parents: list[int], samples: list[int]
+) -> None:
+    nodes: list[dict[str, Any]] = [
+        {"id": index + 1, "callFrame": {"functionName": "shared"}, "selfSize": 0, "children": []}
+        for index in range(len(parents) + 1)
+    ]
+    for child, parent in enumerate(parents, 1):
+        nodes[parent % child]["children"].append(
+            nodes[child]["id"] if profile_kind == "cpu" else nodes[child]
+        )
+    sampled_ids = [nodes[i % len(nodes)]["id"] for i in samples]
+    payload = (
+        {"nodes": nodes, "samples": sampled_ids}
+        if profile_kind == "cpu"
+        else {"head": nodes[0], "samples": [{"nodeId": i, "size": 1} for i in sampled_ids]}
+    )
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "profile.json"
+        path.write_text(json.dumps(payload))
+        harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
+        request = V8ProfileRequest(
+            profile_kind=profile_kind,
+            artifact_path=str(path),
+            artifact_id=hashlib.sha256(path.read_bytes()).hexdigest(),
+            max_nodes=len(nodes),
+            max_samples=len(samples),
+            max_rows=1,
+        )
+        result = harness.run_typed_sync(V8_PROFILE_WORKER, request)
+        assert (result.node_count, result.sample_count) == (len(nodes), len(samples))
+        assert result.frame_count == 1 and not result.truncated
+        for bound, count in (("max_nodes", len(nodes)), ("max_samples", len(samples))):
+            with pytest.raises(DomainError) as failure:
+                harness.run_typed_sync(
+                    V8_PROFILE_WORKER, request.validated_copy(update={bound: count - 1})
+                )
+            assert failure.value.code == ErrorCode.LIMIT_EXCEEDED

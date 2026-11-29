@@ -4,23 +4,19 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
-from flameox.providers.contracts import ProviderFailure
-
-_PHASES = ("setup", "call", "teardown")
 _FAILURES = {"failed", "rerun"}
 
 
 @dataclass
 class TestAttempts:
+    phase_order: ClassVar[tuple[str, ...]] = ("setup", "call", "teardown")
     first_index: int
     attempts: list[dict[str, str]] = field(default_factory=list)
 
     def observe(self, phase: str, outcome: str) -> None:
-        if phase not in _PHASES:
-            raise ProviderFailure("DECODE_FAILURE", "Test phase is invalid")
-        if not self.attempts or _PHASES.index(phase) <= _PHASES.index(
+        if not self.attempts or self.phase_order.index(phase) <= self.phase_order.index(
             next(reversed(self.attempts[-1]))
         ):
             self.attempts.append({})

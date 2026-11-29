@@ -60,6 +60,9 @@ during a scan.
 
 ## Evidence and limits
 
+Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with
+a simulated executable. Native recording and symbol resolution require a Linux perf host.
+
 The maintained workflows cover these boundaries:
 
 | Surface | Evidence exercised | Limit of that proof |
@@ -84,6 +87,9 @@ On POSIX asyncio, broker tests cancel the request before launch and during pipe 
 a real workload has spawned a child. They check the reported termination and verify that both
 processes have stopped. Windows subprocess transport acquisition requires a matching host check.
 
-Other proof gaps include resource-baseline races and unavailable metrics, V8 traversal-ceiling
-overflow, and a managed dependency reconnect branch. Vendor hardware, permissions, and other
-platforms require matching host workflows. A skipped provider test is not provider verification.
+The V8 worker tests exercise exact and one-over node and sample limits in CPU and heap profiles
+whose nodes aggregate to a single frame. They use lowered worker budgets.
+
+Other proof gaps include resource-baseline races and unavailable metrics, and a managed dependency
+reconnect branch. Vendor hardware, permissions, and other platforms require matching host
+workflows. A skipped provider test is not provider verification.

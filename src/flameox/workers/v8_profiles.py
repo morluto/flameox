@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections import Counter
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any, NoReturn, cast
@@ -14,6 +16,11 @@ from flameox.workers.v8_profiles_contract import (
     V8_PROFILE_WORKER,
     V8ProfileRequest,
     V8ProfileResult,
+)
+
+_SCRIPT_ID_LIMITATION = (
+    "V8 script IDs are local to a capture. Frames with the same source location and "
+    "no script ID cannot be distinguished."
 )
 
 
@@ -87,9 +94,7 @@ def _aggregate_cpu(
     if len(roots) != 1:
         _malformed("V8 CPU profile node tree must have exactly one root.")
 
-    identities: dict[tuple[str, str, int, int, str | None, str], dict[str, Any]] = {}
-    frame_rows: dict[str, dict[str, Any]] = {}
-    aggregates: dict[str, dict[str, int]] = {}
+    aggregates: dict[_Frame, _FrameValues] = {}
     visited: set[int] = set()
     subtree_totals: dict[int, int] = {}
     stack = [(roots[0], _Visit.ENTER)]
@@ -97,18 +102,14 @@ def _aggregate_cpu(
         node_id, phase = stack.pop()
         if phase is _Visit.AGGREGATE_CHILDREN:
             node = nodes[node_id]
-            identity = _frame_identity(node["call_frame"], request, identities)
             subtree = node["self_samples"] + sum(
                 subtree_totals[child_id] for child_id in node["children"]
             )
-            values = aggregates.setdefault(
-                identity["frame_id"], {"self": 0, "inclusive": 0, "samples": 0}
-            )
-            values["self"] += node["self_samples"]
-            values["inclusive"] += subtree
-            values["samples"] += node["self_samples"]
+            values = aggregates.setdefault(_frame(node["call_frame"]), _FrameValues())
+            values.self_value += node["self_samples"]
+            values.inclusive_value += subtree
+            values.samples += node["self_samples"]
             subtree_totals[node_id] = subtree
-            frame_rows.setdefault(identity["frame_id"], identity)
             continue
         if node_id in visited:
             _malformed("V8 CPU profile tree contains a repeated node.")
@@ -120,7 +121,7 @@ def _aggregate_cpu(
 
     if len(visited) != len(nodes):
         _malformed("V8 CPU profile contains disconnected or unreachable nodes.")
-    frames, measurements, truncated = _bounded_profile_rows(request, frame_rows, aggregates)
+    frames, measurements, truncated = _bounded_profile_rows(request, aggregates)
     return V8ProfileResult(
         profile_kind="cpu",
         node_count=len(nodes),
@@ -139,6 +140,7 @@ def _aggregate_cpu(
             "The CPU profile contains sampled stack locations; source-map resolution is not "
             "applied.",
             "V8 line and column coordinates are zero-based; -1 means unavailable.",
+            _SCRIPT_ID_LIMITATION,
             *(
                 (f"V8 hotspot rows were truncated to {request.max_rows} entries.",)
                 if truncated
@@ -151,15 +153,13 @@ def _aggregate_cpu(
 def _parse_heap(request: V8ProfileRequest) -> V8ProfileResult:  # noqa: C901 - streaming validation
     path = Path(request.artifact_path)
     _validate_profile_root(path, {"head": "start_map", "samples": "start_array"})
-    identities: dict[tuple[str, str, int, int, str | None, str], dict[str, Any]] = {}
-    frame_rows: dict[str, dict[str, Any]] = {}
-    aggregates: dict[str, dict[str, int]] = {}
+    aggregates: dict[_Frame, _FrameValues] = {}
     node_count = 0
     sample_count = 0
     total_sampled_bytes = 0
     node_ids: set[int] = set()
     samples_by_node: dict[int, tuple[int, int]] = {}
-    frames_by_node: dict[int, str] = {}
+    frames_by_node: dict[int, _FrameValues] = {}
     node_stack: list[dict[str, Any]] = []
     sample: dict[str, Any] | None = None
     with path.open("rb") as stream:
@@ -247,25 +247,21 @@ def _parse_heap(request: V8ProfileRequest) -> V8ProfileResult:  # noqa: C901 - s
                 node_ids.add(node_id)
                 if node_stack:
                     node_stack[-1]["child_total"] += self_size + current["child_total"]
-                identity = _frame_identity(call_frame, request, identities)
-                frames_by_node[node_id] = identity["frame_id"]
-                frame_rows.setdefault(identity["frame_id"], identity)
-                values = aggregates.setdefault(
-                    identity["frame_id"], {"self": 0, "inclusive": 0, "samples": 0}
-                )
-                values["self"] += self_size
-                values["inclusive"] += self_size + current["child_total"]
+                values = aggregates.setdefault(_frame(call_frame), _FrameValues())
+                frames_by_node[node_id] = values
+                values.self_value += self_size
+                values.inclusive_value += self_size + current["child_total"]
                 node_count += 1
     if node_stack or sample is not None:
         _malformed("V8 heap profile contains an incomplete object.")
     unresolved_sample_count = unresolved_sampled_bytes = 0
     for node_id, (count, sampled_bytes) in samples_by_node.items():
         if node_id in frames_by_node:
-            aggregates[frames_by_node[node_id]]["samples"] += count
+            frames_by_node[node_id].samples += count
         else:
             unresolved_sample_count += count
             unresolved_sampled_bytes += sampled_bytes
-    frames, measurements, truncated = _bounded_profile_rows(request, frame_rows, aggregates)
+    frames, measurements, truncated = _bounded_profile_rows(request, aggregates)
     return V8ProfileResult(
         profile_kind="heap",
         node_count=node_count,
@@ -286,6 +282,7 @@ def _parse_heap(request: V8ProfileRequest) -> V8ProfileResult:  # noqa: C901 - s
             "may be underrepresented.",
             "Source-map resolution is not applied by this extractor.",
             "V8 line and column coordinates are zero-based; -1 means unavailable.",
+            _SCRIPT_ID_LIMITATION,
             *(
                 (
                     f"{unresolved_sample_count} allocation samples ({unresolved_sampled_bytes} "
@@ -346,82 +343,101 @@ def _strict_int(value: Any, field: str) -> int:
     return value
 
 
-def _frame_identity(
-    call_frame: dict[str, Any],
-    request: V8ProfileRequest,
-    identities: dict[tuple[str, str, int, int, str | None, str], dict[str, Any]],
-) -> dict[str, Any]:
-    function_value = call_frame.get("functionName")
-    function = (
-        function_value if isinstance(function_value, str) and function_value else "(anonymous)"
-    )
-    url_value = call_frame.get("url")
-    url = url_value if isinstance(url_value, str) else ""
-    normalized = url
-    line = _strict_int(call_frame.get("lineNumber", -1), "line number")
-    column = _strict_int(call_frame.get("columnNumber", -1), "column number")
+@dataclass(frozen=True, slots=True)
+class _Frame:
+    function: str
+    file: str
+    line: int
+    column: int
+    script_id: str | None
+    symbolization: str = field(compare=False)
+
+    @property
+    def location(self) -> tuple[str, str, int, int]:
+        return self.function, self.file, self.line, self.column
+
+
+@dataclass(slots=True)
+class _FrameValues:
+    self_value: int = 0
+    inclusive_value: int = 0
+    samples: int = 0
+
+
+def _frame(call_frame: dict[str, Any]) -> _Frame:
+    function = call_frame.get("functionName")
+    url = call_frame.get("url")
     script_id = call_frame.get("scriptId")
-    disambiguator = (
-        f"v8-script:{script_id}"
-        if not normalized and isinstance(script_id, (str, int)) and not isinstance(script_id, bool)
-        else None
+    return _Frame(
+        function=function if isinstance(function, str) and function else "(anonymous)",
+        file=url if isinstance(url, str) else "",
+        line=_strict_int(call_frame.get("lineNumber", -1), "line number"),
+        column=_strict_int(call_frame.get("columnNumber", -1), "column number"),
+        script_id=(
+            str(script_id)
+            if isinstance(script_id, (str, int)) and not isinstance(script_id, bool)
+            else None
+        ),
+        symbolization=(
+            "complete"
+            if isinstance(function, str)
+            and function
+            and isinstance(url, str)
+            and url
+            and url != "internal"
+            and not url.startswith("node:")
+            else "partial"
+        ),
     )
-    symbolization = (
-        "complete"
-        if function_value
-        and normalized
-        and normalized != "internal"
-        and not normalized.startswith("node:")
-        else "partial"
-    )
-    key = (function, normalized, line, column, disambiguator, symbolization)
-    if cached := identities.get(key):
-        return cached
-    identity_payload: dict[str, object] = {
+
+
+def _frame_row(frame: _Frame, artifact_id: str, *, ambiguous: bool) -> dict[str, Any]:
+    location: dict[str, object] = {
         "language": "JavaScript",
-        "function": function,
-        "file": normalized,
-        "line": line,
-        "column": column,
+        "function": frame.function,
+        "file": frame.file,
+        "line": frame.line,
+        "column": frame.column,
     }
-    if disambiguator is not None:
-        identity_payload["disambiguator"] = disambiguator
-    frame_id = digest_model(identity_payload)
-    identity = {
-        "frame_id": frame_id,
-        "language": "JavaScript",
-        "function": function,
-        "module": disambiguator,
-        "file": normalized,
-        "line": line,
-        "column": column,
+    module = None
+    identity = dict(location)
+    if ambiguous or (not frame.file and frame.script_id is not None):
+        # V8 assigns script IDs within an isolate. Another capture can reuse the same ID.
+        module = f"v8-script:{frame.script_id}" if frame.script_id is not None else None
+        identity.update(artifact_id=artifact_id, disambiguator=module)
+    return {
+        **location,
+        "frame_id": digest_model(identity),
+        "module": module,
         "address": None,
         "build_id": None,
         "module_relative_address": None,
         "inline_chain_id": None,
         "source_state_id": None,
-        "artifact_id": request.artifact_id,
+        "artifact_id": artifact_id,
         "inlined": False,
-        "symbolization": symbolization,
+        "symbolization": frame.symbolization,
     }
-    identities[key] = identity
-    return identity
 
 
 def _bounded_profile_rows(
     request: V8ProfileRequest,
-    frame_rows: dict[str, dict[str, Any]],
-    aggregates: dict[str, dict[str, int]],
+    aggregates: dict[_Frame, _FrameValues],
 ) -> tuple[tuple[dict[str, Any], ...], tuple[dict[str, Any], ...], bool]:
-    measurements: list[dict[str, Any]] = [
-        {
-            "frame_id": frame_id,
-            "self_value": values["self"],
-            "inclusive_value": values["inclusive"],
-            "sample_count": values["samples"],
-        }
-        for frame_id, values in aggregates.items()
-    ]
+    script_counts = Counter(frame.location for frame in aggregates)
+    frame_rows = {}
+    measurements: list[dict[str, Any]] = []
+    for frame, values in aggregates.items():
+        row = _frame_row(frame, request.artifact_id, ambiguous=script_counts[frame.location] > 1)
+        frame_rows[row["frame_id"]] = row
+        measurements.append(
+            {
+                "frame_id": row["frame_id"],
+                "self_value": values.self_value,
+                "inclusive_value": values.inclusive_value,
+                "sample_count": values.samples,
+            }
+        )
     measurements.sort(
         key=lambda row: (
             -cast(int, row["self_value"]),
