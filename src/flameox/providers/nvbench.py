@@ -63,10 +63,8 @@ class NvbenchProvider:
                 [
                     {
                         **identity,
-                        "is_warmup": False,
-                        "value_int": None,
-                        "value_float": None,
-                        "sample_sum": float(total),
+                        "sample_sum": total.numerator,
+                        "sample_sum_denominator": total.denominator,
                         "sample_count": count,
                     }
                     for bundle in parsed

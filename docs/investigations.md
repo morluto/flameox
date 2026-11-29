@@ -71,8 +71,8 @@ owns randomized case order and repeated measurements within one request.
 
 `analyze_benchmark_scaling` is distinct from both workflows. The caller names a declared numeric benchmark
 dimension such as `elements`; Flameox groups positive measurements for each compatible benchmark
-series while retaining all non-axis dimensions, averages repeated samples at each input value,
-and fits
+series while retaining all non-axis dimensions. It pools totals and counts across trials at each
+input value before converting the mean to floating point. It then fits
 `measurement = coefficient * input ** exponent` in log space. The result reports the observed
 input range, point count, exponent, and goodness of fit. A series with fewer than two distinct
 positive input values is explicitly inconclusive rather than falling back to a generic benchmark
