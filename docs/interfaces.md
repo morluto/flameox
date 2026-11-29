@@ -179,7 +179,10 @@ names the complete requested server provider set; preparing another provider doe
 existing session bindings. No durable provider inventory, project state, or job is created.
 
 Server-import requirements are compared with the active release, its advertised extras, and
-installed dependency versions. A release missing the requested extra has unknown activation status.
+installed dependency versions. Distribution metadata, the prepared server's version output, and the
+PATH CLI advisory use Python package version equality, so equivalent spellings such as `1.2` and
+`1.2.0` identify the same release. The launcher retains its exact version pin.
+A release missing the requested extra has unknown activation status.
 `activation_status` is `ready`, `restart_required`, `unknown`, or `not_applicable`. `next_action` is
 null for ready or host-only requests. Otherwise `reconnect_mcp` explicitly says whether reconnection
 is required or conditional and tells the caller to preserve needed session analyses first. An

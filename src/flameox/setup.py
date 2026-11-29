@@ -32,6 +32,7 @@ from flameox.providers.environment import (
     MAX_PREPARATION_TIMEOUT_SECONDS,
     ProviderActivation,
     ProviderPreparation,
+    ReleaseMatch,
     SetupFailure,
     active_provider_status,
     external_provider_requirements,
@@ -253,7 +254,7 @@ def path_cli_version_advisory() -> CliVersionAdvisory | None:
     if getattr(result.process.termination, "exit_code", None) != 0:
         return None
     version = result.stdout.decode(errors="replace").strip()
-    if not version or "\n" in version or version == __version__:
+    if ReleaseMatch.for_running_release(version) is not ReleaseMatch.DIFFERENT:
         return None
     return CliVersionAdvisory(str(binding.invocation_path), version, __version__)
 

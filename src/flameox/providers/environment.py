@@ -9,6 +9,7 @@ from typing import Literal
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
+from packaging.version import Version
 
 from flameox import __version__
 from flameox.providers.availability import (
@@ -33,6 +34,19 @@ class ProviderSelectionFailure(SetupFailure):
 class ExternalRequirement:
     provider_id: str
     guidance: str
+
+
+class ReleaseMatch(StrEnum):
+    SAME = "same"
+    DIFFERENT = "different"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def for_running_release(cls, version: str | None) -> ReleaseMatch:
+        try:
+            return cls.SAME if Version(version or "") == Version(__version__) else cls.DIFFERENT
+        except ValueError:
+            return cls.UNKNOWN
 
 
 class ProviderActivation(StrEnum):
@@ -82,7 +96,7 @@ def active_provider_status(providers: list[str]) -> ProviderActivation:
     """Compare the active distribution against the complete requested release contract."""
     try:
         distribution = importlib.metadata.distribution("flameox")
-        if distribution.version != __version__:
+        if ReleaseMatch.for_running_release(distribution.version) is not ReleaseMatch.SAME:
             return ProviderActivation.UNKNOWN
         extras = {MANAGED_PROVIDER_EXTRAS[item] for item in providers}
         advertised = {
