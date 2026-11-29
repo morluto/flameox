@@ -37,5 +37,5 @@ V8_PROFILE_WORKER: WorkerDefinition[V8ProfileRequest, V8ProfileResult] = WorkerD
     request=TypeAdapter(V8ProfileRequest),
     response=TypeAdapter(V8ProfileResult),
     name="V8 profile",
-    implementation="flameox.workers.v8_profiles/v2",
+    implementation="flameox.workers.v8_profiles/v3",
 )

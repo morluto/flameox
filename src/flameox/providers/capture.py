@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
+from flameox.adapters import torch_profiler
 from flameox.runtime_contracts import (
     BenchmarkSamplesCaptureArguments,
     CaptureArguments,
@@ -38,6 +39,15 @@ class CaptureInvocation:
     # Wrapper processes cannot prove the workload's exit without a separate receipt.
     returncode_scope: Literal["workload", "collector"] = "collector"
 
+    output_directory: Path | None = None
+    support_files: tuple[tuple[Path, bytes], ...] = ()
+
+    def prepare_support(self) -> None:
+        if self.output_directory is not None:
+            self.output_directory.mkdir()
+        for path, content in self.support_files:
+            path.write_bytes(content)
+
 
 @dataclass(frozen=True, slots=True)
 class CaptureBuildRequest:
@@ -65,6 +75,7 @@ def _triton(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoca
         {**request.environment, "TRITON_CACHE_DIR": str(output), "TRITON_CACHE_AUTOTUNING": "1"},
         ((output, "triton-cache", "autotune"),),
         "workload",
+        output_directory=output,
     )
 
 
@@ -156,7 +167,11 @@ def _node_cpu(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvo
         *request.target_argv[1:],
     )
     return CaptureInvocation(
-        argv, request.environment, ((output, "cpuprofile", "cpu-profile"),), "workload"
+        argv,
+        request.environment,
+        ((output, "cpuprofile", "cpu-profile"),),
+        "workload",
+        output_directory=output,
     )
 
 
@@ -170,7 +185,11 @@ def _node_heap(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInv
         *request.target_argv[1:],
     )
     return CaptureInvocation(
-        argv, request.environment, ((output, "heapprofile", "memory-profile"),), "workload"
+        argv,
+        request.environment,
+        ((output, "heapprofile", "memory-profile"),),
+        "workload",
+        output_directory=output,
     )
 
 
@@ -201,6 +220,7 @@ def _nvbench(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoc
         request.environment,
         ((output_root, "nvbench", "benchmark"),),
         "workload",
+        output_directory=output_root,
     )
 
 
@@ -210,29 +230,17 @@ def _torch_profiler(request: CaptureBuildRequest, _: ManagedExecutable) -> Captu
     )
     output_root = request.directory / "torch-profiler"
     output = output_root / "torch-trace-cycle-0000.json"
-    config = {
-        "mode": "sdk",
-        "activities": arguments.activities,
-        "schedule": {
-            "wait": arguments.wait,
-            "warmup": arguments.warmup,
-            "active": arguments.active,
-            "repeat": 1,
-            "skip_first": arguments.skip_first,
-        },
-        "record_shapes": arguments.record_shapes,
-        "profile_memory": arguments.profile_memory,
-        "with_stack": arguments.with_stack,
-        "with_flops": arguments.with_flops,
-        "with_modules": arguments.with_modules,
-    }
     environment = {
         **request.environment,
-        "FLAMEOX_TORCH_PROFILER_CONFIG": json.dumps(config, separators=(",", ":"), sort_keys=True),
-        "FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT": str(output_root),
+        torch_profiler.CONFIG_ENV: torch_profiler.encode_config(arguments),
+        torch_profiler.OUTPUT_ROOT_ENV: str(output_root),
     }
     return CaptureInvocation(
-        tuple(request.target_argv), environment, ((output, "pytorch", "trace"),), "workload"
+        tuple(request.target_argv),
+        environment,
+        ((output, "pytorch", "trace"),),
+        "workload",
+        output_directory=output_root,
     )
 
 
@@ -352,7 +360,12 @@ def _rocprof(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoc
         "--",
         *request.target_argv,
     )
-    return CaptureInvocation(argv, request.environment, ((output, "rocprof-pftrace", "trace"),))
+    return CaptureInvocation(
+        argv,
+        request.environment,
+        ((output, "rocprof-pftrace", "trace"),),
+        output_directory=output_root,
+    )
 
 
 def _xctrace(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvocation:
@@ -381,7 +394,8 @@ def _coverage(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvo
             "coverage capture requires a Python interpreter followed by a script or -m",
         )
     output = request.directory / ".coverage"
-    options = ["--data-file", str(output), "--rcfile", str(request.directory / "coverage.ini")]
+    config = request.directory / "coverage.ini"
+    options = ["--data-file", str(output), "--rcfile", str(config)]
     if arguments.branch:
         options.append("--branch")
     for name, values in (
@@ -399,7 +413,12 @@ def _coverage(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvo
         *options,
         *request.target_argv[1:],
     )
-    return CaptureInvocation(argv, request.environment, ((output, "coverage", "coverage"),))
+    return CaptureInvocation(
+        argv,
+        request.environment,
+        ((output, "coverage", "coverage"),),
+        support_files=((config, b"[run]\n"),),
+    )
 
 
 def _observations(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvocation:
@@ -474,21 +493,6 @@ def build_capture_invocation(
     return builder(
         CaptureBuildRequest(target_argv, environment, arguments, directory), managed_executable
     )
-
-
-def materialize_capture_support(provider_id: str, directory: Path) -> None:
-    child_directory = {
-        "node-cpu-profile": "cpu-profiles",
-        "node-heap-profile": "heap-profiles",
-        "nvbench": "nvbench",
-        "torch-profiler": "torch-profiler",
-        "triton": "triton-cache",
-        "rocprofv3": "rocprof",
-    }.get(provider_id)
-    if child_directory is not None:
-        (directory / child_directory).mkdir()
-    if provider_id == "coverage":
-        (directory / "coverage.ini").write_text("[run]\n")
 
 
 def resolve_capture_artifacts(

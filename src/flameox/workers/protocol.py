@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ from typing import Annotated, Literal, cast
 
 from pydantic import AfterValidator, Field, JsonValue, TypeAdapter, ValidationError
 
+from flameox.canonical import unique_json_object
 from flameox.filesystem import read_regular_bytes
 from flameox.models import ContractModel
 from flameox.paths import normalized_relative_path
@@ -129,6 +131,14 @@ def worker_failure_error_code(kind: WorkerFailureKind) -> ErrorCode:
     return _FAILURE_ERROR_CODES[kind]
 
 
+def decode_worker_envelope[T](raw: bytes, validate_json: Callable[[bytes], T]) -> T:
+    # Let the wire schema enforce its JSON syntax and nesting limits before checking
+    # the original object members, which its typed result no longer distinguishes.
+    envelope = validate_json(raw)
+    json.loads(raw, object_pairs_hook=unique_json_object, parse_int=str)
+    return envelope
+
+
 def run_typed_worker[RequestT, ResponseT](
     application: WorkerApplication[RequestT, ResponseT],
 ) -> int:
@@ -139,8 +149,8 @@ def run_typed_worker[RequestT, ResponseT](
     arguments = parser.parse_args()
     try:
         raw = read_regular_bytes(arguments.request, max_bytes=_MAX_REQUEST_BYTES)
-        envelope = WorkerRequestEnvelope.model_validate_json(raw)
-    except (OSError, ValidationError, ValueError):
+        envelope = decode_worker_envelope(raw, WorkerRequestEnvelope.model_validate_json)
+    except (OSError, ValueError, RecursionError):
         return 2
     if envelope.operation is not application.definition.operation:
         return 2

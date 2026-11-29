@@ -119,6 +119,9 @@ Each operation declaration also owns its accepted source cardinality. The named 
 schema carries that exact range before resolving paths or starting capture. Single-artifact
 summaries require exactly one source, comparison operations require at least two, and only
 intentional aggregations accept a larger bounded collection.
+CPU and allocation rankings accept multiple sources only for V8 CPU and heap profiles,
+respectively. An explicit conflicting format fails before file access. Omitted formats and
+preserved evidence selectors are checked when resolved.
 
 Operation-specific fields appear directly at the tool's top level, defaulting according to the
 shared operation model. An operation may require fields such as the start and end bounds for
@@ -179,10 +182,16 @@ names the complete requested server provider set; preparing another provider doe
 existing session bindings. No durable provider inventory, project state, or job is created.
 
 Server-import requirements are compared with the active release, its advertised extras, and
-installed dependency versions. A release missing the requested extra has unknown activation status.
+installed dependency versions. Distribution metadata, the prepared server's version output, and the
+PATH CLI advisory use Python package version equality, so equivalent spellings such as `1.2` and
+`1.2.0` identify the same release. The launcher retains its exact version pin.
+A release missing the requested extra has unknown activation status. If an installed dependency
+reports a missing or malformed version, readiness remains unknown unless another required
+dependency is known to be missing or incompatible.
 `activation_status` is `ready`, `restart_required`, `unknown`, or `not_applicable`. `next_action` is
 null for ready or host-only requests. Otherwise `reconnect_mcp` explicitly says whether reconnection
-is required or conditional and tells the caller to preserve needed session analyses first. An
+is required or conditional and tells the caller to preserve needed session analyses first. The launcher
+retains the current server’s startup ceilings when changing its provider environment. An
 unknown identity does not establish a required restart. A prepared server environment is verified
 with its version command; preparation does not replace active imports.
 
@@ -218,6 +227,9 @@ released at exit. Scratch can be released immediately after preserved evidence i
 A changed input cannot reuse a continuation. Preview `offset` counts logical rows: text lines, JSONL
 records, CSV data records, Parquet records, and projected JSON entries. Parquet map values appear as ordered arrays of
 key/value pairs, preserving repeated keys and null values.
+Parquet times of day and timestamps stored at nanosecond precision retain all nine fractional
+digits in generic previews and Nsight table rows. A timezone-aware timestamp includes its offset.
+Nanosecond durations use signed decimal strings counting nanoseconds. Null durations remain null.
 
 For oversized text lines, `preview_artifact` accepts the top-level
 `text_fragment_chars` field (1–4,096 decoded characters per fragment). It requires text sources,
@@ -245,6 +257,10 @@ Decoded offsets must be integers within the available bounded population. Negati
 offsets at or beyond the end fail with `INVALID_INPUT`; they never use Python slicing semantics or
 produce empty complete evidence.
 
+A missing native stack or partial source document can leave coverage incomplete after all
+available rows were returned. In that case `truncation` and `continuation` are both null, and
+`limitations` identifies the missing evidence.
+
 Projection providers may expose a bounded prefix when their native reader cannot
 resume safely. Such results keep `coverage.complete=false`, identify
 `truncation.reason=provider_limit`, and do not emit a continuation after the last
@@ -259,12 +275,14 @@ cyclic paths and malformed preview artifacts produce typed failures. `--format` 
 path inputs; combining it with `--evidence` is rejected because preserved sources retain their format.
 
 Requests may lower analysis row limits, decoder timeout and RSS limits, process-output limits, and
-durable-provenance limits. Durable provenance includes captured argv and execution metadata.
-Requests cannot raise server limits.
+durable-provenance limits. Before starting a workload, capture budgets for the terminal receipt
+of each scheduled execution, including its command, console metadata, and any semantic oracle.
+Diagnostic text uses the remaining space. Requests cannot raise server limits.
 
 `query_evidence` returns 1-200 manifests per page. Its cursor is bound to both the immutable
 inventory snapshot and the original filters; callers resume by repeating those filters unchanged.
-Creation bounds accept timezone-aware RFC3339 timestamps exactly representable in microseconds.
+Creation bounds accept timezone-aware RFC3339 timestamps exactly representable in microseconds. Their UTC instants determine the order, including
+when local clocks repeat an hour.
 The upper bound must be at least the lower bound. Advertised JSON Schema types are enforced before execution, including rejection of
 numeric strings and booleans for integer fields, except the explicit decimal-string form of
 trace-window bounds. Integral JSON numbers such as `2.0` remain valid.
@@ -371,7 +389,9 @@ budget without changing decoder protection. Unspecified analysis limits retain
 their defaults and hard contract
 maxima still apply. MCP tools accept `limits` to lower these ceilings and `page_size` to lower the
 row bound. A rejected request receives all exceeded ceilings in one `details.safe_retry` mapping.
-Raising a server ceiling requires restart or reconnect with new `--limits`.
+Raising a server ceiling requires restart or reconnect with new `--limits`. Embedded servers and
+runtimes capture their startup ceilings at construction. Python callers can edit the supplied
+`RequestLimits` or a copy read from `runtime.limits` for a new instance.
 No workspace configuration is created.
 Paginated `flameox evidence query` output also carries an executable `next_page.argv` with the
 original filters, page size, and snapshot-bound cursor.
@@ -394,9 +414,12 @@ Relative override paths are relative to the setup/update working directory. Thes
 the selected user configuration; they do not establish whether project or administrator policy
 overrides that registration in a running client.
 OpenCode JSON/JSONC files retain their comments and unrelated settings while setup creates or
-updates the `mcp.flameox` entry. Ambiguous duplicate JSON or JSONC keys and configuration nesting beyond
+updates the `mcp.flameox` entry. OpenCode JSONC accepts JSON5 whitespace, including U+FEFF between
+tokens. Ambiguous duplicate JSON or JSONC keys and configuration nesting beyond
 parser limits are rejected before provider preparation or writes. Setup and update also validate
-the saved Flameox environment during planning, including dry runs. Names must be nonempty strings
+the saved Flameox environment during planning, including dry runs. Escaped Unicode characters in environment names
+and values have the same meaning as their literal spellings. Unpaired surrogates and duplicate
+names are rejected. Names must be nonempty strings
 without `=` or NUL and values must be strings without NUL. This validation reports the configuration
 path and omits the environment values.
 `--timeout-seconds` accepts 1 through 3,600 and defaults to 1,800. Resolver,
@@ -430,10 +453,13 @@ Named-index uv password/token environment variables cannot pass the broker's cre
 update rejects them explicitly with manual update guidance before changing pins.
 
 Setup and updated launchers disable implicit uv configuration and source overrides, so project
-`uv.toml` files cannot change their package resolution. Custom launcher commands are rejected with
-manual setup guidance. Provider extras, client environment, disabled state, server limits, unrelated settings, and TOML/JSONC
+`uv.toml` files cannot change their package resolution. Update recognizes the setup launcher ending
+in `flameox mcp serve` with one optional `--limits JSON` or `--limits=JSON`. Before release lookup
+or preparation it validates the startup limits, including unique fields, and rejects custom arguments.
+Provider extras, client environment, disabled state, server limits, unrelated settings, and TOML/JSONC
 comments are retained. Preparation failure leaves all client configurations unchanged; publication
-checks for intervening configuration edits and replaces each file atomically. Multiple client
+checks for intervening configuration edits and replaces each file atomically. If selected clients
+need different changes to the same file, select one at a time or use distinct configuration files. Multiple client
 files are not one transaction: a later write failure can leave earlier clients updated.
 Changed clients must restart or reconnect; running sessions continue on their current release.
 

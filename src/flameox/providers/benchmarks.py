@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-import math
+import sys
 from collections.abc import Mapping, Sequence
+from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from flameox.benchmark_samples import benchmark_series_identity
 from flameox.canonical import canonical_identity_bytes
@@ -141,21 +142,18 @@ class BenchmarkProvider:
         projection_arguments = (
             compare_arguments if compare_arguments is not None else scaling_arguments
         )
+        projection: Literal["samples", "comparison", "scaling"] = "samples"
+        if compare_arguments is not None:
+            projection = "comparison"
+        elif scaling_arguments is not None:
+            projection = "scaling"
         parsed = [
             self.harness.run_typed_sync(
                 BENCHMARK_SAMPLES_WORKER,
                 BenchmarkSamplesWorkerRequest(
                     artifact_path=str(path),
-                    max_rows=(
-                        _MAX_AGGREGATE_SERIES
-                        if compare_arguments is not None or scaling_arguments is not None
-                        else max_rows
-                    ),
-                    projection=(
-                        "series"
-                        if compare_arguments is not None or scaling_arguments is not None
-                        else "samples"
-                    ),
+                    max_rows=_MAX_AGGREGATE_SERIES if projection != "samples" else max_rows,
+                    projection=projection,
                     metric=(
                         projection_arguments.get("metric")
                         if projection_arguments is not None
@@ -238,55 +236,30 @@ class BenchmarkProvider:
         provider_id: str,
         provider_version: str,
     ) -> ProviderAnalysis:
-        if len(row_sets) < 2:
-            raise ProviderFailure("INVALID_INPUT", "compare_benchmarks requires at least 2 inputs")
-        baseline_index = int(arguments.get("baseline_index", 0))
-        if baseline_index >= len(row_sets):
-            raise ProviderFailure("INVALID_INPUT", "baseline_index does not select an input")
-        requested_metric = arguments.get("metric")
         series: list[AggregateSeries] = []
         for rows in row_sets:
             values: AggregateSeries = {}
             for row in rows:
-                if row["is_warmup"]:
-                    continue
-                identity = benchmark_series_identity(row)
-                if requested_metric is not None and identity["benchmark"] != requested_metric:
-                    continue
                 if row.get("sample_sum_overflow") is True:
                     raise ProviderFailure(
                         "LIMIT_EXCEEDED",
                         "Benchmark comparison sample sum exceeds finite numeric range.",
                     )
-                sample_sum = row.get("sample_sum")
-                sample_count = row.get("sample_count")
-                value = (
-                    (row["value_int"] if row["value_int"] is not None else row["value_float"])
-                    if sample_sum is None
-                    else sample_sum
+                identity = benchmark_series_identity(row)
+                key = canonical_identity_bytes(identity)
+                _identity, prior_sum, prior_count = values.setdefault(key, (identity, 0, 0))
+                subtotal = row["sample_sum"]
+                if "sample_sum_denominator" in row:
+                    subtotal = Fraction(subtotal, row["sample_sum_denominator"])
+                values[key] = identity, prior_sum + subtotal, prior_count + row["sample_count"]
+            if any(
+                not -sys.float_info.max <= total <= sys.float_info.max
+                for _identity, total, _count in values.values()
+            ):
+                raise ProviderFailure(
+                    "LIMIT_EXCEEDED",
+                    "Benchmark comparison sample sum exceeds finite numeric range.",
                 )
-                count = sample_count if sample_sum is not None else 1
-                if (
-                    isinstance(value, int | float)
-                    and not isinstance(value, bool)
-                    and isinstance(count, int)
-                    and not isinstance(count, bool)
-                    and count > 0
-                ):
-                    key = canonical_identity_bytes(identity)
-                    _identity, total, prior_count = values.get(key, (identity, 0, 0))
-                    try:
-                        aggregate_total = total + value
-                        finite = math.isfinite(aggregate_total)
-                    except OverflowError as error:
-                        raise ProviderFailure(
-                            "LIMIT_EXCEEDED", "Benchmark comparison exceeds finite numeric range."
-                        ) from error
-                    if not finite:
-                        raise ProviderFailure(
-                            "LIMIT_EXCEEDED", "Benchmark comparison exceeds finite numeric range."
-                        )
-                    values[key] = identity, aggregate_total, prior_count + count
             series.append(values)
         return compare_series(
             series,

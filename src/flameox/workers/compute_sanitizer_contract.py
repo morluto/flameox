@@ -18,13 +18,16 @@ class ComputeSanitizerWorkerResult(ContractModel):
     records: tuple[dict[str, JsonValue], ...]
     classifications: dict[str, Annotated[int, Field(ge=0)]] = Field(max_length=128)
     limitations: tuple[str, ...] = Field(default=(), max_length=1_024)
-    truncated: bool
     frames_truncated: bool
 
     @model_validator(mode="after")
     def classifications_count_records(self) -> ComputeSanitizerWorkerResult:
-        if sum(self.classifications.values()) != len(self.records):
-            raise ValueError("classification counts must partition records")
+        remaining = self.classifications.copy()
+        for row in self.records:
+            name = row.get("classification")
+            if not isinstance(name, str) or remaining.get(name, 0) == 0:
+                raise ValueError("retained classifications must be covered by the population")
+            remaining[name] -= 1
         return self
 
 
@@ -34,5 +37,5 @@ COMPUTE_SANITIZER_WORKER = WorkerDefinition(
     request=TypeAdapter(ComputeSanitizerWorkerRequest),
     response=TypeAdapter(ComputeSanitizerWorkerResult),
     name="Compute Sanitizer",
-    implementation="flameox.workers.compute_sanitizer/v1",
+    implementation="flameox.workers.compute_sanitizer/v2",
 )
