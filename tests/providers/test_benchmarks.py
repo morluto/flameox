@@ -437,9 +437,10 @@ def test_scaling_pools_positive_samples_before_converting_the_axis_mean(
         }
         one = {**template, "dimensions": {"N": "1"}}
         two = {**template, "dimensions": {"N": "2"}, "samples": [expected]}
-        rest_samples = [rest] * small_count
-        pooled = [[{**one, "samples": [first, *rest_samples]}, two]]
-        split = [[{**one, "samples": [first]}], [{**one, "samples": rest_samples}, two]]
+        rest_samples = [rest] * small_count + [0] * small_count
+        missing = {**template, "samples": [0, 1, 2]}
+        pooled = [[{**one, "samples": [first, *rest_samples]}, two, missing]]
+        split = [[{**one, "samples": [first]}], [{**one, "samples": rest_samples}, two, missing]]
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
             for bundles in (pooled, split):
@@ -464,6 +465,10 @@ def test_scaling_pools_positive_samples_before_converting_the_axis_mean(
                 assert result["coverage"]["complete"] is True
                 assert (
                     result["blocks"][0]["values"]["scaling_status"] == row["status"] == "estimated"
+                )
+                assert any(
+                    item.startswith(f"{small_count + 3} measurement(s) lacked")
+                    for item in result["limitations"]
                 )
                 assert row["point_count"] == 2
                 assert row["dimensions"] == {
@@ -671,7 +676,7 @@ def test_benchmark_scaling_reports_inconclusive_without_declared_dimension_value
     assert result["blocks"][0]["values"]["scaling_status"] == "inconclusive"
     assert result["blocks"][1]["rows"][0]["status"] == "inconclusive"
     assert result["blocks"][1]["rows"][0]["exponent"] is None
-    assert any("numeric 'elements'" in item for item in result["limitations"])
+    assert any(item.startswith("2 measurement(s) lacked") for item in result["limitations"])
 
 
 @pytest.mark.process
