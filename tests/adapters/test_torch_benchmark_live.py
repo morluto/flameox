@@ -1,9 +1,18 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
+import os
+import time
+from collections import Counter
+from multiprocessing.synchronize import Barrier
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from flameox.sdk import torch_benchmark
 
@@ -48,6 +57,154 @@ def test_invalid_benchmark_never_invokes_the_workload(
     assert not output.exists()
 
 
+def test_torch_benchmark_preserves_ambiguous_existing_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "samples.json"
+    monkeypatch.setenv("FLAMEOX_BENCHMARK_OUTPUT", str(output))
+    monkeypatch.setenv(
+        "FLAMEOX_TORCH_BENCHMARK_CONFIG", '{"min_run_time_seconds":0.002,"max_samples":1}'
+    )
+    torch_benchmark("first", lambda: None)
+    ambiguous = output.read_bytes().replace(b'"samples":', b'"samples": [202], "samples":')
+    output.write_bytes(ambiguous)
+
+    with pytest.raises(RuntimeError, match="not a valid benchmark document"):
+        torch_benchmark("second", lambda: None)
+
+    assert output.read_bytes() == ambiguous
+
+
+@settings(max_examples=4, deadline=None)
+@given(samples=st.integers(1, 8), threads=st.integers(1, 3))
+@example(samples=2, threads=1)
+def test_sdk_applies_integral_json_benchmark_controls(samples: int, threads: int) -> None:
+    torch = pytest.importorskip("torch")
+    observed_threads: set[int] = set()
+
+    def workload() -> None:
+        observed_threads.add(torch.get_num_threads())
+
+    with TemporaryDirectory() as directory:
+        output = Path(directory) / "samples.json"
+        config = {
+            "min_run_time_seconds": 0.01,
+            "max_samples": float(samples),
+            "num_threads": float(threads),
+        }
+        with patch.dict(
+            os.environ,
+            {
+                "FLAMEOX_BENCHMARK_OUTPUT": str(output),
+                "FLAMEOX_TORCH_BENCHMARK_CONFIG": json.dumps(config),
+            },
+        ):
+            torch_benchmark("host", workload)
+        (host,) = json.loads(output.read_bytes())["benchmarks"]
+    assert host["intra_op_threads"] == threads
+    assert observed_threads == {threads}
+    assert host["measurement_clock"] == "host_monotonic"
+    assert host["synchronization"] == (
+        "device_synchronize" if torch.accelerator.is_available() else "not_required"
+    )
+    assert 1 <= len(host["samples"]) <= samples
+
+
+def test_host_samples_include_work_completed_at_the_accelerator_barrier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    output = tmp_path / "samples.json"
+    monkeypatch.setenv("FLAMEOX_BENCHMARK_OUTPUT", str(output))
+    monkeypatch.setenv("FLAMEOX_TORCH_BENCHMARK_CONFIG", '{"min_run_time_seconds":0.001}')
+    # Each invocation queues one second of device work on a deterministic clock.
+    # Timer's real calibration and sampling run normally, without a wall-clock sleep.
+    queued = completed = 0
+    monotonic = time.perf_counter
+
+    def enqueue() -> None:
+        nonlocal queued
+        queued += 1
+
+    def synchronize() -> None:
+        nonlocal queued, completed
+        completed += queued
+        queued = 0
+
+    def read_clock() -> float:
+        assert queued == 0
+        return monotonic() + completed
+
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "synchronize", synchronize)
+    monkeypatch.setattr(time, "perf_counter", read_clock)
+    torch_benchmark("queued_work", enqueue)
+    (series,) = json.loads(output.read_bytes())["benchmarks"]
+    assert completed > 0 and queued == 0
+    assert series["synchronization"] == "device_synchronize"
+    assert min(series["samples"]) >= 1_000_000_000
+
+
+@pytest.mark.parametrize("backend", ["cuda", "hip"])
+def test_event_series_uses_the_active_backend_and_requested_threads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    torch = pytest.importorskip("torch")
+    output = tmp_path / "samples.json"
+    prior = torch.get_num_threads()
+    threads = 2 if prior == 1 else 1
+    monkeypatch.setenv("FLAMEOX_BENCHMARK_OUTPUT", str(output))
+    monkeypatch.setenv(
+        "FLAMEOX_TORCH_BENCHMARK_CONFIG",
+        json.dumps(
+            {
+                "cuda_event_timing": True,
+                "min_run_time_seconds": 0.001,
+                "num_threads": threads,
+                "max_samples": 1,
+            }
+        ),
+    )
+
+    # ROCm and CUDA share the torch.cuda event API. Supply only the device side
+    # so the real Timer and thread-setting behavior also run on CPU-only hosts.
+    class Event:
+        def __init__(self, *, enable_timing: bool) -> None:
+            pass
+
+        def record(self) -> None:
+            pass
+
+        def elapsed_time(self, end: Event) -> float:
+            return 0.125
+
+    monkeypatch.setattr(torch.version, "hip", "6.0" if backend == "hip" else None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    seen: set[int] = set()
+    torch_benchmark("op", lambda: seen.add(torch.get_num_threads()))
+    host, device = json.loads(output.read_bytes())["benchmarks"]
+    assert seen == {threads}
+    assert torch.get_num_threads() == prior
+    assert host["intra_op_threads"] == device["intra_op_threads"] == threads
+    assert device["measurement_clock"] == f"{backend}_event"
+    assert device["name"] == f"op.{backend}_event"
+    assert device["device"]["type"] == backend
+
+    def elapsed_failure(self: Event, other: Event) -> float:
+        raise RuntimeError("event timing failed")
+
+    saved = output.read_bytes()
+    monkeypatch.setattr(Event, "elapsed_time", elapsed_failure)
+    with pytest.raises(RuntimeError, match="event timing failed"):
+        torch_benchmark("interrupted", lambda: None)
+    assert torch.get_num_threads() == prior
+    assert output.read_bytes() == saved
+
+
 def test_torch_benchmark_records_distinct_host_and_cuda_event_series(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -73,6 +230,8 @@ def test_torch_benchmark_records_distinct_host_and_cuda_event_series(
         ),
     )
 
+    prior_threads = torch.get_num_threads()
+    observed_threads: set[int] = set()
     device_index = torch.cuda.current_device()
     device = torch.device("cuda", device_index)
     with torch.cuda.device(device):
@@ -81,9 +240,11 @@ def test_torch_benchmark_records_distinct_host_and_cuda_event_series(
         result = torch.empty((256, 256), device=device)
 
         def operation() -> None:
+            observed_threads.add(torch.get_num_threads())
             torch.mm(left, right, out=result)
 
         operation()
+        observed_threads.clear()
         torch.cuda.synchronize()
         expected_stream = str(torch.cuda.current_stream().cuda_stream)
 
@@ -99,19 +260,23 @@ def test_torch_benchmark_records_distinct_host_and_cuda_event_series(
     assert len(document["benchmarks"]) == 2
 
     host, cuda_event = document["benchmarks"]
+    assert observed_threads == {1}
+    assert torch.get_num_threads() == prior_threads
+    assert host["intra_op_threads"] == cuda_event["intra_op_threads"] == 1
     assert host["name"] == "cuda.matmul"
     assert host["measurement_clock"] == "host_monotonic"
     assert host["synchronization"] == "device_synchronize"
     assert host["scope"] == "operator"
     assert host["device"] is None
 
-    assert cuda_event["name"] == "cuda.matmul.cuda_event"
-    assert cuda_event["measurement_clock"] == "cuda_event"
+    backend = "hip" if torch.version.hip else "cuda"
+    assert cuda_event["name"] == f"cuda.matmul.{backend}_event"
+    assert cuda_event["measurement_clock"] == f"{backend}_event"
     assert cuda_event["synchronization"] == "device_synchronize"
     assert cuda_event["scope"] == "device"
     assert cuda_event["loop_count"] == 1
     assert cuda_event["device"] == {
-        "type": "cuda",
+        "type": backend,
         "index": device_index,
         "stream": expected_stream,
     }
@@ -122,3 +287,68 @@ def test_torch_benchmark_records_distinct_host_and_cuda_event_series(
         assert series["dimensions"] == {"shape": "256x256", "dtype": "float32"}
     assert all(sample >= 0 for sample in host["samples"])
     assert all(sample > 0 for sample in cuda_event["samples"])
+
+
+def _record_on_cpu(name: str, start: Barrier) -> None:
+    from torch.utils.benchmark import Timer
+
+    Timer(stmt="None").blocked_autorange(min_run_time=0.002)
+    start.wait(timeout=45)
+    torch_benchmark(name, lambda: None)
+
+
+@pytest.mark.process
+def test_concurrent_torch_benchmarks_retain_each_observation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    output = tmp_path / "samples.json"
+    monkeypatch.setenv("FLAMEOX_BENCHMARK_OUTPUT", str(output))
+    monkeypatch.setenv(
+        "FLAMEOX_TORCH_BENCHMARK_CONFIG", '{"min_run_time_seconds":0.002,"max_samples":1}'
+    )
+    # A populated document exercises the read/append/replace path for both writers.
+    output.write_text(
+        json.dumps(
+            {
+                "schema_version": "flameox.benchmark-samples.v1",
+                "producer": "torch.utils.benchmark",
+                "producer_version": str(torch.__version__),
+                "benchmarks": [
+                    {
+                        "name": "existing",
+                        "unit": "ns",
+                        "measurement_clock": "cuda_event",
+                        "synchronization": "device_synchronize",
+                        "samples": [7] * 120_000,
+                    }
+                ],
+            }
+        )
+    )
+    context = multiprocessing.get_context("spawn")
+    start = context.Barrier(2)
+    writers = [
+        context.Process(target=_record_on_cpu, args=(name, start)) for name in ("left", "right")
+    ]
+    try:
+        for writer in writers:
+            writer.start()
+        for writer in writers:
+            writer.join(timeout=50)
+            assert writer.exitcode == 0
+    finally:
+        for writer in writers:
+            if writer.is_alive():
+                writer.kill()
+                writer.join()
+    published = output.read_bytes()
+    series = json.loads(published)["benchmarks"]
+    assert Counter(item["name"] for item in series) == {"existing": 1, "left": 1, "right": 1}
+    assert series[0]["samples"] == [7] * 120_000
+    with pytest.raises(ValueError, match="timing clocks or synchronization"):
+        torch_benchmark("existing", lambda: None)
+    assert output.read_bytes() == published
+    torch_benchmark("right", lambda: None)
+    names = [item["name"] for item in json.loads(output.read_bytes())["benchmarks"]]
+    assert Counter(names) == {"existing": 1, "left": 1, "right": 2}

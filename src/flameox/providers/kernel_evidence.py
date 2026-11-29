@@ -8,9 +8,14 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from statistics import mean
-from typing import Any, cast
+from typing import Any, Literal, cast
 
-from flameox.canonical import canonical_identity_bytes, content_id
+from flameox.canonical import (
+    canonical_identity_bytes,
+    content_id,
+    finite_json_float,
+    unique_json_object,
+)
 from flameox.filesystem import open_binary, read_regular_bytes
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.providers.kernel_verdicts import KernelContradictions
@@ -23,15 +28,40 @@ _MAX_CASES = 100_000
 _MAX_OUTPUTS_PER_CASE = 128
 _MAX_METRICS_PER_OUTPUT = 32
 _MAX_FAILURES_PER_OUTPUT = 32
+_MAX_TRITON_REASON_EXAMPLES = 4
 _MAX_TRITON_EVENTS = 100_000
 _MAX_TRITON_CANDIDATES = 64
+
+
+type _KernelValue = int | float | Literal["positive_infinity"] | None
 
 
 @dataclass(frozen=True, slots=True)
 class _KernelMeasurement:
     identity: dict[str, Any]
-    value: int | float
+    value: _KernelValue
     status: str
+
+    def changes_from(self, baseline: _KernelMeasurement) -> tuple[int | float | None, float | None]:
+        value, previous = self.value, baseline.value
+        if not isinstance(value, int | float) or not isinstance(previous, int | float):
+            return None, None
+        try:
+            if isinstance(value, int) and isinstance(previous, int):
+                return value - previous, value / previous if previous else None
+            # Preserve native integer precision in mixed arithmetic until final projection.
+            left, right = Fraction(value), Fraction(previous)
+            delta = left - right
+            projected = (
+                delta.numerator
+                if delta.denominator == 1 and (isinstance(value, int) or isinstance(previous, int))
+                else float(delta)
+            )
+            return projected, float(left / right) if right else None
+        except OverflowError as error:
+            raise ProviderFailure(
+                "LIMIT_EXCEEDED", "Kernel comparison exceeds finite numeric bounds"
+            ) from error
 
 
 class KernelEvidenceProvider:
@@ -71,7 +101,12 @@ class KernelEvidenceProvider:
         try:
             if path.stat().st_size > _MAX_KERNEL_BYTES:
                 raise ProviderFailure("LIMIT_EXCEEDED", "Kernel validation document exceeds 64 MiB")
-            value = json.loads(read_regular_bytes(path, max_bytes=_MAX_KERNEL_BYTES))
+            value = json.loads(
+                read_regular_bytes(path, max_bytes=_MAX_KERNEL_BYTES),
+                object_pairs_hook=unique_json_object,
+                parse_float=finite_json_float,
+                parse_constant=finite_json_float,
+            )
         except ProviderFailure:
             raise
         except (OSError, ValueError, RecursionError) as error:
@@ -85,13 +120,15 @@ class KernelEvidenceProvider:
                 "Kernel validation schema must be flameox.kernel-validation.v2",
             )
         _status(document.get("status"), "Kernel validation status")
-        cases = document.get("cases")
-        if not isinstance(cases, list) or len(cases) > _MAX_CASES:
-            raise ProviderFailure("LIMIT_EXCEEDED", "Kernel validation case count is invalid")
+        _bounded_list(document.get("cases"), "cases", _MAX_CASES)
         if "coverage_complete" in document and not isinstance(document["coverage_complete"], bool):
             raise ProviderFailure(
                 "DECODE_FAILURE", "Kernel validation coverage_complete must be a boolean"
             )
+        document["limitations"] = [
+            _text(item, "limitations")
+            for item in _bounded_list(document.get("limitations", []), "limitations", 100)
+        ]
         document.setdefault("coverage_complete", False)
         return document
 
@@ -119,9 +156,7 @@ class KernelEvidenceProvider:
             contradictions.check_child(
                 f"{case_path}.status", document["status"], status, "document_pass"
             )
-            outputs = case.get("outputs")
-            if not isinstance(outputs, list) or len(outputs) > _MAX_OUTPUTS_PER_CASE:
-                raise ProviderFailure("LIMIT_EXCEEDED", "Kernel validation output count is invalid")
+            outputs = _bounded_list(case.get("outputs"), "outputs", _MAX_OUTPUTS_PER_CASE)
             if not outputs:
                 append(
                     {
@@ -153,14 +188,14 @@ class KernelEvidenceProvider:
                     )
                 ):
                     raise ProviderFailure("DECODE_FAILURE", "Kernel output shape is invalid")
-                metrics = output.get("metrics", [])
-                failures = output.get("representative_failures", [])
-                if not isinstance(metrics, list) or len(metrics) > _MAX_METRICS_PER_OUTPUT:
-                    raise ProviderFailure("LIMIT_EXCEEDED", "Kernel metric count is invalid")
-                if not isinstance(failures, list) or len(failures) > _MAX_FAILURES_PER_OUTPUT:
-                    raise ProviderFailure(
-                        "LIMIT_EXCEEDED", "Kernel failure witness count is invalid"
-                    )
+                metrics = _bounded_list(
+                    output.get("metrics", []), "metrics", _MAX_METRICS_PER_OUTPUT
+                )
+                failures = _bounded_list(
+                    output.get("representative_failures", []),
+                    "representative_failures",
+                    _MAX_FAILURES_PER_OUTPUT,
+                )
                 output_identity = canonical_identity_bytes(
                     {"name": output_name, "dtype": output_dtype, "shape": shape}
                 )
@@ -244,7 +279,7 @@ class KernelEvidenceProvider:
 
     def _summarize_kernel(self, document: Mapping[str, Any], *, max_rows: int) -> ProviderAnalysis:
         rows, contradictions = self._kernel_rows(document)
-        limitations = _string_list(document.get("limitations", []), "limitations", maximum=100)
+        limitations = document["limitations"]
         if contradictions.count:
             limitations = [
                 *limitations,
@@ -272,6 +307,7 @@ class KernelEvidenceProvider:
             ],
             rows_observed=len(rows),
             complete=len(rows) <= max_rows,
+            source_complete=document["coverage_complete"],
             limitations=limitations,
         )
 
@@ -314,12 +350,10 @@ class KernelEvidenceProvider:
                 }
                 if requested_metric is not None and identity["metric"] != requested_metric:
                     continue
-                value = row["value"]
-                if isinstance(value, int | float) and not isinstance(value, bool):
-                    key = canonical_identity_bytes(
-                        {**identity, "threshold": _threshold_identity(row["threshold"])}
-                    )
-                    values[key] = _KernelMeasurement(identity, value, row["metric_status"])
+                key = canonical_identity_bytes(
+                    {**identity, "threshold": _threshold_identity(row["threshold"])}
+                )
+                values[key] = _KernelMeasurement(identity, row["value"], row["metric_status"])
             series.append(values)
         common = set(series[baseline_index])
         for values in series:
@@ -327,26 +361,16 @@ class KernelEvidenceProvider:
         all_identities = set().union(*(set(values) for values in series))
         unmatched = all_identities.difference(common)
         rows: list[dict[str, Any]] = []
+        unavailable_pairs = 0
         for key in sorted(common):
             baseline = series[baseline_index][key]
             for input_index, values in enumerate(series):
                 if input_index == baseline_index:
                     continue
                 candidate = values[key]
-                # Mixed arithmetic coerces the integer before subtraction. Compute from
-                # the native values and round only the final floating-point projection.
-                try:
-                    if isinstance(candidate.value, int) and isinstance(baseline.value, int):
-                        delta: int | float = candidate.value - baseline.value
-                        ratio = candidate.value / baseline.value if baseline.value else None
-                    else:
-                        left, right = Fraction(candidate.value), Fraction(baseline.value)
-                        delta = float(left - right)
-                        ratio = float(left / right) if right else None
-                except OverflowError as error:
-                    raise ProviderFailure(
-                        "LIMIT_EXCEEDED", "Kernel comparison exceeds finite numeric bounds"
-                    ) from error
+                delta, ratio = candidate.changes_from(baseline)
+                if delta is None:
+                    unavailable_pairs += 1
                 if len(rows) >= max_rows:
                     continue
                 rows.append(
@@ -363,6 +387,7 @@ class KernelEvidenceProvider:
                     }
                 )
         observed = len(common) * (len(series) - 1)
+        incomplete_inputs = [i for i, doc in enumerate(documents) if not doc["coverage_complete"]]
         return ProviderAnalysis(
             provider_id="kernel-validation",
             provider_version="flameox.kernel-validation.v2",
@@ -372,6 +397,7 @@ class KernelEvidenceProvider:
                     "values": {
                         "status": "inconclusive" if contradictions.count else "consistent",
                         "input_count": len(documents),
+                        "incomplete_coverage_inputs": incomplete_inputs,
                         "compatible_metric_count": len(common),
                         "unmatched_identity_count": len(unmatched),
                         "consistency_failure_count": contradictions.count,
@@ -382,9 +408,15 @@ class KernelEvidenceProvider:
             ],
             rows_observed=observed,
             complete=observed <= max_rows,
+            source_complete=not incomplete_inputs,
             limitations=[
                 "Metric deltas compare declared validation outputs; they do not establish "
                 "performance.",
+                *(
+                    [f"{unavailable_pairs} pair(s) lack two finite values for a delta or ratio."]
+                    if unavailable_pairs
+                    else []
+                ),
                 *(
                     ["Measurements absent from one or more inputs were not compared."]
                     if unmatched
@@ -426,10 +458,18 @@ class KernelEvidenceProvider:
                         )
                     event_count += 1
                     try:
-                        event = _object(json.loads(raw), "Triton autotune event")
+                        event = _object(
+                            json.loads(raw, object_pairs_hook=unique_json_object),
+                            "Triton autotune event",
+                        )
                         unavailable = event.get("listener_unavailable")
                         if unavailable is not None:
-                            limitations.append(_text(unavailable, "listener limitation"))
+                            reason = _text(unavailable, "listener limitation")
+                            if (
+                                len(limitations) < _MAX_TRITON_REASON_EXAMPLES
+                                and reason not in limitations
+                            ):
+                                limitations.append(reason)
                             unavailable_count += 1
                             continue
                         row, complete = _triton_row(event)
@@ -477,35 +517,45 @@ class KernelEvidenceProvider:
                 {"type": "table", "rows": rows},
             ],
             rows_observed=observed,
-            complete=observed <= len(rows)
-            and not (skipped or unavailable_count or incomplete_count),
+            complete=observed == len(rows),
+            source_complete=not (skipped or unavailable_count or incomplete_count),
             limitations=limitations,
         )
+
+
+_TRITON_CACHE_LIMITATIONS = (
+    "Native cache records do not identify the function, device, tuning duration, "
+    "or whether a later execution used a cache hit.",
+    "Best configuration is derived using Triton's lexicographic timing comparison. "
+    "It is not an independently observed execution or semantic validation.",
+    "Timing values are preserved in producer order, not averaged as repetitions. "
+    "Triton's default benchmark emits millisecond quantiles (0.5, 0.2, 0.8), "
+    "but custom benchmark callbacks can change their meaning and units.",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _TritonCache:
+    key_digest: str
+    rows: list[dict[str, Any]]
+    best_index: int
 
 
 def _triton_cache_directory(path: Path, *, max_rows: int) -> ProviderAnalysis:
     rows: list[dict[str, Any]] = []
     observed = 0
     caches = 0
-    limitations: list[str] = []
     for member in directory_files(path, max_files=4096):
         if not member.name.endswith(".autotune.json"):
             continue
-        result = _triton_cache(member, max_rows=max_rows)
-        metrics = result.blocks[0]["values"]
-        for row in result.blocks[1]["rows"]:
-            if len(rows) < max_rows:
-                rows.append(
-                    {
-                        **row,
-                        "cache_path": member.relative_to(path).as_posix(),
-                        "key_digest": metrics["key_digest"],
-                        "derived_best": row["config_id"] == metrics["derived_best_config_id"],
-                    }
-                )
-        observed += result.rows_observed
+        cache = _read_triton_cache(member)
+        relative = member.relative_to(path).as_posix()
+        rows.extend(
+            {**row, "cache_path": relative, "key_digest": cache.key_digest}
+            for row in cache.rows[: max_rows - len(rows)]
+        )
+        observed += len(cache.rows)
         caches += 1
-        limitations = list(result.limitations)
     if not caches:
         raise ProviderFailure("UNSUPPORTED_FORMAT", "No native Triton autotune caches were emitted")
     return ProviderAnalysis(
@@ -518,7 +568,7 @@ def _triton_cache_directory(path: Path, *, max_rows: int) -> ProviderAnalysis:
         rows_observed=observed,
         complete=observed <= len(rows),
         limitations=[
-            *limitations,
+            *_TRITON_CACHE_LIMITATIONS,
             "The native bundle includes compilation artifacts; "
             "only autotune caches contribute analysis rows. Capture starts with "
             "a fresh cache, so its wall time includes compilation and tuning.",
@@ -527,11 +577,38 @@ def _triton_cache_directory(path: Path, *, max_rows: int) -> ProviderAnalysis:
 
 
 def _triton_cache(path: Path, *, max_rows: int) -> ProviderAnalysis:
+    cache = _read_triton_cache(path)
+    return ProviderAnalysis(
+        provider_id="triton-autotune-cache",
+        provider_version="configs-timings",
+        blocks=[
+            {
+                "type": "metrics",
+                "values": {
+                    "candidate_count": len(cache.rows),
+                    "key_digest": cache.key_digest,
+                    "derived_best_config_id": cache.rows[cache.best_index]["config_id"],
+                    "derived_best_candidate_index": cache.best_index,
+                },
+            },
+            {"type": "table", "rows": cache.rows[:max_rows]},
+        ],
+        rows_observed=len(cache.rows),
+        complete=len(cache.rows) <= max_rows,
+        limitations=list(_TRITON_CACHE_LIMITATIONS),
+    )
+
+
+def _read_triton_cache(path: Path) -> _TritonCache:
     if path.stat().st_size > _MAX_LINE_BYTES:
         raise ProviderFailure("LIMIT_EXCEEDED", "Triton cache exceeds 64 KiB")
     try:
         document = _object(
-            json.loads(read_regular_bytes(path, max_bytes=_MAX_LINE_BYTES)), "Triton cache"
+            json.loads(
+                read_regular_bytes(path, max_bytes=_MAX_LINE_BYTES),
+                object_pairs_hook=unique_json_object,
+            ),
+            "Triton cache",
         )
     except (OSError, ValueError, RecursionError) as error:
         raise ProviderFailure("DECODE_FAILURE", "Triton cache is unreadable") from error
@@ -576,33 +653,10 @@ def _triton_cache(path: Path, *, max_rows: int) -> ProviderAnalysis:
                 ],
             }
         )
-    best = min(range(len(rows)), key=lambda index: ranks[index])
-    return ProviderAnalysis(
-        provider_id="triton-autotune-cache",
-        provider_version="configs-timings",
-        blocks=[
-            {
-                "type": "metrics",
-                "values": {
-                    "candidate_count": len(rows),
-                    "key_digest": key_digest,
-                    "derived_best_config_id": rows[best]["config_id"],
-                },
-            },
-            {"type": "table", "rows": rows[:max_rows]},
-        ],
-        rows_observed=len(rows),
-        complete=len(rows) <= max_rows,
-        limitations=[
-            "Native cache records do not identify the function, device, tuning duration, "
-            "or whether a later execution used a cache hit.",
-            "Best configuration is derived using Triton's lexicographic timing comparison. "
-            "It is not an independently observed execution or semantic validation.",
-            "Timing values are preserved in producer order, not averaged as repetitions. "
-            "Triton's default benchmark emits millisecond quantiles (0.5, 0.2, 0.8), "
-            "but custom benchmark callbacks can change their meaning and units.",
-        ],
-    )
+    best = min(range(len(rows)), key=ranks.__getitem__)
+    for index, row in enumerate(rows):
+        row["derived_best"] = index == best
+    return _TritonCache(key_digest, rows, best)
 
 
 def _elapsed_ms(value: object, subject: str) -> int | float | None:
@@ -731,7 +785,7 @@ def _finite_or_none(value: object, subject: str) -> int | float | None:
     return None if value is None else _finite(value, subject)
 
 
-def _metric_value(value: object) -> int | float | str | None:
+def _metric_value(value: object) -> _KernelValue:
     if value is None:
         return None
     payload = _object(value, "kernel metric value")
@@ -742,7 +796,9 @@ def _metric_value(value: object) -> int | float | str | None:
     raise ProviderFailure("DECODE_FAILURE", "Kernel metric value is invalid")
 
 
-def _string_list(value: object, subject: str, *, maximum: int) -> list[str]:
-    if not isinstance(value, list) or len(value) > maximum:
+def _bounded_list(value: object, subject: str, maximum: int) -> list[object]:
+    if not isinstance(value, list):
+        raise ProviderFailure("DECODE_FAILURE", f"{subject} must be an array")
+    if len(value) > maximum:
         raise ProviderFailure("LIMIT_EXCEEDED", f"{subject} exceeds its bound")
-    return [_text(item, subject) for item in value]
+    return value

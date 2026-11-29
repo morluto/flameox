@@ -6,7 +6,7 @@ import importlib.metadata
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import duckdb
 import pyarrow as pa
@@ -29,6 +29,9 @@ from flameox.workers.protocol import (
     WorkerOutputFile,
     run_typed_worker,
 )
+
+if TYPE_CHECKING:
+    from memray import FileReader
 
 
 def _normalize_filename(filename: str) -> str:
@@ -86,31 +89,30 @@ class _AggregationState:
     def add(
         self,
         metric: str,
-        raw_frame: tuple[str, str, int],
+        frame: tuple[str, str, int],
         *,
         contribution_bytes: int,
         allocations: int,
         is_leaf: bool,
     ) -> None:
-        frame_id = self.frame_cache.get(raw_frame)
+        frame_id = self.frame_cache.get(frame)
         if frame_id is None:
-            normalized = _normalize_filename(raw_frame[1])
             frame_id = digest_model(
                 {
                     "language": "Python",
-                    "function": raw_frame[0],
-                    "file": normalized,
-                    "line": raw_frame[2],
+                    "function": frame[0],
+                    "file": frame[1],
+                    "line": frame[2],
                 }
             )
             self.frame_batch[frame_id] = {
                 "frame_id": frame_id,
-                "function": raw_frame[0],
-                "file": normalized,
-                "line": raw_frame[2],
+                "function": frame[0],
+                "file": frame[1],
+                "line": frame[2],
             }
             if len(self.frame_cache) < self.limits.max_frames:
-                self.frame_cache[raw_frame] = frame_id
+                self.frame_cache[frame] = frame_id
         self.aggregate_batch.append(
             {
                 "metric": metric,
@@ -267,6 +269,8 @@ def _aggregate(
     records_seen = 0
     records_selected = 0
     dropped_stack_frames = 0
+    stackless_records = 0
+    stackless_bytes = 0
 
     retained: list[tuple[int, int, Any]] = []
     for ordinal, record in enumerate(records):
@@ -282,14 +286,22 @@ def _aggregate(
     for size, _ordinal, record in sorted(retained, reverse=True, key=lambda item: item[:2]):
         allocations = int(record.n_allocations)
         records_selected += 1
-        for index, (function, filename, line) in enumerate(record.stack_trace()):
+        stack = record.stack_trace()
+        if not stack:
+            stackless_records += 1
+            stackless_bytes += size
+        credited: set[tuple[str, str, int]] = set()
+        for index, (function, filename, line) in enumerate(stack):
             if index >= state.limits.max_stack_depth:
                 dropped_stack_frames += 1
                 continue
-            raw_frame = (str(function), str(filename), int(line))
+            frame = (str(function), _normalize_filename(str(filename)), int(line))
+            if frame in credited:
+                continue
+            credited.add(frame)
             state.add(
                 metric,
-                raw_frame,
+                frame,
                 contribution_bytes=size,
                 allocations=allocations,
                 is_leaf=index == 0,
@@ -298,6 +310,8 @@ def _aggregate(
         records_seen=records_seen,
         records_selected=records_selected,
         dropped_stack_frames=dropped_stack_frames,
+        stackless_records=stackless_records,
+        stackless_bytes=stackless_bytes,
     )
 
 
@@ -334,6 +348,40 @@ def _write_table(
     )
 
 
+def _allocation_history_totals(reader: FileReader) -> tuple[int, int] | tuple[None, None]:
+    from memray import AllocatorType, FileFormat
+
+    if reader.metadata.file_format != FileFormat.ALL_ALLOCATIONS:
+        return None, None
+    allocations = {
+        AllocatorType.PYMALLOC_MALLOC,
+        AllocatorType.PYMALLOC_CALLOC,
+        AllocatorType.PYMALLOC_REALLOC,
+        AllocatorType.MALLOC,
+        AllocatorType.REALLOC,
+        AllocatorType.CALLOC,
+        AllocatorType.POSIX_MEMALIGN,
+        AllocatorType.ALIGNED_ALLOC,
+        AllocatorType.MEMALIGN,
+        AllocatorType.VALLOC,
+        AllocatorType.PVALLOC,
+        AllocatorType.MMAP,
+    }
+    releases = {AllocatorType.PYMALLOC_FREE, AllocatorType.FREE, AllocatorType.MUNMAP}
+    allocated_bytes = operations = 0
+    try:
+        for record in reader.get_allocation_records():
+            if record.allocator in releases:
+                continue
+            if record.allocator not in allocations:
+                return None, None
+            allocated_bytes += record.size
+            operations += record.n_allocations
+    except NotImplementedError:
+        return None, None
+    return allocated_bytes, operations
+
+
 def _handle(request: MemrayWorkerRequest, job_root: Path) -> MemrayWorkerResult:
     try:
         import memray
@@ -354,7 +402,6 @@ def _handle(request: MemrayWorkerRequest, job_root: Path) -> MemrayWorkerResult:
         try:
             with memray.FileReader(request.artifact_path) as reader:
                 metadata = reader.metadata
-                has_allocation_history = metadata.file_format == memray.FileFormat.ALL_ALLOCATIONS
                 if request.metric == "memory.high_watermark":
                     _, metric_coverage = _aggregate(
                         reader.get_high_watermark_allocation_records(),
@@ -370,18 +417,7 @@ def _handle(request: MemrayWorkerRequest, job_root: Path) -> MemrayWorkerResult:
                         metric=request.metric,
                         state=state,
                     )
-                allocation_operations: int | None = None
-                allocated_bytes: int | None = None
-                if has_allocation_history:
-                    try:
-                        allocated_bytes = allocation_operations = 0
-                        for record in reader.get_allocation_records():
-                            size = int(record.size)
-                            if size > 0:
-                                allocated_bytes += size
-                                allocation_operations += int(record.n_allocations)
-                    except NotImplementedError:
-                        allocated_bytes = allocation_operations = None
+                allocated_bytes, allocation_operations = _allocation_history_totals(reader)
                 projection = state.finalize()
         finally:
             state.close()

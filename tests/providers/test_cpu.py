@@ -5,6 +5,7 @@ import json
 import marshal
 import os
 import profile as python_profile
+import pstats
 import signal
 import sys
 from pathlib import Path
@@ -72,7 +73,7 @@ def test_pstats_caller_projection_filters_direction_without_losing_edge_metrics(
     try:
         result = runtime.analyze(
             "inspect_cpu_callers",
-            [PathSource(path=str(profile), format="pstats", producer="cProfile")],
+            [PathSource(path=str(profile), format="pstats", producer=profiler_kind)],
             {"function": "leaf", "direction": "callers"},
         )
     finally:
@@ -134,6 +135,45 @@ def test_pstats_rejects_invalid_measurements_before_projection(
         assert failure.value.code == "DECODE_FAILURE"
     finally:
         runtime.close()
+
+
+@pytest.mark.process
+@settings(max_examples=5, deadline=None)
+@given(
+    bad_key=st.sampled_from(
+        [
+            ("app.py", 1.5, "work"),
+            ("app.py", True, "work"),
+            ("app.py", "1", "work"),
+            (7, 1, "work"),
+            ("app.py", 1, 7),
+            "abc",
+        ]
+    )
+)
+@example(bad_key=("app.py", True, "work"))
+def test_pstats_rejects_malformed_function_and_caller_identities(bad_key: object) -> None:
+    from tempfile import TemporaryDirectory
+
+    good = ("app.py", 1, "work")
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "profile.pstats"
+        source = PathSource(path=str(path), format="pstats")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            profiles: list[dict[object, Any]] = [
+                {bad_key: (1, 1, 0.1, 0.2, {})},
+                {good: (1, 1, 0.1, 0.2, {bad_key: 1})},
+            ]
+            for stats in profiles:
+                path.write_bytes(marshal.dumps(stats))
+                for operation in ("rank_cpu_hotspots", "inspect_cpu_callers"):
+                    with pytest.raises(RuntimeFailure) as failure:
+                        runtime.analyze(operation, [source], {})
+                    assert failure.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
 
 
 @pytest.mark.process
@@ -199,28 +239,45 @@ def test_pstats_ranks_exact_counts(base: int, metric: str) -> None:
 def test_pstats_distinguishes_recursive_edge_counts(depth: int) -> None:
     from tempfile import TemporaryDirectory
 
-    def recur(n: int) -> None:
+    def a_counted_recur(n: int) -> None:
         if n:
-            recur(n - 1)
+            a_counted_recur(n - 1)
+
+    def z_timed_recur(n: int) -> None:
+        if n:
+            z_timed_recur(n - 1)
 
     with TemporaryDirectory() as directory:
         root = Path(directory)
-        path = root / "profile.pstats"
-        profiler = cProfile.Profile()
-        profiler.runcall(recur, depth)
-        profiler.dump_stats(path)
-        source = PathSource(path=str(path), format="pstats")
+        counted, timed, merged = (root / name for name in ("counted", "timed", "merged"))
+        native = python_profile.Profile()
+        native.runcall(a_counted_recur, depth)
+        native.dump_stats(counted)
+        instrumented = cProfile.Profile(timer=lambda: 0.0)
+        instrumented.runcall(z_timed_recur, depth)
+        instrumented.dump_stats(timed)
+        pstats.Stats(str(counted)).add(str(timed)).dump_stats(merged)
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
-            edges = runtime.analyze("inspect_cpu_callers", [source], {"function": "recur"})
-            edge = next(
-                r
-                for r in edges["blocks"][1]["rows"]
-                if r["caller_function"] == r["callee_function"] == "recur"
+            edges = runtime.analyze(
+                "inspect_cpu_callers",
+                [PathSource(path=str(merged), format="pstats")],
+                {"function": "_recur"},
             )
-            assert (edge["total_calls"], edge["primitive_calls"]) == (depth, 1)
         finally:
             runtime.close()
+    recursive = [
+        (
+            row["callee_function"],
+            row["total_calls"],
+            row["primitive_calls"],
+            row["cumulative_time_seconds"],
+        )
+        for row in edges["blocks"][1]["rows"]
+        if row["caller_function"] == row["callee_function"]
+    ]
+    assert recursive == [("z_timed_recur", depth, 1, 0.0), ("a_counted_recur", depth, None, None)]
+    assert any("count-only" in message.lower() for message in edges["limitations"])
 
 
 @pytest.mark.parametrize(
@@ -314,6 +371,67 @@ def test_speedscope_rejects_incompatible_or_unsupported_units(
             runtime.close()
 
     assert failure.value.code == "UNSUPPORTED_FORMAT"
+
+
+@pytest.mark.parametrize("operation", ["rank_cpu_hotspots", "inspect_cpu_callers"])
+@given(
+    unit=st.sampled_from(["none", "seconds", "milliseconds", "microseconds", "nanoseconds"]),
+    count=st.integers(1, 7),
+    supply_weights=st.booleans(),
+    explicit_null=st.booleans(),
+)
+@example(unit="seconds", count=2, supply_weights=False, explicit_null=False)
+@example(unit="nanoseconds", count=2, supply_weights=False, explicit_null=True)
+@settings(max_examples=12, deadline=None)
+def test_speedscope_only_defaults_weights_for_sample_counts(
+    operation: str, unit: str, count: int, supply_weights: bool, explicit_null: bool
+) -> None:
+    from tempfile import TemporaryDirectory
+
+    profile: dict[str, object] = {"type": "sampled", "unit": unit, "samples": [[0, 1]] * count}
+    if supply_weights:
+        profile["weights"] = [2] * count
+    elif explicit_null:
+        profile["weights"] = None
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "speedscope.json"
+        artifact.write_text(
+            json.dumps(
+                {
+                    "shared": {
+                        "frames": [{"name": "caller", "line": True}, {"name": "callee", "line": 24}]
+                    },
+                    "profiles": [profile],
+                }
+            )
+        )
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            sources = [PathSource(path=str(artifact), format="py-spy")]
+            if not supply_weights and unit != "none":
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, sources, {})
+                assert failure.value.code == "DECODE_FAILURE"
+                return
+            result = runtime.analyze(operation, sources, {})
+        finally:
+            runtime.close()
+    scale = {"milliseconds": 1e-3, "microseconds": 1e-6, "nanoseconds": 1e-9}.get(unit, 1)
+    rows = result["blocks"][1]["rows"]
+    candidate = (
+        rows[0]
+        if operation == "inspect_cpu_callers"
+        else next(row for row in rows if row["function"] == "callee")
+    )
+    field = "weight" if operation == "inspect_cpu_callers" else "self_weight"
+    assert candidate[field] == pytest.approx(count * (2 if supply_weights else 1) * scale)
+    if operation == "inspect_cpu_callers":
+        assert candidate["caller_line"] is None
+        assert candidate["callee_line"] == 24
+    else:
+        assert candidate["line"] == 24
+        assert any(row["function"] == "caller" and row["line"] is None for row in rows)
 
 
 def test_speedscope_rejects_a_weight_that_cannot_be_represented(tmp_path: Path) -> None:
@@ -534,10 +652,14 @@ def test_wrapped_capture_revalidates_workload_after_admission(
 
 @pytest.mark.process
 @settings(max_examples=8, deadline=None)
-@example(["a;b", "a:b", "[unknown]"])
+@example(["hot", "hot", "[unknown]", "fn (inlined)", "fn+0x1"])
 @given(
     st.lists(
-        st.sampled_from(["a;b", "a:b", "ns::fn(int, int)", "[unknown]"]), min_size=1, max_size=12
+        st.sampled_from(
+            ["a;b", "a:b", "ns::fn(void (*)(int, int))", "fn+0x1", "fn (inlined)", "[unknown]"]
+        ),
+        min_size=1,
+        max_size=12,
     )
 )
 def test_perf_data_counts_native_leaf_symbols_without_aliasing(symbols: list[str]) -> None:
@@ -547,16 +669,29 @@ def test_perf_data_counts_native_leaf_symbols_without_aliasing(symbols: list[str
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
         root = Path(directory)
         native = root / "perf.data"
-        native.write_text(
-            "".join(
-                f"app 1 [000] 1.000: cycles:\n   7f01 {leaf}+0x10 (/app)\n   7f02 caller (/app)\n\n"
-                for leaf in symbols
-            )
-        )
+        dsos = ["/app", "/lib (deleted)", "/build (v2)/mod(ule"]
+        frames = []
+        for index, symbol in enumerate(symbols):
+            text = symbol if symbol == "[unknown]" else f"{symbol}+0x{index:x}"
+            frames.append((text, dsos[index % len(dsos)], index % 4 == 3 and symbol != "[unknown]"))
+        native.write_text(json.dumps(frames))
         decoder = root / "perf"
         decoder.write_text(
-            f"#!{sys.executable}\nfrom pathlib import Path\nimport sys\n"
-            "sys.stdout.buffer.write(Path(sys.argv[-1]).read_bytes())\n"
+            f"#!{sys.executable}\nfrom pathlib import Path\nimport json, sys\n"
+            "fields = (sys.argv[sys.argv.index('--fields') + 1].split(',')\n"
+            "          if '--fields' in sys.argv else ['ip', 'sym', 'symoff', 'dso'])\n"
+            "samples = json.loads(Path(sys.argv[-1]).read_text())\n"
+            "caller = 'caller+0x0' + (' (/app)' if 'dso' in fields else '')\n"
+            "for i, (symbol, dso, inlined) in enumerate(samples):\n"
+            "    suffix = ' (inlined)' if inlined else f' ({dso})' if 'dso' in fields else ''\n"
+            "    header = 'app cycles:' if '--fields' not in sys.argv else ''\n"
+            "    if i % 4 in (1, 2):\n"
+            "        print(f'{header} {0x7f01:16x} {symbol}{suffix}')\n"
+            "    else:\n"
+            "        print(header)\n"
+            "        print(f'\\t{0x7f01:16x} {symbol}{suffix}')\n"
+            "        print(f'\\t{0x7f02:16x} {caller}')\n"
+            "        print()\n"
         )
         decoder.chmod(0o755)
         patch.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])
@@ -718,127 +853,122 @@ def test_speedscope_preserves_exact_counts_and_rejects_overflowed_totals(
         runtime.close()
 
 
-def test_rejected_input_mutation_cannot_poison_later_analysis_cache(tmp_path: Path) -> None:
-    from types import FrameType
-
-    from flameox.providers.cpu import CpuProfileProvider
-
-    artifact = tmp_path / "native.speedscope.json"
-    native: dict[str, Any] = {
-        "shared": {"frames": [{"name": "work"}]},
-        "profiles": [{"type": "sampled", "unit": "none", "samples": [[0]], "weights": [1]}],
-    }
-    original = json.dumps(native)
-    artifact.write_text(original)
-    native["profiles"][0]["weights"] = [9]
-    mutated = json.dumps(native)
-
-    def mutate_before_decode(frame: FrameType, event: str, _arg: object) -> None:
-        if event == "call" and frame.f_code is CpuProfileProvider._speedscope.__code__:
-            artifact.write_text(mutated)
-
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    previous = sys.getprofile()
-    try:
-        sys.setprofile(mutate_before_decode)
-        try:
-            with pytest.raises(RuntimeFailure) as failure:
-                runtime.analyze(
-                    "rank_cpu_hotspots", [PathSource(path=str(artifact), format="py-spy")], {}
-                )
-        finally:
-            sys.setprofile(previous)
-        assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
-        artifact.write_text(original)
-        result = runtime.analyze(
-            "rank_cpu_hotspots", [PathSource(path=str(artifact), format="py-spy")], {}
-        )
-        assert result["blocks"][1]["rows"][0]["self_weight"] == 1
-    finally:
-        sys.setprofile(previous)
-        runtime.close()
-
-
-@pytest.mark.parametrize("operation", ["rank_cpu_hotspots", "inspect_cpu_callers"])
-def test_profile_removed_after_admission_has_a_typed_runtime_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+@pytest.mark.parametrize(
+    ("operation", "weight_field"),
+    [("rank_cpu_hotspots", "self_weight"), ("inspect_cpu_callers", "weight")],
+)
+@pytest.mark.parametrize(
+    ("change", "error_code"),
+    [("remove", "DECODE_FAILURE"), ("replace", "MISSING_OR_CHANGED_INPUT")],
+)
+@given(weight=st.integers(1, 2**32))
+@settings(max_examples=8, deadline=None)
+def test_cpu_analysis_rejects_input_changes_and_retries_from_the_admitted_bytes(
+    operation: str, weight_field: str, change: str, error_code: str, weight: int
 ) -> None:
     from collections.abc import Mapping
+    from tempfile import TemporaryDirectory
 
     from flameox.providers.contracts import ProviderAnalysis
 
-    artifact = tmp_path / "profile.json"
-    artifact.write_text(
-        json.dumps(
+    def profile(sample_weight: int) -> str:
+        return json.dumps(
             {
-                "shared": {"frames": [{"name": "work"}]},
-                "profiles": [{"type": "sampled", "unit": "none", "samples": [[0]], "weights": [1]}],
+                "shared": {"frames": [{"name": "root"}, {"name": "leaf"}]},
+                "profiles": [
+                    {
+                        "type": "sampled",
+                        "unit": "none",
+                        "samples": [[0, 1]],
+                        "weights": [sample_weight],
+                    }
+                ],
             }
         )
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    original = runtime.cpu_profiles.analyze
 
-    def removed(
-        operation: str,
-        path: Path,
-        format_name: str,
-        arguments: Mapping[str, Any],
-        *,
-        max_rows: int,
-    ) -> ProviderAnalysis | None:
-        path.unlink()
-        return original(operation, path, format_name, arguments, max_rows=max_rows)
-
-    try:
+    with TemporaryDirectory() as directory:
+        artifact = Path(directory) / "profile.json"
         sources = [PathSource(path=str(artifact), format="py-spy")]
-        assert runtime.analyze(operation, sources, {})["coverage"]["complete"] is True
-        artifact.write_text(artifact.read_text() + "\n")
-        monkeypatch.setattr(runtime.cpu_profiles, "analyze", removed)
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(operation, sources, {})
-        assert failure.value.code == "DECODE_FAILURE"
-    finally:
-        runtime.close()
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        decode = runtime.cpu_profiles.analyze
+
+        def change_then_decode(
+            operation: str,
+            path: Path,
+            format_name: str,
+            arguments: Mapping[str, Any],
+            *,
+            max_rows: int,
+        ) -> ProviderAnalysis | None:
+            if change == "remove":
+                path.unlink()
+            else:
+                path.write_text(profile(weight + 1))
+            return decode(operation, path, format_name, arguments, max_rows=max_rows)
+
+        try:
+            artifact.write_text(profile(weight + 2))
+            assert runtime.analyze(operation, sources, {})["coverage"]["complete"]
+            admitted = profile(weight)
+            artifact.write_text(admitted)
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime.cpu_profiles, "analyze", change_then_decode)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, sources, {})
+            assert failure.value.code == error_code
+
+            artifact.write_text(admitted)
+            retry = runtime.analyze(operation, sources, {})
+            assert retry["blocks"][1]["rows"][0][weight_field] == weight
+        finally:
+            runtime.close()
 
 
 @given(
-    unit=st.sampled_from(("none", "seconds")),
+    unit=st.sampled_from(("none", "seconds", "milliseconds")),
     samples=st.lists(
-        st.tuples(st.lists(st.integers(0, 3), max_size=6), st.integers(0, 2**55)), max_size=16
+        st.tuples(
+            st.lists(st.integers(0, 3), max_size=6),
+            st.integers(0, 2**55) | st.sampled_from((0.25, 0.5, 0.75)),
+        ),
+        max_size=16,
     ),
 )
+@example(unit="none", samples=[([0, 1], 2**53 + 1), ([0, 1], 1)])
+@example(unit="none", samples=[([0, 1], weight) for weight in (2**53, 0.5, 0.5, 1)])
+@example(unit="milliseconds", samples=[([0, 1], 0.5), ([1], 0.25)])
 def test_sampled_stack_weights_and_edges_conserve_attribution(
     unit: str,
-    samples: list[tuple[list[int], int]],
+    samples: list[tuple[list[int], int | float]],
 ) -> None:
+    from fractions import Fraction
     from itertools import pairwise
     from tempfile import TemporaryDirectory
 
     from flameox.providers.cpu import CpuProfileProvider
 
-    # Include one resolved sample, so profiles with an arbitrary number of
-    # unresolved samples always have a rankable frame.
-    if unit == "seconds":
-        samples = [(stack, value % 1024) for stack, value in samples]
     samples = [([0], 1), *samples]
     with TemporaryDirectory() as directory:
         path = Path(directory) / "profile.json"
-        path.write_text(
-            json.dumps(
-                {
-                    "shared": {"frames": [{"name": str(i)} for i in range(4)]},
-                    "profiles": [
-                        {
-                            "type": "sampled",
-                            "unit": unit,
-                            "samples": [stack for stack, _ in samples],
-                            "weights": [weight for _, weight in samples],
-                        }
-                    ],
-                }
-            )
+        document = json.dumps(
+            {
+                "shared": {"frames": [{"name": str(i)} for i in range(4)]},
+                "profiles": [
+                    {
+                        "type": "sampled",
+                        "unit": unit,
+                        "samples": [stack for stack, _ in samples],
+                        "weights": ["WEIGHTS"],
+                    }
+                ],
+            }
         )
+        # Integral weights can be encoded in any JSON number notation.
+        weights = [
+            str(value) + (("", ".0", "e0")[i % 3] if isinstance(value, int) else "")
+            for i, (_, value) in enumerate(samples)
+        ]
+        path.write_text(document.replace('"WEIGHTS"', ",".join(weights)))
         cpu = CpuProfileProvider()
         ranks = cpu.analyze("rank_cpu_hotspots", path, "py-spy", {}, max_rows=4)
         edges = cpu.analyze("inspect_cpu_callers", path, "py-spy", {}, max_rows=16)
@@ -846,23 +976,38 @@ def test_sampled_stack_weights_and_edges_conserve_attribution(
     metrics = ranks.blocks[0]["values"]
     assert ranks.provider_id == "py-spy-speedscope"
     assert metrics["frame_count"] == 4
-    assert metrics["weight_unit"] == ("seconds" if unit == "seconds" else "samples")
-    order = [(row["self_weight"], row["function"]) for row in ranks.blocks[1]["rows"]]
-    assert order == sorted(order, key=lambda item: (-item[0], item[1]))
+    assert metrics["weight_unit"] == ("samples" if unit == "none" else "seconds")
     assert metrics["sample_count"] == len(samples)
     assert metrics.get("unresolved_sample_count", 0) == sum(not stack for stack, _ in samples)
-    assert {
-        row["frame_index"]: (row["self_weight"], row["inclusive_weight"])
-        for row in ranks.blocks[1]["rows"]
-    } == {
-        i: (
-            sum(weight for stack, weight in samples if stack and stack[-1] == i),
-            sum(weight for stack, weight in samples if i in stack),
+    weights_exact = [
+        (
+            stack,
+            Fraction(
+                weight
+                if unit == "none"
+                else float(Fraction(weight) / (1_000 if unit == "milliseconds" else 1))
+            ),
         )
-        for i in range(4)
-        if any(i in stack for stack, _ in samples)
+        for stack, weight in samples
+    ]
+
+    def projected(total: Fraction) -> int | float:
+        return total.numerator if unit == "none" and total.denominator == 1 else float(total)
+
+    frames = {i for stack, _ in samples for i in stack}
+    expected_self = {
+        i: sum((weight for stack, weight in weights_exact if stack and stack[-1] == i), Fraction())
+        for i in frames
     }
-    assert len(ranks.blocks[1]["rows"]) == len({i for stack, _ in samples for i in stack})
+    rows = ranks.blocks[1]["rows"]
+    assert [row["frame_index"] for row in rows] == sorted(
+        frames, key=lambda i: (-expected_self[i], str(i))
+    )
+    for row in rows:
+        index = row["frame_index"]
+        inclusive = sum((weight for stack, weight in weights_exact if index in stack), Fraction())
+        assert row["self_weight"] == projected(expected_self[index])
+        assert row["inclusive_weight"] == projected(inclusive)
     expected_edges = {edge for stack, _ in samples for edge in pairwise(stack)}
     assert len(edges.blocks[1]["rows"]) == len(expected_edges)
     assert {
@@ -871,7 +1016,55 @@ def test_sampled_stack_weights_and_edges_conserve_attribution(
     } == {
         edge: (
             sum(edge in pairwise(stack) for stack, _ in samples),
-            sum(weight for stack, weight in samples if edge in pairwise(stack)),
+            projected(
+                sum(
+                    (weight for stack, weight in weights_exact if edge in pairwise(stack)),
+                    Fraction(),
+                )
+            ),
         )
         for edge in expected_edges
     }
+
+
+@given(ticks=st.integers(1, 10**313), fractional=st.booleans())
+@settings(max_examples=16, deadline=None)
+@example(ticks=1, fractional=False)
+@example(ticks=10**312, fractional=False)
+@example(ticks=10**313, fractional=True)
+def test_speedscope_equivalent_time_units_produce_identical_rank_weights(
+    ticks: int, fractional: bool
+) -> None:
+    from fractions import Fraction
+    from tempfile import TemporaryDirectory
+
+    from flameox.providers.cpu import CpuProfileProvider
+
+    nanoseconds = ticks if fractional else ticks * 1_000
+    microseconds = f"{ticks}e-3" if fractional else str(ticks)
+    document = json.dumps(
+        {
+            "shared": {"frames": [{"name": "a"}, {"name": "z"}]},
+            "profiles": [
+                {"type": "sampled", "samples": [[0]], "unit": "microseconds", "weights": ["MICRO"]},
+                {
+                    "type": "sampled",
+                    "samples": [[1]],
+                    "unit": "nanoseconds",
+                    "weights": [nanoseconds],
+                },
+            ],
+        }
+    )
+    with TemporaryDirectory() as directory:
+        profile = Path(directory) / "profile.json"
+        profile.write_text(document.replace('"MICRO"', microseconds))
+        result = CpuProfileProvider().analyze(
+            "rank_cpu_hotspots", profile, "py-spy", {}, max_rows=2
+        )
+    assert result is not None
+    expected = float(Fraction(nanoseconds, 10**9))
+    assert [(row["function"], row["self_weight"]) for row in result.blocks[1]["rows"]] == [
+        ("a", expected),
+        ("z", expected),
+    ]

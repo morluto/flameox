@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import base64
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -13,16 +13,23 @@ import stat
 import tempfile
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from decimal import Decimal
+from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import psutil
 from pydantic import BaseModel
 
+from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes, unique_json_object
 from flameox.evidence_models import (
+    ANALYSIS_DATA_PATH,
+    EVIDENCE_MEDIA_TYPE,
+    REPOSITORY_FORMAT,
     AnalysisRequest,
     ArtifactMetadata,
     CaptureExecution,
@@ -32,20 +39,24 @@ from flameox.evidence_models import (
     SourceLayout,
     VersionHeader,
 )
-from flameox.evidence_query import EvidenceQueryFilters
+from flameox.evidence_query import EvidenceQueryFilters, creation_bounds_reversed
 from flameox.filesystem import BoundedFileSystem
-from flameox.runtime_contracts import LOWERCASE_SHA256_PATTERN, RuntimeFailure
+from flameox.pagination import decode_page_token, encode_page_token, page_offset
+from flameox.paths import resolve_parent_traversal
+from flameox.runtime_contracts import (
+    LOWERCASE_SHA256_PATTERN,
+    MAX_SAFE_JSON_INTEGER,
+    RuntimeFailure,
+)
 from flameox.runtime_errors import DomainError
 from flameox.source_files import (
+    InvalidDirectoryMember,
     NativeSource,
     bundle_digest,
     copy_verified_file,
     directory_files,
     sha256_file,
 )
-
-REPOSITORY_FORMAT = "4"
-EVIDENCE_MEDIA_TYPE = "application/vnd.flameox.evidence+json;version=4"
 
 
 class RepositoryError(RuntimeError):
@@ -55,6 +66,17 @@ class RepositoryError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+def _manifest_integer(token: str) -> int | float:
+    number = int(token)
+    if abs(number) <= MAX_SAFE_JSON_INTEGER:
+        return number
+    # RFC 8785 sometimes emits a wide binary64 measurement without an exponent.
+    value = float(token)
+    if math.isfinite(value) and Decimal(canonical_bytes(value).decode("ascii")) == number:
+        return value
+    return number
 
 
 def artifact_selector(evidence_id: str, collection: str, index: int) -> str:
@@ -77,12 +99,21 @@ class EvidenceSelection:
     members: tuple[tuple[str | None, NativeSource], ...]
 
 
-def _fsync_directory(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+# Children present during first-use initialization, before repository.json is published.
+# Independent publishers can have active work in their own staging directories.
+_INITIAL_DIRECTORIES: dict[str, tuple[str, ...] | None] = {
+    "": ("artifacts", "evidence", ".staging"),
+    "artifacts": ("sha256",),
+    "artifacts/sha256": (),
+    "evidence": ("sha256",),
+    "evidence/sha256": (),
+    ".staging": None,
+}
+
+
+class _RepositoryState(Enum):
+    UNINITIALIZED = auto()
+    READY = auto()
 
 
 class EvidenceRepository:
@@ -91,67 +122,68 @@ class EvidenceRepository:
     def __init__(self, root: Path, session_id: str) -> None:
         self.root = root.expanduser().absolute()
         self.session_id = session_id
+        self._traversal_failure: OSError | ValueError | RuntimeError | None = None
+        try:
+            self.root = resolve_parent_traversal(self.root)
+        except (OSError, ValueError, RuntimeError) as error:
+            # Session-only analysis can still run and rescue to a different store.
+            self._traversal_failure = error
+
+    def _require_resolved_root(self) -> None:
+        if self._traversal_failure is not None:
+            raise RepositoryError(
+                "REPOSITORY_IO_FAILURE", "Evidence directory parent traversal is unavailable."
+            ) from self._traversal_failure
 
     @property
     def exists(self) -> bool:
         return (self.root / "repository.json").is_file()
 
     def _metadata_missing_is_corruption(self) -> bool:
-        if not self.root.exists():
-            return False
-        if self.root.is_symlink() or not self.root.is_dir():
+        if self.root.is_symlink():
             return True
-        for relative in ("artifacts/sha256", "evidence/sha256"):
-            path = self.root / relative
-            if path.exists() and any(path.iterdir()):
+        for relative, allowed in _INITIAL_DIRECTORIES.items():
+            if allowed is None:
+                continue
+            try:
+                with os.scandir(self.root / relative) as entries:
+                    if any(
+                        entry.name not in allowed or not entry.is_dir(follow_symlinks=False)
+                        for entry in entries
+                    ):
+                        return True
+            except FileNotFoundError:
+                if not relative:
+                    return False
+            except NotADirectoryError:
                 return True
-        return any(
-            child.name not in {"artifacts", "evidence", ".staging"} for child in self.root.iterdir()
-        )
-
-    def _require_metadata_or_absent(self) -> bool:
-        if self.exists:
-            return True
-        if self._metadata_missing_is_corruption():
-            if self.exists:
-                return True
-            raise RepositoryError(
-                "REPOSITORY_CORRUPTION",
-                "repository.json is missing from an existing evidence repository.",
-            )
         return False
 
+    def _inspect_state(self) -> _RepositoryState:
+        self._require_resolved_root()
+        if not self.exists:
+            if not self._metadata_missing_is_corruption():
+                return _RepositoryState.UNINITIALIZED
+            # A concurrent initializer can publish metadata during the directory scan.
+            if not self.exists:
+                raise RepositoryError(
+                    "REPOSITORY_CORRUPTION",
+                    "repository.json is missing from an existing evidence repository.",
+                )
+        self._validate_repository()
+        return _RepositoryState.READY
+
     def initialize(self) -> None:
-        directories = [
-            self.root / relative
-            for relative in (
-                "",
-                "artifacts",
-                "artifacts/sha256",
-                "evidence",
-                "evidence/sha256",
-                ".staging",
-                f".staging/{self.session_id}",
-            )
-        ]
+        directories = [self.root / relative for relative in _INITIAL_DIRECTORIES]
+        directories.append(self.root / ".staging" / self.session_id)
         for path in directories:
             self._assert_no_symlink_path(path)
             if os.path.lexists(path) and not path.is_dir():
                 raise RepositoryError(
                     "REPOSITORY_CORRUPTION", "Repository paths must be directories."
                 )
-        metadata_path = self.root / "repository.json"
-        if metadata_path.is_file():
-            self._validate_repository()
+        if self._inspect_state() is _RepositoryState.READY:
             return
-        if self._metadata_missing_is_corruption():
-            if metadata_path.is_file():
-                self._validate_repository()
-                return
-            raise RepositoryError(
-                "REPOSITORY_CORRUPTION",
-                "repository.json is missing from an existing evidence repository.",
-            )
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         for path in directories:
             self._assert_no_symlink_path(path)
@@ -162,10 +194,10 @@ class EvidenceRepository:
             "created_at": datetime.now(UTC).isoformat(),
         }
         try:
-            self._write_file(metadata_path, canonical_bytes(metadata))
+            self._write_file(self.root / "repository.json", canonical_bytes(metadata))
         except FileExistsError:
             self._validate_repository()
-        _fsync_directory(self.root)
+        fsync_directory(self.root, missing_ok=False)
         self._validate_repository()
 
     def preserve(
@@ -191,8 +223,8 @@ class EvidenceRepository:
             stage = self._new_stage("evidence")
             try:
                 (stage / "data").mkdir()
-                self._write_file(stage / "data" / "analysis.json", analysis_bytes)
-                _fsync_directory(stage / "data")
+                self._write_file(stage / ANALYSIS_DATA_PATH, analysis_bytes)
+                fsync_directory(stage / "data", missing_ok=False)
                 self._write_file(stage / "manifest.json", canonical_bytes(manifest))
                 self._validate_evidence(stage, expected=manifest)
                 self._publish_directory(stage, destination)
@@ -248,7 +280,7 @@ class EvidenceRepository:
         body["source_layout"] = layout.model_dump(mode="json")
         body["data_files"] = [
             {
-                "path": "data/analysis.json",
+                "path": ANALYSIS_DATA_PATH,
                 "sha256": hashlib.sha256(analysis_bytes).hexdigest(),
                 "size_bytes": len(analysis_bytes),
                 "media_type": EVIDENCE_MEDIA_TYPE,
@@ -263,6 +295,27 @@ class EvidenceRepository:
         return artifacts, layout, artifact_refs, analysis_bytes, manifest
 
     @staticmethod
+    def _publication_files(source: NativeSource) -> list[Path]:
+        if source.path.is_dir() != source.is_directory:
+            raise RepositoryError(
+                "MISSING_OR_CHANGED_INPUT", "Input kind changed before preservation."
+            )
+        if source.directory_file_count is None:
+            return [source.path]
+        try:
+            return directory_files(source.path, max_files=source.directory_file_count)
+        except InvalidDirectoryMember as error:
+            raise RepositoryError(
+                "MISSING_OR_CHANGED_INPUT", "Directory membership changed before preservation."
+            ) from error
+        except RuntimeFailure as error:
+            if error.code != "LIMIT_EXCEEDED":
+                raise
+            raise RepositoryError(
+                "MISSING_OR_CHANGED_INPUT", "Directory grew beyond its admitted file count."
+            ) from error
+
+    @staticmethod
     def _publication_layout(
         sources: Sequence[NativeSource],
         body: Mapping[str, Any],
@@ -270,12 +323,8 @@ class EvidenceRepository:
     ) -> tuple[list[NativeSource], SourceLayout]:
         groups: list[list[tuple[str | None, NativeSource]]] = []
         for source in sources:
-            if source.path.is_dir() != source.is_directory:
-                raise RepositoryError(
-                    "MISSING_OR_CHANGED_INPUT", "Input kind changed before preservation."
-                )
+            files = EvidenceRepository._publication_files(source)
             is_directory = source.is_directory
-            files = directory_files(source.path) if is_directory else [source.path]
             members = []
             remaining = source.size_bytes
             for path in files:
@@ -318,14 +367,15 @@ class EvidenceRepository:
         artifacts: list[NativeSource] = []
         logical: list[LogicalSource] = []
         for index, (source, members) in enumerate(zip(sources, groups, strict=True)):
-            role = f"source-{index + 1:04d}/{source.role}" if namespace else source.role
+            prefix = f"source-{index + 1:04d}/" if namespace else ""
             indices = list(range(len(artifacts), len(artifacts) + len(members)))
-            for relative, member in members:
-                member.role = role if relative is None else f"{role}:{relative}"
-                artifacts.append(member)
+            artifacts.extend(
+                replace(member, role=prefix + member.role) if namespace else member
+                for _, member in members
+            )
             logical.append(
                 LogicalSource(
-                    role=role,
+                    role=prefix + source.role,
                     sha256=source.sha256,
                     size_bytes=source.size_bytes,
                     format=source.format,
@@ -369,12 +419,20 @@ class EvidenceRepository:
 
     def _require_evidence_path(self, evidence_id: str) -> Path:
         self._validate_id(evidence_id)
-        if not self._require_metadata_or_absent():
+        if self._inspect_state() is _RepositoryState.UNINITIALIZED:
             raise RepositoryError("MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist.")
-        self._validate_repository()
         path = self._evidence_path(evidence_id)
-        if not path.is_dir():
-            raise RepositoryError("MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist.")
+        for component in (path.parent, path):
+            try:
+                mode = component.lstat().st_mode
+            except FileNotFoundError as error:
+                raise RepositoryError(
+                    "MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist."
+                ) from error
+            if not stat.S_ISDIR(mode):
+                raise RepositoryError(
+                    "REPOSITORY_CORRUPTION", "Evidence inventory path must be a directory."
+                )
         return path
 
     def _read_manifest(self, evidence_id: str) -> EvidenceManifest:
@@ -383,7 +441,15 @@ class EvidenceRepository:
     def select_source(self, evidence_id: str, *, selector: str | None) -> EvidenceSelection:
         """Resolve validated metadata without reading payloads before runtime admission."""
         manifest = self._parse_evidence(self._require_evidence_path(evidence_id))
-        logical = manifest.body.source_layout.sources
+        layout = manifest.body.source_layout
+        if selector is None:
+            if len(layout.analysis_sources) != 1:
+                raise RepositoryError(
+                    "INVALID_INPUT",
+                    "A selector is required unless evidence has one analysis source.",
+                )
+            return self._source_selection(manifest, layout.sources[layout.analysis_sources[0]])
+
         files = [
             LogicalSource(
                 role=item.role,
@@ -397,30 +463,15 @@ class EvidenceRepository:
             )
             for index, item in enumerate(manifest.body.artifacts)
         ]
-        selected = None
-        if selector is not None:
-            selected = next(
-                (
-                    item
-                    for collection, items in (("artifact", files), ("logical", logical))
-                    for index, item in enumerate(items)
-                    if artifact_selector(evidence_id, collection, index) == selector
-                ),
-                None,
-            )
-        else:
-            candidates = [
+        selected = next(
+            (
                 item
-                for item in logical
-                if not item.role.endswith(
-                    ("/stdout", "/stderr", "/oracle_stdout", "/oracle_stderr")
-                )
-            ]
-            if len(candidates) != 1:
-                raise RepositoryError(
-                    "INVALID_INPUT", "A selector is required for multiple logical sources."
-                )
-            selected = candidates[0]
+                for collection, items in (("artifact", files), ("logical", layout.sources))
+                for index, item in enumerate(items)
+                if artifact_selector(evidence_id, collection, index) == selector
+            ),
+            None,
+        )
         if selected is None:
             raise RepositoryError("MISSING_EVIDENCE", "The requested evidence source is absent.")
         return self._source_selection(manifest, selected)
@@ -578,6 +629,7 @@ class EvidenceRepository:
                 "missing_artifact_roles": True,
                 "artifact_rejections": True,
                 "wall_time_ns": True,
+                "limit": True,
                 "containment": True,
                 "output_streams": True,
                 "console_diagnostics": diagnostic_counts,
@@ -611,25 +663,24 @@ class EvidenceRepository:
             ("operation", operation),
             ("provider_id", provider_id),
         ):
-            if text is not None and not isinstance(text, str):
+            if text is None:
+                continue
+            if not isinstance(text, str):
                 raise RepositoryError("INVALID_INPUT", f"{name} must be a string")
-        if input_sha256 is not None and (
-            not isinstance(input_sha256, str)
-            or re.fullmatch(LOWERCASE_SHA256_PATTERN, input_sha256) is None
-        ):
+            try:
+                text.encode("utf-8")
+            except UnicodeEncodeError as error:
+                raise RepositoryError("INVALID_INPUT", f"{name} must be valid UTF-8") from error
+        if input_sha256 is not None and not _is_digest(input_sha256):
             raise RepositoryError(
                 "INVALID_INPUT", "input_sha256 must be a lowercase SHA-256 digest"
             )
         for name, bound in (("created_after", created_after), ("created_before", created_before)):
             if bound is not None and (not isinstance(bound, datetime) or bound.utcoffset() is None):
                 raise RepositoryError("INVALID_INPUT", f"{name} must include a timezone")
-        if (
-            created_after is not None
-            and created_before is not None
-            and created_after > created_before
-        ):
+        if creation_bounds_reversed(created_after, created_before):
             raise RepositoryError("INVALID_INPUT", "created_after must not exceed created_before")
-        if not self._require_metadata_or_absent():
+        if self._inspect_state() is _RepositoryState.UNINITIALIZED:
             if cursor is not None:
                 raise RepositoryError(
                     "INVALID_INPUT", "Repository query continuation has no inventory."
@@ -642,7 +693,6 @@ class EvidenceRepository:
                 "inventory_size": 0,
                 "match_status": "no_matches",
             }
-        self._validate_repository()
         evidence_root = self.root / "evidence" / "sha256"
         inventory = sorted(self._validate_inventory_layout(evidence_root))
         inventory_ids = [path.parent.name for path in inventory]
@@ -672,7 +722,9 @@ class EvidenceRepository:
                 break
             matches.append(self._summary(manifest))
         continuation = (
-            self._encode_cursor(inventory_digest, query_digest, next_offset)
+            encode_page_token(
+                {"inventory": inventory_digest, "query": query_digest, "offset": next_offset}
+            )
             if next_offset is not None
             else None
         )
@@ -691,17 +743,25 @@ class EvidenceRepository:
         self._validate_repository()
         staging = self.root / ".staging"
         for owner in staging.iterdir():
-            if owner.name == self.session_id or not owner.is_dir():
+            if owner.name == self.session_id or owner.is_symlink() or not owner.is_dir():
                 continue
             pid_text = owner.name.split("-", 1)[0]
-            if not pid_text.isdigit():
+            if not pid_text.isascii() or not pid_text.isdecimal():
                 continue
             try:
-                os.kill(int(pid_text), 0)
-            except ProcessLookupError:
-                shutil.rmtree(owner)
-            except (PermissionError, OSError, ValueError, OverflowError):
+                pid = int(pid_text)
+                if pid == 0 or psutil.pid_exists(pid):
+                    continue
+            except (OSError, ValueError, OverflowError):
                 continue
+            # Claim the tree before traversing it. A later sweep can recover the
+            # claim under our PID if this process exits before deletion finishes.
+            claimed = staging / f"{self.session_id}-cleanup-{uuid4().hex}"
+            try:
+                owner.rename(claimed)
+            except FileNotFoundError:
+                continue
+            shutil.rmtree(claimed)
 
     def _publish_artifact(self, artifact: NativeSource) -> dict[str, Any]:
         if not artifact.path.is_file():
@@ -745,13 +805,13 @@ class EvidenceRepository:
         self._assert_no_symlink_path(destination.parent)
         destination.parent.mkdir(parents=True, exist_ok=True)
         self._assert_no_symlink_path(destination.parent)
-        _fsync_directory(stage)
+        fsync_directory(stage, missing_ok=False)
         try:
             stage.rename(destination)
         except OSError as error:
             if error.errno not in {errno.EEXIST, errno.ENOTEMPTY}:
                 raise
-        _fsync_directory(destination.parent)
+        fsync_directory(destination.parent, missing_ok=False)
 
     def _new_stage(self, kind: str) -> Path:
         root = self.root / ".staging" / self.session_id
@@ -767,7 +827,11 @@ class EvidenceRepository:
                 BoundedFileSystem((self.root,)).open_regular(path) as descriptor,
                 os.fdopen(descriptor, "rb", closefd=False) as stream,
             ):
-                value = json.load(stream, object_pairs_hook=unique_json_object)
+                value = json.load(
+                    stream,
+                    object_pairs_hook=unique_json_object,
+                    parse_int=_manifest_integer if model is EvidenceManifest else int,
+                )
             header = VersionHeader.model_validate(value)
             if header.format_version != REPOSITORY_FORMAT:
                 raise RepositoryError(
@@ -850,14 +914,8 @@ class EvidenceRepository:
         return manifest
 
     def _validate_repository_layout(self) -> None:
-        for path in (
-            self.root,
-            self.root / "artifacts",
-            self.root / "artifacts" / "sha256",
-            self.root / "evidence",
-            self.root / "evidence" / "sha256",
-            self.root / ".staging",
-        ):
+        for relative in _INITIAL_DIRECTORIES:
+            path = self.root / relative
             self._assert_no_symlink_path(path)
             if not path.is_dir():
                 raise RepositoryError(
@@ -891,6 +949,7 @@ class EvidenceRepository:
         return manifests
 
     def _assert_no_symlink_path(self, path: Path) -> None:
+        self._require_resolved_root()
         try:
             relative = path.relative_to(self.root)
         except ValueError as exc:
@@ -928,29 +987,18 @@ class EvidenceRepository:
         }
 
     @staticmethod
-    def _encode_cursor(inventory_digest: str, query_digest: str, offset: int) -> str:
-        value = canonical_bytes(
-            {"inventory": inventory_digest, "query": query_digest, "offset": offset}
-        )
-        return base64.urlsafe_b64encode(value).decode().rstrip("=")
-
-    @staticmethod
     def _decode_cursor(cursor: str | None, inventory_digest: str, query_digest: str) -> int:
         if cursor is None:
             return 0
         try:
-            padding = "=" * (-len(cursor) % 4)
-            value = json.loads(base64.urlsafe_b64decode(cursor + padding))
+            value = decode_page_token(cursor)
             if value["inventory"] != inventory_digest:
                 raise RepositoryError("INVALID_INPUT", "Repository query continuation is stale.")
             if value["query"] != query_digest:
                 raise RepositoryError(
                     "INVALID_INPUT", "Repository query continuation does not match its filters."
                 )
-            offset = value["offset"]
-            if type(offset) is not int or offset < 0:
-                raise ValueError
-            return offset
+            return page_offset(value["offset"])
         except RepositoryError:
             raise
         except (ValueError, TypeError, KeyError, RecursionError) as exc:
@@ -966,7 +1014,7 @@ class EvidenceRepository:
 
     @staticmethod
     def _validate_id(value: str) -> None:
-        if len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
+        if not _is_digest(value):
             raise RepositoryError(
                 "INVALID_INPUT", "evidence_id must be a lowercase SHA-256 digest."
             )
@@ -985,7 +1033,7 @@ class EvidenceRepository:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.link(temporary, path)
-            _fsync_directory(path.parent)
+            fsync_directory(path.parent, missing_ok=False)
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -995,8 +1043,4 @@ def _empty_digest() -> str:
 
 
 def _is_digest(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and len(value) == 64
-        and all(character in "0123456789abcdef" for character in value)
-    )
+    return isinstance(value, str) and re.fullmatch(LOWERCASE_SHA256_PATTERN, value) is not None

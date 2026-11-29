@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Generator
+from typing import Any, BinaryIO
 
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.workers.input_file import open_verified_worker_input
 from flameox.workers.perfetto_contract import (
     PERFETTO_WORKER,
     PerfettoCallGraphResult,
@@ -23,7 +25,18 @@ from flameox.workers.protocol import (
     run_typed_worker,
 )
 
-_SLICE_QUERY = """
+
+def _slice_identifier(*keys: str) -> str:
+    aliases = ", ".join(f"'args.{key}'" for key in keys)
+    value = (
+        f"CASE WHEN a.key IN ({aliases}) "
+        "THEN coalesce(a.string_value, cast(a.int_value AS TEXT)) END"
+    )
+    # Equal extrema mean every supplied spelling identifies the same native value.
+    return f"CASE WHEN min({value}) = max({value}) THEN min({value}) END"
+
+
+_SLICE_QUERY = f"""
     SELECT
         s.id,
         s.depth,
@@ -51,18 +64,18 @@ _SLICE_QUERY = """
         max(CASE WHEN a.key = 'args.line' THEN a.int_value END) AS line,
         max(CASE WHEN a.key IN ('args.Input Dims', 'args.Input Shapes')
             THEN a.string_value END) AS input_shapes,
-        sum(CASE WHEN a.key IN ('args.Bytes', 'args.Allocation Bytes')
-            THEN a.int_value END) AS allocation_bytes,
+        max(CASE WHEN a.flat_key IN ('args.Input Dims', 'args.Input Shapes')
+            AND a.key != a.flat_key THEN 1 ELSE 0 END) AS has_indexed_shapes,
+        min(CASE WHEN a.key IN ('args.Bytes', 'args.Allocation Bytes')
+            THEN a.int_value END) AS min_bytes,
+        max(CASE WHEN a.key IN ('args.Bytes', 'args.Allocation Bytes')
+            THEN a.int_value END) AS max_bytes,
         max(CASE WHEN a.key IN ('args.phase', 'args.Phase')
             THEN a.string_value END) AS phase,
-        max(CASE WHEN a.key IN (
-            'args.correlation', 'args.correlationId', 'args.Correlation ID',
-            'args.External id', 'args.external id'
-        ) THEN coalesce(a.string_value, cast(a.int_value AS TEXT)) END) AS correlation_id,
-        max(CASE WHEN a.key IN ('args.device', 'args.deviceId', 'args.Device')
-            THEN coalesce(a.string_value, cast(a.int_value AS TEXT)) END) AS device,
-        max(CASE WHEN a.key IN ('args.stream', 'args.streamId', 'args.Stream')
-            THEN coalesce(a.string_value, cast(a.int_value AS TEXT)) END) AS stream
+        {_slice_identifier("correlation", "correlationId", "Correlation ID")} AS correlation_id,
+        {_slice_identifier("External id", "external id")} AS external_id,
+        {_slice_identifier("device", "deviceId", "Device")} AS device,
+        {_slice_identifier("stream", "streamId", "Stream")} AS stream
     FROM slice AS s
     LEFT JOIN args AS a ON a.arg_set_id = s.arg_set_id
     LEFT JOIN thread_track AS tt ON tt.id = s.track_id
@@ -75,23 +88,47 @@ _SLICE_QUERY = """
         t.name, tt.name, t.tid, p.name, p.pid, pp.name, pp.pid, pt.name
 """
 
+_DURATION_CHUNK_BITS = 21
+_DURATION_CHUNK_MASK = (1 << _DURATION_CHUNK_BITS) - 1
+
+# A child slice joins at most one parent via the 32-bit slice ID. Each sum
+# therefore adds at most 2**32 pieces of at most 21 bits. Carry before sorting
+# so ranking and LIMIT use the exact sum without constructing it in SQL.
 _CALL_GRAPH_QUERY = f"""
-    WITH bounded_slices AS ({_SLICE_QUERY})
-    SELECT
-        parent.name AS parent,
-        child.name AS child,
-        count(*) AS sample_count,
-        sum(child.dur) AS inclusive_duration_ns,
+    WITH edge_totals AS (
+        SELECT
+            coalesce(nullif(parent.name, ''), '<unnamed>') AS parent,
+            coalesce(nullif(child.name, ''), '<unnamed>') AS child,
+            count(*) AS sample_count,
+            sum(child.dur & {_DURATION_CHUNK_MASK}) AS low,
+            sum((child.dur >> {_DURATION_CHUNK_BITS}) & {_DURATION_CHUNK_MASK}) AS middle,
+            sum(child.dur >> {2 * _DURATION_CHUNK_BITS}) AS high
+        FROM slice AS child
+        JOIN slice AS parent ON parent.id = child.parent_id
+        WHERE child.dur > 0 AND parent.dur > 0
+        GROUP BY 1, 2
+    ), carried AS (
+        SELECT parent, child, sample_count, low, high,
+            middle + (low >> {_DURATION_CHUNK_BITS}) AS middle
+        FROM edge_totals
+    )
+    SELECT parent, child, sample_count,
+        low & {_DURATION_CHUNK_MASK} AS duration_low,
+        middle & {_DURATION_CHUNK_MASK} AS duration_middle,
+        high + (middle >> {_DURATION_CHUNK_BITS}) AS duration_high,
         count(*) OVER () AS total
-    FROM bounded_slices AS child
-    JOIN bounded_slices AS parent ON parent.id = child.parent_id
-    GROUP BY parent.name, child.name
-    ORDER BY inclusive_duration_ns DESC, parent.name, child.name
+    FROM carried
+    ORDER BY duration_high DESC, duration_middle DESC, duration_low DESC, parent, child
     LIMIT {{limit:d}}
 """
 
 _SLICE_PAGE = f"""
-    SELECT *, count(*) OVER () AS total FROM ({_SLICE_QUERY})
+    SELECT *, count(*) OVER () AS total,
+        CASE WHEN min_bytes = max_bytes THEN min_bytes END AS allocation_bytes,
+        CASE WHEN input_shapes IS NOT NULL THEN 'text'
+             WHEN has_indexed_shapes THEN 'indexed_only'
+             ELSE 'unavailable' END AS input_shapes_status
+    FROM ({_SLICE_QUERY})
     {{selection}}
     ORDER BY ts, depth, id
     LIMIT {{limit:d}}
@@ -104,7 +141,8 @@ _PYTORCH_SELECTION = """
        OR name GLOB 'torch::*'
        OR name GLOB 'ProfilerStep#*'
        OR input_shapes IS NOT NULL
-       OR allocation_bytes IS NOT NULL
+       OR has_indexed_shapes
+       OR min_bytes IS NOT NULL
 """
 
 
@@ -125,17 +163,26 @@ def _query(request: PerfettoWorkerRequest) -> PerfettoWorkerResult:
             "Perfetto's Python package is not installed.",
         ) from exc
 
+    def trace_chunks(stream: BinaryIO) -> Generator[bytes, None, None]:
+        try:
+            while chunk := stream.read(1024 * 1024):
+                yield chunk
+        except DomainError as error:
+            # The constructor closes its subprocess when parsing raises this type.
+            raise TraceProcessorException(error.message) from error
+
     processor: Any | None = None
     try:
-        processor = TraceProcessor(
-            trace=request.artifact_path,
-            config=TraceProcessorConfig(
-                bin_path=request.binary_path,
-                fetch_latest_trace_processor=False,
-                load_timeout=30,
-                unique_port=True,
-            ),
-        )
+        with open_verified_worker_input(request.source) as stream:
+            processor = TraceProcessor(
+                trace=trace_chunks(stream),
+                config=TraceProcessorConfig(
+                    bin_path=request.binary_path,
+                    fetch_latest_trace_processor=False,
+                    load_timeout=30,
+                    unique_port=True,
+                ),
+            )
         if isinstance(request, PerfettoExtractRequest):
             max_rows = request.max_rows
             if request.projection == "call_graph":
@@ -144,11 +191,15 @@ def _query(request: PerfettoWorkerRequest) -> PerfettoWorkerResult:
                 return PerfettoCallGraphResult(
                     total=total,
                     rows=tuple(
-                        PerfettoCallGraphRow.model_validate(
-                            _row(
-                                row,
-                                ("parent", "child", "sample_count", "inclusive_duration_ns"),
-                            )
+                        PerfettoCallGraphRow(
+                            parent=row.parent,
+                            child=row.child,
+                            sample_count=row.sample_count,
+                            inclusive_duration_ns=(
+                                (row.duration_high << (2 * _DURATION_CHUNK_BITS))
+                                + (row.duration_middle << _DURATION_CHUNK_BITS)
+                                + row.duration_low
+                            ),
                         )
                         for row in rows
                     ),
@@ -200,6 +251,8 @@ def _query(request: PerfettoWorkerRequest) -> PerfettoWorkerResult:
             )
         raise AssertionError("unreachable validated Perfetto operation")
     except (TraceProcessorException, OSError, ValueError, RuntimeError) as exc:
+        if isinstance(exc, TraceProcessorException) and isinstance(exc.__cause__, DomainError):
+            raise exc.__cause__ from None
         raise DomainError(
             ErrorCode.DECODE_FAILURE,
             f"Perfetto Trace Processor failed: {type(exc).__name__}",

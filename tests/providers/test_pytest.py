@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import venv
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -65,10 +67,15 @@ def test_pytest_keeps_long_ids_and_worker_executions_distinct(
     tmp_path: Path, distribution: str
 ) -> None:
     test_file = tmp_path / "test_long.py"
+    test_name = f"{test_file.name}::test_case"
+    case_ids = {
+        "boundary": "x" * (4096 - len(f"{test_name}[]")),
+        **{case: "x" * 4096 + case + "z" * 64 for case in ("a", "b")},
+    }
     test_file.write_text(
         "import pytest\n"
-        "@pytest.mark.parametrize('case', ['a', 'b'], ids=['x'*4096+'a', 'x'*4096+'b'])\n"
-        "def test_case(case):\n    assert case == 'a'\n"
+        f"@pytest.mark.parametrize('case', {list(case_ids)!r}, ids={list(case_ids.values())!r})\n"
+        "def test_case(case):\n    assert case != 'b'\n"
         "def test_deselected():\n    pass\n"
     )
 
@@ -77,7 +84,16 @@ def test_pytest_keeps_long_ids_and_worker_executions_distinct(
         try:
             result = await runtime.capture_and_analyze(
                 CaptureTarget(
-                    argv=[sys.executable, "-m", "pytest", "-q", "-k", "test_case", str(test_file)]
+                    argv=[
+                        sys.executable,
+                        "-m",
+                        "pytest",
+                        "-q",
+                        f"--rootdir={tmp_path}",
+                        "-k",
+                        "test_case",
+                        str(test_file),
+                    ]
                     + (["-n", "2", "--dist", distribution] if distribution != "single" else []),
                     cwd=str(tmp_path),
                     provider_id="pytest",
@@ -86,9 +102,9 @@ def test_pytest_keeps_long_ids_and_worker_executions_distinct(
             )
             metrics = result["blocks"][0]["values"]
             replicas = 2 if distribution == "each" else 1
-            assert metrics["collected"] == 2
-            assert metrics["executed"] == 2 * replicas
-            assert metrics["passed"] == replicas
+            assert metrics["collected"] == len(case_ids)
+            assert metrics["executed"] == len(case_ids) * replicas
+            assert metrics["passed"] == (len(case_ids) - 1) * replicas
             assert metrics["failed"] == replicas
             assert metrics["unexecuted"] == 0
             assert "retried" not in metrics
@@ -102,8 +118,17 @@ def test_pytest_keeps_long_ids_and_worker_executions_distinct(
             assert kinds[0] == "run_started" and kinds.count("run_started") == 1
             assert kinds[-1] == "run_finished" and "run_finished" not in kinds[:-1]
             collected = {event["nodeid"] for event in events if event["event"] == "test_collected"}
-            assert len(collected) == 2
-            assert all(len(nodeid) == 4096 and "sha256:" in nodeid for nodeid in collected)
+            assert len(collected) == len(case_ids)
+            assert all(len(nodeid) == 4096 for nodeid in collected)
+            assert f"{test_name}[{case_ids['boundary']}]" in collected
+            for case in ("a", "b"):
+                full_id = f"{test_name}[{case_ids[case]}]"
+                digest = hashlib.sha256(full_id.encode()).hexdigest()
+                (recorded,) = [
+                    nodeid for nodeid in collected if nodeid.endswith(f"[sha256:{digest}]")
+                ]
+                if case == "b":
+                    assert {row["nodeid"] for row in rows} == {recorded}
             assert {
                 event["nodeid"] for event in events if event["event"] == "test_phase"
             } == collected
@@ -307,14 +332,16 @@ def test_pytest_capture_produces_analyzable_session_evidence(tmp_path: Path) -> 
     assert not (tmp_path / ".flameox").exists()
 
 
-@pytest.mark.process
-@pytest.mark.parametrize("workers", [0, 2])
-def test_pytest_capture_uses_its_plugin_without_importing_workload_flameox(
-    tmp_path: Path, workers: int
-) -> None:
+@pytest.fixture
+def shadow_workload_flameox(tmp_path: Path) -> None:
     shadow = tmp_path / "flameox"
     shadow.mkdir()
     (shadow / "__init__.py").write_text("raise ImportError('workload Flameox is incompatible')\n")
+
+
+@pytest.mark.process
+@pytest.mark.usefixtures("shadow_workload_flameox")
+def test_pytest_capture_uses_its_plugin_without_importing_workload_flameox(tmp_path: Path) -> None:
     test_file = tmp_path / "test_workload.py"
     test_file.write_text(
         "import pytest\n"
@@ -331,8 +358,7 @@ def test_pytest_capture_uses_its_plugin_without_importing_workload_flameox(
         try:
             return await runtime.capture_and_analyze(
                 CaptureTarget(
-                    argv=[sys.executable, "-m", "pytest", "-q", str(test_file)]
-                    + (["-n", str(workers)] if workers else []),
+                    argv=[sys.executable, "-m", "pytest", "-q", str(test_file)],
                     cwd=str(tmp_path),
                     provider_id="pytest",
                 ),
@@ -349,11 +375,12 @@ def test_pytest_capture_uses_its_plugin_without_importing_workload_flameox(
         for row in result["blocks"][1]["rows"]
         if row["row_kind"] == "fixture_invocation" and row["fixture"] == "resource"
     ]
-    assert len(invocations) == max(1, workers)
-    assert all(row["complete"] for row in invocations)
+    (invocation,) = invocations
+    assert invocation["complete"]
 
 
 @pytest.mark.process
+@pytest.mark.usefixtures("shadow_workload_flameox")
 def test_pytest_fixture_capture_attributes_session_work_per_xdist_worker(
     tmp_path: Path,
 ) -> None:
@@ -393,6 +420,8 @@ def test_pytest_fixture_capture_attributes_session_work_per_xdist_worker(
             runtime.close()
 
     result = anyio.run(exercise)
+    assert result["capture"]["outcome"]["status"] == "succeeded"
+    assert result["analysis_failure"] is None
     rows = result["blocks"][1]["rows"]
     assert {
         row["setup_outcome"]
@@ -417,6 +446,66 @@ def test_pytest_fixture_capture_attributes_session_work_per_xdist_worker(
     ]
     assert {row["worker_id"] for row in invocations} == {"gw0", "gw1"}
     assert result["provider"] == {"id": "pytest", "version": "event-stream-v2"}
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("label", ["🚀", "\x01"])
+def test_pytest_capture_keeps_long_fixture_and_test_identities_within_the_event_budget(
+    tmp_path: Path, label: str
+) -> None:
+    from hashlib import sha256
+
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\ndisable_test_id_escaping_and_forfeit_all_rights_to_community_support = True\n"
+    )
+    name = label * 3500
+    test_file = tmp_path / "test_names.py"
+    test_file.write_text(
+        "import pytest\n"
+        f"@pytest.fixture(autouse=True, name={name!r})\n"
+        "def marker(): pass\n"
+        f"@pytest.mark.parametrize('case', [0, 1], ids={[name + 'a', name + 'b']!r})\n"
+        "def test_case(case): pass\n"
+    )
+
+    async def exercise() -> None:
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+        try:
+            result = await runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=[sys.executable, "-m", "pytest", "-q", test_file.name],
+                    cwd=str(tmp_path),
+                    provider_id="pytest",
+                ),
+                "inspect_pytest_fixtures",
+            )
+            native = next(item for item in result["inputs"] if item["format"] == "pytest")
+            records = Path(native["path"]).read_bytes().splitlines(keepends=True)
+            assert max(map(len, records)) <= 64 * 1024
+            events = [json.loads(record) for record in records]
+            assert events[-1]["exitstatus"] == 0
+            collected = {e["nodeid"] for e in events if e["event"] == "test_collected"}
+            cases = [f"{test_file.name}::test_case[{name}{suffix}]" for suffix in "ab"]
+
+            def represents(identity: str, full: str) -> bool:
+                return identity == full or identity.endswith(
+                    f"...[sha256:{sha256(full.encode()).hexdigest()}]"
+                )
+
+            assert len(collected) == 2
+            assert all(any(represents(identity, full) for identity in collected) for full in cases)
+            phases = [
+                (e["nodeid"], e["phase"])
+                for e in events
+                if e["event"] == "fixture_phase" and represents(e["fixture"], name)
+            ]
+            assert sorted(phases) == sorted(
+                (i, step) for i in collected for step in ("setup", "teardown")
+            )
+        finally:
+            runtime.close()
+
+    anyio.run(exercise)
 
 
 @pytest.mark.process
@@ -490,63 +579,54 @@ def test_pytest_capture_does_not_instrument_nested_pytest_processes(tmp_path: Pa
 
 
 @pytest.mark.golden
-def test_pytest_interruption_is_not_overwritten_by_session_finish(tmp_path: Path) -> None:
-    events = tmp_path / "pytest.jsonl"
-    events.write_text(
-        "\n".join(
-            json.dumps(event)
-            for event in (
-                {"event": "run_started", "run_started_at_ns": 1},
+@pytest.mark.parametrize("operation", ["summarize_failures", "inspect_pytest_fixtures"])
+@pytest.mark.parametrize(
+    ("reports", "completion", "exit_status"),
+    [
+        ([], "incomplete", None),
+        ([{"event": "run_finished"}], "complete", None),
+        ([{"event": "run_finished", "exitstatus": 5}], "failed", 5),
+        (
+            [{"event": "interrupted"}, {"event": "run_finished", "exitstatus": 2}],
+            "interrupted",
+            2,
+        ),
+        (
+            [{"event": "run_finished", "exitstatus": 5}, {"event": "internal_error"}],
+            "interrupted",
+            5,
+        ),
+        (
+            [
                 {"event": "interrupted"},
-                {"event": "run_finished", "exitstatus": 2},
-            )
-        )
-        + "\n"
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "summarize_failures", [PathSource(path=str(events), format="pytest")], {}
-        )
-        fixtures = runtime.analyze(
-            "inspect_pytest_fixtures", [PathSource(path=str(events), format="pytest")], {}
-        )
-    finally:
-        runtime.close()
-
-    assert result["blocks"][0]["values"]["completion"] == "interrupted"
-    assert fixtures["blocks"][0]["values"]["completion"] == "interrupted"
-
-
-@pytest.mark.golden
-def test_pytest_nonzero_session_exit_remains_visible(tmp_path: Path) -> None:
-    events = tmp_path / "pytest.jsonl"
-    events.write_text(
-        "\n".join(
-            json.dumps(event)
-            for event in (
-                {"event": "run_started", "run_started_at_ns": 1},
                 {"event": "run_finished", "exitstatus": 5},
-            )
-        )
-        + "\n"
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "summarize_failures", [PathSource(path=str(events), format="pytest")], {}
-        )
-        fixtures = runtime.analyze(
-            "inspect_pytest_fixtures", [PathSource(path=str(events), format="pytest")], {}
-        )
-    finally:
-        runtime.close()
-
+                {"event": "run_finished", "exitstatus": 0},
+            ],
+            "interrupted",
+            None,
+        ),
+        (
+            [
+                {"event": "run_finished", "exitstatus": 5},
+                {"event": "run_finished", "exitstatus": 1},
+                {"event": "run_finished"},
+            ],
+            "failed",
+            1,
+        ),
+    ],
+)
+def test_pytest_projections_preserve_session_completion(
+    operation: str, reports: list[dict[str, Any]], completion: str, exit_status: int | None
+) -> None:
+    events = [{"event": "run_started", "run_started_at_ns": 1}, *reports]
+    result = _analyze_pytest_events(operation, events)
     metrics = result["blocks"][0]["values"]
-    assert metrics["completion"] == "failed"
-    assert metrics["exit_status"] == 5
-    assert fixtures["blocks"][0]["values"]["completion"] == "failed"
-    assert fixtures["blocks"][0]["values"]["exit_status"] == 5
+    assert metrics["completion"] == completion
+    if exit_status is None:
+        assert "exit_status" not in metrics
+    else:
+        assert metrics["exit_status"] == exit_status
 
 
 @pytest.mark.golden
@@ -579,6 +659,40 @@ def test_pytest_interrupted_retry_metrics_match_diagnostic_classification(
     assert row["failing_phase"] == phase
 
 
+def test_pytest_attempt_boundaries_for_sparse_worker_reports() -> None:
+    phases = ("setup", "call", "teardown")
+    workers = {f"{first}-{second}": (first, second) for first, second in product(phases, repeat=2)}
+    events = [
+        {
+            "event": "test_phase",
+            "nodeid": "same-test",
+            "worker_id": worker,
+            "phase": sequence[step],
+            "outcome": outcome,
+        }
+        for step, outcome in enumerate(("rerun", "failed"))
+        for worker, sequence in workers.items()
+    ]
+    result = _analyze_pytest_events("summarize_failures", events)
+    metrics = result["blocks"][0]["values"]
+    assert metrics["executed"] == 9
+    assert metrics["retried"] == 6
+    rows = result["blocks"][1]["rows"]
+    assert len(rows) == len(workers)
+    assert {row["worker_id"] for row in rows} == workers.keys()
+    same_attempt = {("setup", "call"), ("setup", "teardown"), ("call", "teardown")}
+    for row in rows:
+        first, second = workers[row["worker_id"]]
+        if (first, second) in same_attempt:
+            assert row["phase_outcomes"] == {first: "rerun", second: "failed"}
+            assert "phase_attempts" not in row
+        else:
+            assert row["phase_outcomes"] == {second: "failed"}
+            history = {first: ["rerun"]}
+            history.setdefault(second, []).append("failed")
+            assert row["phase_attempts"] == history
+
+
 def _analyze_pytest_events(operation: str, events: list[dict[str, Any]]) -> dict[str, Any]:
     with TemporaryDirectory() as directory:
         path = Path(directory) / "events.jsonl"
@@ -588,6 +702,58 @@ def _analyze_pytest_events(operation: str, events: list[dict[str, Any]]) -> dict
             return runtime.analyze(operation, [PathSource(path=str(path), format="pytest")], {})
         finally:
             runtime.close()
+
+
+@pytest.mark.parametrize("operation", ["summarize_failures", "inspect_pytest_fixtures"])
+@given(
+    malformed=st.sampled_from(
+        [
+            {"event": []},
+            {"event": "collection_error"},
+            {"event": "test_collected", "nodeid": 7},
+            {"event": "test_collected", "nodeid": "suite::case\ud800"},
+            {"event": "collection_error", "nodeid": "suite\udfff"},
+            {
+                "event": "test_phase",
+                "nodeid": "suite::case\ud800",
+                "phase": "call",
+                "outcome": "passed",
+            },
+            {
+                "event": "test_phase",
+                "nodeid": "suite::case",
+                "worker_id": "gw\udfff",
+                "phase": "call",
+                "outcome": "passed",
+            },
+            {"event": "test_phase", "phase": "teardown", "outcome": "failed"},
+            {"event": "test_phase", "nodeid": "case", "phase": "call"},
+            {"event": "test_phase", "nodeid": "case", "phase": "teardown", "outcome": "unknown"},
+            {"event": "test_phase", "nodeid": "case", "phase": "other", "outcome": "failed"},
+            {
+                "event": "test_phase",
+                "nodeid": "case",
+                "phase": "call",
+                "outcome": "failed",
+                "worker_id": 1,
+            },
+        ]
+    ),
+    after_finish=st.booleans(),
+)
+@example(
+    malformed={"event": "test_phase", "nodeid": "case\ud800", "phase": "call", "outcome": "passed"},
+    after_finish=False,
+)
+def test_malformed_pytest_reports_cannot_disappear_from_a_completed_run(
+    operation: str, malformed: dict[str, Any], after_finish: bool
+) -> None:
+    finish = {"event": "run_finished", "exitstatus": 0}
+    with pytest.raises(RuntimeFailure) as failure:
+        _analyze_pytest_events(
+            operation, [finish, malformed] if after_finish else [malformed, finish]
+        )
+    assert failure.value.code == "DECODE_FAILURE"
 
 
 @given(
@@ -658,15 +824,22 @@ def test_pytest_retries_preserve_attempts_and_classify_the_terminal_attempt(
         st.tuples(
             st.sampled_from(["setup", "teardown"]),
             st.sampled_from(["passed", "failed", "xfailed", "skipped", "observed", "incomplete"]),
+            st.one_of(st.none(), st.integers(0, 50)),
         ),
         min_size=1,
         max_size=4,
-    )
+    ),
+    nodeid=st.one_of(st.none(), st.text(alphabet="abc", max_size=3), st.integers(0, 2)),
 )
-@example(reports=[("teardown", "observed"), ("setup", "passed")])
-@example(reports=[("setup", "observed")])
-def test_fixture_import_accepts_ordered_partial_invocations(reports: list[tuple[str, str]]) -> None:
-    phases = [phase for phase, _ in reports]
+@example(reports=[("teardown", "observed", 0), ("setup", "passed", 0)], nodeid=None)
+@example(reports=[("setup", "observed", None)], nodeid="case")
+@example(reports=[("teardown", "incomplete", 42)], nodeid=None)
+@example(reports=[("setup", "passed", 0)], nodeid=1)
+def test_fixture_import_accepts_ordered_partial_invocations(
+    reports: list[tuple[str, str, int | None]],
+    nodeid: str | int | None,
+) -> None:
+    phases = [phase for phase, _, _ in reports]
     valid = phases in (["setup"], ["teardown"], ["setup", "teardown"]) and all(
         outcome
         in (
@@ -674,26 +847,31 @@ def test_fixture_import_accepts_ordered_partial_invocations(reports: list[tuple[
             if phase == "setup"
             else {"observed", "incomplete"}
         )
-        for phase, outcome in reports
+        and (outcome != "incomplete" or duration is None)
+        for phase, outcome, duration in reports
     )
     events = [
         {
             "event": "fixture_phase",
             "fixture": "db",
+            "nodeid": nodeid,
             "scope": "function",
             "worker_id": "gw0",
             "invocation_id": "gw0:1",
             "phase": phase,
             "outcome": outcome,
-            "duration_ns": None if outcome == "incomplete" else 1,
+            "duration_ns": duration,
         }
-        for phase, outcome in reports
+        for phase, outcome, duration in reports
     ]
-    if valid:
+    if valid and (nodeid is None or isinstance(nodeid, str)):
         result = _analyze_pytest_events("inspect_pytest_fixtures", events)
         invocation = result["blocks"][1]["rows"][1]
+        assert invocation["known_work_ns"] == sum(duration or 0 for _, _, duration in reports)
         assert invocation["complete"] == (
-            phases == ["setup", "teardown"] and reports[-1][1] == "observed"
+            phases == ["setup", "teardown"]
+            and reports[-1][1] == "observed"
+            and all(duration is not None for _, _, duration in reports)
         )
     else:
         with pytest.raises(RuntimeFailure) as failure:

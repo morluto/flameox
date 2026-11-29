@@ -5,13 +5,14 @@ import os
 import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import PathSource, RequestLimits
+from flameox.runtime_contracts import PathSource, RequestLimits, RuntimeFailure
 
 
 def _trace_processor() -> str | None:
@@ -19,6 +20,53 @@ def _trace_processor() -> str | None:
     if configured:
         return shutil.which(configured)
     return shutil.which("trace_processor_shell") or shutil.which("trace_processor")
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@pytest.mark.parametrize("operation", ["summarize_trace", "inspect_trace_window"])
+@settings(max_examples=4, deadline=None)
+@given(duration=st.integers(1, 100))
+def test_perfetto_uses_the_admitted_bytes_for_each_query(operation: str, duration: int) -> None:
+    pytest.importorskip("perfetto")
+    if _trace_processor() is None:
+        pytest.skip("Trace Processor executable unavailable")
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        path = root / "trace"
+        written = json.dumps(
+            {
+                "traceEvents": [
+                    {"name": "work", "ph": "X", "pid": 1, "tid": 1, "ts": 1, "dur": duration}
+                ]
+            }
+        ).encode()
+        original = written + b" "
+        path.write_bytes(original)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        dispatch = runtime.workers.run_typed_sync_session
+
+        def revise_source(*args: Any, **kwargs: Any) -> Any:
+            path.write_bytes(written + b"\t")
+            return dispatch(*args, **kwargs)
+
+        args = {"start_ns": 0, "end_ns": 200_000} if operation == "inspect_trace_window" else {}
+        source = PathSource(path=str(path), format="chrome-trace")
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime.workers, "run_typed_sync_session", revise_source)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, [source], args)
+            assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            assert failure.value.message == "The worker input changed after admission."
+
+            path.write_bytes(original)
+            result = runtime.analyze(operation, [source], args)
+            (row,) = result["blocks"][1]["rows"]
+            assert row["name"] == "work"
+            assert row["dur"] == duration * 1_000
+        finally:
+            runtime.close()
 
 
 @pytest.mark.golden
@@ -126,6 +174,7 @@ def test_chrome_trace_projects_native_perfetto_evidence(tmp_path: Path) -> None:
         "event_loop",
     ]
     assert summary_rows[2]["input_shapes"] == "[2, 3]"
+    assert summary_rows[2]["input_shapes_status"] == "text"
     assert summary_rows[2]["filename"] == "model.py"
     assert summary_rows[2]["line"] == 42
     assert call_graph["blocks"][1]["rows"] == [
@@ -160,6 +209,132 @@ def test_chrome_trace_projects_native_perfetto_evidence(tmp_path: Path) -> None:
 
 @pytest.mark.process
 @pytest.mark.optional
+@given(
+    duration_us=st.integers(1, 8_000_000_000_000_000),
+    reversed_order=st.booleans(),
+)
+@example(duration_us=6_000_000_000_000_000, reversed_order=False)
+@settings(max_examples=7, deadline=None)
+def test_call_graph_ranks_and_pages_by_exact_inclusive_duration(
+    duration_us: int, reversed_order: bool
+) -> None:
+    pytest.importorskip("perfetto")
+    if _trace_processor() is None:
+        pytest.skip("A native Trace Processor executable is required")
+
+    # Group names sort in the opposite order from their durations. Wide
+    # neighbors differ by only one microsecond and can round to the same float.
+    measurements = [
+        ("a", duration_us),
+        ("a", duration_us),
+        ("b", duration_us),
+        ("b", duration_us + 1),
+        ("c", duration_us * 2 + 1 if duration_us < 4_000_000_000_000_000 else duration_us),
+    ]
+    events = []
+    for track, (name, duration) in enumerate(measurements, 1):
+        events.extend(
+            [
+                {
+                    "name": "parent",
+                    "ph": "X",
+                    "ts": 0,
+                    "dur": duration + 10,
+                    "pid": track,
+                    "tid": track,
+                },
+                {"name": name, "ph": "X", "ts": 1, "dur": duration, "pid": track, "tid": track},
+            ]
+        )
+    if reversed_order:
+        events.reverse()
+
+    with TemporaryDirectory() as directory:
+        trace = Path(directory) / "trace.json"
+        trace.write_text(json.dumps({"traceEvents": events}))
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        rows = []
+        try:
+            operation = "inspect_trace_call_graph"
+            sources = [PathSource(path=str(trace), format="chrome-trace")]
+            limits = RequestLimits(max_rows=1)
+            continuation = None
+            for _ in range(3):
+                result = runtime.analyze(
+                    operation, sources, {}, limits=limits, continuation=continuation
+                )
+                assert result["coverage"]["rows_observed"] == 3
+                rows.extend(result["blocks"][1]["rows"])
+                continuation = result["continuation"]
+            assert continuation is None
+        finally:
+            runtime.close()
+
+    expected = []
+    for name in ("a", "b", "c"):
+        durations = [duration for label, duration in measurements if label == name]
+        expected.append((name, len(durations), 1000 * sum(durations)))
+    assert [
+        (row["child"], row["sample_count"], int(row["inclusive_duration_ns"])) for row in rows
+    ] == sorted(expected, key=lambda entry: (-entry[2], entry[0]))
+    assert all(row["parent"] == "parent" for row in rows)
+
+
+@pytest.mark.process
+@pytest.mark.optional
+@given(amount=st.integers(-(2**62), 2**62))
+@example(amount=2**62)
+@example(amount=-8)
+@settings(max_examples=6, deadline=None)
+def test_allocation_bytes_agree_across_native_field_spellings(amount: int) -> None:
+    pytest.importorskip("perfetto")
+    if _trace_processor() is None:
+        pytest.skip("A native Trace Processor executable is required")
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "trace.json"
+        variants = [
+            {"Bytes": amount},
+            {"Allocation Bytes": amount},
+            {"Bytes": amount, "Allocation Bytes": amount},
+            {"Bytes": amount, "Allocation Bytes": amount + 1},
+        ]
+        path.write_text(
+            json.dumps(
+                {
+                    "traceEvents": [
+                        {
+                            "name": str(i),
+                            "ph": "X",
+                            "pid": 1,
+                            "tid": 1,
+                            "ts": i * 2 + 1,
+                            "dur": 1,
+                            "args": args,
+                        }
+                        for i, args in enumerate(variants)
+                    ]
+                }
+            )
+        )
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            for operation in ("summarize_trace", "summarize_pytorch_trace"):
+                result = runtime.analyze(
+                    operation, [PathSource(path=str(path), format="chrome-trace")], {}
+                )
+                observed = [row.get("allocation_bytes") for row in result["blocks"][1]["rows"]]
+                assert [None if value is None else int(value) for value in observed] == [
+                    amount,
+                    amount,
+                    amount,
+                    None,
+                ]
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.optional
 @settings(max_examples=5, deadline=None)
 @given(others=st.integers(0, 8), matches=st.integers(0, 8), origin=st.integers(5, 50))
 @example(others=1_005, matches=1_008, origin=9)
@@ -179,12 +354,13 @@ def test_projection_counts_and_window_membership_precede_pagination(
             json.dumps(
                 {
                     "traceEvents": [
-                        event("ends-at-start", origin - 2, 2),
+                        event("ends-at-start", origin - 2, 2) | {"args": {"Input Dims": [[], []]}},
                         event("left-instant", origin, 0),
                         event("right-instant", origin + 1, 0),
                         *[event("ATEN::other", origin + 2 + i * 2, 1) for i in range(others)],
                         *[
-                            event(f"aten::{i}", origin + 2 + (others + i) * 2, 1)
+                            event(f"shape-{i}", origin + 2 + (others + i) * 2, 1)
+                            | {"args": {"Input Dims": [[], [i, origin], *([[]] * (i % 3))]}}
                             for i in range(matches)
                         ],
                     ]
@@ -210,6 +386,11 @@ def test_projection_counts_and_window_membership_precede_pagination(
             )
         finally:
             runtime.close()
+    empty_arrays = summary["blocks"][1]["rows"][0]
+    assert (empty_arrays["input_shapes"], empty_arrays["input_shapes_status"]) == (
+        None,
+        "unavailable",
+    )
     positive = 1 + others + matches
     assert (
         summary["blocks"][0]["values"]["slice_count"]
@@ -226,6 +407,93 @@ def test_projection_counts_and_window_membership_precede_pagination(
         "complete": matches <= 3,
     }
     assert [r["name"] for r in torch["blocks"][1]["rows"]] == [
-        f"aten::{i}" for i in range(min(matches, 3))
+        f"shape-{i}" for i in range(min(matches, 3))
     ]
+    for row in torch["blocks"][1]["rows"]:
+        assert row["input_shapes"] is None
+        assert row["input_shapes_status"] == "indexed_only"
     assert [r["name"] for r in window["blocks"][1]["rows"]] == ["left-instant"]
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@settings(max_examples=3, deadline=None)
+@given(correlation=st.integers(0, 2**32 - 1), external=st.integers(0, 2**32 - 1))
+@example(correlation=34_417, external=537)
+def test_slice_native_identifiers_are_independent_across_pages(
+    correlation: int, external: int
+) -> None:
+    pytest.importorskip("perfetto")
+    if _trace_processor() is None:
+        pytest.skip("A native Trace Processor executable is required")
+    correlation_text, external_text = str(correlation), str(external)
+    observations = [
+        (
+            {"correlation": correlation, "external id": external, "device": 4, "stream": 23},
+            (correlation_text, external_text, "4", "23"),
+        ),
+        (
+            {
+                "correlationId": external_text,
+                "External id": correlation_text,
+                "deviceId": "10",
+                "streamId": "9",
+            },
+            (external_text, correlation_text, "10", "9"),
+        ),
+        (
+            {
+                "Correlation ID": correlation_text,
+                "correlation": correlation,
+                "Device": "4",
+                "device": 4,
+                "stream": 11,
+                "streamId": 9,
+            },
+            (correlation_text, None, "4", None),
+        ),
+        ({"External id": external, "Stream": 23}, (None, external_text, None, "23")),
+        (
+            {
+                "correlation": correlation_text,
+                "Correlation ID": correlation_text + "x",
+                "external id": external_text,
+                "device": 2,
+                "deviceId": "10",
+                "stream": 11,
+            },
+            (None, external_text, None, "11"),
+        ),
+        (
+            {
+                "correlationId": correlation_text,
+                "External id": external_text,
+                "external id": external_text + "x",
+                "streamId": "9",
+                "Stream": 9,
+            },
+            (correlation_text, None, None, "9"),
+        ),
+    ]
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "trace.json"
+        events = [
+            {"name": "launch", "ph": "X", "pid": 1, "tid": 1, "ts": i * 2, "dur": 1, "args": args}
+            for i, (args, _) in enumerate(observations)
+        ]
+        path.write_text(json.dumps({"traceEvents": events}))
+        runtime = AnalysisRuntime(limits=RequestLimits(max_rows=3))
+        sources = [PathSource(path=str(path), format="chrome-trace")]
+        try:
+            first = runtime.analyze("summarize_trace", sources, {})
+            second = runtime.analyze(
+                "summarize_trace", sources, {}, continuation=first["continuation"]
+            )
+        finally:
+            runtime.close()
+    observed = [
+        (row["correlation_id"], row.get("external_id"), row["device"], row["stream"])
+        for page in (first, second)
+        for row in page["blocks"][1]["rows"]
+    ]
+    assert observed == [identity for _, identity in observations]

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import shutil
 import struct
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from hypothesis import given, settings
@@ -10,7 +12,9 @@ from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
+    EvidenceSource,
     PathSource,
+    RequestLimits,
     RuntimeFailure,
 )
 
@@ -75,6 +79,60 @@ def _bundle(
         )
     )
     return root
+
+
+@given(
+    stem=st.text(alphabet="abcdefgh", min_size=1, max_size=8),
+    extension=st.sampled_from([".json", ".JSON", ".JsOn"]),
+)
+@settings(max_examples=8, deadline=None)
+def test_nvbench_report_membership_survives_preservation_and_restart(
+    stem: str, extension: str
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        bundle = _bundle(root / "bundle", [0.25, 0.5])
+        primary = bundle / ("results" + extension)
+        (bundle / "results.json").rename(primary)
+        source = PathSource(path=str(bundle), format="nvbench")
+        options = RequestLimits(max_rows=1)
+        operation = "summarize_benchmarks"
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            first = runtime.analyze(operation, [source], {}, limits=options)
+            saved = runtime.preserve_evidence(first["analysis_id"])
+        finally:
+            runtime.close()
+
+        (bundle / (stem + ".json")).mkdir()
+        (bundle / stem).mkdir()
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            second = runtime.analyze(
+                operation, [source], {}, limits=options, continuation=first["continuation"]
+            )
+            shutil.copyfile(primary, bundle / stem / "nested.json")
+            assert (
+                runtime.analyze(operation, [source], {}, limits=options)["blocks"]
+                == first["blocks"]
+            )
+            duplicate = bundle / "unrelated.JSON"
+            shutil.copyfile(primary, duplicate)
+            with pytest.raises(RuntimeFailure) as error:
+                runtime.analyze(operation, [source], {}, limits=options)
+            assert error.value.code == "UNSUPPORTED_FORMAT"
+            shutil.rmtree(bundle)
+            replay = runtime.analyze(
+                operation,
+                [EvidenceSource(kind="evidence", evidence_id=saved["evidence_id"])],
+                {},
+                limits=options,
+                continuation=first["continuation"],
+            )
+        finally:
+            runtime.close()
+        assert second["blocks"] == replay["blocks"]
+        assert second["blocks"][1]["rows"][0]["value_float"] == 0.5
 
 
 @pytest.mark.parametrize("type_config_index", [None, 2**63 + 42])
@@ -314,57 +372,95 @@ def test_nvbench_scaling_uses_numeric_state_dimensions(tmp_path: Path, native_ax
 
     [row] = result["blocks"][1]["rows"]
     assert row["status"] == "estimated"
+    assert any(item.startswith("2 measurement(s) lacked") for item in result["limitations"])
     assert row["point_count"] == 3
     assert row["exponent"] == pytest.approx(2.0)
     if native_axes:
         assert row["dimensions"]["mode"] == "copy, set=1"
 
 
-@pytest.mark.parametrize(
-    ("other_type", "other_value", "matches"),
-    [("float64", "1.000001", True), ("float64", "1.000002", False), ("string", "1", False)],
+@pytest.mark.parametrize("change", ["order", "value", "type"])
+@settings(max_examples=7, deadline=None)
+@given(
+    digits=st.integers(1, 2_000),
+    reserved=st.sampled_from(["device", "type_config_index", "axis_types"]),
+    prefixes=st.integers(1, 6),
 )
 def test_nvbench_comparison_uses_typed_axes_even_when_labels_coincide(
-    tmp_path: Path, other_type: str, other_value: str, matches: bool
+    change: str, digits: int, reserved: str, prefixes: int
 ) -> None:
-    base_value = "1" if other_type == "string" else "1.000001"
+    value = f"1.{digits:06d}"
+    prefixed = "axis." * prefixes + reserved
     baseline_axes = [
-        {"name": "device", "type": "float64", "value": base_value},
-        {"name": "axis.device", "type": "string", "value": "x"},
+        {"name": reserved, "type": "float64", "value": value},
+        {"name": prefixed, "type": "string", "value": "x"},
     ]
-    candidate_axes = [
-        {"name": "device", "type": other_type, "value": other_value},
-        baseline_axes[1],
-    ]
-    if matches:
-        candidate_axes.reverse()
-    sources = [
-        PathSource(
-            path=str(
-                _bundle(
-                    tmp_path / str(i),
-                    [1.0],
-                    state_name="Device=0 axis.device=x device=1"
-                    if matches and i == 1
-                    else "Device=0 device=1 axis.device=x",
-                    axis_values=axes,
-                )
-            ),
-            format="nvbench",
-        )
-        for i, axes in enumerate([baseline_axes, candidate_axes])
-    ]
+    candidate = dict(baseline_axes[0])
+    if change == "value":
+        candidate["value"] = f"1.{digits + 1:06d}"
+    if change == "type":
+        candidate["type"] = "string"
+    candidate_axes = [baseline_axes[1], candidate]
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = [
+            PathSource(
+                path=str(
+                    _bundle(
+                        root / str(index),
+                        [1.0],
+                        state_name=(
+                            "reordered display label"
+                            if index == 1 and change == "order"
+                            else "same display label"
+                        ),
+                        axis_values=axes,
+                    )
+                ),
+                format="nvbench",
+            )
+            for index, axes in enumerate([baseline_axes, candidate_axes])
+        ]
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze("compare_benchmarks", sources, {})
+        finally:
+            runtime.close()
+    assert result["blocks"][0]["values"]["compatible_metric_count"] == int(change == "order")
+    if change == "order":
+        [row] = result["blocks"][1]["rows"]
+        dimensions = row["dimensions"]
+        assert dimensions["device"] == 0
+        assert dimensions["type_config_index"] is None
+        assert dimensions[f"axis.{reserved}"] == value
+        assert dimensions[f"axis.{prefixed}"] == "x"
+        assert dimensions["axis_types"] == {
+            f"axis.{reserved}": "float64",
+            f"axis.{prefixed}": "string",
+        }
+
+
+def test_nvbench_explicitly_empty_axes_ignore_different_display_labels(tmp_path: Path) -> None:
+    baseline = _bundle(tmp_path / "baseline", [2.0], state_name="elements=4", axis_values=[])
+    candidate = _bundle(tmp_path / "candidate", [1.0], state_name="elements=8", axis_values=[])
+    report = candidate / "results.json"
+    document = json.loads(report.read_text())
+    document["benchmarks"][0]["states"][0]["axis_values"] = None
+    report.write_text(json.dumps(document))
+
     runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
     try:
-        result = runtime.analyze("compare_benchmarks", sources, {})
-        assert result["blocks"][0]["values"]["compatible_metric_count"] == int(matches)
-        if matches:
-            [row] = result["blocks"][1]["rows"]
-            assert row["dimensions"]["device"] == 0
-            assert row["dimensions"]["axis.device"] == "1.000001"
-            assert row["dimensions"]["axis.axis.device"] == "x"
+        result = runtime.analyze(
+            "compare_benchmarks",
+            [PathSource(path=str(path), format="nvbench") for path in (baseline, candidate)],
+            {},
+        )
     finally:
         runtime.close()
+    [row] = result["blocks"][1]["rows"]
+    assert row["dimensions"] == {"device": 0, "type_config_index": None}
+    assert row["ratio"] == 0.5
 
 
 @pytest.mark.parametrize(
@@ -425,6 +521,59 @@ def test_nvbench_rejects_unbound_sidecars_and_nonfinite_samples(tmp_path: Path) 
     assert malformed.value.code == "DECODE_FAILURE"
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "code"),
+    [
+        ("major", 1.0, None),
+        ("major", 1.5, "DECODE_FAILURE"),
+        ("major", True, "DECODE_FAILURE"),
+        ("major", 2, "UNSUPPORTED_FORMAT"),
+        ("is_skipped", "true", "DECODE_FAILURE"),
+        ("is_skipped", None, "DECODE_FAILURE"),
+        ("benchmarks", {}, "DECODE_FAILURE"),
+        ("summaries", None, "DECODE_FAILURE"),
+        ("summaries", [{}] * 1001, "LIMIT_EXCEEDED"),
+    ],
+    ids=(
+        "equivalent-version",
+        "fractional-version",
+        "boolean-version",
+        "future-version",
+        "string-skip",
+        "null-skip",
+        "benchmark-object",
+        "null-summaries",
+        "summary-limit",
+    ),
+)
+def test_nvbench_validates_native_discriminators_and_collection_shapes(
+    tmp_path: Path, field: str, value: object, code: str | None
+) -> None:
+    bundle = _bundle(tmp_path / "bundle", [1.0])
+    primary = bundle / "results.json"
+    document = json.loads(primary.read_bytes())
+    owner = {
+        "major": document["meta"]["version"]["json"],
+        "benchmarks": document,
+        "summaries": document["benchmarks"][0]["states"][0],
+        "is_skipped": document["benchmarks"][0]["states"][0],
+    }[field]
+    owner[field] = value
+    primary.write_text(json.dumps(document))
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    sources = [PathSource(path=str(bundle), format="nvbench")]
+    try:
+        if code is None:
+            result = runtime.analyze("summarize_benchmarks", sources, {})
+            assert result["blocks"][0]["values"]["measurement_count"] == 1
+        else:
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze("summarize_benchmarks", sources, {})
+            assert failure.value.code == code
+    finally:
+        runtime.close()
+
+
 @pytest.mark.parametrize("count", ["9" * 5_000, "0" * 5_000 + "2"])
 def test_nvbench_checks_size_bounds_before_decimal_conversion(tmp_path: Path, count: str) -> None:
     bundle = _bundle(tmp_path / "bundle", [1.0, 2.0])
@@ -478,8 +627,6 @@ def test_nvbench_rejects_nonfinite_state_identity(tmp_path: Path, index: float) 
 def test_nvbench_decodes_exact_declared_sidecar_population(
     samples: list[float], change: int, leading_zeros: int
 ) -> None:
-    from tempfile import TemporaryDirectory
-
     with TemporaryDirectory() as directory:
         root = Path(directory)
         bundle = _bundle(root / "bundle", samples)
@@ -500,6 +647,71 @@ def test_nvbench_decodes_exact_declared_sidecar_population(
                 assert [row["value_float"] for row in result["blocks"][1]["rows"]] == samples
         finally:
             runtime.close()
+
+
+@given(
+    field=st.sampled_from(("filename", "size")),
+    order=st.permutations((0, 1, 2)),
+)
+@settings(deadline=None)
+def test_nvbench_ambiguous_sidecar_fields_fail_in_any_order(field: str, order: list[int]) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        bundle = _bundle(root / "bundle", [3.0])
+        metadata = bundle / "results.json"
+        document = json.loads(metadata.read_bytes())
+        summary = document["benchmarks"][0]["states"][0]["summaries"][0]
+        fields = summary["data"]
+        (bundle / "alternate.bin").write_bytes(struct.pack("<f", 9.0))
+        original = next(datum for datum in fields if datum["name"] == field)
+        fields.append({**original, "value": "alternate.bin" if field == "filename" else "2"})
+        summary["data"] = [fields[index] for index in order]
+        metadata.write_text(json.dumps(document))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze(
+                    "summarize_benchmarks", [PathSource(path=str(bundle), format="nvbench")], {}
+                )
+            assert failure.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
+
+
+@pytest.mark.parametrize("member", ["value", "data"])
+def test_nvbench_duplicate_json_members_fail_closed(tmp_path: Path, member: str) -> None:
+    bundle = _bundle(tmp_path / "bundle", [3.0])
+    metadata = bundle / "results.json"
+    (bundle / "alternate.bin").write_bytes(struct.pack("<f", 9.0))
+    document = json.loads(metadata.read_bytes())
+    summary = document["benchmarks"][0]["states"][0]["summaries"][0]
+    if member == "value":
+        datum = next(datum for datum in summary["data"] if datum["name"] == "filename")
+        marker = json.dumps(datum["value"])
+        datum["value"] = "__duplicate__"
+        text = json.dumps(document).replace(
+            '"__duplicate__"', f'{marker}, "value": "alternate.bin"'
+        )
+    else:
+        data = json.dumps(summary["data"])
+        summary["data"] = "__duplicate__"
+        alternate = [
+            {**datum, "value": "alternate.bin"} if datum["name"] == "filename" else datum
+            for datum in json.loads(data)
+        ]
+        text = json.dumps(document).replace(
+            '"__duplicate__"', f'{data}, "data": {json.dumps(alternate)}'
+        )
+    metadata.write_text(text)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze(
+                "summarize_benchmarks", [PathSource(path=str(bundle), format="nvbench")], {}
+            )
+        assert failure.value.code == "DECODE_FAILURE"
+    finally:
+        runtime.close()
 
 
 def test_nvbench_pooled_mean_is_independent_of_sidecar_sample_order(tmp_path: Path) -> None:

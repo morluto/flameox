@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
 from typing import cast
 
@@ -122,14 +123,19 @@ def _record(
     who = element.find("who")
     stack = element.find("hostStack")
     frames: list[dict[str, object]] = []
-    frame_elements = list(stack.findall("frame")) if stack is not None else []
-    for frame in frame_elements[:max_frames]:
+    stack_truncated = False
+    frame_elements = stack.iterfind("frame") if stack is not None else ()
+    for frame in frame_elements:
+        line = _integer(frame, "line")
+        if len(frames) == max_frames:
+            stack_truncated = True
+            continue
         frames.append(
             {
                 "function": _text(frame, "func"),
                 "module": _normalize_path(_text(frame, "module")),
                 "path": _normalize_path(_text(frame, "path")),
-                "line": _integer(frame, "line"),
+                "line": line,
                 "pc": _text(frame, "pc"),
             }
         )
@@ -138,7 +144,7 @@ def _record(
         for child in element
         if child.tag not in _KNOWN_RECORD_FIELDS
     ]
-    if len(frame_elements) > max_frames:
+    if stack_truncated:
         limitations.append(f"Host stack was truncated to {max_frames} frames.")
     access_address = _address(element, "accessAddress")
     if access_address is None:
@@ -174,40 +180,37 @@ def _record(
             "frames": frames,
         },
         tuple(limitations),
-        len(frame_elements) > max_frames,
+        stack_truncated,
     )
 
 
-def _extract(
-    artifact_path: Path,
-    *,
-    max_records: int,
-    max_frames: int,
-) -> dict[str, object]:
+def _handle(
+    request: ComputeSanitizerWorkerRequest, _job_root: Path
+) -> ComputeSanitizerWorkerResult:
     records: list[dict[str, object]] = []
-    limitations: list[str] = []
-    root_seen = False
-    truncated = False
+    limitations: dict[str, None] = {}
+    ancestors: list[ET.Element] = []
+    classifications: Counter[str] = Counter()
     frames_truncated = False
-    for event, element in iterparse(artifact_path, events=("start", "end")):
-        if event == "start" and not root_seen:
-            root_seen = True
-            if element.tag != "ComputeSanitizerOutput":
+    for event, element in iterparse(request.artifact_path, events=("start", "end")):
+        if event == "start":
+            if not ancestors and element.tag != "ComputeSanitizerOutput":
                 raise ValueError("root element is not ComputeSanitizerOutput")
-        if event != "end":
+            ancestors.append(element)
             continue
-        if element.tag == "record":
-            if len(records) >= max_records:
-                truncated = True
-            else:
-                record, record_limitations, stack_truncated = _record(
-                    element,
-                    max_frames=max_frames,
-                )
+        ancestors.pop()
+        if len(ancestors) == 1 and element.tag == "record":
+            retain = len(records) < request.max_records
+            record, record_limitations, stack_truncated = _record(
+                element, max_frames=request.max_frames if retain else 0
+            )
+            classifications[str(record["classification"])] += 1
+            if retain:
                 frames_truncated |= stack_truncated
                 records.append(record)
-                limitations.extend(record_limitations)
-            element.clear()
+                limitations.update(dict.fromkeys(record_limitations))
+        elif element.tag == "record":
+            limitations["Ignored a record outside the ComputeSanitizerOutput record list."] = None
         elif element.tag not in {
             "ComputeSanitizerOutput",
             "kind",
@@ -238,43 +241,16 @@ def _extract(
             "frame",
             "module",
         }:
-            limitations.append(f"Unknown Compute Sanitizer XML element: {element.tag}.")
-    if not root_seen:
-        raise ValueError("XML document is empty")
-    if truncated:
-        limitations.append(f"Sanitizer records were truncated to {max_records} entries.")
-    classifications: dict[str, int] = {}
-    for record in records:
-        name = str(record["classification"])
-        classifications[name] = classifications.get(name, 0) + 1
-    return {
-        "ok": True,
-        "records": records,
-        "classifications": classifications,
-        "limitations": list(dict.fromkeys(limitations)),
-        "truncated": truncated,
-        "frames_truncated": frames_truncated,
-    }
-
-
-def _handle(
-    request: ComputeSanitizerWorkerRequest,
-    _job_root: Path,
-) -> ComputeSanitizerWorkerResult:
-    result = _extract(
-        Path(request.artifact_path),
-        max_records=request.max_records,
-        max_frames=request.max_frames,
-    )
+            limitations[f"Unknown Compute Sanitizer XML element: {element.tag}."] = None
+        if len(ancestors) == 1:
+            ancestors[0].remove(element)
+    if classifications.total() > len(records):
+        limitations[f"Sanitizer records were truncated to {request.max_records}."] = None
     return ComputeSanitizerWorkerResult(
-        records=cast(
-            tuple[dict[str, JsonValue], ...],
-            tuple(cast(list[dict[str, object]], result["records"])),
-        ),
-        classifications=cast(dict[str, int], result["classifications"]),
-        limitations=tuple(cast(list[str], result["limitations"])),
-        truncated=cast(bool, result["truncated"]),
-        frames_truncated=cast(bool, result["frames_truncated"]),
+        records=tuple(cast(dict[str, JsonValue], row) for row in records),
+        classifications=dict(classifications),
+        limitations=tuple(limitations),
+        frames_truncated=frames_truncated,
     )
 
 
@@ -285,7 +261,7 @@ def main() -> int:
             handler=_handle,
             invalid_failure=WorkerFailureKind.INPUT_MALFORMED,
             invalid_message="Compute Sanitizer XML is unsupported or invalid",
-            caught=(OSError, ET.ParseError, ValueError, KeyError, TypeError),
+            caught=(OSError, ET.ParseError, ValueError, LookupError, TypeError),
         )
     )
 

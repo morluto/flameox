@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,9 +19,10 @@ from pydantic import (
     model_validator,
 )
 
-from flameox.environment_policy import blocked_environment_override
+from flameox.environment_policy import blocked_environment_override, is_valid_environment_entry
 
 MAX_INPUTS = 32
+MAX_CAPTURE_ENVIRONMENT_ENTRIES = 32
 MAX_ROWS = 1_000
 MAX_SAFE_JSON_INTEGER = 2**53 - 1
 LOWERCASE_SHA256_PATTERN = r"^[0-9a-f]{64}$"
@@ -100,7 +103,9 @@ class EvidenceSource(StrictModel):
     )
     artifact_selector: str | None = Field(
         default=None,
-        description="Opaque artifact selector returned by inspect_evidence; pass unchanged.",
+        description=(
+            "Opaque selector from inspect_evidence. Omit to use the sole recorded analysis input."
+        ),
         pattern=LOWERCASE_SHA256_PATTERN,
     )
 
@@ -413,6 +418,13 @@ class RequestLimits(StrictModel):
         le=64 * 1024 * 1024,
     )
 
+    @classmethod
+    def startup_snapshot(cls, limits: RequestLimits | None) -> RequestLimits:
+        """Capture and validate every effective ceiling at the owner's startup boundary."""
+        return cls.model_validate(
+            limits.model_dump(exclude_unset=True) if limits is not None else {}
+        )
+
     def lowered_against(self, startup: RequestLimits) -> RequestLimits:
         ceilings = startup.model_dump()
         overrides = self.model_dump(exclude_unset=True)
@@ -464,6 +476,25 @@ class WorkloadBudget(StrictModel):
     )
 
 
+def _valid_environment(value: dict[str, str]) -> dict[str, str]:
+    if any(
+        len(key) > 256 or len(item) > 8192 or not is_valid_environment_entry(key, item)
+        for key, item in value.items()
+    ):
+        raise ValueError("environment overrides must be bounded UTF-8 names and values")
+    blocked = blocked_environment_override(value)
+    if blocked is not None:
+        raise ValueError("an environment override name is blocked by policy")
+    return value
+
+
+_CaptureEnvironment = Annotated[
+    dict[str, str],
+    Field(max_length=MAX_CAPTURE_ENVIRONMENT_ENTRIES),
+    AfterValidator(_valid_environment),
+]
+
+
 class DirectTarget(StrictModel):
     budget: WorkloadBudget = Field(
         default_factory=WorkloadBudget,
@@ -487,13 +518,12 @@ class DirectTarget(StrictModel):
         max_length=4_096,
         pattern=r"^[^\x00]*$",
     )
-    environment: dict[str, str] = Field(
+    environment: _CaptureEnvironment = Field(
         default_factory=dict,
         description=(
             "Variables added to Flameox's minimal allowlisted environment (normally PATH); "
             "credential names and sensitive loader overrides are rejected."
         ),
-        max_length=32,
     )
 
     @field_validator("cwd")
@@ -503,16 +533,19 @@ class DirectTarget(StrictModel):
             raise ValueError("cwd must be an absolute path")
         return value
 
-    @field_validator("environment")
-    @classmethod
-    def valid_environment(cls, value: dict[str, str]) -> dict[str, str]:
-        return _valid_environment(value)
-
 
 class CaptureTarget(DirectTarget):
     provider_id: str = Field(min_length=1, max_length=80)
     capture_arguments: dict[str, Any] = Field(default_factory=dict)
     analysis_arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+# pyperf strips Python whitespace from names. Spell out that set so JSON Schema
+# validators in other languages enforce the same boundary.
+_PYPERF_WHITESPACE = (
+    r"\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000"
+)
+_PYPERF_INVALID_NAME = rf"[\u0000\r\n]|^[{_PYPERF_WHITESPACE}]|[{_PYPERF_WHITESPACE}]$"
 
 
 class PyperfCaptureArguments(StrictModel):
@@ -536,11 +569,18 @@ class PyperfCaptureArguments(StrictModel):
     )
     name: str = Field(
         default="command",
-        description="Benchmark name recorded in the pyperf suite.",
+        description="Single-line benchmark name, without leading or trailing whitespace.",
         min_length=1,
         max_length=120,
-        pattern=r"^[^\x00]*$",
+        json_schema_extra={"not": {"pattern": _PYPERF_INVALID_NAME}},
     )
+
+    @field_validator("name")
+    @classmethod
+    def native_benchmark_name(cls, value: str) -> str:
+        if re.search(_PYPERF_INVALID_NAME, value):
+            raise ValueError("pyperf benchmark names must be single-line and trim-stable")
+        return value
 
 
 class PySpyCaptureArguments(StrictModel):
@@ -615,7 +655,17 @@ class NsightComputeCaptureArguments(StrictModel):
     )
 
 
+def _rocprof_domain_schema(schema: dict[str, Any]) -> None:
+    domains = RocprofCaptureArguments.model_fields
+    schema["not"] = {
+        "required": [name for name, field in domains.items() if field.default is True],
+        "properties": {name: {"const": False} for name in domains},
+    }
+
+
 class RocprofCaptureArguments(StrictModel):
+    model_config = ConfigDict(json_schema_extra=_rocprof_domain_schema)
+
     hip_trace: bool = Field(default=False, description="Collect HIP API events.")
     kernel_trace: bool = Field(default=True, description="Collect kernel dispatch events.")
     memory_copy_trace: bool = Field(default=False, description="Collect memory-copy events.")
@@ -625,18 +675,13 @@ class RocprofCaptureArguments(StrictModel):
     scratch_memory_trace: bool = Field(default=False, description="Collect scratch-memory events.")
     marker_trace: bool = Field(default=False, description="Collect marker events.")
 
+    @property
+    def enabled_domains(self) -> tuple[str, ...]:
+        return tuple(name for name in RocprofCaptureArguments.model_fields if getattr(self, name))
+
     @model_validator(mode="after")
     def at_least_one_domain(self) -> RocprofCaptureArguments:
-        if not any(
-            (
-                self.hip_trace,
-                self.kernel_trace,
-                self.memory_copy_trace,
-                self.memory_allocation_trace,
-                self.scratch_memory_trace,
-                self.marker_trace,
-            )
-        ):
+        if not self.enabled_domains:
             raise ValueError("at least one ROCprof trace domain must be enabled")
         return self
 
@@ -654,7 +699,7 @@ def _default_torch_activities() -> list[Literal["cpu", "cuda", "cuda_if_availabl
 class TorchProfilerCaptureArguments(StrictModel):
     activities: list[Literal["cpu", "cuda", "cuda_if_available"]] = Field(
         default_factory=_default_torch_activities,
-        description="Profiler activities to record; cuda_if_available falls back without error.",
+        description="Profiler activities. cuda_if_available uses CPU when CUDA is unavailable.",
         min_length=1,
         max_length=2,
     )
@@ -706,13 +751,15 @@ class TorchBenchmarkRuntimeArguments(StrictModel):
         default=1, description="PyTorch intra-op threads used by the benchmark.", ge=1, le=256
     )
     cuda_event_timing: bool = Field(
-        default=False, description="Use synchronized CUDA events instead of host wall-clock timing."
+        default=False,
+        description="Also record a synchronized device-event series using CUDA or ROCm/HIP.",
     )
 
 
 class BenchmarkSamplesCaptureArguments(StrictModel):
     torch_benchmark: TorchBenchmarkRuntimeArguments | None = Field(
-        default=None, description="Run the target through the torch.utils.benchmark timing harness."
+        default=None,
+        description="Configure calls to flameox.sdk.torch_benchmark() in the workload.",
     )
 
 
@@ -889,16 +936,10 @@ class ExperimentCase(StrictModel):
         description="Case-specific executable and arguments; omit to inherit target.argv.",
         max_length=256,
     )
-    environment: dict[str, str] = Field(
+    environment: _CaptureEnvironment = Field(
         default_factory=dict,
         description="Case variables merged over target.environment.",
-        max_length=32,
     )
-
-    @field_validator("environment")
-    @classmethod
-    def valid_environment(cls, value: dict[str, str]) -> dict[str, str]:
-        return _valid_environment(value)
 
 
 class ExperimentDesign(StrictModel):
@@ -924,13 +965,12 @@ class ExperimentDesign(StrictModel):
     estimand: Literal["median_difference", "mean_difference"] = Field(
         description="Summary statistic of candidate-minus-baseline paired differences."
     )
-    practical_threshold: float = Field(
+    practical_threshold: int | float = Field(
         description=(
             "Absolute margin for describing the observed point estimate, in nanoseconds. "
             "Being within this margin does not establish statistical or semantic equivalence."
         ),
         ge=0,
-        allow_inf_nan=False,
     )
     semantic_oracle: Argv | None = Field(
         default=None,
@@ -945,24 +985,23 @@ class ExperimentDesign(StrictModel):
         max_length=256,
     )
 
+    @field_validator("practical_threshold")
+    @classmethod
+    def finite_threshold(cls, value: int | float) -> int | float:
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("experiment threshold must be finite")
+        return value
+
+    @field_serializer("practical_threshold", when_used="json")
+    def canonical_threshold(self, value: int | float) -> int | float | str:
+        return str(value) if isinstance(value, int) and value > MAX_SAFE_JSON_INTEGER else value
+
     @model_validator(mode="after")
     def case_names_are_unique(self) -> ExperimentDesign:
         names = [case.name for case in self.cases]
         if len(names) != len(set(names)):
             raise ValueError("experiment case names must be unique")
         return self
-
-
-def _valid_environment(value: dict[str, str]) -> dict[str, str]:
-    if any(
-        not key or len(key) > 256 or "\x00" in key + item or "=" in key or len(item) > 8192
-        for key, item in value.items()
-    ):
-        raise ValueError("environment overrides must be bounded names and values")
-    blocked = blocked_environment_override(value)
-    if blocked is not None:
-        raise ValueError(f"environment override {blocked!r} is blocked by policy")
-    return value
 
 
 class InputIdentity(StrictModel):
@@ -1031,7 +1070,7 @@ class AnalysisResult(StrictModel):
     blocks: list[EvidenceBlock] = Field(description="Bounded metrics and evidence tables.")
     coverage: Coverage
     truncation: Truncation | None = Field(
-        description="The terminating bound and next unread offset, or null when complete."
+        description="Bound and next unread offset, or null when no bound was reached."
     )
     limitations: list[str] = Field(
         description="Constraints on interpreting or generalizing the evidence."

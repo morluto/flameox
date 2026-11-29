@@ -29,9 +29,12 @@ def test_xctrace_toc_projects_a_bounded_native_format_example(tmp_path: Path) ->
 
 
 @pytest.mark.golden
-def test_xctrace_rejects_malformed_toc(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "native", ["<trace><run></trace>", '<?xml version="1.0" encoding="x-unknown"?><trace/>']
+)
+def test_xctrace_rejects_malformed_toc(tmp_path: Path, native: str) -> None:
     toc = tmp_path / "toc.xml"
-    toc.write_text("<trace><run></trace>")
+    toc.write_text(native)
 
     with pytest.raises(ProviderFailure, match="table-of-contents XML is invalid") as failure:
         XctraceProvider.analyze(toc, max_rows=10, provider_version="fixture")
@@ -79,3 +82,28 @@ def test_toc_reports_every_omission_and_keeps_native_names(
                 "text": (element.text or "")[:2_000] or None,
             }
         ]
+
+
+@settings(max_examples=10, deadline=None)
+@given(
+    tail=st.sampled_from(("  ", "after", "  continued metadata  ")),
+    close_offset=st.sampled_from((100, 16_383, 16_384, 16_385)),
+)
+@example(tail="after", close_offset=16_384)
+def test_toc_complete_coverage_accounts_for_nested_element_tails(
+    tail: str, close_offset: int
+) -> None:
+    opening = "<trace><description>first<link"
+    closing = ">anchor</link>"
+    # Align the end of a nested element around ElementTree's 16 KiB read boundary.
+    padding = " " * (close_offset - len(opening + closing))
+    with TemporaryDirectory() as directory:
+        toc = Path(directory) / "toc.xml"
+        toc.write_text(f"{opening}{padding}{closing}{tail}</description></trace>")
+        result = XctraceProvider.analyze(toc, max_rows=3, provider_version="fixture")
+    assert result.rows_observed == 3
+    assert [row["text"] for row in result.blocks[1]["rows"]] == ["anchor", "first", None]
+    assert result.complete == (not tail.strip())
+    assert any(
+        "text following nested elements" in message for message in result.limitations
+    ) == bool(tail.strip())

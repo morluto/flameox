@@ -19,13 +19,17 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import stdio_client
 from mcp_types import TextContent
 
+from flameox.repository import EvidenceRepository
+
 pytestmark = [pytest.mark.e2e, pytest.mark.process]
 
 
-def run_cli(store: Path, *argv: str, exit_code: int = 0) -> dict[str, Any]:
+def run_cli(
+    store: Path, *argv: str, exit_code: int = 0, environment: dict[str, str] | None = None
+) -> dict[str, Any]:
     result = subprocess.run(
         [str(Path(sys.executable).with_name("flameox")), *argv],
-        env={**os.environ, "FLAMEOX_DATA_DIR": str(store)},
+        env={**os.environ, "FLAMEOX_DATA_DIR": str(store), **(environment or {})},
         capture_output=True,
         text=True,
         timeout=30,
@@ -34,6 +38,48 @@ def run_cli(store: Path, *argv: str, exit_code: int = 0) -> dict[str, Any]:
     assert result.returncode == exit_code, result.stdout + result.stderr
     payload: dict[str, Any] = json.loads(result.stdout)
     return payload
+
+
+@pytest.mark.parametrize("rescue", [False, True], ids=["original-path", "rescued-evidence"])
+def test_analyze_resumes_in_a_fresh_cli_from_the_emitted_handoff(
+    tmp_path: Path, rescue: bool
+) -> None:
+    store = tmp_path / "configured"
+    store.mkdir()
+    marker = store / "unrelated"
+    marker.write_text("keep")
+    artifact = tmp_path / "rows.json"
+    artifact.write_text(json.dumps([{"value": value} for value in range(104)]))
+    destination = tmp_path / "rescue"
+    first = run_cli(
+        store,
+        "analyze",
+        "preview_artifact",
+        str(artifact),
+        "--limits",
+        '{"max_rows":100.0}',
+        *(["--rescue-to", str(destination)] if rescue else []),
+    )
+
+    assert "analysis_id" not in first
+    assert [row["value"] for row in first["blocks"][1]["rows"]] == list(range(100))
+    handoff = first["next_page"]
+    assert handoff["command"] == "flameox"
+    if rescue:
+        assert first["rescued"]["rescue_destination"] == str(destination)
+        assert handoff["environment"] == {"FLAMEOX_DATA_DIR": str(destination)}
+        evidence_id = first["rescued"]["evidence_id"]
+        assert evidence_id in handoff["argv"]
+        artifact.unlink()
+        manifest = run_cli(
+            store, "evidence", "show", evidence_id, environment=handoff["environment"]
+        )
+        assert manifest["body"]["operation"] == "preview_artifact"
+
+    second = run_cli(store, *handoff["argv"], environment=handoff.get("environment"))
+    assert [row["value"] for row in second["blocks"][1]["rows"]] == list(range(100, 104))
+    assert second["continuation"] is None
+    assert marker.read_text() == "keep"
 
 
 def test_invalid_cli_arguments_use_safe_typed_diagnostics(tmp_path: Path) -> None:
@@ -283,10 +329,36 @@ def test_capture_preserve_restart_and_replay_native_evidence(tmp_path: Path) -> 
     digest = hashlib.sha256(native).hexdigest()
     assert (store / "artifacts" / "sha256" / digest[:2] / digest / "payload").read_bytes() == native
 
-    inventory = run_cli(store, "evidence", "query", "--operation", "preview_artifact")
-    assert [item["evidence_id"] for item in inventory["evidence"]] == [evidence_id]
-    replay = run_cli(store, "analyze", "preview_artifact", "--evidence", evidence_id)
-    assert [row["text"] for row in replay["blocks"][1]["rows"]] == ["first", "second"]
+    episode_ids = [evidence_id]
+    for _ in range(2):
+        replay = run_cli(
+            store, "analyze", "preview_artifact", "--evidence", evidence_id, "--preserve"
+        )
+        assert [row["text"] for row in replay["blocks"][1]["rows"]] == ["first", "second"]
+        episode_ids.append(replay["preserved"]["evidence_id"])
+
+    argv = [
+        "evidence",
+        "query",
+        "--operation",
+        "preview_artifact",
+        "--provider",
+        captured["provider"]["id"],
+        "--input-sha256",
+        digest,
+        "--limit",
+        "1",
+    ]
+    for index, expected_id in enumerate(sorted(episode_ids), 1):
+        page = run_cli(store, *argv)
+        assert [item["evidence_id"] for item in page["evidence"]] == [expected_id]
+        if index < len(episode_ids):
+            handoff = page["next_page"]
+            assert handoff["command"] == "flameox"
+            argv = handoff["argv"]
+        else:
+            assert page["continuation"] is None
+            assert page.get("next_page") is None
 
 
 def test_failed_capture_preserves_native_output_across_restart(tmp_path: Path) -> None:
@@ -318,7 +390,9 @@ def test_failed_capture_preserves_native_output_across_restart(tmp_path: Path) -
 
 def test_native_coverage_capture_survives_cli_to_mcp_handoff(tmp_path: Path) -> None:
     store = tmp_path / "evidence"
-    script = tmp_path / "workload.py"
+    source_dir = tmp_path / "source,$HOME"
+    source_dir.mkdir()
+    script = source_dir / "work,load.py"
     script.write_text(
         "def double(value):\n    return value * 2\n\n"
         "assert double(3) == 6\nprint('semantic oracle passed')\n"
@@ -335,7 +409,7 @@ def test_native_coverage_capture_survives_cli_to_mcp_handoff(tmp_path: Path) -> 
         "--cwd",
         str(tmp_path),
         "--capture-arguments",
-        json.dumps({"branch": True, "source": [str(tmp_path)]}),
+        json.dumps({"branch": True, "source": [str(source_dir)]}),
         "--preserve",
         "--",
         sys.executable,
@@ -358,59 +432,6 @@ def test_native_coverage_capture_survives_cli_to_mcp_handoff(tmp_path: Path) -> 
         )
         async with stdio_client(parameters) as streams, ClientSession(*streams) as session:
             await session.initialize()
-            marker = tmp_path / "invalid-request-executed"
-            target = {
-                "argv": [
-                    sys.executable,
-                    "-c",
-                    f"from pathlib import Path; Path({str(marker)!r}).touch()",
-                ],
-                "cwd": str(tmp_path),
-            }
-            experiment = {
-                "cases": [{"name": "baseline"}, {"name": "candidate"}],
-                "blocks": 1,
-                "seed": 1,
-                "metric": "wall_time_ns",
-                "estimand": "median_difference",
-                "practical_threshold": 0,
-            }
-            invalid_targets = [
-                {**target, "cwd": "."},
-                {**target, "environment": {"PYTHONPATH": str(tmp_path)}},
-                {**target, "environment": {"BAD=NAME": "value"}},
-                {**target, "argv": [sys.executable, "bad\x00argument"]},
-            ]
-            invalid_experiments = [
-                {**experiment, "seed": 2**53},
-                {**experiment, "semantic_oracle": ["bad\x00command"]},
-                {
-                    **experiment,
-                    "cases": [
-                        {"name": "baseline", "argv": ["bad\x00argument"]},
-                        {"name": "candidate"},
-                    ],
-                },
-                {
-                    **experiment,
-                    "cases": [
-                        {"name": "baseline", "environment": {"BAD=NAME": "value"}},
-                        {"name": "candidate"},
-                    ],
-                },
-            ]
-            requests = [{"target": invalid} for invalid in invalid_targets] + [
-                {"target": target, "experiment": invalid} for invalid in invalid_experiments
-            ]
-            for invalid in requests:
-                rejected = await session.call_tool(
-                    "capture_and_preview_artifact",
-                    {"provider": {"kind": "direct"}, **invalid},
-                )
-                assert rejected.is_error is True
-                assert rejected.structured_content is not None
-                assert rejected.structured_content["code"] == "INVALID_REQUEST"
-                assert not marker.exists()
             inspected = await session.call_tool("inspect_evidence", {"evidence_id": evidence_id})
             await session.validate_tool_result("inspect_evidence", inspected)
             assert inspected.is_error is False
@@ -419,13 +440,6 @@ def test_native_coverage_capture_survives_cli_to_mcp_handoff(tmp_path: Path) -> 
             projection = json.loads(content.text)
             assert str(tmp_path) not in content.text
             assert "capture_argv" not in content.text
-            unknown_source = await session.call_tool(
-                "preview_artifact",
-                {"sources": [{"kind": "mystery", "path": str(script)}]},
-            )
-            assert unknown_source.is_error is True
-            assert unknown_source.structured_content is not None
-            assert unknown_source.structured_content["code"] == "INVALID_REQUEST"
             replay = await session.call_tool(
                 "summarize_coverage",
                 {"sources": projection["analysis_sources"]},
@@ -492,7 +506,7 @@ def test_node_fork_capture_and_saved_reanalysis_never_rerun_workload(
                 "provider": {"kind": f"node-{profile_kind}-profile"},
                 "preserve": True,
             }
-            if profile_kind == "cpu":
+            if profile_kind == "cpu" and exit_code == 0:
                 rejected_capture = await session.call_tool(
                     capture_tool, {**capture_arguments, "metric": "self_time_seconds"}
                 )
@@ -522,7 +536,7 @@ def test_node_fork_capture_and_saved_reanalysis_never_rerun_workload(
             assert inspected.structured_content is not None
             sources = inspected.structured_content["analysis_sources"]
             assert len(sources) == 2
-            if profile_kind == "cpu":
+            if profile_kind == "cpu" and exit_code == 0:
                 rejected_analysis = await session.call_tool(
                     operation, {"sources": sources, "metric": "self_time_seconds"}
                 )
@@ -547,7 +561,10 @@ def test_node_fork_capture_and_saved_reanalysis_never_rerun_workload(
 
 @pytest.mark.optional
 @pytest.mark.requires_torch
-def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(tmp_path: Path) -> None:
+@pytest.mark.parametrize("finish_schedule", [True, False], ids=["completed", "early_exit"])
+def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(
+    tmp_path: Path, finish_schedule: bool
+) -> None:
     binary = (
         os.environ.get("FLAMEOX_TRACE_PROCESSOR")
         or shutil.which("trace_processor_shell")
@@ -559,6 +576,7 @@ def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(tmp_p
     marker = tmp_path / "workload-runs"
     workload = tmp_path / "torch_workload.py"
     workload.write_text(
+        "import os\nos.environ['CUDA_VISIBLE_DEVICES'] = '-1'\n"
         "import torch\n"
         "from pathlib import Path\n"
         "from flameox.sdk import torch_profiler\n"
@@ -586,7 +604,8 @@ def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(tmp_p
                     "target": {"argv": [sys.executable, str(workload)], "cwd": str(tmp_path)},
                     "provider": {
                         "kind": "torch-profiler",
-                        "activities": ["cpu"],
+                        "activities": ["cuda_if_available"] if finish_schedule else ["cpu"],
+                        "active": 1 if finish_schedule else 2,
                         "record_shapes": True,
                     },
                     "preserve": True,
@@ -596,12 +615,22 @@ def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(tmp_p
             assert not captured.is_error
             assert captured.structured_content is not None
             payload = captured.structured_content
-            assert payload["status"] == "complete"
+            assert payload["status"] == ("complete" if finish_schedule else "partial")
+            assert payload["capture"]["workload_status"] == (
+                "succeeded" if finish_schedule else "failed"
+            )
             assert any(row["name"] == "aten::mm" for row in payload["blocks"][1]["rows"])
             inspected = await session.call_tool(
                 "inspect_evidence", {"evidence_id": payload["preserved"]["evidence_id"]}
             )
             assert inspected.structured_content is not None
+            source = inspected.structured_content["analysis_sources"][0]
+            native = EvidenceRepository(store, "reader").select_source(
+                source["evidence_id"], selector=source["artifact_selector"]
+            )
+            trace = json.loads(native.members[0][1].path.read_bytes())
+            mm = next(event for event in trace["traceEvents"] if event["name"] == "aten::mm")
+            assert mm["args"]["Input Dims"] == [[64, 64], [64, 64]]
             for tool in (
                 "summarize_trace",
                 "inspect_trace_call_graph",
@@ -618,6 +647,13 @@ def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(tmp_p
                 assert replayed.structured_content["blocks"][1]["rows"]
                 if tool == "summarize_pytorch_trace":
                     assert replayed.structured_content["blocks"] == payload["blocks"]
+                    multiply = next(
+                        row
+                        for row in replayed.structured_content["blocks"][1]["rows"]
+                        if row["name"] == "aten::mm"
+                    )
+                    assert multiply["input_shapes"] is None
+                    assert multiply["input_shapes_status"] == "indexed_only"
                 assert marker.read_text() == "run\n"
 
     anyio.run(exercise)

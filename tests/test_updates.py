@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import io
 import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.error import URLError
 
 import json5
 import pytest
 import tomlkit
+from click import unstyle
 from hypothesis import given
 from hypothesis import strategies as st
 from typer.testing import CliRunner
@@ -32,6 +36,35 @@ def plan_client_update(
     return [item.plan_update(version) for item in read_client_installations(clients, home=home)]
 
 
+@pytest.mark.parametrize("section", [{}, {"flameox": None}], ids=["absent", "explicit-null"])
+def test_update_distinguishes_absent_and_invalid_registrations_across_clients(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, section: dict[str, None]
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (valid,) = apply_client_setup(plan_client_setup([SetupClient.CURSOR], []))
+    other = tmp_path / "opencode.json"
+    other.write_text(json.dumps({"mcp": section}))
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(other))
+    originals = {path: path.read_bytes() for path in (valid.path, other)}
+
+    def latest() -> str:
+        assert "flameox" not in section, "invalid registration reached release discovery"
+        return "1.2.3"
+
+    monkeypatch.setattr("flameox.cli.latest_release_version", latest)
+    result = CliRunner().invoke(
+        app, ["update", "--client", "cursor", "--client", "opencode", "--check", "--json"]
+    )
+    if "flameox" in section:
+        assert result.exit_code == 2, result.exception
+        assert "Unrecognized Flameox launcher" in result.output
+    else:
+        assert result.exit_code == 0, result.output
+        assert [item["id"] for item in json.loads(result.stdout)["clients"]] == ["cursor"]
+    assert {path: path.read_bytes() for path in originals} == originals
+
+
 @pytest.mark.parametrize("client", SETUP_CLIENTS)
 def test_update_preserves_providers_client_settings_and_disabled_state(
     tmp_path: Path, client: SetupClient
@@ -50,7 +83,7 @@ def test_update_preserves_providers_client_settings_and_disabled_state(
     entry[environment_key] = {"KEEP": "value"}
     if client is SetupClient.OPENCODE:
         entry["enabled"] = False
-        entry["command"].extend(["--limits", '{"max_rows":10}'])
+        entry["command"].append('--limits={"max_rows":10}')
     else:
         entry["args"].extend(["--limits", '{"max_rows":10}'])
     source = tomlkit.dumps(document) if client is SetupClient.CODEX else json.dumps(document)
@@ -189,14 +222,36 @@ def test_update_prepares_all_environments_before_writing_and_allows_explicit_rol
     assert not SetupClient.CLAUDE.config_path(tmp_path).exists()
 
 
-@pytest.mark.parametrize("kind", ["custom", "duplicate", "symlink", "missing", "old_launcher"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "custom",
+        "duplicate",
+        "symlink",
+        "missing",
+        "old_launcher",
+        ["--help"],
+        ["unexpected"],
+        ["--limits"],
+        ["--limits", "[]"],
+        ["--limits", '{"max_rows":0}'],
+        ['--limits={"max_rows":1,"max_rows":2}'],
+        ["--limits=invalid"],
+        ["--limits", "{}", "--help"],
+    ],
+)
 def test_update_rejects_unrecognized_registration_before_release_lookup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str | list[str]
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     config = SetupClient.CURSOR.config_path(tmp_path)
     config.parent.mkdir(parents=True)
-    if kind == "custom":
+    if isinstance(kind, list):
+        (plan,) = plan_client_setup([SetupClient.CURSOR], [], home=tmp_path)
+        document = json.loads(plan.content)
+        document["mcpServers"]["flameox"]["args"].extend(kind)
+        config.write_text(json.dumps(document))
+    elif kind == "custom":
         config.write_text('{"mcpServers":{"flameox":{"command":"custom","args":[]}}}')
     elif kind == "old_launcher":
         config.write_text(
@@ -229,44 +284,95 @@ def test_update_rejects_unrecognized_registration_before_release_lookup(
         "flameox.cli.latest_release_version",
         lambda: pytest.fail("invalid registration contacted PyPI"),
     )
+    original = config.read_bytes() if config.exists() else None
     result = CliRunner().invoke(app, ["update", "--client", "cursor", "--check"])
     assert result.exit_code == 2, result.output
     assert "Traceback" not in result.output
+    if isinstance(kind, list):
+        assert "Flameox launcher" in result.output
+    assert (config.read_bytes() if config.exists() else None) == original
 
 
 @pytest.mark.parametrize(
-    "metadata",
+    "payload",
     [
-        {"info": {"name": "flameox", "version": "1.2.3"}},
-        {"info": {"name": "other", "version": "1.2.3"}},
-        {"info": {"name": "flameox", "version": "1.2.3rc1"}},
-        {"info": {"name": "flameox", "version": None}},
-        [],
+        b'{"info":{"name":"other","version":"1.2.3"}}',
+        b'{"info":{"name":"flameox","version":"1.2.3rc1"}}',
+        b'{"info":{"name":"flameox","version":null}}',
+        b"[]",
+        b'{"info":{"name":"flameox","version":"0","version":"1.2.3"}}',
     ],
 )
-def test_release_check_validates_pypi_response(
-    monkeypatch: pytest.MonkeyPatch, metadata: object
+def test_release_check_rejects_invalid_pypi_metadata(
+    monkeypatch: pytest.MonkeyPatch, payload: bytes
 ) -> None:
-    monkeypatch.setattr(
-        "flameox.updates.urlopen",
-        lambda *_args, **_kwargs: io.BytesIO(json.dumps(metadata).encode()),
-    )
-    if metadata == {"info": {"name": "flameox", "version": "1.2.3"}}:
-        assert latest_release_version() == "1.2.3"
-    else:
-        with pytest.raises(SetupFailure):
-            latest_release_version()
-
-
-def test_release_check_reports_offline_failure_without_changing_configuration(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def offline(*_args: object, **_kwargs: object) -> None:
-        raise URLError("offline")
-
-    monkeypatch.setattr("flameox.updates.urlopen", offline)
-    with pytest.raises(SetupFailure, match="--version"):
+    monkeypatch.setattr("flameox.updates.urlopen", lambda *_args, **_kwargs: io.BytesIO(payload))
+    with pytest.raises(SetupFailure):
         latest_release_version()
+
+
+_RELEASE_RESPONSE_BODY = b'{"info":{"name":"flameox","version":"1.2.3"}}'
+
+
+@pytest.mark.parametrize(
+    ("wire", "complete"),
+    [
+        pytest.param(b"", False, id="closed-before-headers"),
+        pytest.param(
+            b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n{"info":',
+            False,
+            id="closed-during-chunk",
+        ),
+        pytest.param(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + _RELEASE_RESPONSE_BODY,
+            False,
+            id="valid-json-before-declared-end",
+        ),
+        pytest.param(
+            f"HTTP/1.1 200 OK\r\nContent-Length: {len(_RELEASE_RESPONSE_BODY)}\r\n\r\n".encode()
+            + _RELEASE_RESPONSE_BODY,
+            True,
+            id="complete-response",
+        ),
+    ],
+)
+def test_update_requires_complete_http_metadata_before_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wire: bytes, complete: bool
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    (config,) = apply_client_setup(plan_client_setup([SetupClient.CURSOR], []))
+    original = config.path.read_bytes()
+    monkeypatch.setattr(
+        "flameox.cli.prepare_updated_releases",
+        lambda *_args: pytest.fail("the check reached release preparation"),
+    )
+
+    class UpdateResponse(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.wfile.write(wire)
+
+    with HTTPServer(("127.0.0.1", 0), UpdateResponse) as server, ThreadPoolExecutor() as pool:
+        server.timeout = 3
+        monkeypatch.setattr(
+            "flameox.updates.LATEST_RELEASE_URL", f"http://127.0.0.1:{server.server_port}/"
+        )
+        request = pool.submit(server.handle_request)
+        command = ["update", "--client", "cursor"]
+        if complete:
+            command += ["--check", "--json"]
+        result = CliRunner().invoke(app, command)
+        request.result(timeout=3)
+
+    if complete:
+        assert result.exit_code == 0, result.exception
+        assert json.loads(result.stdout)["target_version"] == "1.2.3"
+    else:
+        assert result.exit_code == 2, result.exception
+        message = unstyle(result.output)
+        assert "Could not check the latest Flameox release" in message
+        assert "--version" in message
+    assert config.path.read_bytes() == original
 
 
 @pytest.mark.parametrize("client", [SetupClient.CODEX, SetupClient.OPENCODE])
@@ -333,12 +439,73 @@ def test_update_checks_from_development_build_and_rejects_intervening_config_rem
     assert not config.exists()
 
 
-def test_release_check_bounds_metadata_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "flameox.updates.urlopen", lambda *_args, **_kwargs: io.BytesIO(b" " * (1024 * 1024 + 1))
-    )
-    with pytest.raises(SetupFailure, match="size limit"):
-        latest_release_version()
+@pytest.mark.parametrize("excess", [-1, 0, 1, 1024 * 1024])
+def test_release_check_bounds_metadata_bytes(monkeypatch: pytest.MonkeyPatch, excess: int) -> None:
+    limit = 1024 * 1024
+    metadata = b'{"info":{"name":"flameox","version":"1.2.3"}}'
+    with io.BytesIO(metadata.ljust(limit + excess)) as response:
+        monkeypatch.setattr(
+            "flameox.updates.urlopen", lambda *_args, **_kwargs: nullcontext(response)
+        )
+        if excess <= 0:
+            assert latest_release_version() == "1.2.3"
+        else:
+            with pytest.raises(SetupFailure, match="size limit"):
+                latest_release_version()
+        assert response.tell() <= limit + 1
+
+
+@pytest.mark.parametrize(
+    "edited",
+    [
+        "invalid JSON",
+        "{}",
+        "wrong pin",
+        pytest.param({"UV_CACHE_DIR": "cache", "EXTRA": "value"}, id="added-key"),
+        pytest.param({"UV_CACHE_DIR": "other"}, id="changed-value"),
+        pytest.param({}, id="removed-key"),
+        pytest.param({"UV_CACHE_DIR": "cache"}, id="same-environment"),
+    ],
+)
+def test_update_verifies_the_edited_registration_before_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edited: str | dict[str, str]
+) -> None:
+    clients = [SetupClient.CODEX, SetupClient.CURSOR]
+    installed = plan_client_setup(clients, [], home=tmp_path)
+    apply_client_setup(installed)
+    cursor = SetupClient.CURSOR.config_path(tmp_path)
+    document = json.loads(cursor.read_text())
+    environment = {"UV_CACHE_DIR": "cache"}
+    document["mcpServers"]["flameox"]["env"] = environment
+    cursor.write_text(json.dumps(document))
+    originals = {plan.path: plan.path.read_bytes() for plan in installed}
+
+    first, second = plan_client_update(clients, "1.2.3", home=tmp_path)
+    if isinstance(edited, dict):
+        document = json.loads(second.setup.content)
+        document["mcpServers"]["flameox"]["env"] = edited
+        content = json.dumps(document)
+    elif edited == "wrong pin":
+        content = second.setup.content.replace("==1.2.3", "==1.2.4")
+    else:
+        content = edited
+    plans = [first, replace(second, setup=replace(second.setup, content=content))]
+    verified: list[tuple[str, dict[str, str]]] = []
+
+    def verify(requirement: str, *, environment: dict[str, str], timeout_seconds: float) -> None:
+        verified.append((requirement, environment))
+
+    monkeypatch.setattr("flameox.installation._verify_release", verify)
+    if edited == environment:
+        prepare_updated_releases(plans, 10)
+        assert len(verified) == 2
+        assert ("flameox==1.2.3", {}) in verified
+        assert ("flameox==1.2.3", environment) in verified
+    else:
+        with pytest.raises(SetupFailure):
+            prepare_updated_releases(plans, 10)
+        assert verified == []
+    assert {path: path.read_bytes() for path in originals} == originals
 
 
 @pytest.mark.parametrize("source", ["client", "inherited"])
@@ -375,6 +542,10 @@ def test_update_reports_partial_publication_if_later_file_write_fails(
     apply_client_setup(plans)
     original_codex = plans[-1].path.read_text()
     monkeypatch.setattr("flameox.cli.prepare_updated_releases", lambda *_args: None)
+
+    monkeypatch.setattr(
+        "flameox.cli.latest_release_version", lambda: pytest.fail("explicit release contacted PyPI")
+    )
 
     def fail_codex(path: Path, content: str) -> None:
         if path == plans[-1].path:

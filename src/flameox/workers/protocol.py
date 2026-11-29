@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 from pathlib import Path
 from typing import Annotated, Literal, cast
 
-from pydantic import AfterValidator, Field, JsonValue, TypeAdapter, ValidationError
+from pydantic import AfterValidator, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
+from flameox.canonical import finite_json_float, unique_json_object
 from flameox.filesystem import read_regular_bytes
 from flameox.models import ContractModel
 from flameox.paths import normalized_relative_path
@@ -17,6 +19,12 @@ from flameox.runtime_errors import DomainError, ErrorCode
 
 _MAX_REQUEST_BYTES = 4 * 1024 * 1024
 WORKER_TRANSPORT: Literal["flameox.artifact-worker/v1"] = "flameox.artifact-worker/v1"
+
+
+class WorkerExitCode(IntEnum):
+    SUCCESS = 0
+    FAILURE = 1
+    REJECTED_REQUEST = 2
 
 
 class WorkerOperationId(StrEnum):
@@ -72,6 +80,8 @@ class TypedWorkerFailure(ContractModel):
 
 
 class WorkerSucceeded(ContractModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     transport: Literal["flameox.artifact-worker/v1"] = WORKER_TRANSPORT
     request_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     operation: WorkerOperationId
@@ -122,11 +132,25 @@ class WorkerApplication[RequestT, ResponseT]:
     handler: Callable[[RequestT, Path], ResponseT]
     invalid_failure: WorkerFailureKind
     invalid_message: str
-    caught: tuple[type[BaseException], ...]
+    caught: tuple[type[Exception], ...]
 
 
 def worker_failure_error_code(kind: WorkerFailureKind) -> ErrorCode:
     return _FAILURE_ERROR_CODES[kind]
+
+
+def decode_worker_envelope[T](raw: bytes, validate_json: Callable[[bytes], T]) -> T:
+    # Let the wire schema enforce its JSON syntax and nesting limits before checking
+    # the original object members, which its typed result no longer distinguishes.
+    envelope = validate_json(raw)
+    json.loads(
+        raw,
+        object_pairs_hook=unique_json_object,
+        parse_int=str,
+        parse_float=finite_json_float,
+        parse_constant=finite_json_float,
+    )
+    return envelope
 
 
 def run_typed_worker[RequestT, ResponseT](
@@ -139,54 +163,58 @@ def run_typed_worker[RequestT, ResponseT](
     arguments = parser.parse_args()
     try:
         raw = read_regular_bytes(arguments.request, max_bytes=_MAX_REQUEST_BYTES)
-        envelope = WorkerRequestEnvelope.model_validate_json(raw)
-    except (OSError, ValidationError, ValueError):
-        return 2
+        envelope = decode_worker_envelope(raw, WorkerRequestEnvelope.model_validate_json)
+    except (OSError, ValueError, RecursionError):
+        return WorkerExitCode.REJECTED_REQUEST
     if envelope.operation is not application.definition.operation:
-        return 2
+        return WorkerExitCode.REJECTED_REQUEST
     if envelope.implementation != application.definition.implementation:
-        return 2
+        return WorkerExitCode.REJECTED_REQUEST
+    outgoing = _execute_request(application, envelope, arguments.request.parent)
+    _write_typed_response(arguments.response, outgoing)
+    return WorkerExitCode.FAILURE if isinstance(outgoing, WorkerFailed) else WorkerExitCode.SUCCESS
+
+
+def _execute_request[RequestT, ResponseT](
+    application: WorkerApplication[RequestT, ResponseT], envelope: WorkerRequestEnvelope, root: Path
+) -> TypedWorkerResponse:
+    def failed(kind: WorkerFailureKind, message: str) -> WorkerFailed:
+        return WorkerFailed(
+            request_id=envelope.request_id,
+            operation=envelope.operation,
+            implementation=envelope.implementation,
+            failure=TypedWorkerFailure(kind=kind, message=_bounded_message(message)),
+        )
+
     try:
         request = application.definition.request.validate_python(envelope.payload)
-        response = application.handler(request, arguments.request.parent)
-        validated = application.definition.response.validate_python(response)
-        response_payload = cast(
-            JsonValue,
-            application.definition.response.dump_python(validated, mode="json"),
+    except ValidationError:
+        return failed(
+            WorkerFailureKind.INVALID_REQUEST, "Payload does not match the worker request"
         )
-        outgoing: TypedWorkerResponse = WorkerSucceeded(
-            request_id=envelope.request_id,
-            operation=envelope.operation,
-            implementation=envelope.implementation,
-            payload=response_payload,
-        )
-        exit_code = 0
+
+    decoder_errors: tuple[type[Exception], ...] = (ValidationError, *application.caught)
+    try:
+        response = application.handler(request, root)
     except DomainError as exc:
-        outgoing = WorkerFailed(
+        return failed(_failure_kind(exc.code), exc.message)
+    except decoder_errors as exc:
+        return failed(
+            application.invalid_failure, f"{application.invalid_message}: {type(exc).__name__}"
+        )
+
+    try:
+        validated = application.definition.response.validate_python(response)
+        return WorkerSucceeded(
             request_id=envelope.request_id,
             operation=envelope.operation,
             implementation=envelope.implementation,
-            failure=TypedWorkerFailure(
-                kind=_failure_kind(exc.code),
-                message=_bounded_message(exc.message),
+            payload=cast(
+                JsonValue, application.definition.response.dump_python(validated, mode="json")
             ),
         )
-        exit_code = 1
-    except Exception as exc:
-        if not isinstance(exc, (ValidationError, *application.caught)):
-            raise
-        outgoing = WorkerFailed(
-            request_id=envelope.request_id,
-            operation=envelope.operation,
-            implementation=envelope.implementation,
-            failure=TypedWorkerFailure(
-                kind=application.invalid_failure,
-                message=_bounded_message(f"{application.invalid_message}: {type(exc).__name__}"),
-            ),
-        )
-        exit_code = 1
-    _write_typed_response(arguments.response, outgoing)
-    return exit_code
+    except ValueError:
+        return failed(WorkerFailureKind.OUTPUT_INVALID, "Result does not match the worker response")
 
 
 def _failure_kind(code: ErrorCode) -> WorkerFailureKind:
@@ -198,6 +226,8 @@ def _failure_kind(code: ErrorCode) -> WorkerFailureKind:
         return WorkerFailureKind.ROW_OR_OUTPUT_LIMIT
     if code is ErrorCode.INVALID_INPUT:
         return WorkerFailureKind.INVALID_REQUEST
+    if code is ErrorCode.MISSING_OR_CHANGED_INPUT:
+        return WorkerFailureKind.INPUT_UNAVAILABLE
     if code is ErrorCode.UNSUPPORTED_FORMAT:
         return WorkerFailureKind.PROVIDER_INCOMPATIBLE
     if code is ErrorCode.INTERNAL_FAILURE:

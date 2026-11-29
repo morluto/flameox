@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, cast
@@ -14,6 +15,29 @@ from flameox.workers.coverage_contract import (
     CoverageWorkerResult,
 )
 from flameox.workers.protocol import WorkerApplication, WorkerFailureKind, run_typed_worker
+
+
+def _arcs_by_context(
+    data: CoverageData, filename: str, line_contexts: dict[int, list[str]]
+) -> Iterator[tuple[str, list[tuple[int, int]]]]:
+    arcs = data.arcs(filename) or []
+    if not arcs:
+        return
+    # coverage.py associates contexts with positive line numbers. An arc between
+    # two nonpositive endpoints can belong to a context absent from this file's lines.
+    if any(start <= 0 and end <= 0 for start, end in arcs):
+        contexts = data.measured_contexts()
+    else:
+        contexts = {name for names in line_contexts.values() for name in names}
+    if len(contexts) == 1:
+        yield next(iter(contexts)), arcs
+        return
+    try:
+        for context in sorted(contexts):
+            data.set_query_context(context)
+            yield context, data.arcs(filename) or []
+    finally:
+        data.set_query_contexts(None)
 
 
 def _handle(request: CoverageWorkerRequest, _job_root: Path) -> CoverageWorkerResult:
@@ -42,16 +66,18 @@ def _handle(request: CoverageWorkerRequest, _job_root: Path) -> CoverageWorkerRe
                         }
                     )
         if data.has_arcs():
-            for line_from, line_to in sorted(data.arcs(filename) or ()):
-                arc_count += 1
-                if len(rows) < request.max_rows:
+            for context, arcs in _arcs_by_context(data, filename, contexts):
+                arc_count += len(arcs)
+                if len(rows) >= request.max_rows:
+                    continue
+                for line_from, line_to in sorted(arcs)[: request.max_rows - len(rows)]:
                     rows.append(
                         {
                             "kind": "branch_arc",
                             "file": display_path,
                             "line_from": line_from,
                             "line_to": line_to,
-                            "context": None,
+                            "context": context or None,
                         }
                     )
     observed = line_count + arc_count

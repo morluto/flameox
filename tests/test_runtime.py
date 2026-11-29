@@ -1,13 +1,22 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
 
 import anyio
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
+from flameox.execution import ExecutionOutcome, ExecutionRequest
+from flameox.filesystem import BoundedFileSystem
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     CaptureTarget,
@@ -99,65 +108,149 @@ def test_profile_capture_still_rejects_experiments_before_execution(
     assert not marker.exists()
 
 
+@pytest.mark.process
+@pytest.mark.parametrize("merged_entries", [31, 32, 33])
+@settings(max_examples=4, deadline=None)
+@given(base_entries=st.integers(8, 25), overridden_entries=st.integers(1, 5))
 def test_experiment_environment_limit_applies_after_overrides_are_merged(
-    tmp_path: Path,
+    merged_entries: int, base_entries: int, overridden_entries: int
 ) -> None:
+    base = {f"CAPTURE_TEST_{index}": "target" for index in range(base_entries)}
+    case = {f"CAPTURE_TEST_{index}": "case" for index in range(overridden_entries)}
+    case.update({f"CAPTURE_TEST_{index}": "new" for index in range(base_entries, merged_entries)})
+    assert len(base.keys() | case.keys()) == merged_entries
+
+    with TemporaryDirectory() as temp:
+        root = Path(temp)
+        marker = root / "executed"
+        target = CaptureTarget(
+            argv=[
+                sys.executable,
+                "-c",
+                "import os\nfrom pathlib import Path\n"
+                "with Path('executed').open('a') as marker:\n"
+                "    print(os.environ['CAPTURE_TEST_0'], file=marker)\n"
+                "print('result')",
+            ],
+            cwd=str(root),
+            provider_id="direct",
+            environment=base,
+        )
+        design = ExperimentDesign(
+            cases=[
+                ExperimentCase(name="baseline"),
+                ExperimentCase(name="candidate", environment=case),
+            ],
+            blocks=1,
+            seed=1,
+            metric="wall_time_ns",
+            estimand="median_difference",
+            practical_threshold=0,
+        )
+
+        async def exercise() -> None:
+            runtime = AnalysisRuntime(evidence_directory=root / "store")
+            try:
+                if merged_entries > 32:
+                    with pytest.raises(RuntimeFailure) as failure:
+                        await runtime.capture_and_analyze(
+                            target, "preview_artifact", experiment=design
+                        )
+                    assert failure.value.code == "INVALID_INPUT"
+                    assert not marker.exists()
+                else:
+                    result = await runtime.capture_and_analyze(
+                        target, "preview_artifact", experiment=design
+                    )
+                    assert result["capture"]["outcome"]["succeeded_count"] == 2
+                    assert sorted(marker.read_text().splitlines()) == ["case", "target"]
+            finally:
+                runtime.close()
+
+        anyio.run(exercise)
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("with_oracle", [False, True])
+@pytest.mark.parametrize("padding", ["x" * 1_500, '"' * 750], ids=["plain", "escaped"])
+def test_capture_admits_terminal_provenance_before_running_workloads(
+    tmp_path: Path, with_oracle: bool, padding: str
+) -> None:
+    from flameox.canonical import canonical_bytes
+
+    marker = tmp_path / "ran"
+    workload = [sys.executable, "-c", "from pathlib import Path; Path('ran').touch()"]
+    failure_script = (
+        "from pathlib import Path; import os, sys; "
+        "fail = Path('fail').exists(); os.write(1, bytes(2048) if fail else b''); "
+        "sys.exit(int(fail))"
+    )
+    if not with_oracle:
+        workload[2] += "; " + failure_script
+    target = CaptureTarget(
+        argv=workload if with_oracle else [*workload, padding],
+        cwd=str(tmp_path),
+        provider_id="direct",
+    )
+    experiment = (
+        ExperimentDesign(
+            cases=[ExperimentCase(name="one"), ExperimentCase(name="two")],
+            blocks=1,
+            seed=0,
+            metric="wall_time_ns",
+            estimand="mean_difference",
+            practical_threshold=0,
+            semantic_oracle=[sys.executable, "-c", failure_script, padding],
+        )
+        if with_oracle
+        else None
+    )
+
     async def exercise() -> None:
-        runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
         try:
+            first = await runtime.capture_and_analyze(
+                target, "preview_artifact", experiment=experiment, preserve=True
+            )
+            body = runtime.read_evidence(first["preserved"]["evidence_id"])["body"]
+            actual_size = len(canonical_bytes(body["capture_request"]))
+            marker.unlink()
+            # The final duration can differ by a digit between runs.
             with pytest.raises(RuntimeFailure) as failure:
                 await runtime.capture_and_analyze(
-                    CaptureTarget(
-                        argv=[sys.executable, "-c", "pass"],
-                        cwd=str(tmp_path),
-                        provider_id="direct",
-                        environment={f"TARGET_{index}": "value" for index in range(32)},
-                    ),
+                    target,
                     "preview_artifact",
-                    experiment=ExperimentDesign(
-                        cases=[
-                            ExperimentCase(
-                                name="baseline",
-                                environment={f"CASE_{index}": "value" for index in range(32)},
-                            ),
-                            ExperimentCase(name="candidate"),
-                        ],
-                        blocks=1,
-                        seed=1,
-                        metric="wall_time_ns",
-                        estimand="median_difference",
-                        practical_threshold=0,
-                    ),
+                    experiment=experiment,
+                    limits=RequestLimits(max_provenance_bytes=actual_size - 32),
                 )
+            assert failure.value.code == "LIMIT_EXCEEDED"
+            assert not marker.exists()
+            budget = actual_size + 512 * len(body["capture_request"]["executions"])
+            for fail in (False, True):
+                if fail:
+                    (tmp_path / "fail").touch()
+                result = await runtime.capture_and_analyze(
+                    target,
+                    "preview_artifact",
+                    experiment=experiment,
+                    preserve=True,
+                    limits=RequestLimits(max_provenance_bytes=budget, max_output_bytes=1024),
+                )
+                saved = runtime.read_evidence(result["preserved"]["evidence_id"])
+                receipt = saved["body"]["capture_request"]
+                assert len(canonical_bytes(receipt)) <= budget
+                assert marker.exists()
+                assert all(
+                    item["status"] == ("failed" if fail else "succeeded")
+                    for item in receipt["executions"]
+                )
+                if fail and with_oracle:
+                    for item in receipt["executions"]:
+                        diagnostics = item["semantic_oracle"]["console_diagnostics"]
+                        assert diagnostics["stdout_observed_bytes"] == 2048
+                        assert diagnostics["stdout_omitted_bytes"] > 0
         finally:
             runtime.close()
-
-        assert failure.value.code == "INVALID_INPUT"
-
-    anyio.run(exercise)
-
-
-def test_capture_rejects_unbounded_durable_provenance_before_execution(tmp_path: Path) -> None:
-    async def exercise() -> None:
-        runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-        try:
-            before = list(runtime.scratch.iterdir())
-            with pytest.raises(RuntimeFailure) as failure:
-                await runtime.capture_and_analyze(
-                    CaptureTarget(
-                        argv=[sys.executable, "-c", "x" * 8_000],
-                        cwd=str(tmp_path),
-                        provider_id="direct",
-                    ),
-                    "preview_artifact",
-                    limits=RequestLimits(max_provenance_bytes=4 * 1024),
-                )
-            after = list(runtime.scratch.iterdir())
-        finally:
-            runtime.close()
-
-        assert failure.value.code == "LIMIT_EXCEEDED"
-        assert before == after == []
 
     anyio.run(exercise)
 
@@ -318,6 +411,69 @@ def test_direct_capture_reports_progress_and_preserves_native_output(
 
 
 @pytest.mark.process
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("growth", [1, 20_480])
+def test_capture_never_hashes_a_stream_larger_than_its_settled_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: str, growth: int
+) -> None:
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    broker_run = runtime.broker.run
+    native_open = BoundedFileSystem.open_regular
+    grown_path: Path | None = None
+    opened_for_hashing = False
+
+    async def grow_after_settlement(
+        request: ExecutionRequest, **callbacks: Any
+    ) -> ExecutionOutcome:
+        nonlocal grown_path
+        result = await broker_run(request, **callbacks)
+        output = result.output_sink
+        assert output is not None
+        grown_path, settled = (
+            (output.stdout_path, output.stdout_bytes)
+            if stream == "stdout"
+            else (output.stderr_path, output.stderr_bytes)
+        )
+        assert grown_path.stat().st_size == settled == 3
+        with grown_path.open("ab") as handle:
+            handle.write(b"x" * growth)
+        return result
+
+    @contextmanager
+    def observe_input(fs: BoundedFileSystem, path: Path, **options: Any) -> Iterator[int]:
+        nonlocal opened_for_hashing
+        with native_open(fs, path, **options) as descriptor:
+            if path == grown_path:
+                opened_for_hashing = True
+            yield descriptor
+
+    monkeypatch.setattr(runtime.broker, "run", grow_after_settlement)
+    monkeypatch.setattr(BoundedFileSystem, "open_regular", observe_input)
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            anyio.run(
+                runtime.capture_and_analyze,
+                CaptureTarget(
+                    argv=[
+                        sys.executable,
+                        "-c",
+                        "import sys; sys.stdout.buffer.write(b'ok\\n'); "
+                        "sys.stderr.buffer.write(b'ok\\n')",
+                    ],
+                    cwd=str(tmp_path),
+                    provider_id="direct",
+                    console_output="full",
+                ),
+                "preview_artifact",
+            )
+        assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+        assert grown_path is not None
+        assert not opened_for_hashing
+    finally:
+        runtime.close()
+
+
+@pytest.mark.process
 @pytest.mark.skipif(os.name == "nt", reason="Executable script fixture requires POSIX")
 @pytest.mark.parametrize("mutation", ["oracle", "output"])
 def test_experiment_rejects_changed_oracle_or_capture_bytes(tmp_path: Path, mutation: str) -> None:
@@ -382,7 +538,8 @@ def test_experiment_rejects_changed_oracle_or_capture_bytes(tmp_path: Path, muta
     anyio.run(exercise)
 
 
-def test_experiment_runs_bounded_cases_and_semantic_oracle(tmp_path: Path) -> None:
+@pytest.mark.parametrize("clipped", [False, True])
+def test_experiment_runs_bounded_cases_and_semantic_oracle(tmp_path: Path, clipped: bool) -> None:
     async def exercise() -> None:
         runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
         try:
@@ -393,11 +550,12 @@ def test_experiment_runs_bounded_cases_and_semantic_oracle(tmp_path: Path) -> No
                     provider_id="direct",
                 ),
                 "preview_artifact",
+                limits=RequestLimits(max_input_bytes=1024) if clipped else None,
                 experiment=ExperimentDesign(
                     cases=[
                         ExperimentCase(
                             name="baseline",
-                            argv=[sys.executable, "-c", "print('baseline')"],
+                            argv=[sys.executable, "-c", "print('baseline' * 160)"],
                         ),
                         ExperimentCase(
                             name="candidate",
@@ -420,6 +578,8 @@ def test_experiment_runs_bounded_cases_and_semantic_oracle(tmp_path: Path) -> No
                     ],
                 ),
             )
+            if clipped:
+                assert result["analysis_failure"]["code"] == "LIMIT_EXCEEDED"
             executions = result["capture"]["executions"]
             assert {item["case"] for item in executions} == {"baseline", "candidate"}
             assert all(item["semantic_oracle"]["status"] == "passed" for item in executions)
@@ -440,9 +600,9 @@ def test_experiment_runs_bounded_cases_and_semantic_oracle(tmp_path: Path) -> No
             assert result["blocks"][-2]["values"]["semantic_oracle_input_scope"] == (
                 "capture_process_console"
             )
-            if estimate is None:
-                expected = "inconclusive"
-            elif abs(estimate) <= 0:
+            times = {e["case"]: e["wall_time_ns"] for e in executions}
+            assert estimate == times["candidate"] - times["baseline"]
+            if estimate == 0:
                 expected = "within_threshold"
             elif estimate < 0:
                 expected = "practically_improved"
@@ -506,7 +666,16 @@ def test_experiment_retains_completed_capture_when_later_executable_changes(tmp_
 
 
 @pytest.mark.process
-def test_experiment_retains_capture_when_oracle_cannot_admit_more_files(tmp_path: Path) -> None:
+@settings(max_examples=5, deadline=None)
+@given(root_files=st.integers(5, 18), growth_slots=st.integers(-1, 2), added=st.integers(0, 2))
+@example(root_files=8, growth_slots=-1, added=0)
+@example(root_files=8, growth_slots=0, added=0)
+@example(root_files=5, growth_slots=1, added=0)
+@example(root_files=8, growth_slots=1, added=1)
+@example(root_files=8, growth_slots=1, added=2)
+def test_oracle_file_allowance_counts_each_scratch_file_once(
+    root_files: int, growth_slots: int, added: int
+) -> None:
     payload = {
         "schema_version": "flameox.benchmark-samples.v1",
         "producer": "bounded-workload",
@@ -523,12 +692,33 @@ def test_experiment_retains_capture_when_oracle_cannot_admit_more_files(tmp_path
     code = (
         "import os,pathlib; p=pathlib.Path(os.environ['FLAMEOX_BENCHMARK_OUTPUT']); "
         f"p.write_text({json.dumps(payload)!r}); "
-        "[(p.parent/str(i)).touch() for i in range(8187)]"
+        f"[(p.parent/str(i)).touch() for i in range({root_files - 1})]; print(p.parent)"
+    )
+    oracle = (
+        "import os,pathlib; P=pathlib.Path; "
+        "root=P(P(os.environ['FLAMEOX_CAPTURE_STDOUT']).read_text().strip()); "
+        f"[(root / f'new-{{i}}').touch() for i in range({added})]"
     )
 
-    async def exercise() -> None:
+    async def exercise(tmp_path: Path) -> None:
         runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+        ready = asyncio.Event()
+
+        async def hold_peer(current: int, total: int, message: str) -> None:
+            ready.set()
+            await anyio.sleep_forever()
+
+        peer = asyncio.create_task(
+            runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=[sys.executable, "-c", "pass"], cwd=str(tmp_path), provider_id="direct"
+                ),
+                "preview_artifact",
+                progress=hold_peer,
+            )
+        )
         try:
+            await asyncio.wait_for(ready.wait(), 5)
             result = await runtime.capture_and_analyze(
                 CaptureTarget(
                     argv=[sys.executable, "-c", code],
@@ -537,31 +727,47 @@ def test_experiment_retains_capture_when_oracle_cannot_admit_more_files(tmp_path
                 ),
                 "summarize_benchmarks",
                 experiment=ExperimentDesign(
-                    cases=[ExperimentCase(name="a"), ExperimentCase(name="b")],
+                    cases=[
+                        ExperimentCase(name="files"),
+                        ExperimentCase(name="empty", argv=[sys.executable, "-c", "pass"]),
+                    ],
                     blocks=1,
                     seed=0,
                     metric="wall_time_ns",
                     estimand="mean_difference",
                     practical_threshold=0,
-                    semantic_oracle=[sys.executable, "-c", "pass"],
+                    semantic_oracle=[sys.executable, "-c", oracle],
                 ),
                 preserve=True,
             )
             first, second = result["capture"]["executions"]
             assert first["returncode"] == 0
-            assert first["failure_code"] == "SEMANTIC_ORACLE_FAILED"
-            assert first["semantic_oracle"]["failure_code"] == "LIMIT_EXCEEDED"
-            assert first["semantic_oracle"]["returncode"] is None
-            assert second["returncode"] is None
-            assert second["failure_code"] == "LIMIT_EXCEEDED"
-            assert result["capture"]["outcome"]["failed_count"] == 2
+            oracle_result = first["semantic_oracle"]
+            if growth_slots < 0:
+                assert oracle_result["returncode"] is None and oracle_result["limit"] is None
+                assert second["returncode"] is None and second["failure_code"] == "LIMIT_EXCEEDED"
+                assert result["capture"]["outcome"]["failed_count"] == 2
+            elif added > growth_slots:
+                assert oracle_result["limit"]["kind"] == "writable_file_limit_exceeded"
+                assert oracle_result["limit"]["configured"] == root_files + growth_slots
+            if added > growth_slots:
+                assert first["failure_code"] == "SEMANTIC_ORACLE_FAILED"
+                assert oracle_result["failure_code"] == "LIMIT_EXCEEDED"
+            else:
+                assert oracle_result["status"] == "passed" and first["status"] == "succeeded"
             manifest = runtime.read_evidence(result["preserved"]["evidence_id"])["body"]
             assert manifest["evidence_kind"] == "capture"
             assert any(item["format"] == "samples" for item in manifest["inputs"])
+            assert manifest["capture_request"]["executions"][0] == first
         finally:
+            peer.cancel()
+            await asyncio.gather(peer, return_exceptions=True)
             runtime.close()
 
-    anyio.run(exercise)
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        # Two workload console files, two reserved by the peer, and four slots of headroom.
+        patch.setattr("flameox.runtime.MAX_SESSION_SCRATCH_FILES", root_files + 8 + growth_slots)
+        anyio.run(exercise, Path(directory))
 
 
 @pytest.mark.process
@@ -691,7 +897,6 @@ def test_live_scratch_file_churn_does_not_interrupt_other_analysis(tmp_path: Pat
 def test_projection_cache_and_continuations_bind_external_reader_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, symlink: bool
 ) -> None:
-    from typing import Any
 
     from flameox.providers.contracts import ProviderAnalysis
     from flameox.providers.nsight_compute import NsightComputeProvider

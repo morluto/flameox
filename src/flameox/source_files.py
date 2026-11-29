@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +15,11 @@ from flameox.runtime_contracts import RuntimeFailure
 from flameox.runtime_errors import DomainError, ErrorCode
 
 
-@dataclass(slots=True)
+class InvalidDirectoryMember(RuntimeFailure):
+    """A readable directory contains a member outside the native input contract."""
+
+
+@dataclass(frozen=True, slots=True)
 class NativeSource:
     path: Path
     sha256: str
@@ -23,10 +27,11 @@ class NativeSource:
     format: str
     producer: str | None
     role: str
-    is_directory: bool = field(init=False)
+    directory_file_count: int | None = None
 
-    def __post_init__(self) -> None:
-        self.is_directory = self.path.is_dir()
+    @property
+    def is_directory(self) -> bool:
+        return self.directory_file_count is not None
 
     def public(self) -> dict[str, Any]:
         return {
@@ -102,7 +107,7 @@ def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
                 for entry in entries:
                     item = Path(entry.path)
                     if entry.is_symlink():
-                        raise RuntimeFailure(
+                        raise InvalidDirectoryMember(
                             "INVALID_INPUT", f"Directory sources cannot contain symlinks: {item}"
                         )
                     if entry.is_dir(follow_symlinks=False):
@@ -113,12 +118,12 @@ def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
                         if max_files is not None and len(files) > max_files:
                             raise RuntimeFailure("LIMIT_EXCEEDED", "Input exceeds max_input_files")
                     else:
-                        raise RuntimeFailure(
+                        raise InvalidDirectoryMember(
                             "INVALID_INPUT",
                             f"Directory sources cannot contain special files: {item}",
                         )
     except ValueError as error:
-        raise RuntimeFailure(
+        raise InvalidDirectoryMember(
             "INVALID_INPUT", "Directory members must have normalized relative POSIX paths"
         ) from error
     except OSError as error:
@@ -130,14 +135,15 @@ def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
 
 def hash_path(
     path: Path, *, max_bytes: int | None = None, max_files: int | None = None
-) -> tuple[str, int, int]:
-    if not path.is_file() and not path.is_dir():
-        raise RuntimeFailure("INVALID_INPUT", f"Source is not a regular file or directory: {path}")
+) -> tuple[str, int, int | None]:
+    """Return the digest, size, and directory member count (None for a regular file)."""
     if path.is_file():
         if max_files is not None and max_files < 1:
             raise RuntimeFailure("LIMIT_EXCEEDED", "Input exceeds max_input_files")
         digest, size = sha256_file(path, max_bytes=max_bytes)
-        return digest, size, 1
+        return digest, size, None
+    if not path.is_dir():
+        raise RuntimeFailure("INVALID_INPUT", f"Source is not a regular file or directory: {path}")
     members: list[tuple[str, str]] = []
     size = 0
     files = directory_files(path, max_files=max_files)
@@ -148,3 +154,17 @@ def hash_path(
         members.append((item.relative_to(path).as_posix(), digest))
         size += item_size
     return bundle_digest(members), size, len(files)
+
+
+def verify_source_identity(source: NativeSource) -> None:
+    """Recheck an admitted input within its original byte and member bounds."""
+    changed = f"Input changed during analysis: {source.path}"
+    member_limit = source.directory_file_count if source.directory_file_count is not None else 1
+    try:
+        current = hash_path(source.path, max_bytes=source.size_bytes, max_files=member_limit)
+    except RuntimeFailure as error:
+        raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed) from error
+    except OSError as error:
+        raise RuntimeFailure("IO_FAILURE", "Could not verify the admitted input.") from error
+    if current != (source.sha256, source.size_bytes, source.directory_file_count):
+        raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed)

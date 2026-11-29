@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+from urllib.parse import quote
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
@@ -71,6 +75,132 @@ def test_sarif_export_uses_explicit_source_root_and_preserves_containment(
     assert metrics["invalid_count"] == 1
     assert result["blocks"][1]["rows"][0]["relative_path"] == "work.py"
     assert not (root / "work.py").exists()
+
+
+@given(
+    name=st.text(alphabet="abcXYZ123", min_size=1, max_size=8),
+    reserved=st.sampled_from(["%", "?", "#", "%23", "%3F"]),
+    broken_escape=st.sampled_from(["%", "%a", "%0g", "%Z0", "%zz"]),
+)
+def test_sarif_decodes_escaped_path_delimiters_once_in_relative_and_file_uris(
+    name: str, reserved: str, broken_escape: str
+) -> None:
+    filename = f"{name}{reserved}.py"
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        artifact = root / "native.sarif"
+        encoded = quote(filename)
+        tails = [encoded, name + broken_escape, encoded + "?", encoded + "#"]
+        uris = [prefix + tail for prefix in ("", root.as_uri() + "/") for tail in tails]
+        run = {
+            "tool": {"driver": {"name": "scanner"}},
+            "results": [
+                {
+                    "message": {"text": uri},
+                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
+                }
+                for uri in uris
+            ],
+        }
+        artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "inspect_performance_candidates", [PathSource(path=str(artifact))], {}
+            )
+        finally:
+            runtime.close()
+    assert result["blocks"][0]["values"]["invalid_count"] == 6
+    assert [(row["result_index"], row["relative_path"]) for row in result["blocks"][1]["rows"]] == [
+        (0, filename),
+        (4, filename),
+    ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Uses native source names containing ASCII controls")
+@given(control=st.sampled_from(["\t", "\r", "\n"]), stem=st.text("abc", min_size=1, max_size=8))
+@example(control="\t", stem="src")
+def test_sarif_uri_controls_require_percent_encoding(control: str, stem: str) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        artifact = root / "native.sarif"
+        filename = f"{stem}{control}work.py"
+        prefix = root.as_uri() + "/"
+        uris = [prefix + quote(filename), prefix + filename, " " + prefix + quote(filename)]
+        run = {
+            "tool": {"driver": {"name": "scanner"}},
+            "results": [
+                {
+                    "message": {"text": "candidate"},
+                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
+                }
+                for uri in uris
+            ],
+        }
+        artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "inspect_performance_candidates", [PathSource(path=str(artifact))], {}
+            )
+        finally:
+            runtime.close()
+    values = result["blocks"][0]["values"]
+    assert (values["normalized_count"], values["invalid_count"]) == (1, 2)
+    assert [row["relative_path"] for row in result["blocks"][1]["rows"]] == [filename]
+
+
+@given(first=st.sampled_from([None, False, 7, "bad", []]))
+@example(first=[])
+def test_sarif_never_promotes_a_later_location_over_a_malformed_first(first: object) -> None:
+    location = {"physicalLocation": {"artifactLocation": {"uri": "work.py"}}}
+    run = {
+        "tool": {"driver": {"name": "scanner"}},
+        "results": [
+            {"message": {"text": "invalid first"}, "locations": [first, location]},
+            {"message": {"text": "valid first"}, "locations": [location, first]},
+        ],
+    }
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "native.sarif"
+        artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "inspect_performance_candidates", [PathSource(path=str(artifact))], {}
+            )
+        finally:
+            runtime.close()
+    values = result["blocks"][0]["values"]
+    assert (values["normalized_count"], values["invalid_count"]) == (1, 1)
+    assert [row["result_index"] for row in result["blocks"][1]["rows"]] == [1]
+
+
+@pytest.mark.parametrize("native_value", ["native_excerpt_marker", "1e9999999999999999999"])
+def test_sarif_partial_diagnostics_keep_rows_without_backend_excerpts(
+    tmp_path: Path, native_value: str
+) -> None:
+    artifact = tmp_path / "native.sarif"
+    finding = {
+        "message": {"text": "candidate"},
+        "locations": [{"physicalLocation": {"artifactLocation": {"uri": "work.py"}}}],
+    }
+    prefix = json.dumps(
+        {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "scan"}}, "results": [finding]}]}
+    )
+    artifact.write_text(prefix[:-1] + ',"properties":{"nativeOnly":' + native_value + "}}")
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        result = runtime.analyze(
+            "inspect_performance_candidates", [PathSource(path=str(artifact))], {}
+        )
+    finally:
+        runtime.close()
+    assert result["coverage"]["complete"] is False
+    assert [row["relative_path"] for row in result["blocks"][1]["rows"]] == ["work.py"]
+    assert "parsing stopped" in " ".join(result["limitations"])
+    assert native_value not in json.dumps(result)
 
 
 @pytest.mark.golden
@@ -142,28 +272,22 @@ def test_sarif_candidates_are_scoped_to_project_paths(tmp_path: Path) -> None:
 
 
 @pytest.mark.golden
-def test_truncated_sarif_never_reports_complete_coverage(tmp_path: Path) -> None:
+@pytest.mark.parametrize("stop", ["after_run", "during_result", "before_driver"])
+def test_truncated_sarif_never_reports_complete_coverage(tmp_path: Path, stop: str) -> None:
     artifact = tmp_path / "truncated.sarif"
-    payload = json.dumps(
-        {
-            "version": "2.1.0",
-            "runs": [
-                {
-                    "tool": {"driver": {"name": "scanner"}},
-                    "results": [
-                        {
-                            "ruleId": "slow-loop",
-                            "message": {"text": "candidate"},
-                            "locations": [
-                                {"physicalLocation": {"artifactLocation": {"uri": "src/slow.py"}}}
-                            ],
-                        }
-                    ],
-                }
-            ],
-        }
+    finding = {
+        "message": {"text": "candidate"},
+        "locations": [{"physicalLocation": {"artifactLocation": {"uri": "src/slow.py"}}}],
+    }
+    findings = [finding] if stop == "after_run" else [finding, {"message": "unfinished"}]
+    driver = {"driver": {"name": "scanner"}}
+    run = (
+        {"results": findings, "tool": driver}
+        if stop == "before_driver"
+        else {"tool": driver, "results": findings}
     )
-    artifact.write_text(payload[:-1])
+    payload = json.dumps({"version": "2.1.0", "runs": [run]})
+    artifact.write_text(payload[:-1] if stop == "after_run" else payload.split('"unfinished"')[0])
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
         result = runtime.analyze(
@@ -174,7 +298,14 @@ def test_truncated_sarif_never_reports_complete_coverage(tmp_path: Path) -> None
     finally:
         runtime.close()
 
-    assert result["blocks"][1]["rows"]
+    metrics = result["blocks"][0]["values"]
+    assert metrics["result_count"] == (1 if stop == "after_run" else 2)
+    assert (
+        metrics["normalized_count"]
+        == len(result["blocks"][1]["rows"])
+        == int(stop != "before_driver")
+    )
+    assert metrics["invalid_count"] == metrics["result_count"] - metrics["normalized_count"]
     assert result["coverage"]["complete"] is False
     assert any("stopped before the document ended" in item for item in result["limitations"])
 
@@ -230,9 +361,14 @@ def test_sarif_malformed_collections_never_claim_complete_empty_evidence(
         runtime.close()
 
 
+@pytest.mark.parametrize("change", ["unchanged", "renamed", "excluded"])
 def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
     tmp_path: Path,
+    change: str,
 ) -> None:
+    (tmp_path / "src").mkdir()
+    alias = tmp_path / "generated"
+    alias.symlink_to(tmp_path / "src", target_is_directory=True)
     artifact = tmp_path / "native.sarif"
     artifact.write_text(
         json.dumps(
@@ -252,7 +388,7 @@ def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
                                     }
                                 ],
                             }
-                            for name in ("first.py", "second.py")
+                            for name in ("generated/first.py", "src/second.py", "src/third.py")
                         ],
                     }
                 ],
@@ -264,7 +400,7 @@ def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
         first = runtime.analyze(
             "inspect_performance_candidates",
             [PathSource(path=str(artifact))],
-            {},
+            {"include_paths": ["src/*"]},
             limits=RequestLimits(max_rows=1),
         )
         runtime.preserve_evidence(first["analysis_id"])
@@ -273,17 +409,34 @@ def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
         assert handoff["options"]["source_root"] == str(tmp_path.resolve())
     finally:
         runtime.close()
+    artifact.unlink()
+    if change != "unchanged":
+        target = tmp_path / ("src/renamed" if change == "renamed" else "excluded")
+        target.mkdir()
+        alias.unlink()
+        alias.symlink_to(target, target_is_directory=True)
     reopened = AnalysisRuntime(evidence_directory=tmp_path / "store")
     try:
-        second = reopened.analyze(
-            handoff["operation"],
-            [EvidenceSource.model_validate(item) for item in handoff["sources"]],
-            handoff["options"],
-            limits=RequestLimits.model_validate(handoff["limits"]),
-            continuation=handoff["continuation"],
-        )
-        assert second["blocks"][1]["rows"][0]["relative_path"] == "second.py"
-        assert second["coverage"]["complete"] is True
+
+        def resume(token: str) -> dict[str, Any]:
+            return reopened.analyze(
+                handoff["operation"],
+                [EvidenceSource.model_validate(item) for item in handoff["sources"]],
+                handoff["options"],
+                limits=RequestLimits.model_validate(handoff["limits"]),
+                continuation=token,
+            )
+
+        if change == "unchanged":
+            second = resume(handoff["continuation"])
+            assert second["blocks"][1]["rows"][0]["relative_path"] == "src/second.py"
+            third = resume(second["continuation"])
+            assert third["blocks"][1]["rows"][0]["relative_path"] == "src/third.py"
+            assert third["coverage"]["complete"] is True
+        else:
+            with pytest.raises(RuntimeFailure) as error:
+                resume(handoff["continuation"])
+            assert error.value.code == "INVALID_INPUT"
     finally:
         reopened.close()
 
@@ -329,6 +482,71 @@ def test_sarif_candidate_coordinates_resolve_within_each_native_run(tmp_path: Pa
         runtime.close()
 
 
+@settings(max_examples=30, deadline=None)
+@given(
+    st.sampled_from([None, 6]),
+    st.one_of(st.none(), st.integers(1, 10)),
+    st.one_of(st.none(), st.integers(1, 10)),
+    st.sampled_from([None, 5, 6, 7]),
+    st.booleans(),
+)
+@example(6, 4, 2, None, False)
+@example(6, 1, 2, 7, True)
+@example(None, 9, 3, None, False)
+@example(None, None, None, None, False)
+def test_sarif_projects_only_decodable_paths_and_ordered_regions(
+    line: int | None, start: int | None, end: int | None, last_line: int | None, invalid_utf8: bool
+) -> None:
+    with TemporaryDirectory() as directory:
+        artifact = Path(directory) / "native.sarif"
+        region = {
+            key: value
+            for key, value in (
+                ("startLine", line),
+                ("startColumn", start),
+                ("endColumn", end),
+                ("endLine", last_line),
+            )
+            if value is not None
+        }
+        uri = "bad%ff.py" if invalid_utf8 else "caf%C3%A9.py"
+        entry = {"physicalLocation": {"artifactLocation": {"uri": uri}, "region": region}}
+        run = {
+            "tool": {"driver": {"name": "scanner"}},
+            "results": [
+                {"message": {"text": "candidate"}, "locations": [entry]},
+                {
+                    "message": {"text": "sibling"},
+                    "locations": [
+                        {
+                            "physicalLocation": {
+                                "artifactLocation": {"uri": "sibling.py"},
+                                "region": {"startLine": 1},
+                            }
+                        }
+                    ],
+                },
+            ],
+        }
+        artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            result = runtime.analyze(
+                "inspect_performance_candidates", [PathSource(path=str(artifact))], {}
+            )
+        finally:
+            runtime.close()
+    if line is None:
+        ordered = not region
+    else:
+        ordered = (line, start or 1) <= (last_line or line, end or float("inf"))
+    valid = not invalid_utf8 and ordered
+    assert result["blocks"][0]["values"]["invalid_count"] == int(not valid)
+    rows = result["blocks"][1]["rows"]
+    assert result["blocks"][0]["values"]["result_count"] == 2
+    assert [row["relative_path"] for row in rows] == (["café.py"] if valid else []) + ["sibling.py"]
+
+
 @pytest.mark.parametrize("number", ["1e3", "1e10000"])
 def test_sarif_decimal_coordinates_respect_integer_conversion_bounds(
     tmp_path: Path, number: str
@@ -372,10 +590,10 @@ def test_sarif_decimal_coordinates_respect_integer_conversion_bounds(
         runtime.close()
 
 
-@pytest.mark.parametrize("driver_first", [False, True])
+@pytest.mark.parametrize("driver_order", ["first", "last", "absent"])
 @pytest.mark.parametrize("row_limit", [1, 3])
 def test_sarif_partitions_results_independently_of_field_order(
-    tmp_path: Path, driver_first: bool, row_limit: int
+    tmp_path: Path, driver_order: str, row_limit: int
 ) -> None:
     from itertools import permutations
 
@@ -383,20 +601,22 @@ def test_sarif_partitions_results_independently_of_field_order(
 
     artifact = tmp_path / "report.sarif"
     driver = {"driver": {"name": "scanner"}}
-    for uris in permutations(("first.py", "http://[", "ignored", "second.py")):
-        results = [
-            {
-                "message": {"text": uri},
-                "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
-            }
-            for uri in uris
-        ]
-        run = (
-            {"tool": driver, "results": results}
-            if driver_first
-            else {"results": results, "tool": driver}
-        )
-        artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
+
+    def finding(uri: str) -> dict[str, object]:
+        return {
+            "message": {"text": uri},
+            "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
+        }
+
+    for order in permutations(("first.py", "http://[", "ignored", "second.py")):
+        results = [finding("ignored")] * 999 + [finding(uri) for uri in order]
+        run: dict[str, object] = {"results": results}
+        if driver_order == "first":
+            run = {"tool": driver, **run}
+        elif driver_order == "last":
+            run["tool"] = driver
+        sibling = {"tool": driver, "results": [finding("sibling.py")]}
+        artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run, sibling]}))
         parsed = parse_sarif(
             artifact,
             source_root=tmp_path,
@@ -406,12 +626,17 @@ def test_sarif_partitions_results_independently_of_field_order(
             maximum_candidates=row_limit,
         )
         assert parsed.complete
-        allowed = [uri for uri in uris if uri.endswith(".py")]
+        identified = driver_order != "absent"
+        allowed = ([uri for uri in order if uri.endswith(".py")] if identified else []) + [
+            "sibling.py"
+        ]
         assert [candidate.relative_path for candidate in parsed.candidates] == allowed[:row_limit]
         coverage = parsed.coverage
-        assert coverage.invalid_count == coverage.excluded_count == 1
-        assert coverage.normalized_count + coverage.omitted_count == len(allowed)
-        assert coverage.result_count == len(uris)
+        assert coverage.result_count == len(results) + 1
+        assert coverage.invalid_count == (1 if identified else len(results))
+        assert coverage.excluded_count == (1000 if identified else 0)
+        assert coverage.normalized_count == min(row_limit, len(allowed))
+        assert coverage.omitted_count == max(0, len(allowed) - row_limit)
 
 
 @given(
@@ -437,3 +662,82 @@ def test_streaming_locations_keep_literal_keys_and_array_edges_distinct(
     encoded = json.dumps(document).encode()
     assert list(json_items(BytesIO(encoded), (*location, None))) == items
     assert list(json_items(BytesIO(encoded), (keys[-1] + ".item", None))) == [False, "other"]
+
+
+@given(
+    outcomes=st.lists(st.tuples(st.booleans(), st.integers(-128, 127)), min_size=1, max_size=5),
+    has_finding=st.booleans(),
+)
+@example(outcomes=[(False, -9)], has_finding=False)
+@example(outcomes=[(True, -9)], has_finding=True)
+@example(outcomes=[("true", 0)], has_finding=True)
+@example(outcomes=[(False, 0), (True, 1)], has_finding=True)
+@example(outcomes=[(True, 0), (True, "0")], has_finding=True)
+@settings(max_examples=25, deadline=None)
+def test_sarif_preserves_signed_status_and_failed_invocation_evidence(
+    outcomes: list[tuple[bool | str, int | str]], has_finding: bool
+) -> None:
+    finding = {
+        "message": {"text": "candidate"},
+        "locations": [{"physicalLocation": {"artifactLocation": {"uri": "app.py"}}}],
+    }
+    runs = [
+        {
+            "tool": {"driver": {"name": "scanner"}},
+            "invocations": [{"executionSuccessful": success, "exitCode": code}],
+            "results": [finding] if has_finding else [],
+        }
+        for success, code in outcomes
+    ]
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / "invocations.sarif"
+        source.write_text(json.dumps({"version": "2.1.0", "runs": runs}))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "inspect_performance_candidates", [PathSource(path=str(source))], {}
+            )
+        finally:
+            runtime.close()
+    codes = {code for _, code in outcomes}
+    assert result["blocks"][0]["values"]["exit_status"] == (
+        codes.pop() if len(codes) == 1 and all(type(code) is int for code in codes) else None
+    )
+    assert len(result["blocks"][1]["rows"]) == (len(runs) if has_finding else 0)
+    assert result["coverage"]["complete"] is all(
+        success is True and type(code) is int for success, code in outcomes
+    )
+
+
+@pytest.mark.parametrize("invocations", [{"executionSuccessful": False}, [None], [0], [[]]])
+def test_sarif_malformed_invocations_retain_findings_without_claiming_complete_coverage(
+    tmp_path: Path, invocations: object
+) -> None:
+    finding = {
+        "message": {"text": "candidate"},
+        "locations": [{"physicalLocation": {"artifactLocation": {"uri": "app.py"}}}],
+    }
+    run = {"tool": {"driver": {"name": "scanner"}}, "results": [finding]}
+    source = tmp_path / "malformed.sarif"
+    source.write_text(
+        json.dumps(
+            {
+                "version": "2.1.0",
+                "runs": [
+                    run | {"invocations": [{"executionSuccessful": True, "exitCode": 0}]},
+                    run | {"invocations": invocations},
+                ],
+            }
+        )
+    )
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        result = runtime.analyze(
+            "inspect_performance_candidates", [PathSource(path=str(source))], {}
+        )
+    finally:
+        runtime.close()
+    assert len(result["blocks"][1]["rows"]) == 2
+    assert not result["coverage"]["complete"]
+    assert result["blocks"][0]["values"]["exit_status"] is None

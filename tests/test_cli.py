@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from click import unstyle
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from typer.testing import CliRunner
 
 from flameox import __version__
 from flameox.cli import app
-from flameox.repository import EvidenceRepository
 
 pytestmark = pytest.mark.integration
 
@@ -18,6 +21,25 @@ pytestmark = pytest.mark.integration
 @pytest.fixture(autouse=True)
 def isolated_data_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FLAMEOX_DATA_DIR", str(tmp_path / "flameox-data"))
+
+
+@pytest.mark.parametrize("setting", ["", "relative/path", "absolute"])
+def test_platform_data_root_resolves_outside_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    from flameox.paths import default_data_directory
+
+    monkeypatch.delenv("FLAMEOX_DATA_DIR", raising=False)
+    home = Path.home()
+    if os.name == "nt":
+        variable, fallback = "LOCALAPPDATA", home / "AppData" / "Local"
+    else:
+        monkeypatch.setattr(sys, "platform", "linux")
+        variable, fallback = "XDG_DATA_HOME", home / ".local" / "share"
+    monkeypatch.chdir(tmp_path)
+    selected = tmp_path / "chosen"
+    monkeypatch.setenv(variable, str(selected) if setting == "absolute" else setting)
+    assert default_data_directory() == (selected if setting == "absolute" else fallback) / "flameox"
 
 
 def test_mcp_inspect_exposes_flat_named_tool_discovery() -> None:
@@ -42,61 +64,6 @@ def test_mcp_inspect_exposes_flat_named_tool_discovery() -> None:
         "perf",
         "node-cpu-profile",
     }
-
-
-def test_analyze_resumes_pagination_from_its_emitted_command(tmp_path: Path) -> None:
-    artifact = tmp_path / "rows.json"
-    artifact.write_text(json.dumps([{"value": value} for value in range(104)]))
-    runner = CliRunner()
-
-    first = runner.invoke(
-        app,
-        ["analyze", "preview_artifact", str(artifact), "--limits", '{"max_rows":100.0}'],
-    )
-    assert first.exit_code == 0, first.output
-    first_payload = json.loads(first.output)
-    assert "analysis_id" not in first_payload
-    assert first_payload["next_page"]["command"] == "flameox"
-
-    second = runner.invoke(app, first_payload["next_page"]["argv"])
-    assert second.exit_code == 0, second.output
-    assert [row["value"] for row in json.loads(second.output)["blocks"][1]["rows"]] == [
-        100,
-        101,
-        102,
-        103,
-    ]
-
-
-def test_analyze_can_rescue_a_page_and_continue_from_the_alternate_store(tmp_path: Path) -> None:
-    configured = tmp_path / "flameox-data"
-    configured.mkdir()
-    (configured / "unexpected").write_text("keep")
-    artifact = tmp_path / "rows.json"
-    artifact.write_text('[{"value":1},{"value":2}]')
-    rescue = tmp_path / "rescue"
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "analyze",
-            "preview_artifact",
-            str(artifact),
-            "--limits",
-            '{"max_rows":1}',
-            "--rescue-to",
-            str(rescue),
-        ],
-    )
-
-    assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)
-    assert payload["rescued"]["rescue_destination"] == str(rescue)
-    assert payload["next_page"]["environment"] == {"FLAMEOX_DATA_DIR": str(rescue)}
-    assert payload["rescued"]["evidence_id"] in payload["next_page"]["argv"]
-    assert (configured / "unexpected").read_text() == "keep"
-    manifest = EvidenceRepository(rescue, "cli-test").read(payload["rescued"]["evidence_id"])
-    assert manifest["body"]["operation"] == "preview_artifact"
 
 
 @pytest.mark.parametrize(
@@ -133,6 +100,51 @@ def test_capture_rejects_invalid_destinations_before_running_target(
     assert json.loads(result.stderr)["code"] == "INVALID_INPUT"
     assert not marker.exists()
     assert not (tmp_path / "rescue").exists()
+
+
+@given(
+    surrogate=st.characters(min_codepoint=0xD800, max_codepoint=0xDFFF),
+    in_name=st.booleans(),
+)
+@example(surrogate="\udcff", in_name=False)
+@example(surrogate="\ud800", in_name=True)
+@settings(max_examples=12, deadline=None)
+def test_capture_rejects_non_utf8_environment_before_starting(
+    surrogate: str, in_name: bool
+) -> None:
+    name = f"EXAMPLE{surrogate}" if in_name else "EXAMPLE"
+    value = "workload" if in_name else f"workload{surrogate}"
+    experiment = {
+        "cases": [{"name": "baseline", "environment": {name: value}}, {"name": "candidate"}],
+        "blocks": 1,
+        "seed": 0,
+        "metric": "wall_time_ns",
+        "estimand": "mean_difference",
+        "practical_threshold": 0,
+    }
+    with TemporaryDirectory() as directory:
+        marker = Path(directory) / "executed"
+        result = CliRunner().invoke(
+            app,
+            [
+                "capture",
+                "--provider",
+                "direct",
+                "--cwd",
+                directory,
+                "--experiment",
+                json.dumps(experiment),
+                "--",
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(marker)!r}).touch()",
+            ],
+        )
+        assert result.exit_code == 1
+        failure = json.loads(result.stderr)
+        assert failure["code"] == "INVALID_INPUT"
+        assert failure["field_path"] == ["cases", 0, "environment"]
+        assert not marker.exists()
 
 
 def test_setup_requires_an_explicit_client_without_a_tty(tmp_path: Path) -> None:

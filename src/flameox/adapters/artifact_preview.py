@@ -5,38 +5,51 @@ from __future__ import annotations
 import csv
 import json
 from collections.abc import Iterator
-from pathlib import Path
 from typing import Any
 
-from flameox.adapters.json_preview import iter_json_rows
-from flameox.filesystem import open_text
-from flameox.source_files import directory_files
+from flameox.adapters.json_preview import iter_json_rows, project_json_decimal
+from flameox.canonical import unique_json_object
+from flameox.filesystem import open_binary, open_text
+from flameox.runtime_contracts import RuntimeFailure
+from flameox.source_files import NativeSource, directory_files
 
 
-def iter_preview_rows(path: Path, format_name: str) -> Iterator[dict[str, Any]]:
-    if path.is_dir():
-        for item in directory_files(path):
+def iter_preview_rows(source: NativeSource) -> Iterator[dict[str, Any]]:
+    path, format_name = source.path, source.format
+    if source.directory_file_count is not None:
+        try:
+            members = directory_files(path, max_files=source.directory_file_count)
+        except RuntimeFailure as error:
+            raise RuntimeFailure(
+                "MISSING_OR_CHANGED_INPUT", f"Directory changed before preview: {path}"
+            ) from error
+        for item in members:
             yield {"path": item.relative_to(path).as_posix(), "size_bytes": item.stat().st_size}
+    elif path.is_dir():
+        raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", f"Input changed before preview: {path}")
     elif format_name == "parquet":
         from flameox.adapters.parquet import open_parquet
 
-        with open_parquet(path) as parquet:
-            for batch in parquet.iter_batches(batch_size=256):
-                yield from (dict(row) for row in batch.to_pylist())
+        with open_parquet(path, batch_size=256) as parquet:
+            yield from parquet.rows
     elif format_name == "csv":
         with open_text(path, newline="", encoding="utf-8") as stream:
-            reader = csv.DictReader(stream, strict=True)
-            headers = reader.fieldnames or []
+            reader = csv.reader(stream, strict=True)
+            headers = next(reader, [])
             if len(headers) != len(set(headers)):
                 raise ValueError("CSV headers must be distinct")
             for row in reader:
-                if None in row or any(value is None for value in row.values()):
-                    raise ValueError("CSV row does not match its headers")
-                yield dict(row)
-    elif format_name == "jsonl":
-        with open_text(path, encoding="utf-8") as stream:
-            for line in stream:
-                value = json.loads(line)
+                yield dict(zip(headers, row, strict=True))
+    elif format_name in {"jsonl", "pytest", "observations"}:
+        with open_binary(path) as records:
+            for record in records:
+                if format_name != "jsonl" and not record.strip():
+                    continue
+                value = json.loads(
+                    record.decode("utf-8"),
+                    parse_float=project_json_decimal,
+                    object_pairs_hook=unique_json_object,
+                )
                 yield value if isinstance(value, dict) else {"value": value}
     elif format_name in {
         "json",
@@ -44,8 +57,6 @@ def iter_preview_rows(path: Path, format_name: str) -> Iterator[dict[str, Any]]:
         "pyperf",
         "nvbench",
         "kernel-validation",
-        "observations",
-        "pytest",
         "coverage",
     }:
         yield from iter_json_rows(path)

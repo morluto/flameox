@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from flameox.pagination import analysis_continuation
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     PathSource,
@@ -82,17 +85,36 @@ def test_nsight_systems_projects_native_uint64_identifiers_losslessly(
     assert preserved["evidence_id"]
 
 
-def test_nsight_systems_cuda_api_only_is_negative_accelerator_evidence(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "device_table",
+    [
+        None,
+        "CUPTI_ACTIVITY_KIND_GRAPH_TRACE",
+        "CUPTI_ACTIVITY_KIND_MEM_DECOMPRESS",
+        "CUPTI_ACTIVITY_KIND_GRAPH_HOST_NODE_AND_HOST_LAUNCH",
+    ],
+)
+def test_nsight_graph_activity_is_separate_from_host_callbacks(
+    tmp_path: Path, device_table: str | None
+) -> None:
     parquetdir = tmp_path / "report.parquetdir"
     parquetdir.mkdir()
     for table in (
         "CUDA_API_TRACE",
+        "CUDA_GRAPH_EVENTS",
+        "CUPTI_ACTIVITY_KIND_GRAPH_TRACE_METADATA",
+        "CUDA_HOST_CALLBACK",
         "CUPTI_ACTIVITY_KIND_RUNTIME",
         "CUPTI_ACTIVITY_KIND_DRIVER",
     ):
         pq.write_table(
             pa.table({"name": ["cudaGetDeviceCount"]}),
             parquetdir / f"{table}.parquet",
+        )
+    if device_table:
+        pq.write_table(
+            pa.table({"deviceId": [0], "start": [3], "end": [8]}),
+            parquetdir / f"{device_table}.parquet",
         )
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
@@ -105,12 +127,14 @@ def test_nsight_systems_cuda_api_only_is_negative_accelerator_evidence(tmp_path:
         runtime.close()
 
     assert result["blocks"][0]["values"] == {
-        "table_count": 0,
-        "row_count": 0,
-        "accelerator_activity_observed": False,
+        "table_count": int(device_table is not None),
+        "row_count": int(device_table is not None),
+        "accelerator_activity_observed": device_table is not None,
     }
-    assert result["blocks"][1]["rows"] == []
-    assert "no_accelerator_activity_observed" in result["limitations"]
+    assert [row["table"] for row in result["blocks"][1]["rows"]] == (
+        [device_table] if device_table else []
+    )
+    assert ("no_accelerator_activity_observed" in result["limitations"]) == (device_table is None)
 
 
 def test_nsight_native_cuda_tables_separate_host_operations_from_device_activity(
@@ -169,72 +193,164 @@ def test_nsight_native_cuda_tables_separate_host_operations_from_device_activity
     assert bounded["blocks"][1]["rows"][0]["table"] == "CUPTI_ACTIVITY_KIND_KERNEL"
 
 
+@given(
+    metadata=st.dictionaries(
+        st.sampled_from(
+            ("MPI_RANKS", "OSRT_CALLCHAINS", "NVTX_PAYLOAD_SCHEMA_ENTRIES", "VULKAN_MEMORY_TYPES")
+        ),
+        st.integers(1, 3),
+        min_size=1,
+    ),
+    operations=st.dictionaries(
+        st.sampled_from(
+            ("MPI_P2P_EVENTS", "OSRT_API", "CUDA_API_TRACE", "NVTX_EVENTS", "VULKAN_API")
+        ),
+        st.integers(0, 3),
+    ),
+    max_rows=st.integers(1, 5),
+    lifecycle_count=st.integers(0, 1),
+)
+@example(metadata={"MPI_RANKS": 1}, operations={"MPI_P2P_EVENTS": 0}, max_rows=1, lifecycle_count=0)
+@settings(max_examples=24, deadline=None)
 def test_nsight_systems_trace_projections_select_semantic_table_families(
-    tmp_path: Path,
+    metadata: dict[str, int], operations: dict[str, int], max_rows: int, lifecycle_count: int
 ) -> None:
-    parquetdir = tmp_path / "report.parquetdir"
-    parquetdir.mkdir()
-    pq.write_table(
-        pa.table({"name": ["cudaLaunchKernel"], "duration_ns": [10]}),
-        parquetdir / "CUDA_API_TRACE.parquet",
-    )
-    pq.write_table(
-        pa.table({"name": ["poll"], "duration_ns": [5]}),
-        parquetdir / "OSRT_API.parquet",
-    )
-    pq.write_table(
-        pa.table({"process_id": [7], "event": ["started"]}),
-        parquetdir / "PROCESS_LIFECYCLE.parquet",
-    )
-    pq.write_table(
-        pa.table({"kernel": ["ignored"]}),
-        parquetdir / "CUDA_GPU_KERN_SUM.parquet",
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    source = [PathSource(path=str(parquetdir), format="nsys-parquet")]
-    try:
-        summary = runtime.analyze("summarize_trace", source, {})
-        operations = runtime.analyze("summarize_trace_operations", source, {})
-        lifecycle = runtime.analyze("summarize_trace_lifecycle", source, {})
-    finally:
-        runtime.close()
-
-    assert {row["table"] for row in summary["blocks"][1]["rows"]} == {
-        "CUDA_API_TRACE",
-        "CUDA_GPU_KERN_SUM",
-        "OSRT_API",
-        "PROCESS_LIFECYCLE",
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        export = root / "report.parquetdir"
+        export.mkdir()
+        populations = {
+            **metadata,
+            **operations,
+            "PROCESS_LIFECYCLE": lifecycle_count,
+            "CUDA_GPU_KERN_SUM": 1,
+        }
+        for name, count in populations.items():
+            pq.write_table(
+                pa.table({"id": pa.array(range(count), pa.int64())}), export / f"{name}.parquet"
+            )
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        source = [PathSource(path=str(export), format="nsys-parquet")]
+        try:
+            full = runtime.analyze("summarize_trace", source, {})
+            result = runtime.analyze(
+                "summarize_trace_operations", source, {}, limits=RequestLimits(max_rows=max_rows)
+            )
+            lifecycle = runtime.analyze("summarize_trace_lifecycle", source, {})
+        finally:
+            runtime.close()
+    assert full["blocks"][0]["values"] == {
+        "row_count": sum(populations.values()),
+        "table_count": len(populations),
     }
-    assert {row["table"] for row in operations["blocks"][1]["rows"]} == {
-        "CUDA_API_TRACE",
-        "OSRT_API",
+    assert {r["table"] for r in full["blocks"][1]["rows"]} == {
+        name for name, count in populations.items() if count
     }
-    assert {row["table"] for row in lifecycle["blocks"][1]["rows"]} == {"PROCESS_LIFECYCLE"}
+    events = [
+        {"table": name, "id": i} for name, count in sorted(operations.items()) for i in range(count)
+    ]
+    assert result["blocks"][0]["values"] == {
+        "operation_row_count": len(events),
+        "row_count": len(events),
+        "table_count": len(operations),
+    }
+    assert result["blocks"][1]["rows"] == events[:max_rows]
+    assert result["coverage"]["complete"] == (len(events) <= max_rows)
+    assert ("no_operations_activity_observed" in result["limitations"]) == (not events)
+    assert [row["table"] for row in lifecycle["blocks"][1]["rows"]] == [
+        "PROCESS_LIFECYCLE"
+    ] * lifecycle_count
+    assert ("no_lifecycle_activity_observed" in lifecycle["limitations"]) == (lifecycle_count == 0)
 
 
 @pytest.mark.golden
-def test_nsight_parquetdir_is_analyzed_without_sqlite_or_repository(tmp_path: Path) -> None:
+@pytest.mark.parametrize("page_size", [1, 2, 3])
+def test_nsight_parquetdir_pages_follow_native_filenames(tmp_path: Path, page_size: int) -> None:
     export = tmp_path / "report.parquetdir"
     export.mkdir()
-    pq.write_table(
-        pa.table({"start_ns": [1, 2, 3], "kernel": ["a", "b", "c"]}),
-        export / "CUDA_GPU_KERN_SUM.parquet",
-    )
+    tables = ("CUDA_GPU_Z.parquet", "cuda_gpu_a.PARQUET", "cuda_gpu_b.Parquet")
+    for name in reversed(tables):
+        pq.write_table(pa.table({"start_ns": [1]}), export / name)
+    (export / "CUDA_GPU_directory.parquet").mkdir()
+    source = [PathSource(path=str(export), format="nsys-parquet")]
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
-        result = runtime.analyze(
-            "inspect_gpu_launches",
-            [PathSource(path=str(export), format="nsys-parquet")],
-            {},
-            limits=RequestLimits(max_rows=2),
-        )
+        names: list[str] = []
+        token = None
+        while True:
+            page = runtime.analyze(
+                "inspect_gpu_launches",
+                source,
+                {},
+                limits=RequestLimits(max_rows=page_size),
+                continuation=token,
+            )
+            assert page["provider"]["id"] == "nsight-systems-parquetdir"
+            assert page["coverage"]["rows_observed"] == len(tables)
+            names.extend(row["table"] for row in page["blocks"][1]["rows"])
+            token = page["continuation"]
+            if token is None:
+                break
     finally:
         runtime.close()
 
-    assert result["provider"]["id"] == "nsight-systems-parquetdir"
-    assert result["coverage"] == {"rows_returned": 2, "rows_observed": 3, "complete": False}
-    assert result["continuation"]
+    assert names == [Path(name).stem for name in tables]
     assert not (tmp_path / ".flameox").exists()
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("native_report", [False, True], ids=["parquetdir", "converted-report"])
+def test_nsight_rejects_pages_from_the_host_ordered_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native_report: bool
+) -> None:
+    export = tmp_path / "tables"
+    export.mkdir()
+    pq.write_table(pa.table({"id": [1, 2]}), export / "CUDA_GPU_KERNEL.parquet")
+    source = PathSource(path=str(export), format="nsys-parquet")
+    if native_report:
+        report = tmp_path / "input.nsys-rep"
+        report.write_bytes(b"native report fixture")
+        exporter = tmp_path / "nsys"
+        exporter.write_text(
+            f"#!{sys.executable}\n"
+            "import shutil, sys\nfrom pathlib import Path\n"
+            "dest = Path(sys.argv[sys.argv.index('--output') + 1]).with_suffix('.parquetdir')\n"
+            f"shutil.copytree({str(export)!r}, dest)\n"
+        )
+        exporter.chmod(0o755)
+        monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+        source = PathSource(path=str(report), format="nsys-rep")
+
+    limits = RequestLimits(max_rows=1)
+    operation = "inspect_gpu_launches"
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        first = runtime.analyze(operation, [source], {}, limits=limits)
+        preserved = runtime.preserve_evidence(first["analysis_id"])
+        manifest = runtime.read_evidence(preserved["evidence_id"])
+        legacy = dict(manifest["body"]["analysis_request"])
+        legacy.pop("offset")
+        # The old reader identified Flameox and the native exporter, when present.
+        legacy["projection_implementation"] = {
+            name: version
+            for name, version in legacy["projection_implementation"].items()
+            if name in {"flameox", "nsys"}
+        }
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze(
+                operation,
+                [source],
+                {},
+                limits=limits,
+                continuation=analysis_continuation(legacy, 1),
+            )
+        assert failure.value.code == "INVALID_INPUT"
+        second = runtime.analyze(
+            operation, [source], {}, limits=limits, continuation=first["continuation"]
+        )
+        assert second["blocks"][1]["rows"][0]["id"] == 2
+    finally:
+        runtime.close()
 
 
 @pytest.mark.parametrize(

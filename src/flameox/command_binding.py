@@ -15,6 +15,7 @@ from flameox.executable_models import (
     ExecutableTrustPolicy,
     ResolvedExecutable,
 )
+from flameox.filesystem import resolve_directory
 from flameox.runtime_errors import DomainError, ErrorCode
 
 
@@ -23,35 +24,31 @@ class ExecutableResolver:
 
     def resolve(self, request: ExecutableResolutionRequest) -> ResolvedExecutable:
         try:
-            cwd = request.cwd.resolve(strict=True)
-        except (OSError, RuntimeError) as error:
+            cwd = resolve_directory(request.cwd)
+        except (OSError, RuntimeError, ValueError) as error:
             raise self._refused(
                 request.token, "Executable working directory cannot be resolved."
             ) from error
-        if not cwd.is_dir():
-            raise self._refused(request.token, "Executable resolution cwd is not a directory.")
 
-        path_like = _is_path_like(request.token)
         matched_path_entry: Path | None = None
-        if path_like:
+        if os.path.dirname(request.token):
             candidate = Path(request.token)
             invocation_path = candidate if candidate.is_absolute() else cwd / candidate
             invocation_path = invocation_path.absolute()
             origin = ExecutableResolutionOrigin.EXPLICIT_PATH
         else:
-            search_path, entries = _normalized_search_path(request.environment.get("PATH"), cwd)
-            located = shutil.which(request.token, path=search_path)
-            if located is None:
+            for entry in _search_directories(request.environment.get("PATH"), cwd):
+                located = shutil.which(str(entry / request.token))
+                if located is not None:
+                    invocation_path = Path(located)
+                    matched_path_entry = entry
+                    break
+            else:
                 raise DomainError(
                     ErrorCode.UNAVAILABLE_CAPABILITY,
                     f"Executable {request.token!r} was not found in the request PATH.",
                     details={"executable": request.token},
                 )
-            invocation_path = Path(located).absolute()
-            matched_path_entry = next(
-                (entry for entry in entries if invocation_path.parent == entry),
-                invocation_path.parent,
-            )
             origin = ExecutableResolutionOrigin.PATH_SEARCH
 
         try:
@@ -191,21 +188,13 @@ class ExecutableResolver:
         )
 
 
-def _is_path_like(value: str) -> bool:
-    return "/" in value or "\\" in value or Path(value).is_absolute()
-
-
-def _normalized_search_path(value: str | None, cwd: Path) -> tuple[str, tuple[Path, ...]]:
+def _search_directories(value: str | None, cwd: Path) -> tuple[Path, ...]:
     if value is None:
         raise DomainError(
             ErrorCode.UNAVAILABLE_CAPABILITY,
             "A bare executable name requires PATH in the request environment.",
         )
-    entries = tuple(
-        (cwd if not item else (Path(item) if Path(item).is_absolute() else cwd / item)).absolute()
-        for item in value.split(os.pathsep)
-    )
-    return os.pathsep.join(str(item) for item in entries), entries
+    return tuple((cwd / item).absolute() for item in value.split(os.pathsep))
 
 
 def _sha256(path: Path) -> str:

@@ -25,13 +25,15 @@ pytestmark = [
 
 
 @pytest.mark.parametrize(
-    ("second_client", "failure"),
+    ("second_client", "cursor_providers", "failure"),
     [
-        (SetupClient.OPENCODE, None),
-        (SetupClient.CODEX, None),
+        (SetupClient.OPENCODE, ["py-spy"], None),
+        (SetupClient.CODEX, [], None),
         *(
-            (SetupClient.CODEX, failure)
+            (SetupClient.CODEX, [], failure)
             for failure in (
+                "invalid_environment",
+                "edited_configuration",
                 "resolver",
                 "version",
                 "extras",
@@ -45,15 +47,17 @@ pytestmark = [
     ],
 )
 def test_installed_update_verifies_every_environment_before_switching_client_pins(
-    tmp_path: Path, failure: str | None, second_client: SetupClient
+    tmp_path: Path, failure: str | None, second_client: SetupClient, cursor_providers: list[str]
 ) -> None:
     cli = Path(sys.executable).with_name("flameox")
-    plans = plan_client_setup([SetupClient.CURSOR], [], home=tmp_path)
+    plans = plan_client_setup([SetupClient.CURSOR], cursor_providers, home=tmp_path)
     plans += plan_client_setup([second_client], ["memray"], home=tmp_path)
     apply_client_setup(plans)
     apply_client_setup(
         [
-            installation.plan_update("0.1.0").setup
+            installation.plan_update(
+                "0.1.0" if installation.client is SetupClient.CURSOR else f"{__version__}.post1"
+            ).setup
             for installation in read_client_installations(
                 [SetupClient.CURSOR, second_client], home=tmp_path
             )
@@ -75,6 +79,8 @@ def test_installed_update_verifies_every_environment_before_switching_client_pin
             "UV_DEFAULT_INDEX": f"https://{setup_plan.client.value}.example.invalid/simple",
             "UV_CACHE_DIR": str(tmp_path / f"cache-{setup_plan.client.value}"),
         }
+        if setup_plan.client == second_client and failure == "invalid_environment":
+            entry[environment_key]["PRIVATE_SETTING"] = "private-value\x00"
         setup_plan.path.write_text(
             tomlkit.dumps(document)
             if setup_plan.client is SetupClient.CODEX
@@ -84,6 +90,8 @@ def test_installed_update_verifies_every_environment_before_switching_client_pin
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     record = tmp_path / "prepared.jsonl"
+    second_config = second_client.config_path(tmp_path)
+    user_edit = "\n# user's edit during verification\n"
     uvx = bin_dir / "uvx"
     uvx.write_text(
         f"#!{sys.executable}\n"
@@ -97,7 +105,12 @@ def test_installed_update_verifies_every_environment_before_switching_client_pin
         "'cache': os.getenv('UV_CACHE_DIR')}) + '\\n')\n"
         f"failure = {failure!r}\n"
         "if '[memory]' in requirement:\n"
+        "    if failure == 'edited_configuration' and args[-1] == 'inspect':\n"
+        f"        with Path({str(second_config)!r}).open('a') as config:\n"
+        f"            config.write({user_edit!r})\n"
         "    if failure == 'resolver':\n"
+        f"        assert Path({str(plans[0].path)!r}).read_text() == {originals[plans[0].path]!r}\n"
+        f"        assert Path({str(second_config)!r}).read_text() == {originals[second_config]!r}\n"
         "        print('resolver diagnostic', file=sys.stderr)\n"
         "        sys.exit(23)\n"
         "    if failure == 'timeout':\n"
@@ -137,8 +150,16 @@ def test_installed_update_verifies_every_environment_before_switching_client_pin
     )
     if failure:
         assert completed.returncode == 2, completed.stdout + completed.stderr
-        assert {path: path.read_text() for path in originals} == originals
+        expected_files = originals.copy()
+        if failure == "edited_configuration":
+            expected_files[second_config] += user_edit
+            assert "configuration changed" in completed.stderr
+        assert {path: path.read_text() for path in originals} == expected_files
         assert "Traceback" not in completed.stderr
+        if failure == "invalid_environment":
+            assert "Invalid Flameox environment" in completed.stderr
+            assert "private-value" not in completed.stderr
+            assert not record.exists()
         if failure == "resolver":
             assert "resolver diagnostic" in completed.stderr
     else:
@@ -149,6 +170,10 @@ def test_installed_update_verifies_every_environment_before_switching_client_pin
         assert all(f"=={target_version}" in path.read_text() for path in originals)
         prepared = [json.loads(line) for line in record.read_text().splitlines()]
         assert len(prepared) == 4
+        assert {item["args"][item["args"].index("--from") + 1].lower() for item in prepared} == {
+            f"flameox{'[cpu]' if cursor_providers else ''}=={target_version}",
+            f"flameox[memory]=={target_version}",
+        }
         assert {item["index"] for item in prepared} == {
             "https://cursor.example.invalid/simple",
             f"https://{second_client.value}.example.invalid/simple",
@@ -165,3 +190,54 @@ def test_installed_update_verifies_every_environment_before_switching_client_pin
         assert len(record.read_text().splitlines()) == 4
     assert not SetupClient.CLAUDE.config_path(tmp_path).exists()
     assert not (tmp_path / "evidence").exists()
+
+
+@pytest.mark.parametrize("source", ["argument", "registration"])
+@pytest.mark.parametrize("excess", [0, 1])
+def test_update_validates_release_numbers_at_the_interpreter_digit_limit(
+    tmp_path: Path, source: str, excess: int
+) -> None:
+    (plan,) = apply_client_setup(plan_client_setup([SetupClient.CURSOR], [], home=tmp_path))
+    long_version = "1." + "9" * (640 + excess)
+    selected_version = long_version if source == "argument" else "1.2.3"
+    if source == "registration":
+        document = json.loads(plan.path.read_text())
+        args = document["mcpServers"]["flameox"]["args"]
+        args[args.index("--from") + 1] = f"flameox=={long_version}"
+        plan.path.write_text(json.dumps(document))
+    original = plan.path.read_bytes()
+    command = [
+        str(Path(sys.executable).with_name("flameox")),
+        "update",
+        "--client",
+        "cursor",
+        "--check",
+        "--json",
+        "--version",
+        selected_version,
+    ]
+    completed = subprocess.run(
+        command,
+        env={**os.environ, "HOME": str(tmp_path), "PYTHONINTMAXSTRDIGITS": "640", "NO_COLOR": "1"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if excess:
+        assert completed.returncode == 2, completed.stdout + completed.stderr
+        expected = (
+            "Invalid Flameox release version"
+            if source == "argument"
+            else "Unrecognized Flameox launcher"
+        )
+        assert expected in completed.stderr
+        assert "Traceback" not in completed.stderr
+    else:
+        assert completed.returncode == 0, completed.stderr
+        payload = json.loads(completed.stdout)
+        assert payload["target_version"] == selected_version
+        assert payload["restart_required"] is False
+        if source == "registration":
+            assert payload["clients"][0]["previous_version"] == long_version
+    assert plan.path.read_bytes() == original

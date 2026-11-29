@@ -1,43 +1,45 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
+import os
 import re
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from flameox.canonical import unique_json_object
+from flameox.filesystem import BoundedFileSystem
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.workers.otlp_contract import OtlpRow
 
 
-@dataclass(frozen=True, slots=True)
-class ParsedOtlp:
-    resources: list[dict[str, object]]
-    scopes: list[dict[str, object]]
-    spans: list[dict[str, object]]
-    events: list[dict[str, object]]
-    links: list[dict[str, object]]
-    limitations: tuple[str, ...]
+def _read_admitted_bytes(path: Path, *, size_bytes: int, expected_sha256: str) -> bytes:
+    message = "The OTLP artifact changed after source admission."
+    try:
+        with (
+            BoundedFileSystem((path.parent,)).open_regular(
+                path, max_bytes=size_bytes
+            ) as descriptor,
+            os.fdopen(descriptor, "rb", closefd=False) as stream,
+        ):
+            readable = min(size_bytes, os.fstat(descriptor).st_size)
+            payload = stream.read(readable + 1)
+    except (DomainError, OSError) as error:
+        raise DomainError(ErrorCode.MISSING_OR_CHANGED_INPUT, message) from error
+    if len(payload) != size_bytes or hashlib.sha256(payload).hexdigest() != expected_sha256:
+        raise DomainError(ErrorCode.MISSING_OR_CHANGED_INPUT, message)
+    return payload
 
 
-class OtlpRowLimitExceeded(Exception):
-    def __init__(self, parsed: ParsedOtlp, counts: dict[str, int]) -> None:
-        super().__init__("OTLP normalization row limit exceeded")
-        self.parsed = parsed
-        self.counts = counts
-
-
-def parse_otlp(
-    path: Path,
-    *,
-    row_limit: int,
-    start_ns: int | None = None,
-    end_ns: int | None = None,
-) -> ParsedOtlp:
-    payload = path.read_bytes()
+def read_otlp(path: Path, *, size_bytes: int, expected_sha256: str) -> Any:
+    payload = _read_admitted_bytes(path, size_bytes=size_bytes, expected_sha256=expected_sha256)
     try:
         from google.protobuf import json_format  # type: ignore[import-untyped]
+        from google.protobuf.message import DecodeError  # type: ignore[import-untyped]
         from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
             ExportTraceServiceRequest,
         )
@@ -47,70 +49,127 @@ def parse_otlp(
             "OTLP extraction requires the optional trace provider packages.",
         ) from error
     request = ExportTraceServiceRequest()
-    if payload.lstrip().startswith(b"{"):
-        try:
-            document = json.loads(payload.decode("utf-8"), object_pairs_hook=_otlp_json_object)
-            json_format.ParseDict(document, request, ignore_unknown_fields=False)
-        except Exception:
-            # Protobuf tag/length bytes can resemble whitespace followed by a JSON object.
-            request.Clear()
-        else:
-            return _normalize(request, row_limit=row_limit, start_ns=start_ns, end_ns=end_ns)
     try:
+        if payload.lstrip().startswith(b"{"):
+            try:
+                document = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_json_object)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                # Binary protobuf tag/length bytes can resemble whitespace followed by a brace.
+                pass
+            else:
+                if document and not ({"resourceSpans", "resource_spans"} & document.keys()):
+                    raise ValueError("Unrecognized OTLP trace envelope")
+                _prepare_json_message(document, request.DESCRIPTOR)
+                json_format.ParseDict(document, request, ignore_unknown_fields=False)
+                return request
         request.ParseFromString(payload)
-    except Exception as error:
+    except (
+        DecodeError,
+        json_format.ParseError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        RecursionError,
+    ) as error:
         raise DomainError(
             ErrorCode.DECODE_FAILURE, "Malformed OTLP protobuf or protobuf JSON."
         ) from error
-    return _normalize(request, row_limit=row_limit, start_ns=start_ns, end_ns=end_ns)
+    return request
 
 
-def _otlp_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("Duplicate OTLP JSON field")
-    # OTLP uses hex for identifiers. ProtoJSON expects base64 for every bytes field.
-    for key, width in (("traceId", 32), ("spanId", 16), ("parentSpanId", 16)):
-        value = fields.get(key)
-        if isinstance(value, str) and len(value) == width and re.fullmatch(r"[0-9a-fA-F]+", value):
-            fields[key] = base64.b64encode(bytes.fromhex(value)).decode("ascii")
-    return fields
+_HEX_ID_WIDTHS = {"traceId": 32, "spanId": 16, "parentSpanId": 16}
 
 
-def _normalize(
-    request: Any, *, row_limit: int, start_ns: int | None, end_ns: int | None
-) -> ParsedOtlp:
-    resources: list[dict[str, object]] = []
-    scopes: list[dict[str, object]] = []
-    spans: list[dict[str, object]] = []
-    events: list[dict[str, object]] = []
-    links: list[dict[str, object]] = []
-    limitations: list[str] = []
-    identities: set[tuple[str, str]] = set()
-    counts = {"resources": 0, "scopes": 0, "spans": 0, "events": 0, "links": 0}
+def _prepare_json_message(document: object, descriptor: Any) -> None:
+    if not isinstance(document, dict):
+        return
+    by_json_name = descriptor.fields_by_camelcase_name
+    by_proto_name = descriptor.fields_by_name
+    for key in tuple(document):
+        field = by_json_name.get(key) or by_proto_name.get(key)
+        if field is None:
+            # ParseDict's permissive mode also discards invalid names on known enums.
+            del document[key]
+            continue
+        value = document[key]
+        if field.message_type is not None:
+            for item in value if isinstance(value, list) else (value,):
+                _prepare_json_message(item, field.message_type)
+            continue
+        # OTLP encodes these bytes as hex; the protobuf JSON decoder expects base64.
+        width = _HEX_ID_WIDTHS.get(key)
+        if (
+            width is not None
+            and isinstance(value, str)
+            and len(value) == width
+            and re.fullmatch(r"[0-9a-fA-F]+", value)
+        ):
+            document[key] = base64.b64encode(bytes.fromhex(value)).decode("ascii")
+        elif field.type == field.TYPE_BYTES and isinstance(value, str):
+            # ProtoJSON accepts both alphabets with optional padding. Its Python
+            # decoder also discards punctuation, which can turn a parent into a root.
+            data_length = len(value.rstrip("="))
+            if (
+                not re.fullmatch(r"[A-Za-z0-9+/_-]*={0,2}", value)
+                or data_length % 4 == 1
+                or (data_length != len(value) and len(value) % 4 != 0)
+            ):
+                raise ValueError("Invalid base64 in OTLP bytes field")
 
-    def parsed() -> ParsedOtlp:
-        return ParsedOtlp(
-            resources,
-            scopes,
-            spans,
-            events,
-            links,
-            tuple(sorted(set(limitations))),
+
+@dataclass
+class SpanDiagnostics:
+    identities: set[tuple[str, str]] = field(default_factory=set)
+    messages: set[str] = field(default_factory=set)
+    spans_without_valid_interval: int = 0
+
+    def warn(self, message: str) -> None:
+        # Reserve room for a summary and projection-wide limitations in the worker response.
+        if len(self.messages) < 1_000:
+            self.messages.add(message)
+        elif message not in self.messages:
+            self.messages.add("Additional OTLP diagnostic details were omitted.")
+
+    def identifier(self, raw: bytes, width: int, label: str) -> str:
+        if len(raw) != width:
+            self.warn(f"{label}:invalid_length:{len(raw)}")
+            return f"invalid-{raw.hex()}"
+        if not any(raw):
+            self.warn(f"{label}:all_zero")
+            return f"invalid-{raw.hex()}"
+        return raw.hex()
+
+    def span_ids(self, span: Any, ordinal: int) -> tuple[str, str, str | None]:
+        trace_id = self.identifier(span.trace_id, 16, "trace_id")
+        span_id = self.identifier(span.span_id, 8, "span_id")
+        parent = (
+            self.identifier(span.parent_span_id, 8, "parent_span_id")
+            if span.parent_span_id
+            else None
         )
+        identity = (trace_id, span_id)
+        if identity in self.identities:
+            self.warn(f"span:{ordinal}:duplicate_identity")
+        self.identities.add(identity)
+        if not span.start_time_unix_nano or not span.end_time_unix_nano:
+            self.warn(f"span:{ordinal}:missing_timestamp")
+        elif span.end_time_unix_nano < span.start_time_unix_nano:
+            self.warn(f"span:{ordinal}:end_before_start")
+        return trace_id, span_id, parent
 
-    def append(table: list[dict[str, object]], name: str, row: dict[str, object]) -> None:
-        counts[name] += 1
-        if sum(counts.values()) > row_limit:
-            limitations.append("otlp_row_limit_exceeded")
-            raise OtlpRowLimitExceeded(parsed(), counts.copy())
-        table.append(row)
 
+def span_duration(start: int, end: int) -> int | None:
+    return end - start if start and end and end >= start else None
+
+
+def inventory_rows(
+    request: Any, diagnostics: SpanDiagnostics, *, start_ns: int | None, end_ns: int | None
+) -> Iterator[tuple[str, OtlpRow]]:
     source_ordinal = 0
     windowed = start_ns is not None and end_ns is not None
     for resource_ordinal, resource_spans in enumerate(request.resource_spans):
         resource = resource_spans.resource
-        resource_row = {
+        resource_row: OtlpRow = {
             "resource_ordinal": resource_ordinal,
             "schema_url": resource_spans.schema_url or None,
             "attributes_json": _json(_attributes(resource.attributes)),
@@ -118,11 +177,11 @@ def _normalize(
         }
         resource_added = False
         if not windowed:
-            append(resources, "resources", resource_row)
+            yield "resources", resource_row
             resource_added = True
         for scope_ordinal, scope_spans in enumerate(resource_spans.scope_spans):
             scope = scope_spans.scope
-            scope_row = {
+            scope_row: OtlpRow = {
                 "resource_ordinal": resource_ordinal,
                 "scope_ordinal": scope_ordinal,
                 "name": scope.name,
@@ -133,40 +192,29 @@ def _normalize(
             }
             scope_added = False
             if not windowed:
-                append(scopes, "scopes", scope_row)
+                yield "scopes", scope_row
                 scope_added = True
             for span in scope_spans.spans:
                 start = int(span.start_time_unix_nano)
                 end = int(span.end_time_unix_nano)
-                duration = end - start if start and end and end >= start else None
+                duration = span_duration(start, end)
                 if start_ns is not None and end_ns is not None:
+                    if duration is None:
+                        diagnostics.spans_without_valid_interval += 1
+                        source_ordinal += 1
+                        continue
                     instant_at_start = duration == 0 and start == start_ns
                     if start >= end_ns or (end <= start_ns and not instant_at_start):
                         source_ordinal += 1
                         continue
                 if not resource_added:
-                    append(resources, "resources", resource_row)
+                    yield "resources", resource_row
                     resource_added = True
                 if not scope_added:
-                    append(scopes, "scopes", scope_row)
+                    yield "scopes", scope_row
                     scope_added = True
-                trace_id = _id(span.trace_id, 16, "trace_id", limitations)
-                span_id = _id(span.span_id, 8, "span_id", limitations)
-                parent_id = (
-                    _id(span.parent_span_id, 8, "parent_span_id", limitations)
-                    if span.parent_span_id
-                    else None
-                )
-                if start == 0 or end == 0:
-                    limitations.append(f"span:{source_ordinal}:missing_timestamp")
-                elif end < start:
-                    limitations.append(f"span:{source_ordinal}:end_before_start")
-                identity = (trace_id, span_id)
-                if identity in identities:
-                    limitations.append(f"span:{source_ordinal}:duplicate_identity")
-                identities.add(identity)
-                append(
-                    spans,
+                trace_id, span_id, parent_id = diagnostics.span_ids(span, source_ordinal)
+                yield (
                     "spans",
                     {
                         "resource_ordinal": resource_ordinal,
@@ -191,8 +239,7 @@ def _normalize(
                     },
                 )
                 for event_ordinal, event in enumerate(span.events):
-                    append(
-                        events,
+                    yield (
                         "events",
                         {
                             "trace_id": trace_id,
@@ -206,18 +253,19 @@ def _normalize(
                         },
                     )
                 for link_ordinal, link in enumerate(span.links):
-                    append(
-                        links,
+                    yield (
                         "links",
                         {
                             "trace_id": trace_id,
                             "span_id": span_id,
                             "source_ordinal": source_ordinal,
                             "link_ordinal": link_ordinal,
-                            "linked_trace_id": _id(
-                                link.trace_id, 16, "linked_trace_id", limitations
+                            "linked_trace_id": diagnostics.identifier(
+                                link.trace_id, 16, "linked_trace_id"
                             ),
-                            "linked_span_id": _id(link.span_id, 8, "linked_span_id", limitations),
+                            "linked_span_id": diagnostics.identifier(
+                                link.span_id, 8, "linked_span_id"
+                            ),
                             "trace_state": link.trace_state,
                             "flags": int(link.flags),
                             "attributes_json": _json(_attributes(link.attributes)),
@@ -225,18 +273,10 @@ def _normalize(
                         },
                     )
                 source_ordinal += 1
-    return parsed()
 
 
 def _json(value: object) -> str:
     return json.dumps(value, allow_nan=False, separators=(",", ":"), sort_keys=True)
-
-
-def _id(value: bytes, expected: int, label: str, limitations: list[str]) -> str:
-    if len(value) != expected:
-        limitations.append(f"{label}:invalid_length:{len(value)}")
-        return f"invalid-{value.hex()}"
-    return value.hex()
 
 
 def _attributes(values: Any) -> dict[str, Any]:

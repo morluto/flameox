@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping
-from fractions import Fraction
-from typing import Annotated, Any, Literal
+from pathlib import Path
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import (
     Field,
@@ -14,7 +15,11 @@ from pydantic import (
     model_validator,
 )
 
+from flameox.canonical import unique_json_object
 from flameox.models import ContractModel
+from flameox.sample_sum import SampleSum
+
+BenchmarkSampleSum = SampleSum
 
 MetricName = Annotated[
     str,
@@ -28,32 +33,6 @@ DimensionValue = Annotated[str, StringConstraints(max_length=200)]
 SampleValue = StrictInt | StrictFloat
 
 
-class BenchmarkSampleSum:
-    """Sum native integers and binary floating-point samples without intermediate rounding."""
-
-    def __init__(self) -> None:
-        self._integers = 0
-        self._numerators: dict[int, int] = {}
-
-    def add(self, value: int | float) -> None:
-        if isinstance(value, int):
-            self._integers += value
-        else:
-            numerator, denominator = value.as_integer_ratio()
-            self._numerators[denominator] = self._numerators.get(denominator, 0) + numerator
-
-    def total(self) -> int | Fraction:
-        if not self._numerators:
-            return self._integers
-        # Finite binary floats have power-of-two denominators; the largest is
-        # a common denominator. There are at most 1,075 denominator buckets.
-        denominator = max(self._numerators)
-        numerator = self._integers * denominator + sum(
-            partial * (denominator // divisor) for divisor, partial in self._numerators.items()
-        )
-        return Fraction(numerator, denominator)
-
-
 def benchmark_series_identity(
     row: Mapping[str, Any], *, input_dimension: str | None = None
 ) -> dict[str, Any]:
@@ -63,6 +42,7 @@ def benchmark_series_identity(
         "benchmark": str(row["benchmark"]),
         "unit": str(row["unit"]),
         "dimensions": {key: value for key, value in dimensions.items() if key != input_dimension},
+        **({"intra_op_threads": row["intra_op_threads"]} if "intra_op_threads" in row else {}),
         **{
             field: row.get(field)
             for field in ("scope", "phase", "loop_count", "worker_id", "variant_id")
@@ -106,6 +86,7 @@ class BenchmarkSeries(BenchmarkSeriesLabel):
     ]
     scope: Literal["process", "thread", "operator", "device", "workload"] = "workload"
     phase: Annotated[str, StringConstraints(max_length=100)] | None = "steady_state"
+    intra_op_threads: Annotated[StrictInt, Field(gt=0)] | None = None
     loop_count: Annotated[int, Field(gt=0)] | None = None
     worker_id: Annotated[str, StringConstraints(max_length=200)] | None = None
     worker_run_index: Annotated[int, Field(ge=0)] | None = None
@@ -139,6 +120,16 @@ class BenchmarkSamplesV1(ContractModel):
     producer: Annotated[str, StringConstraints(min_length=1, max_length=200)]
     producer_version: Annotated[str, StringConstraints(max_length=200)] | None = None
     benchmarks: Annotated[tuple[BenchmarkSeries, ...], Field(min_length=1, max_length=1_000)]
+
+    @classmethod
+    def read_file(cls, path: Path) -> Self:
+        """Reject ambiguous native evidence before import or append."""
+        with path.open(encoding="utf-8") as stream:
+            try:
+                document = json.load(stream, object_pairs_hook=unique_json_object)
+            except RecursionError as error:
+                raise ValueError("benchmark sample document exceeds JSON nesting limits") from error
+        return cls.model_validate(document)
 
     @model_validator(mode="after")
     def metric_names_do_not_mix_timing_semantics(self) -> BenchmarkSamplesV1:

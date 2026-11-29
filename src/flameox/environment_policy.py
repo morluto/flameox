@@ -34,6 +34,17 @@ _CREDENTIAL_ENVIRONMENT = re.compile(
 _SAFE_CONTROL_OVERRIDES = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 
 
+def is_valid_environment_entry(name: str, value: str) -> bool:
+    if not name or "=" in name or "\x00" in name or "\x00" in value:
+        return False
+    try:
+        name.encode("utf-8")
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def is_dangerous_environment_name(name: str) -> bool:
     normalized = name.upper()
     return (

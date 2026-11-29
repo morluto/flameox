@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,25 @@ _OPERATION_TABLE_PREFIXES = (
     "VULKAN",
     "DX12",
 )
+# These tables describe or link recorded operations. Their rows are not additional events.
+_OPERATION_LOOKUP_TABLES = {
+    "MPI_COMMUNICATORS",
+    "MPI_RANKS",
+    "NVTXT_META_EVENTS",
+    "NVTX_EVENTS_PAYLOAD_SCHEMAS",
+    "NVTX_PAYLOAD_ENUM_ENTRIES",
+    "NVTX_PAYLOAD_ENUMS",
+    "NVTX_PAYLOAD_SCHEMA_ENTRIES",
+    "NVTX_PAYLOAD_SCHEMA_RELATIONS",
+    "NVTX_PAYLOAD_SCHEMAS",
+    "NVTX_SCOPES",
+    "NVTX_SEMANTICS_CORRELATION",
+    "NVTX_SEMANTICS_COUNTER",
+    "OSRT_ARGUMENTS",
+    "OSRT_CALLCHAINS",
+    "OSRT_FILE_ACCESS_DESCRIPTORS",
+    "VULKAN_MEMORY_TYPES",
+}
 _ACCELERATOR_TABLE_PREFIXES = (
     "CUDA_GPU_",
     "CUDA_KERNEL",
@@ -32,6 +52,11 @@ _ACCELERATOR_TABLE_PREFIXES = (
     "CUPTI_ACTIVITY_KIND_MEMCPY",
     "CUPTI_ACTIVITY_KIND_MEMSET",
 )
+_ACCELERATOR_TABLES = {
+    "CUPTI_ACTIVITY_KIND_GRAPH_TRACE",
+    "CUPTI_ACTIVITY_KIND_GRAPH_HOST_NODE_AND_HOST_LAUNCH",
+    "CUPTI_ACTIVITY_KIND_MEM_DECOMPRESS",
+}
 _LIFECYCLE_FAMILIES = ("PROCESS", "THREAD", "SESSION", "CONTEXT_SWITCH")
 _LIFECYCLE_TABLE_PREFIXES = tuple(f"{family}_" for family in _LIFECYCLE_FAMILIES)
 _LIFECYCLE_TABLES = {
@@ -57,18 +82,27 @@ class NsightSystemsParquetProvider:
             raise ProviderFailure(
                 "UNSUPPORTED_FORMAT", "Nsight Systems Parquet evidence must be a directory"
             )
-        files = sorted(path.glob("*.parquet"))
+        files = sorted(
+            (item for item in path.glob("*.parquet", case_sensitive=False) if item.is_file()),
+            key=lambda item: item.name,
+        )
         if not files:
             raise ProviderFailure(
                 "UNSUPPORTED_FORMAT", "Nsight Systems Parquet directory contains no tables"
             )
         if operation == "inspect_gpu_launches":
             files = [
-                file for file in files if file.stem.upper().startswith(_ACCELERATOR_TABLE_PREFIXES)
+                file
+                for file in files
+                if (name := file.stem.upper()) in _ACCELERATOR_TABLES
+                or name.startswith(_ACCELERATOR_TABLE_PREFIXES)
             ]
         elif operation == "summarize_trace_operations":
             files = [
-                file for file in files if file.stem.upper().startswith(_OPERATION_TABLE_PREFIXES)
+                file
+                for file in files
+                if (name := file.stem.upper()).startswith(_OPERATION_TABLE_PREFIXES)
+                and name not in _OPERATION_LOOKUP_TABLES
             ]
         elif operation == "summarize_trace_lifecycle":
             files = [
@@ -82,22 +116,14 @@ class NsightSystemsParquetProvider:
         tables: list[str] = []
         try:
             for file in files:
-                with open_parquet(file) as parquet:
+                remaining = max_rows - len(rows)
+                with open_parquet(file, batch_size=max(1, min(256, remaining))) as parquet:
                     tables.append(file.stem)
-                    observed += parquet.metadata.num_rows
-                    if len(rows) >= max_rows:
-                        continue
-                    for batch in parquet.iter_batches(batch_size=min(256, max_rows - len(rows))):
-                        for value in batch.to_pylist():
-                            normalized = json.loads(json.dumps(value, default=str))
-                            normalized = (
-                                {"value": normalized} if "table" in normalized else normalized
-                            )
-                            rows.append({"table": file.stem, **normalized})
-                            if len(rows) >= max_rows:
-                                break
-                        if len(rows) >= max_rows:
-                            break
+                    observed += parquet.row_count
+                    for value in islice(parquet.rows, remaining):
+                        normalized = json.loads(json.dumps(value, default=str))
+                        normalized = {"value": normalized} if "table" in normalized else normalized
+                        rows.append({"table": file.stem, **normalized})
         except (OSError, pa.ArrowException) as error:
             raise ProviderFailure(
                 "DECODE_FAILURE", "Nsight Systems Parquet table is invalid"
@@ -109,7 +135,10 @@ class NsightSystemsParquetProvider:
         ]
         if no_accelerator_activity:
             limitations.append("no_accelerator_activity_observed")
-        if operation in {"summarize_trace_operations", "summarize_trace_lifecycle"} and not files:
+        if (
+            operation in {"summarize_trace_operations", "summarize_trace_lifecycle"}
+            and observed == 0
+        ):
             limitations.append(f"no_{operation.removeprefix('summarize_trace_')}_activity_observed")
         metrics: dict[str, Any] = {"table_count": len(tables), "row_count": observed}
         if operation == "inspect_gpu_launches":

@@ -57,13 +57,16 @@ durable SHA-256 identity derived from the canonical manifest body.
 Direct Python callers close the runtime after their requests settle. Closing expires its handles
 and rescue receipts and releases its scratch. Further requests on the same runtime return
 `SESSION_CLOSED`. Create another runtime pointed at the same repository to read durable evidence.
-Closing during a serialized request or a reserved capture returns `SESSION_BUSY`. Finish or
+Closing during a serialized request, reserved capture, or provider preparation returns
+`SESSION_BUSY`. Concurrent preparations retain scratch until the last one settles. Finish or
 cancel the work and close again. A failed filesystem cleanup can also be retried.
 
 ## Package boundaries
 
 - `runtime_contracts.py` owns public models and the operation/capture-provider registries.
 - `runtime.py` owns bounded analysis, capture orchestration, scratch, and the session cache.
+- `capture_plan.py` validates capture arguments, selects the request limits, and derives the
+  execution schedule from the declared experiment.
 - `providers/capture.py` owns provider-specific command construction and expected native outputs;
   `providers/availability.py` owns installation and workload requirements.
 - `providers/trace_export.py` owns native trace export selection, arguments, and accepted output layouts.

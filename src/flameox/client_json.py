@@ -1,4 +1,4 @@
-"""Token-preserving edits to the OpenCode JSONC registration."""
+"""Token-preserving edits to JSON and JSONC client registrations."""
 
 from __future__ import annotations
 
@@ -23,11 +23,14 @@ class _JsoncProperty:
 _LINE_END = re.compile(r"[\n\r\u2028\u2029]")
 
 
+def _is_jsonc_whitespace(character: str) -> bool:
+    # JSON5 accepts U+FEFF between tokens as well as at the start of the document.
+    return character.isspace() or character == "\ufeff"
+
+
 def _jsonc_skip_trivia(source: str, index: int) -> int:
-    if index == 0 and source.startswith("\ufeff"):
-        index += 1
     while True:
-        while index < len(source) and source[index].isspace():
+        while index < len(source) and _is_jsonc_whitespace(source[index]):
             index += 1
         if source.startswith("//", index):
             newline = _LINE_END.search(source, index + 2)
@@ -36,7 +39,7 @@ def _jsonc_skip_trivia(source: str, index: int) -> int:
         if source.startswith("/*", index):
             comment_end = source.find("*/", index + 2)
             if comment_end == -1:
-                raise SetupFailure("OpenCode configuration contains an unterminated comment.")
+                raise SetupFailure("Client configuration contains an unterminated comment.")
             index = comment_end + 2
             continue
         return index
@@ -53,17 +56,21 @@ def _jsonc_string_end(source: str, index: int) -> int:
             return index + 1
         else:
             index += 1
-    raise SetupFailure("OpenCode configuration contains an unterminated string.")
+    raise SetupFailure("Client configuration contains an unterminated string.")
 
 
 def _jsonc_value_end(source: str, index: int) -> int:
     index = _jsonc_skip_trivia(source, index)
     if index == len(source):
-        raise SetupFailure("OpenCode configuration ends before a value.")
+        raise SetupFailure("Client configuration ends before a value.")
     if source[index] in "\"'":
         return _jsonc_string_end(source, index)
     if source[index] not in "[{":
-        while index < len(source) and source[index] not in ",}]" and not source[index].isspace():
+        while (
+            index < len(source)
+            and source[index] not in ",}]"
+            and not _is_jsonc_whitespace(source[index])
+        ):
             if source.startswith(("//", "/*"), index):
                 break
             index += 1
@@ -75,7 +82,7 @@ def _jsonc_value_end(source: str, index: int) -> int:
     while stack:
         index = _jsonc_skip_trivia(source, index)
         if index == len(source):
-            raise SetupFailure("OpenCode configuration ends before a value is complete.")
+            raise SetupFailure("Client configuration ends before a value is complete.")
         character = source[index]
         if character in "\"'":
             index = _jsonc_string_end(source, index)
@@ -92,7 +99,7 @@ def _jsonc_value_end(source: str, index: int) -> int:
 
 def _jsonc_object_properties(source: str, object_start: int) -> tuple[list[_JsoncProperty], int]:
     if object_start == len(source) or source[object_start] != "{":
-        raise SetupFailure("OpenCode configuration must contain a JSON object.")
+        raise SetupFailure("Client configuration must contain a JSON object.")
     properties: list[_JsoncProperty] = []
     index = _jsonc_skip_trivia(source, object_start + 1)
     while index < len(source) and source[index] != "}":
@@ -101,13 +108,13 @@ def _jsonc_object_properties(source: str, object_start: int) -> tuple[list[_Json
             key_end = _jsonc_string_end(source, index)
             key = json5.loads(source[index:key_end])
             if not isinstance(key, str):
-                raise SetupFailure("OpenCode configuration contains an invalid property name.")
+                raise SetupFailure("Client configuration contains an invalid property name.")
         else:
             key_end = index
             while (
                 key_end < len(source)
                 and source[key_end] not in ":/"
-                and not source[key_end].isspace()
+                and not _is_jsonc_whitespace(source[key_end])
             ):
                 key_end += 1
             # The full document already passed JSON5 validation. Decode identifiers
@@ -115,7 +122,7 @@ def _jsonc_object_properties(source: str, object_start: int) -> tuple[list[_Json
             key = next(iter(json5.loads("{" + source[index:key_end] + ":null}")))
         index = _jsonc_skip_trivia(source, key_end)
         if index == len(source) or source[index] != ":":
-            raise SetupFailure("OpenCode configuration is missing a property separator.")
+            raise SetupFailure("Client configuration is missing a property separator.")
         value_start = _jsonc_skip_trivia(source, index + 1)
         value_end = _jsonc_value_end(source, value_start)
         index = _jsonc_skip_trivia(source, value_end)
@@ -128,7 +135,7 @@ def _jsonc_object_properties(source: str, object_start: int) -> tuple[list[_Json
         if index == len(source) or source[index] == "}":
             break
     if index == len(source) or source[index] != "}":
-        raise SetupFailure("OpenCode configuration contains an incomplete JSON object.")
+        raise SetupFailure("Client configuration contains an incomplete JSON object.")
     return properties, index
 
 
@@ -196,44 +203,28 @@ def _update_fields(source: str, start: int, fields: dict[str, object], indent: s
     return source
 
 
-def update_mcp_entry(source: str, section_name: str, entry: dict[str, object]) -> str:
-    root_start = _jsonc_skip_trivia(source, 0)
-    root_properties, root_end = _jsonc_object_properties(source, root_start)
-    root_indent = (
-        _jsonc_line_indent(source, root_properties[0].key_start, "  ") if root_properties else "  "
-    )
-    section = next((item for item in root_properties if item.key == section_name), None)
-    if section is None:
-        entry_indent = f"{root_indent}  "
-        section_value = (
-            f"{{\n{_jsonc_property_text('flameox', entry, entry_indent)}\n{root_indent}}}"
+def update_mcp_entry(source: str, section_path: tuple[str, ...], entry: dict[str, object]) -> str:
+    start = _jsonc_skip_trivia(source, 0)
+    indent = ""
+    keys = (*section_path, "flameox")
+    for index, name in enumerate(keys):
+        properties, end = _jsonc_object_properties(source, start)
+        child_indent = (
+            _jsonc_line_indent(source, properties[0].key_start, indent + "  ")
+            if properties
+            else indent + "  "
         )
-        return _jsonc_insert_property(
-            source,
-            root_end,
-            root_properties,
-            f"{root_indent}{json.dumps(section_name)}: {section_value}",
-            "",
-        )
-
-    section_start = _jsonc_skip_trivia(source, section.value_start)
-    section_properties, section_end = _jsonc_object_properties(source, section_start)
-    entry_indent = (
-        _jsonc_line_indent(source, section_properties[0].key_start, f"{root_indent}  ")
-        if section_properties
-        else f"{root_indent}  "
-    )
-    existing = next((item for item in section_properties if item.key == "flameox"), None)
-    if existing is not None:
-        if source[existing.value_start] == "{":
-            return _update_fields(source, existing.value_start, entry, entry_indent)
-        rendered_entry = json.dumps(entry, ensure_ascii=False, indent=2)
-        rendered_entry = rendered_entry.replace(chr(10), chr(10) + entry_indent)
-        return f"{source[: existing.value_start]}{rendered_entry}{source[existing.value_end :]}"
-    return _jsonc_insert_property(
-        source,
-        section_end,
-        section_properties,
-        _jsonc_property_text("flameox", entry, entry_indent),
-        root_indent,
-    )
+        prop = next((item for item in properties if item.key == name), None)
+        if prop is None:
+            subtree = entry
+            for key in reversed(keys[index + 1 :]):
+                subtree = {key: subtree}
+            return _jsonc_insert_property(
+                source, end, properties, _jsonc_property_text(name, subtree, child_indent), indent
+            )
+        start = prop.value_start
+        indent = child_indent
+    if source[start] == "{":
+        return _update_fields(source, start, entry, indent)
+    rendered = json.dumps(entry, ensure_ascii=False, indent=2).replace("\n", "\n" + indent)
+    return source[:start] + rendered + source[_jsonc_value_end(source, start) :]

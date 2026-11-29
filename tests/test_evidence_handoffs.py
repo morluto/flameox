@@ -3,12 +3,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
 
 import anyio
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from mcp import Client
 
@@ -26,54 +29,81 @@ from flameox.runtime_contracts import (
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("members", [[], ["foo", "foo:bar"], ["credentials.json"]])
+@settings(max_examples=10, deadline=None)
+@given(
+    st.dictionaries(
+        st.sampled_from(("private-foo", "private-foo:bar", "private-credentials.json")),
+        st.text(alphabet="abc123", max_size=12),
+    )
+)
+@example({})
+@example({"private-foo": "one", "private-foo:bar": "two", "private-credentials.json": "one"})
 def test_directory_handoff_preserves_empty_bundles_and_exact_members(
-    tmp_path: Path, members: list[str]
+    members: dict[str, str],
 ) -> None:
-    bundle = tmp_path / "bundle"
-    bundle.mkdir()
-    for name in members:
-        (bundle / name).write_text(name + "\n")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        result = runtime.analyze("preview_artifact", [PathSource(path=str(bundle))], {})
-        ref = runtime.preserve_evidence(result["analysis_id"])
-        runtime.close()
-        runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-        projection = runtime.read_evidence_agent_projection(ref["evidence_id"])
-        assert len(projection["analysis_sources"]) == 1
-        sources = [EvidenceSource.model_validate(item) for item in projection["analysis_sources"]]
-        restored = runtime.analyze("preview_artifact", sources, {})
-        assert restored["inputs"][0]["sha256"] == result["inputs"][0]["sha256"]
-        for artifact in projection["body"]["artifacts"]:
-            selected = runtime.analyze(
-                "preview_artifact", [EvidenceSource.model_validate(artifact["source"])], {}
-            )
-            assert selected["inputs"][0]["sha256"] == artifact["sha256"]
-            selected_ref = runtime.preserve_evidence(selected["analysis_id"])
-            selected_projection = runtime.read_evidence_agent_projection(
-                selected_ref["evidence_id"]
-            )
-            assert len(selected_projection["analysis_sources"]) == 1
-            again = runtime.analyze(
-                "preview_artifact",
-                [EvidenceSource.model_validate(selected_projection["analysis_sources"][0])],
-                {},
-            )
-            assert again["inputs"][0]["sha256"] == artifact["sha256"]
-            assert artifact["source"]["artifact_selector"] not in {
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        bundle = root / "private-bundle"
+        bundle.mkdir()
+        store = root / "store"
+        contents = {name: (text + "\n").encode() for name, text in members.items()}
+        for name, payload in contents.items():
+            (bundle / name).write_bytes(payload)
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            first = runtime.analyze("preview_artifact", [PathSource(path=str(bundle))], {})
+            evidence_id = runtime.preserve_evidence(first["analysis_id"])["evidence_id"]
+        finally:
+            runtime.close()
+        shutil.rmtree(bundle)
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            projection = runtime.read_evidence_agent_projection(evidence_id)
+            assert "private-" not in json.dumps(projection)
+            (logical,) = projection["analysis_sources"]
+            sources = [EvidenceSource.model_validate(logical)]
+            if not members:
+                sources.append(EvidenceSource(kind="evidence", evidence_id=evidence_id))
+            bundle_digest = first["inputs"][0]["sha256"]
+            for source in sources:
+                replay = runtime.analyze("preview_artifact", [source], {})
+                assert replay["inputs"][0]["sha256"] == bundle_digest
+                assert replay["blocks"][1]["rows"] == [
+                    {"path": name, "size_bytes": len(contents[name]), "input_sha256": bundle_digest}
+                    for name in sorted(members)
+                ]
+
+            digests = {
+                name: hashlib.sha256(payload).hexdigest() for name, payload in contents.items()
+            }
+            artifacts = projection["body"]["artifacts"]
+            assert sorted(item["sha256"] for item in artifacts) == sorted(digests.values())
+            selectors = {item["source"]["artifact_selector"] for item in artifacts}
+            assert len(selectors) == len(members)
+            guessed_roles = {
                 hashlib.sha256(f"input:{name}".encode()).hexdigest() for name in members
             }
-        if not members:
-            assert projection["body"]["artifacts"] == []
-            default = runtime.analyze(
-                "preview_artifact",
-                [EvidenceSource(kind="evidence", evidence_id=ref["evidence_id"])],
-                {},
-            )
-            assert default["inputs"][0]["sha256"] == result["inputs"][0]["sha256"]
-    finally:
-        runtime.close()
+            assert selectors.isdisjoint(guessed_roles)
+            text_by_digest = {digest: members[name] for name, digest in digests.items()}
+            for item in artifacts:
+                digest = item["sha256"]
+                selected = runtime.analyze(
+                    "preview_artifact", [EvidenceSource.model_validate(item["source"])], {}
+                )
+                preserved = runtime.preserve_evidence(selected["analysis_id"])
+                (again,) = runtime.read_evidence_agent_projection(preserved["evidence_id"])[
+                    "analysis_sources"
+                ]
+                restored = runtime.analyze(
+                    "preview_artifact", [EvidenceSource.model_validate(again)], {}
+                )
+                for result in (selected, restored):
+                    assert result["inputs"][0]["sha256"] == digest
+                    assert result["blocks"][1]["rows"] == [
+                        {"line": 1, "text": text_by_digest[digest], "input_sha256": digest}
+                    ]
+        finally:
+            runtime.close()
 
 
 @pytest.mark.process
@@ -216,49 +246,67 @@ def test_preview_offset_is_a_logical_row(tmp_path: Path) -> None:
 
 
 @pytest.mark.integration
+@settings(max_examples=12, deadline=None)
+@given(page_size=st.integers(1, 4), offset=st.integers(0, 3), edit_after_publication=st.booleans())
+@example(page_size=1, offset=0, edit_after_publication=True)
 def test_mutating_page_handoffs_cannot_change_replay_or_preserved_provenance(
-    tmp_path: Path,
+    page_size: int, offset: int, edit_after_publication: bool
 ) -> None:
-    artifact = tmp_path / "lines.txt"
-    artifact.write_text("one\ntwo\nthree\n")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        first, handoff = runtime.analyze_page(
-            "preview_artifact",
-            [PathSource(path=str(artifact))],
-            {},
-            limits=RequestLimits(max_rows=1),
-        )
-        assert handoff is not None
-        handoff["limits"]["max_rows"] = 999
-        handoff["options"]["offset"] = 2
-        handoff["sources"][0]["path"] = str(tmp_path / "absent")
-        replay = runtime.next_analysis_request(first)
-        assert replay is not None
-        assert replay["limits"]["max_rows"] == 1
-        assert replay["options"]["offset"] == 0
-        second = runtime.analyze(
-            replay["operation"],
-            [PathSource.model_validate(item) for item in replay["sources"]],
-            replay["options"],
-            limits=RequestLimits.model_validate(replay["limits"]),
-            continuation=replay["continuation"],
-        )
-        assert [row["text"] for row in second["blocks"][1]["rows"]] == ["two"]
-        preserved, refreshed = runtime.preserve_evidence_page(first["analysis_id"])
-        assert refreshed is not None
-        refreshed["limits"]["max_rows"] = 500
-        refreshed["options"]["offset"] = 1
-        manifest = runtime.read_evidence(preserved["evidence_id"])
-        request = manifest["body"]["analysis_request"]
-        assert request["limits"]["max_rows"] == 1
-        assert request["arguments"]["offset"] == 0
-        again = runtime.next_analysis_request(first)
-        assert again is not None
-        assert again["limits"]["max_rows"] == 1
-        assert again["options"]["offset"] == 0
-    finally:
-        runtime.close()
+    lines = [f"line-{index}" for index in range(12)]
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "lines.txt"
+        artifact.write_text("\n".join(lines) + "\n")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            first, handoff = runtime.analyze_page(
+                "preview_artifact",
+                [PathSource(path=str(artifact))],
+                {"offset": offset},
+                limits=RequestLimits(max_rows=page_size),
+            )
+            assert handoff is not None
+            handoff["limits"]["max_rows"] = page_size + 10
+            handoff["options"]["offset"] = offset + 1
+            handoff["sources"][0]["path"] = str(root / "absent")
+            replay = runtime.next_analysis_request(first)
+            assert replay is not None
+            assert replay["limits"]["max_rows"] == page_size
+            assert replay["options"]["offset"] == offset
+
+            def read_page(
+                request: dict[str, Any], source: type[PathSource] | type[EvidenceSource]
+            ) -> list[str]:
+                second = runtime.analyze(
+                    request["operation"],
+                    [source.model_validate(item) for item in request["sources"]],
+                    request["options"],
+                    limits=RequestLimits.model_validate(request["limits"]),
+                    continuation=request["continuation"],
+                )
+                return [row["text"] for row in second["blocks"][1]["rows"]]
+
+            expected = lines[offset + page_size : offset + 2 * page_size]
+            assert read_page(replay, PathSource) == expected
+            preserved, refreshed = runtime.preserve_evidence_page(first["analysis_id"])
+            assert refreshed is not None
+            if edit_after_publication:
+                refreshed["limits"]["max_rows"] = page_size + 20
+                refreshed["options"]["offset"] = offset + 2
+                refreshed["sources"][0]["evidence_id"] = "0" * 64
+                refreshed["continuation"] = "invalid"
+            artifact.unlink()
+            manifest = runtime.read_evidence(preserved["evidence_id"])
+            request = manifest["body"]["analysis_request"]
+            assert request["limits"]["max_rows"] == page_size
+            assert request["arguments"]["offset"] == offset
+            again = runtime.next_analysis_request(first)
+            assert again is not None
+            assert again["limits"]["max_rows"] == page_size
+            assert again["options"]["offset"] == offset
+            assert read_page(again, EvidenceSource) == expected
+        finally:
+            runtime.close()
 
 
 @pytest.mark.process
@@ -417,32 +465,6 @@ def test_mcp_collector_failure_retains_profile_and_unknown_workload_status(
 
 
 @pytest.mark.integration
-def test_directory_sources_round_trip_without_revealing_member_names(tmp_path: Path) -> None:
-    bundle = tmp_path / "private-bundle"
-    bundle.mkdir()
-    (bundle / "private-member.txt").write_text("one")
-    (bundle / "other.txt").write_text("two")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        first = runtime.analyze(
-            "preview_artifact", [PathSource(path=str(bundle), format="text")], {}
-        )
-        preserved = runtime.preserve_evidence(first["analysis_id"])
-        resource = runtime.read_evidence_agent_projection(preserved["evidence_id"])
-        assert "private-member" not in json.dumps(resource)
-        assert "private-bundle" not in json.dumps(resource)
-        assert len(resource["analysis_sources"]) == 1
-        page = runtime.analyze(
-            "preview_artifact",
-            [EvidenceSource.model_validate(item) for item in resource["analysis_sources"]],
-            {},
-        )
-        assert page["blocks"][1]["rows"] == first["blocks"][1]["rows"]
-    finally:
-        runtime.close()
-
-
-@pytest.mark.integration
 @pytest.mark.parametrize("content", ["[]", "\n[]", "{}", '\n{"key": 1}', "[", "\n[{]"])
 def test_preview_json_empty_object_and_malformed_boundaries(tmp_path: Path, content: str) -> None:
     artifact = tmp_path / "input.json"
@@ -466,26 +488,46 @@ def test_rescue_store_survives_session_cleanup(tmp_path: Path, alias: bool) -> N
     runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
     source = tmp_path / "rows.txt"
     source.write_text("one\ntwo\n")
-    safe = tmp_path / "durable"
+    parent = tmp_path / "selected"
+    child = parent / "child"
+    child.mkdir(parents=True)
+    safe = parent / "durable"
+    destination = safe
+    if alias:
+        link = tmp_path / "link"
+        link.symlink_to(child, target_is_directory=True)
+        destination = link / ".." / safe.name
     try:
         handle = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})[
             "analysis_id"
         ]
-        parent = runtime.scratch
+        scratch = runtime.scratch
         if alias:
-            parent = tmp_path / "scratch-link"
-            parent.symlink_to(runtime.scratch, target_is_directory=True)
-        ephemeral = str(parent / "rescue")
-        for operation in (
-            lambda: runtime.preflight_rescue_destination(ephemeral),
-            lambda: runtime.rescue_evidence(handle, ephemeral),
+            scratch = tmp_path / "scratch-link"
+            scratch.symlink_to(runtime.scratch, target_is_directory=True)
+        for operation, parent_error in (
+            (runtime.preflight_rescue_destination, "INVALID_INPUT"),
+            (
+                lambda destination: runtime.rescue_evidence(handle, destination),
+                "REPOSITORY_IO_FAILURE",
+            ),
         ):
-            with pytest.raises(RuntimeFailure) as failure:
-                operation()
-            assert failure.value.code == "INVALID_INPUT"
-        receipt = runtime.rescue_evidence(handle, str(safe))
-        safe.rename(tmp_path / "moved")
+            with pytest.raises(RuntimeFailure) as overlap:
+                operation(str(scratch / "rescue"))
+            assert overlap.value.code == "INVALID_INPUT"
+            if not alias:
+                for invalid_parent in (tmp_path / "missing", source):
+                    with pytest.raises(RuntimeFailure) as failure:
+                        operation(str(invalid_parent / ".." / "rescue"))
+                    assert failure.value.code == parent_error
+        assert not (tmp_path / "rescue").exists()
+        assert Path(runtime.preflight_rescue_destination(str(destination))) == safe.resolve()
+        receipt = runtime.rescue_evidence(handle, str(destination))
+        assert safe.is_dir()
+        assert not (tmp_path / safe.name).exists()
         assert runtime.rescue_evidence(handle, str(safe)) == receipt
+        safe.rename(tmp_path / "moved")
+        assert runtime.rescue_evidence(handle, str(destination)) == receipt
     finally:
         runtime.close()
     reopened = AnalysisRuntime(evidence_directory=safe)
@@ -506,7 +548,6 @@ def test_rescue_store_survives_session_cleanup(tmp_path: Path, alias: bool) -> N
 def test_preserved_pages_reconstruct_exact_native_numbers(
     numbers: list[int], page_size: int, format_name: str
 ) -> None:
-    from tempfile import TemporaryDirectory
 
     with TemporaryDirectory() as directory:
         root = Path(directory)
@@ -609,3 +650,145 @@ def test_rescue_retry_requires_the_original_publication_episode(tmp_path: Path) 
         )
     finally:
         runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("plain_first", [False, True])
+def test_capture_and_plain_analysis_own_their_evidence(tmp_path: Path, plain_first: bool) -> None:
+    store = tmp_path / "store"
+    source_path = tmp_path / "captured-path"
+    workload = (
+        "import os; from pathlib import Path; from flameox.sdk import observe; "
+        "Path('captured-path').write_text(os.environ['FLAMEOX_OBSERVATIONS_PATH']); "
+        "observe('request.completed', status='ok')"
+    )
+
+    async def exercise() -> dict[str, str]:
+        runtime = AnalysisRuntime(evidence_directory=store)
+        early_plain_ref: str | None = None
+
+        def analyze_native() -> dict[str, Any]:
+            return runtime.analyze(
+                "summarize_failures",
+                [
+                    PathSource(
+                        path=source_path.read_text(), format="observations", producer="observations"
+                    )
+                ],
+                {},
+            )
+
+        async def progress(current: int, total: int, _message: str) -> None:
+            nonlocal early_plain_ref
+            if plain_first and current == total:
+                plain = analyze_native()
+                early_plain_ref = runtime.preserve_evidence(plain["analysis_id"])["evidence_id"]
+
+        try:
+            capture = await runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=[sys.executable, "-c", workload],
+                    cwd=str(tmp_path),
+                    provider_id="observations",
+                ),
+                "summarize_failures",
+                progress=progress,
+            )
+            plain = analyze_native()
+            assert plain["analysis_id"] != capture["analysis_id"]
+            assert plain["capture"] is None
+            assert capture["capture"]["executions"][0]["workload_returncode"] == 0
+            assert plain["blocks"] == capture["blocks"]
+            capture_ref = runtime.preserve_evidence(capture["analysis_id"])["evidence_id"]
+            plain_ref = runtime.preserve_evidence(plain["analysis_id"])["evidence_id"]
+            if plain_first:
+                assert early_plain_ref == plain_ref
+            return {"capture": capture_ref, "analysis": plain_ref}
+        finally:
+            runtime.close()
+
+    refs = anyio.run(exercise)
+    assert refs["analysis"] != refs["capture"]
+    replay = AnalysisRuntime(evidence_directory=store)
+    try:
+        for kind, evidence_id in refs.items():
+            projection = replay.read_evidence_agent_projection(evidence_id)
+            assert projection["body"]["evidence_kind"] == kind
+            assert (projection["body"]["capture_request"] is not None) == (kind == "capture")
+            result = replay.analyze(
+                "summarize_failures",
+                [EvidenceSource.model_validate(item) for item in projection["analysis_sources"]],
+                {},
+            )
+            assert result["capture"] is None
+    finally:
+        replay.close()
+
+
+@pytest.mark.parametrize("format_name", ["jsonl", "pytest", "observations"])
+@given(
+    labels=st.lists(st.text(alphabet="abcδ", min_size=1, max_size=8), min_size=2, max_size=6),
+    page_size=st.integers(1, 3),
+    eol=st.sampled_from(["\n", "\r\n"]),
+)
+@settings(max_examples=10, deadline=None)
+def test_preserved_event_stream_preview_keeps_native_records_across_pages(
+    format_name: str,
+    labels: list[str],
+    page_size: int,
+    eol: str,
+) -> None:
+    from tempfile import TemporaryDirectory
+
+    records: list[dict[str, object]]
+    if format_name != "observations":
+        records = [{"event": "test_collected", "nodeid": label} for label in labels]
+    else:
+        records = [
+            {"name": label, "phase": None, "monotonic_ns": index, "values": {"label": label}}
+            for index, label in enumerate(labels)
+        ]
+
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "events.jsonl"
+        separator = eol if format_name == "jsonl" else eol * 2
+        path.write_bytes(
+            separator.join(
+                json.dumps(record, separators=(",\r", ":")) for record in records
+            ).encode()
+        )
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        store = Path(directory) / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            analysis = runtime.analyze(
+                "preview_artifact" if format_name == "jsonl" else "summarize_failures",
+                [PathSource(path=str(path), format=format_name)],
+                {},
+            )
+            evidence_id = runtime.preserve_evidence(analysis["analysis_id"])["evidence_id"]
+        finally:
+            runtime.close()
+
+        path.unlink()
+        reopened = AnalysisRuntime(evidence_directory=store)
+        try:
+            source = EvidenceSource(kind="evidence", evidence_id=evidence_id)
+            rows = []
+            token = None
+            for _ in records:
+                page = reopened.analyze(
+                    "preview_artifact",
+                    [source],
+                    {},
+                    limits=RequestLimits(max_rows=page_size),
+                    continuation=token,
+                )
+                rows.extend(page["blocks"][1]["rows"])
+                token = page["continuation"]
+                if token is None:
+                    break
+            assert token is None
+            assert rows == [{**record, "input_sha256": digest} for record in records]
+        finally:
+            reopened.close()

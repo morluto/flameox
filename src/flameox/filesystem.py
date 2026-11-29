@@ -5,11 +5,18 @@ import io
 import os
 import stat
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TextIO
 
 from flameox.runtime_errors import DomainError, ErrorCode
+
+
+def resolve_directory(path: Path) -> Path:
+    """Check native traversal before canonicalization can collapse a parent segment."""
+    if not stat.S_ISDIR(path.stat().st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, "Path must be a directory.")
+    return path.resolve(strict=True)
 
 
 class BoundedFileSystem:
@@ -193,14 +200,13 @@ def _windows_final_path(descriptor: int) -> Path:
 @contextmanager
 def open_binary(path: Path) -> Iterator[io.BufferedReader]:
     """Open a native regular file without blocking on a replaced FIFO."""
-    try:
-        with (
-            BoundedFileSystem((path.parent,)).open_regular(path) as descriptor,
-            os.fdopen(descriptor, "rb", closefd=False) as stream,
-        ):
+    with ExitStack() as opened:
+        try:
+            descriptor = opened.enter_context(BoundedFileSystem((path.parent,)).open_regular(path))
+        except DomainError as error:
+            raise OSError("Native input is missing or is no longer a regular file") from error
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
             yield stream
-    except DomainError as error:
-        raise OSError("Native input is missing or is no longer a regular file") from error
 
 
 @contextmanager

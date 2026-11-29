@@ -5,23 +5,36 @@ import errno
 import hashlib
 import json
 import os
-from collections.abc import Iterator
+import subprocess
+import sys
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 from typing import Any
 
+import anyio
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.adapters.artifact_preview import iter_preview_rows
 from flameox.canonical import canonical_bytes
+from flameox.filesystem import BoundedFileSystem
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
+    CaptureTarget,
+    EvidenceSource,
+    ExperimentCase,
+    ExperimentDesign,
     PathSource,
     RequestLimits,
     RuntimeFailure,
 )
+from flameox.source_files import NativeSource
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Uses literal backslash and colon in filenames")
@@ -58,6 +71,29 @@ def test_directory_admission_agrees_with_persistable_member_names(stem: str, tem
             runtime.close()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Uses raw POSIX filenames on Linux")
+@settings(max_examples=12, deadline=None)
+@given(suffix=st.integers(0x80, 0xFF), nested=st.booleans())
+def test_directory_admission_rejects_non_utf8_native_member(suffix: int, nested: bool) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        bundle, store = root / "bundle", root / "store"
+        parent = bundle / "nested" if nested else bundle
+        parent.mkdir(parents=True)
+        # One non-ASCII byte at the end cannot form a complete UTF-8 sequence.
+        member = os.fsencode(parent) + b"/samples-" + bytes([suffix])
+        with open(member, "wb") as stream:
+            stream.write(b"native")
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            with pytest.raises(RuntimeFailure) as error:
+                runtime.analyze("preview_artifact", [PathSource(path=str(bundle))], {})
+            assert error.value.code == "INVALID_INPUT"
+            assert not store.exists()
+        finally:
+            runtime.close()
+
+
 def test_missing_repository_metadata_does_not_hide_preserved_evidence(tmp_path: Path) -> None:
     artifact = tmp_path / "samples.json"
     artifact.write_text('[{"value":1}]')
@@ -86,31 +122,120 @@ def test_missing_repository_metadata_does_not_hide_preserved_evidence(tmp_path: 
         runtime.close()
 
 
-@pytest.mark.parametrize("directory_first", [False, True])
-def test_source_kind_changed_after_decoding_cannot_return_successful_analysis(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory_first: bool
+@pytest.mark.parametrize("mutation", ["file-to-dir", "dir-to-file", "remove", "add-member"])
+def test_source_changed_after_decoding_cannot_return_successful_analysis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
 ) -> None:
     source = tmp_path / "native"
-    if directory_first:
+    if mutation in {"dir-to-file", "add-member"}:
         source.mkdir()
+        if mutation == "add-member":
+            (source / "original").write_bytes(b"")
     else:
         source.write_bytes(b"")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    store = tmp_path / "store"
+    runtime = AnalysisRuntime(evidence_directory=store)
 
-    def replaced(path: Path, format_name: str) -> Iterator[dict[str, Any]]:
-        yield from iter_preview_rows(path, format_name)
-        if directory_first:
+    def replaced(admitted: NativeSource) -> Iterator[dict[str, Any]]:
+        yield from iter_preview_rows(admitted)
+        path = admitted.path
+        if mutation == "dir-to-file":
             path.rmdir()
             path.write_bytes(b"")
-        else:
+        elif mutation == "file-to-dir":
             path.unlink()
             path.mkdir()
+        elif mutation == "remove":
+            path.unlink()
+        else:
+            (path / "new").write_bytes(b"")
 
     monkeypatch.setattr("flameox.runtime.iter_preview_rows", replaced)
     try:
         with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze("preview_artifact", [PathSource(path=str(source), format="text")], {})
+            runtime.analyze(
+                "preview_artifact",
+                [PathSource(path=str(source), format="text")],
+                {},
+                limits=RequestLimits(max_input_files=1),
+            )
         assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+        assert not store.exists()
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("growth", [1, 512, 513])
+def test_source_revalidation_does_not_read_bytes_beyond_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, growth: int
+) -> None:
+    first = tmp_path / "first.txt"
+    changed = tmp_path / "changed.txt"
+    for path in (first, changed):
+        path.write_bytes(b"x" * 511 + b"\n")
+    grew = False
+    revalidated_sizes: list[int] = []
+    open_regular = BoundedFileSystem.open_regular
+
+    def grows_after_decode(admitted: NativeSource) -> Iterator[dict[str, Any]]:
+        nonlocal grew
+        yield from iter_preview_rows(admitted)
+        if admitted.path == changed:
+            with changed.open("ab") as stream:
+                stream.write(b"y" * growth)
+            grew = True
+
+    @contextmanager
+    def observe_open(fs: BoundedFileSystem, path: Path, **options: Any) -> Iterator[int]:
+        with open_regular(fs, path, **options) as descriptor:
+            if grew:
+                revalidated_sizes.append(os.fstat(descriptor).st_size)
+            yield descriptor
+
+    monkeypatch.setattr("flameox.runtime.iter_preview_rows", grows_after_decode)
+    monkeypatch.setattr(BoundedFileSystem, "open_regular", observe_open)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze(
+                "preview_artifact",
+                [PathSource(path=str(first)), PathSource(path=str(changed))],
+                {},
+                limits=RequestLimits(max_input_bytes=1_024),
+            )
+        assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+        assert all(size <= 512 for size in revalidated_sizes)
+        assert sum(revalidated_sizes) <= 1_024
+    finally:
+        runtime.close()
+
+
+def test_directory_preview_rejects_members_added_after_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "bundle"
+    source.mkdir()
+    (source / "original").write_bytes(b"")
+    rows: list[dict[str, Any]] = []
+
+    def grows_before_preview(admitted: NativeSource) -> Iterator[dict[str, Any]]:
+        (admitted.path / "new").write_bytes(b"")
+        for row in iter_preview_rows(admitted):
+            rows.append(row)
+            yield row
+
+    monkeypatch.setattr("flameox.runtime.iter_preview_rows", grows_before_preview)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze(
+                "preview_artifact",
+                [PathSource(path=str(source), format="text")],
+                {},
+                limits=RequestLimits(max_input_files=1),
+            )
+        assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+        assert rows == []
     finally:
         runtime.close()
 
@@ -155,21 +280,105 @@ def test_unpreserved_operations_create_no_durable_state(tmp_path: Path) -> None:
     assert not list(tmp_path.rglob("*.duckdb"))
 
 
-def test_preservation_rejects_input_mutation(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "mutation", ["file_contents", "directory_contents", "directory_member_symlink"]
+)
+def test_preservation_rejects_input_mutation(tmp_path: Path, mutation: str) -> None:
     artifact = tmp_path / "samples.json"
+    source = artifact
+    if mutation.startswith("directory"):
+        source = tmp_path / "bundle"
+        source.mkdir()
+        artifact = source / "samples.json"
     artifact.write_text("[]")
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
-        result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-        artifact.write_text('[{"changed":true}]')
+        result = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+        if mutation == "directory_member_symlink":
+            target = tmp_path / "replacement.json"
+            target.write_bytes(artifact.read_bytes())
+            artifact.unlink()
+            try:
+                artifact.symlink_to(target)
+            except (OSError, NotImplementedError):
+                pytest.skip("The filesystem does not allow symlinks")
+        else:
+            artifact.write_text('[{"changed":true}]')
         with pytest.raises(RuntimeFailure) as failure:
             runtime.preserve_evidence(result["analysis_id"])
         assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+        assert not runtime.repository.root.exists()
     finally:
         runtime.close()
 
 
-def test_corrupt_manifest_and_missing_data_are_not_returned(tmp_path: Path) -> None:
+@settings(max_examples=12, deadline=None)
+@given(admitted=st.integers(0, 4), added=st.integers(1, 4))
+def test_directory_growth_is_rejected_before_publication_reads_members(
+    admitted: int, added: int
+) -> None:
+    with TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        bundle, store, rescue = root / "input", root / "store", root / "rescue"
+        bundle.mkdir()
+        for index in range(admitted):
+            (bundle / f"original-{index}").touch()
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            analysis = runtime.analyze(
+                "preview_artifact",
+                [PathSource(path=str(bundle))],
+                {},
+                limits=RequestLimits(max_input_files=max(1, admitted)),
+            )
+            handle = analysis["analysis_id"]
+            extras = [bundle / f"extra-{index}" for index in range(added)]
+            for path in extras:
+                path.touch()
+
+            open_descriptor = BoundedFileSystem.open_descriptor
+
+            def guard_member_reads(filesystem: BoundedFileSystem, path: Path) -> int:
+                assert path.parent != bundle.resolve(), "read a member of the changed directory"
+                return open_descriptor(filesystem, path)
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(BoundedFileSystem, "open_descriptor", guard_member_reads)
+                with pytest.raises(RuntimeFailure) as preserve_failure:
+                    runtime.preserve_evidence(handle)
+                with pytest.raises(RuntimeFailure) as rescue_failure:
+                    runtime.rescue_evidence(handle, str(rescue))
+            assert (
+                preserve_failure.value.code
+                == rescue_failure.value.code
+                == "MISSING_OR_CHANGED_INPUT"
+            )
+            assert not store.exists() and not rescue.exists()
+            for path in extras:
+                path.unlink()
+            rescued = runtime.rescue_evidence(handle, str(rescue))
+            preserved = runtime.preserve_evidence(handle)
+            assert rescued["evidence_id"] == preserved["evidence_id"]
+            assert preserved["artifact_count"] == admitted
+        finally:
+            runtime.close()
+
+
+@pytest.mark.parametrize(
+    ("member", "replacement"),
+    [
+        ("analysis", "absent"),
+        ("shard", "absent"),
+        ("bundle", "absent"),
+        ("shard", "file"),
+        ("bundle", "file"),
+        ("shard", "dangling_link"),
+        ("bundle", "dangling_link"),
+    ],
+)
+def test_exact_evidence_reads_distinguish_absence_from_corruption(
+    tmp_path: Path, member: str, replacement: str
+) -> None:
     artifact = tmp_path / "samples.json"
     artifact.write_text("[]")
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
@@ -178,11 +387,24 @@ def test_corrupt_manifest_and_missing_data_are_not_returned(tmp_path: Path) -> N
         preserved = runtime.preserve_evidence(result["analysis_id"])
         evidence_id = preserved["evidence_id"]
         bundle = tmp_path / ".flameox" / "evidence" / "sha256" / evidence_id[:2] / evidence_id
-        (bundle / "data" / "analysis.json").unlink()
+        selected = {
+            "analysis": bundle / "data" / "analysis.json",
+            "shard": bundle.parent,
+            "bundle": bundle,
+        }[member]
+        selected.rename(tmp_path / "original")
+        if replacement == "file":
+            selected.write_text("invalid directory")
+        elif replacement == "dangling_link":
+            selected.symlink_to(tmp_path / "absent")
 
         with pytest.raises(RuntimeFailure) as failure:
             runtime.read_evidence(evidence_id)
-        assert failure.value.code == "REPOSITORY_CORRUPTION"
+        assert failure.value.code == (
+            "MISSING_EVIDENCE"
+            if member != "analysis" and replacement == "absent"
+            else "REPOSITORY_CORRUPTION"
+        )
     finally:
         runtime.close()
 
@@ -250,17 +472,35 @@ def test_repository_rejects_symlinked_evidence_data(tmp_path: Path, member: str)
         runtime.close()
 
 
-@pytest.mark.parametrize("nested", [False, True])
-def test_first_preservation_creates_missing_data_directory_ancestors(
-    tmp_path: Path, nested: bool
+@pytest.mark.parametrize(
+    "existing",
+    [
+        (),
+        *product(
+            (".", "artifacts", "artifacts/sha256"),
+            (".", "evidence", "evidence/sha256"),
+            (".", ".staging", ".staging/owner"),
+        ),
+    ],
+)
+def test_valid_first_use_layout_stays_unmodified_until_preservation(
+    tmp_path: Path, existing: tuple[str, ...]
 ) -> None:
-    store = tmp_path / "missing" / "parent" / "store" if nested else tmp_path / "store"
+    store = tmp_path / "missing" / "parent" / "store"
+    for relative in existing:
+        (store / relative).mkdir(parents=True, exist_ok=True)
     artifact = tmp_path / "native.txt"
     artifact.write_text("native evidence")
     runtime = AnalysisRuntime(evidence_directory=store)
     try:
+        before = sorted(tmp_path.rglob("*"))
+        assert runtime.query_evidence()["inventory_status"] == "absent"
+        with pytest.raises(RuntimeFailure) as missing:
+            runtime.read_evidence("0" * 64)
+        assert missing.value.code == "MISSING_EVIDENCE"
         result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-        assert not store.exists()
+        assert sorted(tmp_path.rglob("*")) == before
+
         preserved = runtime.preserve_evidence(result["analysis_id"])
         assert (
             runtime.read_evidence(preserved["evidence_id"])["body"]["evidence_kind"] == "analysis"
@@ -270,27 +510,109 @@ def test_first_preservation_creates_missing_data_directory_ancestors(
 
 
 @pytest.mark.parametrize(
-    "relative", ["artifacts", "artifacts/sha256", "evidence", "evidence/sha256", ".staging"]
+    "relative",
+    [
+        ".",
+        "artifacts",
+        "artifacts/sha256",
+        "evidence",
+        "evidence/sha256",
+        ".staging",
+        "artifacts/unrelated",
+    ],
 )
-def test_initialization_rejects_symlinked_layout_before_writing(
-    tmp_path: Path, relative: str
+@pytest.mark.parametrize("kind", ["file", "symlink", "dangling"])
+def test_metadata_less_malformed_layout_is_corrupt_for_reads_and_publication(
+    tmp_path: Path, relative: str, kind: str
 ) -> None:
     store = tmp_path / "store"
-    outside = tmp_path / "outside"
-    outside.mkdir()
     selected = store / relative
     selected.parent.mkdir(parents=True, exist_ok=True)
-    selected.symlink_to(outside, target_is_directory=True)
+    if kind == "file":
+        selected.write_bytes(b"existing contents")
+    else:
+        outside = tmp_path / "outside"
+        if kind == "symlink":
+            outside.mkdir()
+        selected.symlink_to(outside, target_is_directory=True)
     artifact = tmp_path / "native.txt"
     artifact.write_text("native")
     runtime = AnalysisRuntime(evidence_directory=store)
     try:
         result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.preserve_evidence(result["analysis_id"])
-        assert failure.value.code == "REPOSITORY_CORRUPTION"
-        assert list(outside.iterdir()) == []
-        assert not (store / "repository.json").exists()
+        before = sorted(tmp_path.rglob("*"))
+        actions: tuple[Callable[[], object], ...] = (
+            runtime.query_evidence,
+            lambda: runtime.read_evidence("0" * 64),
+            lambda: runtime.preserve_evidence(result["analysis_id"]),
+        )
+        for action in actions:
+            with pytest.raises(RuntimeFailure) as failure:
+                action()
+            assert failure.value.code == "REPOSITORY_CORRUPTION"
+        assert sorted(tmp_path.rglob("*")) == before
+        if kind == "file":
+            assert selected.read_bytes() == b"existing contents"
+    finally:
+        runtime.close()
+
+
+@pytest.mark.process
+def test_concurrent_cleanup_retains_live_staging_and_reclaims_it_after_exit(tmp_path: Path) -> None:
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        runtime.repository.initialize()
+        staging = runtime.repository.root / ".staging"
+        existing = set(staging.iterdir())
+        with subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE
+        ) as child:
+            owner = staging / f"{child.pid}-session"
+            owner.mkdir()
+            for i in range(32):
+                (owner / str(i)).write_bytes(b"native")
+            runtime.repository.cleanup_abandoned_staging()
+            assert child.poll() is None
+            assert len(list(owner.iterdir())) == 32
+            child.communicate(timeout=10)
+
+        # Stop the cleaner at the filesystem deletion boundary. Its real rename
+        # must leave a recoverable claim, even if the cleaner never returns.
+        crash = """
+import os, shutil, sys
+from pathlib import Path
+from flameox.runtime import AnalysisRuntime
+root = Path(sys.argv[1])
+remove = shutil.rmtree
+def stop_before_delete(claim):
+    shutil.rmtree = remove
+    peer = AnalysisRuntime(evidence_directory=root)
+    peer.repository.cleanup_abandoned_staging()
+    assert (claim / "0").read_bytes() == b"native"
+    os._exit(19)
+shutil.rmtree = stop_before_delete
+AnalysisRuntime(evidence_directory=root).repository.cleanup_abandoned_staging()
+"""
+        interrupted = subprocess.run(
+            [sys.executable, "-c", crash, str(runtime.repository.root)], timeout=15, check=False
+        )
+        assert interrupted.returncode == 19
+        assert not owner.exists()
+        (abandoned_claim,) = set(staging.iterdir()) - existing
+        assert len(list(abandoned_claim.iterdir())) == 32
+
+        together = Barrier(4)
+
+        def sweep() -> None:
+            together.wait(timeout=10)
+            runtime.repository.cleanup_abandoned_staging()
+
+        with ThreadPoolExecutor(max_workers=4) as cleaners:
+            results = [cleaners.submit(sweep) for _ in range(4)]
+            for result in results:
+                result.result()
+        assert not owner.exists()
+        assert set(staging.iterdir()) == existing
     finally:
         runtime.close()
 
@@ -311,6 +633,155 @@ def test_cleanup_retains_staging_with_unverifiable_process_identity(
         runtime.close()
 
 
+def _rehash_bundle(bundle: Path, manifest: dict[str, Any]) -> Path:
+    evidence_id = hashlib.sha256(canonical_bytes(manifest["body"])).hexdigest()
+    manifest["evidence_id"] = evidence_id
+    destination = bundle.parent.parent / evidence_id[:2] / evidence_id
+    destination.parent.mkdir(exist_ok=True)
+    bundle.rename(destination)
+    (destination / "manifest.json").write_bytes(canonical_bytes(manifest))
+    return destination
+
+
+@pytest.mark.process
+@pytest.mark.parametrize(
+    "recorded_cwd", ["/recording/work", r"C:\recording\work", r"\\server\share\recording"]
+)
+def test_capture_replay_accepts_working_directories_from_the_recording_host(
+    tmp_path: Path, recorded_cwd: str
+) -> None:
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+
+    async def capture() -> str:
+        result = await runtime.capture_and_analyze(
+            CaptureTarget(
+                argv=[sys.executable, "-c", "print('done')"],
+                cwd=str(tmp_path),
+                provider_id="direct",
+            ),
+            "preview_artifact",
+            preserve=True,
+        )
+        return str(result["preserved"]["evidence_id"])
+
+    try:
+        evidence_id = anyio.run(capture)
+    finally:
+        runtime.close()
+    store = tmp_path / "store"
+    bundle = store / "evidence" / "sha256" / evidence_id[:2] / evidence_id
+    manifest = json.loads((bundle / "manifest.json").read_bytes())
+    capture_request = manifest["body"]["capture_request"]
+    capture_request["target"]["cwd"] = recorded_cwd
+    capture_request["executions"][0]["cwd"] = recorded_cwd
+    changed = _rehash_bundle(bundle, manifest)
+    runtime = AnalysisRuntime(evidence_directory=store)
+    try:
+        assert (
+            runtime.read_evidence(changed.name)["body"]["capture_request"]["target"]["cwd"]
+            == recorded_cwd
+        )
+        refs = runtime.read_evidence_agent_projection(changed.name)["analysis_sources"]
+        replay = runtime.analyze(
+            "preview_artifact", [EvidenceSource.model_validate(ref) for ref in refs], {}
+        )
+        assert replay["blocks"][1]["rows"][0]["text"] == "done"
+        for record in (capture_request["target"], capture_request["executions"][0]):
+            for invalid in ("relative", "C:relative", "/bad\x00name"):
+                record["cwd"] = invalid
+                changed = _rehash_bundle(changed, manifest)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.read_evidence(changed.name)
+                assert failure.value.code == "REPOSITORY_CORRUPTION"
+            record["cwd"] = recorded_cwd
+    finally:
+        runtime.close()
+
+
+@pytest.mark.process
+@settings(max_examples=3, deadline=None)
+@given(label=st.text(alphabet="abc -", min_size=1, max_size=8))
+def test_persisted_capture_records_bind_each_workload_and_oracle_to_its_design(label: str) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        argv = [sys.executable, "-c", "print('ok')"]
+        override = [*argv, label]
+        oracle = [sys.executable, "-c", "pass"]
+        design = ExperimentDesign(
+            cases=[ExperimentCase(name="default"), ExperimentCase(name="override", argv=override)],
+            seed=0,
+            blocks=2,
+            estimand="mean_difference",
+            metric="wall_time_ns",
+            practical_threshold=0,
+            semantic_oracle=oracle,
+        )
+
+        async def capture() -> str:
+            result = await runtime.capture_and_analyze(
+                CaptureTarget(argv=argv, cwd=str(root), provider_id="direct"),
+                "preview_artifact",
+                preserve=True,
+                experiment=design,
+            )
+            return str(result["preserved"]["evidence_id"])
+
+        try:
+            evidence_id = anyio.run(capture)
+        finally:
+            runtime.close()
+        bundle = store / "evidence" / "sha256" / evidence_id[:2] / evidence_id
+        original = (bundle / "manifest.json").read_bytes()
+        reopened = AnalysisRuntime(evidence_directory=store)
+        try:
+            valid = reopened.read_evidence(evidence_id)["body"]["capture_request"]["executions"]
+            assert {e["case"]: e["argv"] for e in valid} == {"default": argv, "override": override}
+            assert all(e["semantic_oracle"]["status"] == "passed" for e in valid)
+            manifest_path = bundle / "manifest.json"
+            for field, replacement in (
+                ("blocks", "1"),
+                ("blocks", True),
+                ("practical_threshold", "0"),
+            ):
+                changed = json.loads(original)
+                changed["body"]["capture_request"]["experiment"][field] = replacement
+                manifest_path.write_bytes(canonical_bytes(changed))
+                with pytest.raises(RuntimeFailure) as changed_type:
+                    reopened.read_evidence(evidence_id)
+                assert changed_type.value.code == "REPOSITORY_CORRUPTION"
+            manifest_path.write_bytes(original)
+            for change in (
+                "default",
+                "override",
+                "interleave_blocks",
+                "drop_oracle",
+                "undeclared_oracle",
+                "wrong_oracle",
+            ):
+                manifest = json.loads(original)
+                request = manifest["body"]["capture_request"]
+                by_case = {e["case"]: e for e in request["executions"]}
+                if change in ("default", "override"):
+                    by_case[change]["argv"] = override if change == "default" else argv
+                elif change == "interleave_blocks":
+                    executions = request["executions"]
+                    executions[1], executions[2] = executions[2], executions[1]
+                elif change == "drop_oracle":
+                    by_case["default"]["semantic_oracle"] = None
+                elif change == "undeclared_oracle":
+                    request["experiment"]["semantic_oracle"] = None
+                else:
+                    by_case["override"]["semantic_oracle"]["argv"] = argv
+                bundle = _rehash_bundle(bundle, manifest)
+                with pytest.raises(RuntimeFailure) as failure:
+                    reopened.read_evidence(bundle.name)
+                assert failure.value.code == "REPOSITORY_CORRUPTION"
+        finally:
+            reopened.close()
+
+
 @pytest.mark.parametrize(
     "field, replacement",
     [
@@ -322,6 +793,10 @@ def test_cleanup_retains_staging_with_unverifiable_process_identity(
         ("role", "different-role"),
         ("format", "text"),
         ("operation", "different-operation"),
+        ("artifact_version", "3"),
+        ("analysis_path", "retained.json"),
+        ("analysis_media_type", "text/plain"),
+        ("duplicate_data_path", None),
         ("analysis_failure", {"code": "DECODE_FAILURE", "message": "invalid", "details": {}}),
         ("evidence_kind", "capture"),
         ("evidence_kind", "unknown"),
@@ -353,6 +828,16 @@ def test_inventory_rejects_rehashed_manifests_with_inconsistent_fields(
                 body[field] = replacement
             elif field == "analysis_failure":
                 body["analysis_request"]["failure"] = replacement
+            elif field == "artifact_version":
+                body["artifacts"][0]["format_version"] = replacement
+            elif field == "analysis_path":
+                data_file = body["data_files"][0]
+                (bundle / data_file["path"]).rename(bundle / str(replacement))
+                data_file["path"] = replacement
+            elif field == "analysis_media_type":
+                body["data_files"][0]["media_type"] = replacement
+            elif field == "duplicate_data_path":
+                body["data_files"].append(body["data_files"][0])
             elif field == "input_order":
                 body["inputs"].reverse()
             elif field == "drop_input":
@@ -363,12 +848,7 @@ def test_inventory_rejects_rehashed_manifests_with_inconsistent_fields(
                 body["inputs"][0][field] += 1
             else:
                 body["inputs"][0][field] = replacement
-            malformed_id = hashlib.sha256(canonical_bytes(manifest["body"])).hexdigest()
-            manifest["evidence_id"] = malformed_id
-            malformed_bundle = bundle.parent.parent / malformed_id[:2] / malformed_id
-            malformed_bundle.parent.mkdir(exist_ok=True)
-            bundle.rename(malformed_bundle)
-            (malformed_bundle / "manifest.json").write_bytes(canonical_bytes(manifest))
+            _rehash_bundle(bundle, manifest)
 
             with pytest.raises(RuntimeFailure) as failure:
                 runtime.query_evidence()
@@ -431,18 +911,37 @@ def test_query_rejects_noninteger_limits_before_opening_a_repository(limit: Any)
             "created_before",
         ]
     ),
-    st.one_of(st.integers(), st.booleans(), st.lists(st.text(), max_size=2)),
+    st.one_of(
+        st.integers(),
+        st.booleans(),
+        st.lists(st.text(), max_size=2),
+        st.characters(min_codepoint=0xD800, max_codepoint=0xDFFF),
+    ),
+    st.booleans(),
 )
+@example("provider_id", "\udcff", False)
+@example("provider_id", "\udcff", True)
 @settings(max_examples=20, deadline=None)
-def test_query_rejects_mistyped_filters_before_inventory_lookup(field: str, value: Any) -> None:
+def test_query_rejects_mistyped_filters_before_inventory_lookup(
+    field: str, value: Any, populated: bool
+) -> None:
     with TemporaryDirectory() as directory:
         store = Path(directory) / "store"
         runtime = AnalysisRuntime(evidence_directory=store)
         try:
+            if populated:
+                artifact = Path(directory) / "observed.txt"
+                artifact.write_text("observed")
+                result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
+                runtime.preserve_evidence(result["analysis_id"])
             with pytest.raises(RuntimeFailure) as failure:
                 runtime.query_evidence(**{field: value})
             assert failure.value.code == "INVALID_INPUT"
-            assert not store.exists()
+            if field == "input_sha256":
+                with pytest.raises(RuntimeFailure) as read_failure:
+                    runtime.read_evidence(value)
+                assert read_failure.value.code == "INVALID_INPUT"
+            assert store.exists() is populated
         finally:
             runtime.close()
 
@@ -634,7 +1133,8 @@ def test_obsolete_repository_formats_are_rejected_without_migration(
             path = next((store / "evidence").rglob("manifest.json"))
         payload = json.loads(path.read_bytes())
         payload["format_version"] = "3"
-        path.write_bytes(canonical_bytes(payload))
+        payload["obsolete_field"] = 10**400 + 1
+        path.write_text(json.dumps(payload))
         original = path.read_bytes()
         with pytest.raises(RuntimeFailure) as failure:
             runtime.read_evidence(reference["evidence_id"])
@@ -713,3 +1213,53 @@ def test_published_inventory_and_session_handles_have_independent_lifetimes(
                         assert [item["sha256"] for item in body["artifacts"]] == [digest]
         finally:
             runtime.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses native symlink and parent traversal")
+@pytest.mark.parametrize("prefix", ["symlink", "missing", "regular-file"])
+def test_configured_store_uses_native_parent_traversal_at_first_use(
+    tmp_path: Path, prefix: str
+) -> None:
+    lexical = tmp_path / "lexical"
+    lexical.mkdir()
+    physical = tmp_path / "physical"
+    child = physical / "child"
+    child.mkdir(parents=True)
+    entry = lexical / "entry"
+    if prefix == "symlink":
+        entry.symlink_to(child, target_is_directory=True)
+    elif prefix == "regular-file":
+        entry.write_text("not a directory")
+    configured = entry / ".." / "new" / "store"
+    expected = physical / "new" / "store"
+    artifact = tmp_path / "native.txt"
+    artifact.write_text("native bytes\n")
+    runtime = AnalysisRuntime(evidence_directory=configured)
+    try:
+        page = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
+        assert not (physical / "new").exists()
+        if prefix != "symlink":
+            with pytest.raises(RuntimeFailure) as error:
+                runtime.preserve_evidence(page["analysis_id"])
+            assert error.value.code == "REPOSITORY_IO_FAILURE"
+            assert not (physical / "new").exists()
+            assert not (lexical / "new").exists()
+            return
+
+        preserved = runtime.preserve_evidence(page["analysis_id"])
+        assert (expected / "repository.json").is_file()
+        assert not (lexical / "new").exists()
+    finally:
+        runtime.close()
+
+    artifact.unlink()
+    reopened = AnalysisRuntime(evidence_directory=expected)
+    try:
+        replay = reopened.analyze(
+            "preview_artifact",
+            [EvidenceSource(kind="evidence", evidence_id=preserved["evidence_id"])],
+            {},
+        )
+        assert replay["blocks"] == page["blocks"]
+    finally:
+        reopened.close()

@@ -9,23 +9,33 @@ safe.
 The MCP runtime has no workspace or project root. Capture requires an existing absolute `cwd` and
 analysis requires explicit absolute inputs; neither falls back to server startup state. Inputs may
 include an expected SHA-256 checked before decoding. Flameox never searches parent directories or
-treats local marker directories as discovery state.
+treats local marker directories as discovery state. Executable binding uses the host’s path syntax.
+A bare name is searched in the request’s `PATH`, and relative paths resolve against its `cwd`.
 
-Environment overrides are bounded by count and length. The subprocess broker retains its
-dangerous-variable and credential-name checks, exact executable binding, selected output ceiling,
+Environment override names and values must be valid UTF-8 and fit their length bounds.
+Capture validates the size of each merged target and case environment before executable binding.
+The subprocess broker retains its dangerous-variable and credential-name checks, exact executable
+binding, selected output ceiling,
 explicit workload timeout,
 resource observation, process-group cleanup, and descendant cleanup behavior. The target remains a
 trusted local process with the operating-system permissions of Flameox; `cwd` is context, not a
-sandbox.
+sandbox. Executable bindings retain the filesystem's signed modification time in nanoseconds,
+including dates before the Unix epoch. Changing that time invalidates the binding.
 
 ## Request-owned work
 
+Capture snapshots the target and experiment design at admission. Later edits to the caller’s
+request objects cannot change workload arguments, oracle execution or recorded provenance.
 Capture and analysis run inside the live MCP request. Progress uses the request
 context. Cancellation propagates to the broker, which terminates the process
 group and settles bounded output readers before unwinding. In-progress work cannot be polled or
 resumed after restart. Analysis continuations require available inputs with matching identities
 and analysis arguments; they do not resume execution.
+Post-analysis identity checks use each source’s admitted byte and member counts. Directory
+preview uses the same member bound when enumerating rows.
 
+Root exit and request failures join the same teardown task. Root exit starts teardown while
+the readers are still active because descendants can hold the pipes open.
 The broker settles output readers and closes subprocess transports while the event loop remains
 active. It does not collect an unbounded remainder during recovery: that could exceed diagnostic
 bounds or wait for inherited pipe writers.
@@ -34,13 +44,21 @@ The broker shields asynchronous finalization from AnyIO cancellation scopes; cal
 detach or shield broker work themselves. Worker sessions retain their job directory until their
 child has settled, including when the owning request is cancelled or the consuming code fails.
 The worker harness has one synchronous session boundary; asynchronous requests
-enter it through the runtime's request-owned worker thread.
+enter it through the runtime's request-owned worker thread. For worker-produced data files,
+the harness verifies bounded byte snapshots before exposing them to the provider. The provider
+reads those snapshots even if the original worker files change. Their combined declared bytes
+must fit the request's output limit, and the snapshots close when the provider leaves the read
+scope. AIPerf also stops decoding at the row count admitted by the request and worker receipt.
 
 Ordinary subprocess startup checks for request-scope cancellation before launch.
 Transport acquisition is shielded from repeated scope cancellation so a created
 process reaches broker-owned cleanup; an explicitly configured deadline remains active.
 Cancellation before acquisition returns a cleanup receipt with an unreported
-termination, not a fabricated exit code.
+termination, not a fabricated exit code. If the operating system cannot start an admitted executable,
+the capture records a failed attempt with an unreported return code and incomplete console streams.
+If the output sink cannot open, the attempt never starts and has no console receipt. Earlier
+cases retain their native output. A failed oracle records its own launch error alongside the
+workload’s observed exit code.
 
 No-deadline execution passes `None` to the standard
 [`asyncio.timeout_at`](https://docs.python.org/3.12/library/asyncio-task.html#asyncio.timeout_at)
@@ -50,9 +68,15 @@ periods and reader-settlement bounds remain finite; they are not workload budget
 Writable-root growth checks account for the pre-launch baseline and perform a final persistent-output
 check after process exit. The broker and session sample regular file sizes without charging
 static symlink targets. Staging growth excludes writable subtrees. Read failures make the broker
-measurement unavailable and prevent admission when session scratch usage cannot be established.
+measurement unavailable. A scan that encounters an extra regular file reports the configured
+file-count ceiling. A byte-limit termination retains the triggering growth sample. Read failures
+prevent admission when session scratch usage cannot be established.
 Enforcement is sampled, not an atomic filesystem snapshot or strict disk
-quota. RSS remains unavailable when the process exits without a sample.
+quota. When a process exits before its RSS can be read, the broker keeps the other readings
+from that sample. A permission failure during enumeration or measurement marks `peak_rss_bytes`
+in `unavailable_metrics`. The reported peak then covers the readable processes and can still
+trigger the memory budget. Without any RSS reading, the peak and backend are null on both
+successful and policy-terminated runs.
 
 Synchronous adapters running in an AnyIO worker thread return broker execution to the
 originating request's event loop and cancellation scope. They do not create a second event loop
@@ -77,12 +101,18 @@ conversion outputs and materialized evidence are evicted to make room; their `an
 then report `EXPIRED_SESSION_ANALYSIS`. Successful preservation releases capture scratch after the immutable
 bundle is published. All remaining scratch disappears at shutdown.
 
-Capture admission reserves bytes and files until the request unwinds. Other captures and evidence
+Capture admission reserves output capacity and the exact size and file count of provider setup
+files until the request unwinds. Other captures and evidence
 materializations count that reservation even before its output exists; written bytes consume the
 reservation rather than being counted twice. When new and active reservations alone exceed a
 session ceiling, admission fails before evicting any analysis or native scratch. Active capture
 roots cannot be evicted. The capture scope releases the reservation and removes unretained scratch
 on every exit, including cancellation and progress-callback failure.
+
+Before a workload or semantic oracle starts, the runtime counts regular files in the writable
+case directory as part of session usage. The broker scans that entire directory, so its file
+limit includes those existing files plus the remaining growth allowance. Files elsewhere in
+scratch, outstanding sibling reservations and four slots of headroom reduce that allowance.
 
 Evidence requests admit all selected source sizes and file counts before materializing any bundle.
 Active analysis inputs stay pinned during subsequent input acquisition and conversion. Evicting a
@@ -94,7 +124,8 @@ Failed analyses use the same bounded handle cache as successful analyses.
 Provider projections have a separate least-recently-used cache bounded by entry count and serialized
 bytes. Continuation pages reuse the same immutable bounded projection, while every request still
 binds the projection to the Flameox implementation and any external decoder executable digest, and
-resolves and hashes its sources before and after analysis. Eviction changes latency only.
+resolves and hashes its sources before and after analysis. Cached perf, xctrace, and Nsight conversions are reused only when the decoder’s timeout, RSS,
+and output ceilings match. Page size changes can reuse the conversion. Eviction changes latency only.
 
 Capture performs compatibility, invocation binding, executable, aggregate scratch, and provenance
 admission before allocating request scratch or executing workload and oracle processes. These
@@ -124,6 +155,9 @@ empty successful evidence.
 Capture execution results identify the cancellation cause, configured threshold, available
 observation, unit, and a bounded recovery hint when the broker terminates a process for timeout,
 output, memory, writable-growth, or storage-reserve policy.
+For a full-console output limit, `observed` counts the bytes the broker read across stdout and
+stderr, including bytes beyond the retained prefix. The process may have produced more bytes
+than the broker read before its readers settled.
 
 ## Repository integrity
 

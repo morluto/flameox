@@ -22,15 +22,21 @@ class MemrayMetricCoverage(ContractModel):
     records_seen: int = Field(ge=0)
     records_selected: int = Field(ge=0)
     dropped_stack_frames: int = Field(ge=0)
+    stackless_records: int = Field(ge=0)
+    stackless_bytes: int = Field(ge=0)
 
     @model_validator(mode="after")
     def normalized_work_is_observed(self) -> MemrayMetricCoverage:
         if self.records_selected > self.records_seen:
             raise ValueError("selected Memray coverage exceeds observed work")
+        if self.stackless_records > self.records_selected:
+            raise ValueError("stackless records exceed the selected records")
+        if self.stackless_records == 0 and self.stackless_bytes:
+            raise ValueError("stackless bytes require a stackless record")
         return self
 
     @property
-    def complete(self) -> bool:
+    def within_limits(self) -> bool:
         return self.records_seen == self.records_selected and self.dropped_stack_frames == 0
 
 
@@ -64,6 +70,6 @@ MEMRAY_WORKER = WorkerDefinition(
     request=TypeAdapter(MemrayWorkerRequest),
     response=TypeAdapter(MemrayWorkerResult),
     name="Memray",
-    implementation="flameox.workers.memray",
+    implementation="flameox.workers.memray/v3",
     timeout_seconds=300,
 )

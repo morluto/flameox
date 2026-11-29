@@ -31,7 +31,9 @@ selects `full`. CLI capture exposes the same choice as `--console-output`.
 Diagnostics retain at most 4,096 bytes per stream, lowered further to fit the
 request's provenance budget. Text uses UTF-8 replacement decoding; byte counts
 describe the original stream, not the encoded size of the decoded excerpt.
-Full streams have `output_streams` metadata; excerpts have `console_diagnostics`.
+Full streams have `output_streams` metadata. Each recorded byte count must match its retained
+stdout or stderr file, including oracle logs and partial prefixes. For excerpts,
+`console_diagnostics` counts must agree with the retained text under UTF-8 replacement decoding.
 `inspect_evidence` exposes counts and completeness, not excerpt text.
 Failed captures with no native artifacts can still preserve their diagnostics,
 execution outcome, and analysis failure without creating placeholder log files.
@@ -59,7 +61,14 @@ The first explicit preservation creates exactly:
 
 `repository.json` contains only `format_version` and `created_at`. It does not bind the repository
 to a project path and is not mutable lifecycle state. The default follows the platform user-data
-location; `FLAMEOX_DATA_DIR` overrides it. Flameox never creates or edits project Git files.
+location. Empty or relative platform data directories fall back to the user profile.
+`FLAMEOX_DATA_DIR` overrides the platform default. Parent traversal in that directory follows the
+native filesystem. Traversal through a missing entry or non-directory prevents durable access to
+that store. Session-only analysis remains available.
+Flameox never creates or edits project Git files.
+
+Stored capture working directories retain the recording host’s POSIX or Windows spelling.
+Reading and replaying preserved inputs does not require that directory to exist on the reader.
 
 ## Identities
 
@@ -68,7 +77,9 @@ contains the exact payload and metadata needed to validate its digest and size.
 Multi-file native inputs remain separate content-addressed artifacts whose
 manifest layout binds their relative paths. An `EvidenceSource` rebuilds such a
 bundle only in session scratch, so NVBench and similar directory formats remain
-reanalyzable without introducing a mutable repository checkout.
+reanalyzable without introducing a mutable repository checkout. If the scratch volume cannot
+represent the member names distinctly, replay returns `IO_FAILURE`. The preserved evidence
+can be replayed on a volume that supports the layout.
 
 Derived identity keys retain wide native integers using typed decimal tags,
 without rounding them or conflating them with strings. Native JSON objects that
@@ -83,11 +94,14 @@ both logical and expanded artifact roles. If either collides, it assigns determi
 `source-NNNN/` namespaces to the source groups together. Relative paths are explicit layout fields,
 not parsed from newly published roles. Analysis inputs retain their original roles and identities.
 
-Evidence identity is SHA-256 of the RFC 8785 canonical manifest body. The body
+Evidence identity is SHA-256 of the RFC 8785 canonical manifest body. Readers verify the stored
+body and its validated projection against that identity, including the JSON types of nested fields. The body
 contains operation/provider identity, input digests, effective capture and
 analysis requests, the evidence-episode timestamp, data-file digests, coverage,
 and limitations. Process-local handles such as `analysis_id` and continuation
-tokens are excluded from preserved data.
+tokens are excluded from preserved data. A capture and a separate analysis of its native
+files have distinct session handles. Preserving the capture records the execution, while
+preserving the analysis records the projection of those files.
 
 Content identity does not establish schema validity. Readers parse the complete manifest shape,
 including nested capture targets, executions, analysis inputs, offsets, and failure records, before
@@ -98,8 +112,17 @@ returned row counts cannot exceed observed counts. Successful analyses inventory
 analysis inputs. Failed capture analyses inventory every retained source, including console files
 that were outside the requested analysis.
 
-Published capture executions carry terminal verdicts. Capture and oracle verdicts must agree
-with their process outcomes, required artifacts and retained failure reasons.
+Published capture executions carry terminal verdicts. A recorded exit includes elapsed wall
+time. Workload and oracle limit receipts distinguish an observed value, including zero, from an
+unavailable measurement. Capture and oracle verdicts must agree
+with their process outcomes, required artifacts and retained failure reasons. Experiment receipts
+are recorded in ascending block order, preserving the observed case order within each block. Each workload argv
+must match the case override or the target default. An oracle receipt must identify the declared
+oracle command, and every successful execution with a declared oracle must have its receipt.
+
+Format 4 requires one reference to `data/analysis.json` with media type
+`application/vnd.flameox.evidence+json;version=4`. Declared data paths are unique, and each
+native artifact reference carries the same format version as its manifest.
 
 The stored envelope adds `format_version` and `evidence_id`. The canonical manifest remains the
 local repository and CLI contract. The MCP `inspect_evidence` tool exposes a separate redacted
@@ -110,6 +133,10 @@ provider identity. It replaces capture requests with digests and bounded status 
 returns argv, environment values, working directories, input paths, or scratch paths.
 
 ## Publication
+
+Preservation and rescue retain the file count measured for each native directory at admission.
+If a directory gains enough files to exceed that count, publication reports
+`MISSING_OR_CHANGED_INPUT` before hashing its members.
 
 Artifact and evidence directories are assembled beneath the same-filesystem
 `.staging` tree. Files are flushed and fsynced, the complete staged bundle is
@@ -126,9 +153,15 @@ analysis revalidates the immutable bundle and returns the same evidence referenc
 Every bundle is independently valid and retained. There are no generations,
 HEAD refs, commits, mutable indexes, catalog locks, trash manifests, or general
 GC. Startup may remove another staging owner only when its recorded process ID
-is provably dead.
+is provably dead. Each cleaner claims the directory by renaming it under its own process ID
+before removing it. A later cleanup can reclaim this directory if the cleaner exits early.
 
 ## Queries and inspection
+
+Before first publication, queries leave a missing root or an incomplete set of valid empty layout
+directories untouched. A file or symlink in place of a required directory, unexpected content in
+the artifact or evidence namespaces, or published bundles without repository metadata indicate
+repository corruption. Concurrent publishers may already have work in their staging directories.
 
 `query_evidence` sorts the manifest inventory deterministically and computes an
 inventory digest before filtering. A continuation is bound to that inventory;
@@ -157,11 +190,11 @@ with an ordered mapping for
 the original analysis inputs. Empty directories retain their metadata without inventing a native
 payload, and re-preserving a selected member retains its file identity. Readers validate membership,
 digests, sizes, and analysis mappings. Layouts and relative paths are required; readers never infer
-membership from role strings. Missing or ambiguous selectors identify the evidence ID for enumeration
-through `inspect_evidence`.
+membership from role strings. Omitting the selector chooses the sole recorded analysis input.
+Records with zero or several analysis inputs require an explicit selector from `inspect_evidence`.
 
-Member paths are normalized relative POSIX paths, with no drive, root, backslash, or parent
-traversal. Analysis rejects a native directory containing an unsupported member path with
+Member paths are normalized relative POSIX paths that must be encodable as UTF-8. They cannot have
+a drive, root, backslash, or parent traversal. Analysis rejects a native directory containing an unsupported member path with
 `INVALID_INPUT` before it hashes member contents. Members must be distinct and prefix-free.
 A bundle cannot contain both a file `a` and another file `a/b`. Readers reject impossible
 layouts as repository corruption before materialization.
@@ -181,8 +214,9 @@ restart/reconnect. Before restarting a live process that still owns needed sessi
 validated, atomic evidence publication without changing the active configured repository. A live
 session can also rescue an already-preserved bundle whose store metadata becomes unusable: its
 recorded evidence ID pins the independently verified manifest, derived data, and native artifacts.
-Corrupt bundle contents still fail closed. Repeated rescues validate the destination without
-requiring the original store. Switching
+An existing rescue destination is verified against the session’s recorded evidence ID, even if
+the original store is offline. Publishing a new destination releases directory copies acquired
+for the rescue on success and failure. Live analyses keep their scratch inputs. Switching
 stores does not recover evidence that was not preserved or rescued. Do not delete existing data or
 synthesize replacement metadata.
 

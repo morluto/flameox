@@ -2,40 +2,46 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 from collections.abc import MutableMapping
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Never
 
 import json5
 import tomlkit
-from packaging.requirements import InvalidRequirement, Requirement
-from packaging.version import InvalidVersion, Version
+from packaging.requirements import Requirement
+from packaging.version import Version
 from tomlkit.exceptions import TOMLKitError
 from tomlkit.items import InlineTable
 
 from flameox import __version__
 from flameox.atomic import atomic_write_text
 from flameox.canonical import unique_json_object
+from flameox.client_json import update_mcp_entry
 from flameox.command_binding import ExecutableResolver
+from flameox.environment_policy import is_valid_environment_entry
 from flameox.execution import ExecutionRequest, SubprocessBroker
 from flameox.filesystem import BoundedFileSystem
 from flameox.installation import verify_releases
-from flameox.opencode_config import update_mcp_entry
+from flameox.paths import absolute_environment_directory, resolve_parent_traversal
 from flameox.providers.availability import MANAGED_PROVIDER_EXTRAS
 from flameox.providers.environment import (
     DEFAULT_PREPARATION_TIMEOUT_SECONDS,
     MAX_PREPARATION_TIMEOUT_SECONDS,
+    UVX_RELEASE_PREFIX,
     ProviderActivation,
     ProviderPreparation,
+    ReleaseMatch,
     SetupFailure,
     active_provider_status,
     external_provider_requirements,
     mcp_launcher,
 )
+from flameox.runtime_contracts import RequestLimits
 from flameox.runtime_errors import DomainError
 
 PATH_CLI_PROBE_TIMEOUT_SECONDS = 5
@@ -72,7 +78,7 @@ class SetupClient(StrEnum):
         gemini_home = Path(os.environ.get("GEMINI_CLI_HOME") or home)
         opencode_home = Path(
             os.environ.get("OPENCODE_CONFIG_DIR")
-            or Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "opencode"
+            or absolute_environment_directory("XDG_CONFIG_HOME", home / ".config") / "opencode"
         )
         return {
             SetupClient.CLAUDE: claude_home / ".claude.json",
@@ -110,19 +116,24 @@ class SetupClient(StrEnum):
 
     def active_config_path(self, home: Path) -> Path:
         try:
-            path = self.config_path(home).absolute()
+            if (
+                self is SetupClient.OPENCODE
+                and not os.environ.get("OPENCODE_CONFIG_DIR")
+                and os.environ.get("OPENCODE_CONFIG")
+            ):
+                return resolve_parent_traversal(Path(os.environ["OPENCODE_CONFIG"]).absolute())
+            path = resolve_parent_traversal(self.config_path(home).absolute())
             if self is not SetupClient.OPENCODE:
                 return path
-            if not os.environ.get("OPENCODE_CONFIG_DIR") and os.environ.get("OPENCODE_CONFIG"):
-                return Path(os.environ["OPENCODE_CONFIG"]).absolute()
             names: tuple[str, ...] = ("opencode.jsonc", "opencode.json")
             if not os.environ.get("OPENCODE_CONFIG_DIR"):
                 names += ("config.json",)
             candidates = [path.with_name(name) for name in names]
             return next((item for item in candidates if item.exists() or item.is_symlink()), path)
-        except OSError as error:
+        except (OSError, ValueError, RuntimeError) as error:
+            path = getattr(error, "filename", None) or home
             raise SetupFailure(
-                f"Could not inspect {self.display_name} configuration: {error.filename or home}"
+                f"Could not inspect {self.display_name} configuration: {path}"
             ) from error
 
 
@@ -141,7 +152,10 @@ class ClientSetupPlan:
     @property
     def release_environment(self) -> tuple[Requirement, dict[str, str]]:
         document = _parse_client_configuration(self.client, self.path, self.content)
-        entry = document[self.client.server_section]["flameox"]
+        _, section = _registration_section(self.client, document, self.path)
+        entry = section.get("flameox")
+        if not isinstance(entry, MutableMapping):
+            raise SetupFailure(f"Missing Flameox registration in {self.path}")
         command = _entry_command(self.client, entry)
         return _installed_launcher_requirement(command, self.path), _client_environment(
             self.client, self.path, entry
@@ -178,33 +192,34 @@ class ClientInstallation:
         return str(Version(next(iter(self.requirement.specifier)).version))
 
     def plan_update(self, version: str) -> ClientUpdatePlan:
-        document = deepcopy(self.document)
-        entry = document[self.client.server_section]["flameox"]
         extras = f"[{','.join(sorted(self.requirement.extras))}]" if self.requirement.extras else ""
         target = Version(version)
+        pin_index = len(UVX_RELEASE_PREFIX)
         requirement = (
-            self.command_line[6]
+            self.command_line[pin_index]
             if Version(self.version) == target
             else f"flameox{extras}=={target}"
         )
         updated = [*self.command_line]
-        updated[6] = requirement
+        updated[pin_index] = requirement
         action: Literal["update", "already_current"] = (
             "already_current" if updated == self.command_line else "update"
         )
         if action == "already_current":
             content = self.original
         elif self.client is SetupClient.CODEX:
-            args = entry["args"]
-            args[5] = requirement
+            document = deepcopy(self.document)
+            args = document[self.client.server_section]["flameox"]["args"]
+            args[pin_index - 1] = requirement
             content = tomlkit.dumps(document)
-        elif self.client is SetupClient.OPENCODE:
-            content = update_mcp_entry(
-                self.original, self.client.server_section, {"command": updated}
-            )
         else:
-            entry["args"] = updated[1:]
-            content = f"{json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True)}\n"
+            fields: dict[str, object] = (
+                {"command": updated}
+                if self.client is SetupClient.OPENCODE
+                else {"args": updated[1:]}
+            )
+            section_path, _ = _registration_section(self.client, self.document, self.path)
+            content = update_mcp_entry(self.original, section_path, fields)
         return ClientUpdatePlan(
             ClientSetupPlan(self.client, self.path, action, True, self.original, content),
             self.version,
@@ -252,7 +267,7 @@ def path_cli_version_advisory() -> CliVersionAdvisory | None:
     if getattr(result.process.termination, "exit_code", None) != 0:
         return None
     version = result.stdout.decode(errors="replace").strip()
-    if not version or "\n" in version or version == __version__:
+    if ReleaseMatch.for_running_release(version) is not ReleaseMatch.DIFFERENT:
         return None
     return CliVersionAdvisory(str(binding.invocation_path), version, __version__)
 
@@ -275,10 +290,37 @@ def detect_setup_clients(home: Path | None = None) -> list[SetupClient]:
     return [client for client in SETUP_CLIENTS if client.is_detected(root)]
 
 
-def _json_entry(client: SetupClient, command: str, args: list[str]) -> dict[str, object]:
-    if client is SetupClient.OPENCODE:
-        return {"type": "local", "command": [command, *args], "enabled": True}
-    return {"command": command, "args": args}
+def _registration_section(
+    client: SetupClient, document: MutableMapping[str, Any], path: Path
+) -> tuple[tuple[str, ...], MutableMapping[str, Any]]:
+    name = client.server_section
+    section = document.get(name, {})
+    if not isinstance(section, MutableMapping):
+        raise SetupFailure(
+            f"{client.display_name} configuration {name!r} must be an object: {path}"
+        )
+    section_path: tuple[str, ...] = (name,)
+    if client is SetupClient.OPENCODE and "servers" in section:
+        servers = section["servers"]
+        if not isinstance(servers, MutableMapping):
+            raise SetupFailure(f"OpenCode configuration 'mcp.servers' must be an object: {path}")
+        # In v1 a server could itself be named "servers".
+        legacy_entry = servers.get("type") in ("local", "remote") or isinstance(
+            servers.get("enabled"), bool
+        )
+        if not legacy_entry:
+            if "flameox" in section and "flameox" in servers:
+                raise SetupFailure(f"Flameox is registered in both OpenCode MCP sections: {path}")
+            if "flameox" not in section:
+                section_path, section = (name, "servers"), servers
+    entry = section.get("flameox")
+    if isinstance(entry, MutableMapping) and _uses_remote_transport(client, entry):
+        raise SetupFailure(
+            f"The {client.display_name} Flameox registration contains HTTP transport settings "
+            f"in {path}. "
+            "Move or remove that registration before configuring the local stdio launcher."
+        )
+    return section_path, section
 
 
 def _read_configuration(path: Path) -> str:
@@ -303,6 +345,10 @@ def _read_client_configuration(
     return source, _parse_client_configuration(client, path, source)
 
 
+def _reject_json_constant(token: str) -> Never:
+    raise ValueError(f"{token} is not a JSON number")
+
+
 def _parse_client_configuration(
     client: SetupClient, path: Path, source: str
 ) -> MutableMapping[str, Any]:
@@ -312,7 +358,9 @@ def _parse_client_configuration(
             if client is SetupClient.CODEX
             else json5.loads(source, allow_duplicate_keys=False)
             if client is SetupClient.OPENCODE
-            else json.loads(source, object_pairs_hook=unique_json_object)
+            else json.loads(
+                source, object_pairs_hook=unique_json_object, parse_constant=_reject_json_constant
+            )
         )
     except (ValueError, RecursionError, TOMLKitError) as error:
         raise SetupFailure(f"Could not read {client.display_name} configuration: {path}") from error
@@ -323,14 +371,50 @@ def _parse_client_configuration(
     return document
 
 
+def _uses_remote_transport(client: SetupClient, entry: MutableMapping[str, Any]) -> bool:
+    if client is SetupClient.CODEX:
+        return not {
+            "url",
+            "http_headers",
+            "env_http_headers",
+            "bearer_token",
+            "bearer_token_env_var",
+            "oauth_resource",
+        }.isdisjoint(entry)
+    if client is SetupClient.OPENCODE:
+        return entry.get("type") == "remote" or "url" in entry
+    if client is SetupClient.CURSOR:
+        return "url" in entry
+    if client is SetupClient.ANTIGRAVITY:
+        return "url" in entry or "serverUrl" in entry
+    if client is SetupClient.GEMINI and ("url" in entry or "httpUrl" in entry):
+        return True
+    return entry.get("type") in ("http", "sse")
+
+
+def _environment_text(value: str) -> str:
+    # JSON5 can return an escaped supplementary character as two UTF-16 code units.
+    return value.encode("utf-16-le", errors="surrogatepass").decode("utf-16-le")
+
+
 def _client_environment(client: SetupClient, path: Path, entry: Any) -> dict[str, str]:
     environment_key = "environment" if client is SetupClient.OPENCODE else "env"
     environment = entry.get(environment_key, {})
-    if not isinstance(environment, MutableMapping) or not all(
-        isinstance(key, str) and isinstance(value, str) for key, value in environment.items()
-    ):
-        raise SetupFailure(f"Invalid Flameox environment in {path}; repair it before preparation.")
-    return dict(environment)
+    message = f"Invalid Flameox environment in {path}; repair it before preparation."
+    if not isinstance(environment, MutableMapping):
+        raise SetupFailure(message)
+    normalized: dict[str, str] = {}
+    for key, value in environment.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise SetupFailure(message)
+        try:
+            key, value = _environment_text(key), _environment_text(value)
+        except UnicodeError:
+            raise SetupFailure(message) from None
+        if key in normalized or not is_valid_environment_entry(key, value):
+            raise SetupFailure(message)
+        normalized[key] = value
+    return normalized
 
 
 def _json_plan(
@@ -340,25 +424,31 @@ def _json_plan(
     args: list[str],
 ) -> tuple[str | None, str, Literal["create", "update", "already_current"]]:
     source, document = _read_client_configuration(client, path)
-    section_name = client.server_section
-    section = document.setdefault(section_name, {})
-    if not isinstance(section, dict):
-        raise SetupFailure(
-            f"{client.display_name} configuration {section_name!r} must be an object: {path}"
-        )
-    entry = _json_entry(client, command, args)
+    section_path, section = _registration_section(client, document, path)
     existing = section.get("flameox")
-    if isinstance(existing, dict) and all(
-        type(existing.get(key)) is type(value) and existing[key] == value
-        for key, value in entry.items()
-    ):
-        return source, source or "", "already_current"
-    action: Literal["create", "update"] = "update" if existing is not None else "create"
-    section["flameox"] = {**existing, **entry} if isinstance(existing, dict) else entry
-    if client is SetupClient.OPENCODE and source is not None:
-        content = update_mcp_entry(source, section_name, entry)
+    entry: dict[str, object]
+    if client is SetupClient.OPENCODE:
+        entry = {"type": "local", "command": [command, *args]}
+        if len(section_path) == 1:
+            entry["enabled"] = True
+        elif isinstance(existing, dict) and "disabled" in existing:
+            entry["disabled"] = False
     else:
-        content = f"{json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True)}\n"
+        entry = {"command": command, "args": args}
+    if isinstance(existing, dict):
+        _client_environment(client, path, existing)
+        if all(
+            type(existing.get(key)) is type(value) and existing[key] == value
+            for key, value in entry.items()
+        ):
+            return source, source or "", "already_current"
+    action: Literal["create", "update"] = "update" if existing is not None else "create"
+    if source is None:
+        content = (
+            json.dumps({client.server_section: {"flameox": entry}}, indent=2, sort_keys=True) + "\n"
+        )
+    else:
+        content = update_mcp_entry(source, section_path, entry)
     return source, content, action
 
 
@@ -368,28 +458,96 @@ def _codex_plan(
     args: list[str],
 ) -> tuple[str | None, str, Literal["create", "update", "already_current"]]:
     source, document = _read_client_configuration(SetupClient.CODEX, path)
-    servers = document.get("mcp_servers")
-    if servers is None:
+    _, servers = _registration_section(SetupClient.CODEX, document, path)
+    if "mcp_servers" not in document:
         servers = tomlkit.table()
         document["mcp_servers"] = servers
-    if not isinstance(servers, MutableMapping):
-        raise SetupFailure(f"Codex configuration 'mcp_servers' must be a table: {path}")
     entry = servers.get("flameox")
     expected = {"command": command, "args": args}
     if entry is not None:
-        if isinstance(entry, MutableMapping) and all(
-            entry.get(key) == value for key, value in expected.items()
-        ):
-            return source, source or "", "already_current"
+        if isinstance(entry, MutableMapping):
+            _client_environment(SetupClient.CODEX, path, entry)
+            if all(entry.get(key) == value for key, value in expected.items()):
+                return source, source or "", "already_current"
         action: Literal["create", "update", "already_current"] = "update"
     else:
         action = "create"
     if not isinstance(entry, MutableMapping):
         entry = tomlkit.inline_table() if isinstance(servers, InlineTable) else tomlkit.table()
         servers["flameox"] = entry
-    entry["command"] = command
-    entry["args"] = args
+    if entry.get("command") != command:
+        entry["command"] = command
+    existing_args = entry.get("args")
+    if isinstance(existing_args, list) and len(existing_args) == len(args):
+        for index, value in enumerate(args):
+            if existing_args[index] != value:
+                existing_args[index] = value
+    else:
+        entry["args"] = args
     return source, tomlkit.dumps(document), action
+
+
+type _WriteDestination = str | tuple[int, int] | tuple[int, int, str]
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _client_write_destination(path: Path) -> _WriteDestination:
+    destination = path.resolve()
+    if destination.exists():
+        info = destination.stat()
+        # One directory entry may have multiple spellings on this filesystem.
+        # Different hard links, however, are replaced independently.
+        if info.st_nlink == 1:
+            return info.st_dev, info.st_ino
+    if sys.platform == "darwin":
+        parent = next(directory for directory in destination.parents if directory.exists())
+        # Darwin sys/unistd.h defines _PC_CASE_SENSITIVE; Python omits its name.
+        try:
+            case_sensitive = os.pathconf(parent, 11)
+        except OSError:
+            case_sensitive = -1
+        suffix = destination.relative_to(parent).as_posix()
+        if case_sensitive == 0:
+            info = parent.stat()
+            return info.st_dev, info.st_ino, suffix.translate(_ASCII_LOWER)
+    return str(destination)
+
+
+def client_configuration_writes(plans: list[ClientSetupPlan]) -> list[ClientSetupPlan]:
+    """Group client registrations by their atomic replacement destination."""
+    writes: dict[_WriteDestination, ClientSetupPlan] = {}
+    required_directories: dict[_WriteDestination, Path] = {}
+    for plan in plans:
+        if plan.action == "already_current":
+            continue
+        try:
+            key = _client_write_destination(plan.path)
+            for parent in plan.path.parents:
+                if parent.is_dir():
+                    break
+                if parent.exists() or parent.is_symlink():
+                    raise SetupFailure(
+                        f"Client configuration {plan.path} needs a directory at {parent}."
+                    )
+                required_directories[_client_write_destination(parent)] = plan.path
+        except SetupFailure:
+            raise
+        except (OSError, RuntimeError) as error:
+            raise SetupFailure(f"Could not resolve client configuration: {plan.path}") from error
+        previous = writes.setdefault(key, plan)
+        if previous.content != plan.content:
+            raise SetupFailure(
+                f"{previous.client.display_name} and {plan.client.display_name} require "
+                f"different changes to {plan.path}. Select one client at a time "
+                "or use distinct configuration files."
+            )
+    for key, child in required_directories.items():
+        if key in writes:
+            raise SetupFailure(
+                f"Client configuration {writes[key].path} is a required directory for {child}. "
+                "Select configuration files in separate paths."
+            )
+    return list(writes.values())
 
 
 def plan_client_setup(
@@ -411,6 +569,7 @@ def plan_client_setup(
         plans.append(
             ClientSetupPlan(client, path, action, client.is_detected(root), original, content)
         )
+    client_configuration_writes(plans)
     return plans
 
 
@@ -423,15 +582,10 @@ def read_client_installations(
     for client in clients:
         path = client.active_config_path(root)
         original, document = _read_client_configuration(client, path)
-        section_name = client.server_section
-        section = document.get(section_name, {})
-        if not isinstance(section, MutableMapping):
-            raise SetupFailure(
-                f"{client.display_name} configuration {section_name!r} must be a table."
-            )
-        entry = section.get("flameox")
-        if entry is None:
+        _, section = _registration_section(client, document, path)
+        if "flameox" not in section:
             continue
+        entry = section["flameox"]
         if not isinstance(entry, MutableMapping):
             raise SetupFailure(f"Unrecognized Flameox launcher in {path}; rerun setup.")
         command_line = _entry_command(client, entry)
@@ -463,15 +617,32 @@ def _installed_launcher_requirement(command_line: object, path: Path) -> Require
     message = f"Unrecognized Flameox launcher in {path}; update it manually or rerun setup."
     if not isinstance(command_line, list) or not all(isinstance(arg, str) for arg in command_line):
         raise SetupFailure(message)
-    if (
-        len(command_line) < 10
-        or command_line[0] != "uvx"
-        or command_line[1:6] != ["--no-config", "--no-sources", "--python", "3.12", "--from"]
-        or command_line[7:10] != ["flameox", "mcp", "serve"]
-    ):
+    pin_index = len(UVX_RELEASE_PREFIX)
+    if tuple(command_line[:pin_index]) != UVX_RELEASE_PREFIX:
         raise SetupFailure(message)
+    match command_line[pin_index:]:
+        case [pin, "flameox", "mcp", "serve", *options]:
+            pass
+        case _:
+            raise SetupFailure(message)
+    match options:
+        case []:
+            limits_json = None
+        case ["--limits", value]:
+            limits_json = value
+        case [option] if option.startswith("--limits="):
+            limits_json = option.removeprefix("--limits=")
+        case _:
+            raise SetupFailure(message)
+    if limits_json is not None:
+        try:
+            RequestLimits.model_validate(
+                json.loads(limits_json, object_pairs_hook=unique_json_object), strict=True
+            )
+        except (ValueError, RecursionError) as error:
+            raise SetupFailure(f"Invalid --limits in the Flameox launcher in {path}.") from error
     try:
-        requirement = Requirement(command_line[6])
+        requirement = Requirement(pin)
         pins = list(requirement.specifier)
         if (
             requirement.name != "flameox"
@@ -482,7 +653,7 @@ def _installed_launcher_requirement(command_line: object, path: Path) -> Require
         ):
             raise SetupFailure(message)
         Version(pins[0].version)
-    except (InvalidRequirement, InvalidVersion) as error:
+    except ValueError as error:
         raise SetupFailure(message) from error
     return requirement
 
@@ -505,17 +676,16 @@ def _verify_client_original(plan: ClientSetupPlan) -> None:
 
 
 def apply_client_setup(plans: list[ClientSetupPlan]) -> list[ClientSetupResult]:
+    writes = client_configuration_writes(plans)
     # Detect edits made during preparation before publishing the first client.
     for plan in plans:
         _verify_client_original(plan)
-    results: list[ClientSetupResult] = []
-    for plan in plans:
+    for index, plan in enumerate(writes):
         try:
             _verify_client_original(plan)
-            if plan.action != "already_current":
-                atomic_write_text(plan.path, plan.content)
+            atomic_write_text(plan.path, plan.content)
         except SetupFailure as error:
-            if any(result.action != "already_current" for result in results):
+            if index:
                 raise SetupFailure(
                     f"{error}. Earlier selected clients may already have been updated; "
                     "restart or reconnect changed clients and retry the remaining update."
@@ -527,12 +697,12 @@ def apply_client_setup(plans: list[ClientSetupPlan]) -> list[ClientSetupResult]:
                 "Selected clients may already have been configured; restart or reconnect "
                 "changed clients and retry the remaining update."
             ) from error
-        if plan.action == "already_current":
-            action: Literal["created", "updated", "already_current"] = "already_current"
-        else:
-            action = "created" if plan.action == "create" else "updated"
-        results.append(ClientSetupResult(plan.client, plan.path, action))
-    return results
+    actions: dict[str, Literal["created", "updated", "already_current"]] = {
+        "create": "created",
+        "update": "updated",
+        "already_current": "already_current",
+    }
+    return [ClientSetupResult(plan.client, plan.path, actions[plan.action]) for plan in plans]
 
 
 def prepare_providers(

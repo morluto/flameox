@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
 from coverage import CoverageData
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
@@ -15,78 +18,129 @@ from flameox.runtime_contracts import (
 
 
 @pytest.mark.process
-def test_coverage_data_uses_isolated_reader_and_continuation(tmp_path: Path) -> None:
-    source = tmp_path / "module.py"
-    source.write_text("one = 1\ntwo = 2\nthree = 3\n")
-    artifact = tmp_path / ".coverage"
-    data = CoverageData(basename=str(artifact))
-    data.add_lines({str(source): {1, 2, 3}})
-    data.write()
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        first = runtime.analyze(
-            "summarize_coverage",
-            [PathSource(path=str(artifact))],
-            {},
-            limits=RequestLimits(max_rows=2),
-        )
-        second = runtime.analyze(
-            "summarize_coverage",
-            [PathSource(path=str(artifact))],
-            {},
-            limits=RequestLimits(max_rows=2),
-            continuation=first["continuation"],
-        )
-    finally:
-        runtime.close()
-
-    assert first["provider"]["id"] == "coverage.py"
-    assert first["blocks"][0]["values"] == {
-        "file_count": 1,
-        "line_count": 3,
-        "arc_count": 0,
-    }
-    assert [row["line_from"] for row in first["blocks"][1]["rows"]] == [1, 2]
-    assert [row["line_from"] for row in second["blocks"][1]["rows"]] == [3]
-    assert not (tmp_path / ".flameox").exists()
-
-
-@pytest.mark.process
-def test_provider_continuation_stops_at_a_truthfully_reported_bounded_prefix(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("measured_rows", "limits"),
+    [
+        pytest.param(3, RequestLimits(max_rows=2, max_output_bytes=16_384), id="complete"),
+        pytest.param(1_205, RequestLimits(max_rows=100), id="provider-prefix"),
+    ],
+)
+def test_coverage_pages_return_the_ordered_available_prefix(
+    tmp_path: Path, measured_rows: int, limits: RequestLimits
 ) -> None:
     source = tmp_path / "module.py"
-    source.write_text("\n" * 1_205)
+    source.write_text("\n" * measured_rows)
     artifact = tmp_path / ".coverage"
     data = CoverageData(basename=str(artifact))
-    data.add_lines({str(source): set(range(1, 1_206))})
+    data.add_lines({str(source): set(range(1, measured_rows + 1))})
     data.write()
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    pages: list[dict[str, Any]] = []
-    continuation: str | None = None
+    original = artifact.read_bytes()
+    store = tmp_path / ".flameox"
+    runtime = AnalysisRuntime(evidence_directory=store)
+    available = min(measured_rows, MAX_ROWS + 1)
+    continuation = None
+    page_size = limits.max_rows
     try:
-        while True:
+        for offset in range(0, available, page_size):
             page = runtime.analyze(
                 "summarize_coverage",
                 [PathSource(path=str(artifact))],
                 {},
-                limits=RequestLimits(max_rows=100),
+                limits=limits,
                 continuation=continuation,
             )
-            pages.append(page)
+            assert page["provider"]["id"] == "coverage.py"
+            assert page["blocks"][0]["values"] == {
+                "file_count": 1,
+                "line_count": measured_rows,
+                "arc_count": 0,
+            }
+            stop = min(offset + page_size, available)
+            rows = page["blocks"][1]["rows"]
+            assert [row["line_from"] for row in rows] == list(range(offset + 1, stop + 1))
+            assert page["coverage"] == {
+                "rows_observed": measured_rows,
+                "rows_returned": stop - offset,
+                "complete": stop == measured_rows,
+            }
             continuation = page["continuation"]
-            if continuation is None:
-                break
+            if stop < available:
+                assert continuation is not None
+                assert page["truncation"] == {"reason": "row_limit", "next_offset": stop}
+            elif available < measured_rows:
+                assert continuation is None
+                assert page["truncation"] == {"reason": "provider_limit", "next_offset": stop}
+                assert any(f"truncated to {available}" in item for item in page["limitations"])
+            else:
+                assert continuation is None
+                assert page["truncation"] is None
     finally:
         runtime.close()
 
-    rows = [row for page in pages for row in page["blocks"][1]["rows"]]
-    assert len(rows) == MAX_ROWS + 1
-    assert [row["line_from"] for row in rows] == list(range(1, MAX_ROWS + 2))
-    assert pages[-1]["coverage"] == {
-        "rows_returned": 1,
-        "rows_observed": 1_205,
-        "complete": False,
+    assert artifact.read_bytes() == original
+    assert not store.exists()
+
+
+@pytest.mark.process
+@given(
+    additional=st.sets(st.tuples(st.integers(1, 8), st.integers(1, 8)), max_size=5),
+    page_size=st.integers(3, 10),
+)
+@settings(max_examples=8, deadline=None)
+def test_coverage_returns_each_native_line_and_arc_context_across_pages(
+    additional: set[tuple[int, int]], page_size: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / ".coverage"
+        data = CoverageData(basename=str(path))
+        samples = {
+            "test.red": {"a.py": {(-1, 1), (1, 2), (2, 4), *additional}},
+            "test[red]": {"a.py": {(-1, 1), (1, 3), (2, 4)}},
+            "": {"z.py": {(2, -1)}},
+            "sentinel": {"a.py": {(-3, -3)}},
+        }
+        for context, by_file in samples.items():
+            data.set_context(context)
+            data.add_arcs(by_file)
+        data.write()
+        native = CoverageData(basename=str(path))
+        native.read()
+        expected: set[tuple[str, str, int, int | None, str | None]] = set()
+        for context in native.measured_contexts():
+            native.set_query_context(context)
+            for filename in native.measured_files():
+                for line in native.lines(filename) or []:
+                    expected.add(("line_hit", filename, line, None, context or None))
+                for start, end in native.arcs(filename) or []:
+                    expected.add(("branch_arc", filename, start, end, context or None))
+
+        source = PathSource(path=str(path), format="coverage")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        continuation = None
+        rows: list[dict[str, Any]] = []
+        try:
+            while True:
+                page = runtime.analyze(
+                    "summarize_coverage",
+                    [source],
+                    {},
+                    limits=RequestLimits(max_rows=page_size),
+                    continuation=continuation,
+                )
+                rows.extend(page["blocks"][1]["rows"])
+                continuation = page["continuation"]
+                if continuation is None:
+                    break
+        finally:
+            runtime.close()
+
+    actual = [(r["kind"], r["file"], r["line_from"], r["line_to"], r["context"]) for r in rows]
+    assert set(actual) == expected and len(actual) == len(expected)
+    assert page["blocks"][0]["values"] == {
+        "file_count": 2,
+        "line_count": sum(kind == "line_hit" for kind, *_ in expected),
+        "arc_count": sum(kind == "branch_arc" for kind, *_ in expected),
     }
-    assert pages[-1]["truncation"] == {"reason": "provider_limit", "next_offset": 1_001}
-    assert any("truncated to 1001" in item for item in pages[0]["limitations"])
+    assert page["coverage"]["rows_observed"] == len(expected)
+    assert page["coverage"]["complete"] is True

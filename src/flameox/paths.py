@@ -5,6 +5,11 @@ import sys
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
+def absolute_environment_directory(name: str, default: Path) -> Path:
+    configured = Path(os.environ.get(name, ""))
+    return configured if configured.is_absolute() else default
+
+
 def default_data_directory() -> Path:
     """Return the user-owned Flameox data directory without creating it."""
 
@@ -12,15 +17,31 @@ def default_data_directory() -> Path:
     if configured:
         return Path(configured).expanduser().absolute()
     if os.name == "nt":
-        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        base = absolute_environment_directory("LOCALAPPDATA", Path.home() / "AppData" / "Local")
         return base / "flameox"
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "flameox"
-    base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    base = absolute_environment_directory("XDG_DATA_HOME", Path.home() / ".local" / "share")
     return base / "flameox"
 
 
+def resolve_parent_traversal(path: Path) -> Path:
+    """Resolve through the last parent step, keeping any trailing components."""
+    if ".." not in path.parts:
+        return path
+    trailing: list[str] = []
+    while path.name != "..":
+        trailing.append(path.name)
+        path = path.parent
+    # Check the native prefix before realpath can fold traversal through a file.
+    if not path.is_dir():
+        raise NotADirectoryError(str(path))
+    return path.resolve(strict=True).joinpath(*reversed(trailing))
+
+
 def normalized_relative_path(value: str) -> str:
+    # POSIX can represent raw filename bytes that the evidence manifest cannot encode.
+    value.encode("utf-8")
     path = PurePosixPath(value)
     if (
         PureWindowsPath(value).anchor

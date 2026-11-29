@@ -49,7 +49,18 @@ and npm checks are defined there; contributor commands are in
 Hypothesis reports minimized counterexamples. Replay a generated run with
 `uv run pytest --hypothesis-seed=<seed>` and the same test selection. With Z3 on `PATH`,
 `uv run pytest -o addopts='' -q tests/proofs` checks stream accounting, paired differences
-and request-limit recovery. The architecture CI job also runs those proofs.
+and request-limit recovery. The scaling accounting proof checks that splitting measurements at the same coordinate preserves the omission count, assuming the reader supplies accurate native and positive counts. Generated native suites exercise that assumption. The Compute Sanitizer proof checks the prefix length and per-class
+counts after every record, assuming each parsed record has exactly one class. Generated XML
+tests connect that model to the worker and runtime. The architecture CI job also runs those proofs.
+The Perfetto duration model proves integer carry bounds and ordering for the three-part sums.
+
+The Perfetto allocation proof checks the empty aggregate and each additional slice argument.
+Given SQL integer extrema that ignore nulls, the projection reports a byte count exactly when
+all observed counts agree. The trace tests exercise that assumption with the native reader.
+
+The Memray proof checks first-visit attribution for an arbitrary source location, record weight
+and bounded stack prefix. Native recursive profiles check both byte and allocation-count weights
+against Memray’s high-watermark and retained records.
 
 For a fixed inventory and predicate, the pagination proof checks the initial state and each
 scan transition. The emitted count stays within capacity and equals the number of matches
@@ -58,7 +69,16 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+Worker output verification checks the declared-length budget at initialization, after every read,
+and at the one-byte EOF probe. The model assumes each descriptor read returns at most the
+requested count. Filesystem tests exercise size changes between the descriptor check and the first
+read, and verify that later writes leave the consumer's byte snapshot unchanged. The snapshot
+accounting checks that all retained bytes fit the admitted bundle total.
+
 ## Evidence and limits
+
+Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with
+a simulated executable. Native recording and symbol resolution require a Linux perf host.
 
 The maintained workflows cover these boundaries:
 
@@ -78,9 +98,24 @@ profile flushing on forced termination or profiling arbitrary descendants. PyTor
 needs PyTorch and a local Perfetto reader. Simulated vendor-exporter failures establish
 cleanup and retry behavior, not installed xctrace or Nsight compatibility. Setup/update workflows
 do not establish project or administrator policy precedence, Windows behavior, or private-index
-resolution. Real uvx preparation and native-client loading require separate matching host checks.
+resolution. The managed-provider stdio test follows both required and conditional reconnect
+actions through a launcher shim into a fresh server, checks activation against prepared distribution
+metadata, and compares the effective limits and returned page before and after reconnection.
+Real uvx preparation and native-client loading require separate matching host checks.
 
-Other proof gaps include resource-baseline races and unavailable metrics, cancellation during
-process startup, V8 traversal-ceiling overflow, and a managed
-dependency reconnect branch. Vendor hardware, permissions, and other platforms require matching
-host workflows. A skipped provider test is not provider verification.
+On POSIX asyncio, broker tests cancel the request before launch and during pipe connection after
+a real workload has spawned a child. They check the reported termination and verify that both
+processes have stopped. Windows subprocess transport acquisition requires a matching host check.
+
+The V8 worker tests exercise exact and one-over node and sample limits in CPU and heap profiles
+whose nodes aggregate to a single frame. They use lowered worker budgets.
+
+Other proof gaps include resource-baseline races and unavailable metrics. Vendor hardware,
+permissions, and other platforms require matching host workflows. A skipped provider test is
+not provider verification.
+
+The INT96 integer model proves that a signed low-64-bit nanosecond reading and the native
+timestamp have the same whole second exactly when the native timestamp fits in 64 signed bits.
+Parquet reader properties exercise these two decodes on native files. A writer that
+already encoded the wrong instant consistently at both resolutions cannot be diagnosed by
+this check. The original artifact remains available for inspection.

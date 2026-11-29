@@ -47,7 +47,11 @@ SARIF analysis accepts an explicit absolute `source_root` in its options when th
 report is exported outside the source tree. Paths and include/exclude filters are
 normalized against that root without reading source contents. Outside-root paths,
 traversal, remote URIs and unsupported URI bases remain rejected. If omitted, the
-artifact's analysis directory remains the default; use an explicit root for replay.
+artifact's analysis directory remains the default; use an explicit root for replay. Relative
+paths and file URIs accept percent escapes for literal percent signs, question marks, and number
+signs in filenames. Malformed escapes and query or fragment delimiters invalidate that candidate.
+
+ROCprof capture enables kernel dispatch tracing by default. Disabling it requires enabling another trace domain.
 
 The registry covers CPU profiles, memory profiles, benchmarks, inference
 exports, execution traces, GPU launches and kernel metrics, correctness and
@@ -56,8 +60,8 @@ Artifact analysis and typed capture are separate contracts:
 
 | Evidence family | Explicit artifact analysis | Typed capture provider |
 | --- | --- | --- |
-| CPU profiles | Node/V8, cProfile pstats, py-spy Speedscope, perf collapsed stacks, perf data | `node-cpu-profile`, `py-spy`, `perf` |
-| CPU caller edges | cProfile pstats, py-spy Speedscope | `py-spy` |
+| CPU profiles | Node/V8, cProfile/profile pstats, py-spy Speedscope, perf collapsed stacks, perf data | `node-cpu-profile`, `py-spy`, `perf` |
+| CPU caller edges | cProfile/profile pstats, py-spy Speedscope | `py-spy` |
 | Memory profiles | Memray, Node/V8 sampling heap profiles | `memray`, `node-heap-profile` |
 | Benchmarks | pyperf, benchmark samples, PyTorch samples, NVBench | `pyperf`, `benchmark-samples`, `nvbench` |
 | Execution traces | Perfetto/Chrome, PyTorch, OTLP, ROCprof PFTrace, xctrace, Nsight Systems | `torch-profiler`, `rocprofv3`, `xctrace`, `nsight-systems` |
@@ -69,10 +73,15 @@ Artifact analysis and typed capture are separate contracts:
 
 An em dash means callers provide an explicit artifact path; it does not mean
 the format is unsupported. The offline inference readers omit prompts,
-generations, error text, endpoints, tools, payloads, and prefix-hash values.
+generations, error text, endpoints, tools, payloads, and prefix-hash values. The AIPerf worker
+verifies the complete native byte stream before returning a projection, even when the row limit
+leaves part of the export unparsed.
 
 Pstats ranks integer call counts at native precision. On recursive cProfile edges, total calls
-include every invocation and primitive calls exclude recursive re-entry.
+include every invocation and primitive calls exclude recursive re-entry. The standard-library
+`profile` producer records only total calls for each caller edge. These edges report null
+primitive counts and timings and sort after edges with a measured cumulative time, including
+a measured zero. Function-level hotspot counts remain available from both producers.
 V8 CPU profiles must form a single connected call tree. The reader identifies its root from
 child references, so the node array can be reordered. For pstats function and cProfile edge
 measurements, primitive calls are a subset of total calls. An inconsistent pair invalidates the
@@ -86,7 +95,12 @@ arguments without rerunning capture.
 V8 CPU and heap hotspot rows include their extracted function, file, frame identity,
 symbolization state, and native zero-based line/column coordinates. Omitted coordinates
 use `-1` for unavailable; explicitly exported zero remains a valid first line or column.
-Source maps are not resolved. CPU counts use exported sample node IDs rather than optional
+An empty function name displays as `(anonymous)` and retains its own frame identity when a
+function is literally named `(anonymous)`. Frames aggregate repeated call paths from the same script. If a function, URL, line and column
+match across different native script IDs, each script gets a separate row. A missing script ID
+at that location remains unattributed to any specific script. Script-disambiguated frame IDs
+are scoped to the artifact because a different V8 isolate can reuse a script ID. Unambiguous
+URL-based frame IDs can still match across captures. Source maps are not resolved. CPU counts use exported sample node IDs rather than optional
 `hitCount` metadata. Inclusive CPU counts sum call-tree occurrences and can repeat recursive
 frames. Heap `sample_count` counts native allocation sample records per
 frame, including records from multiple call-tree nodes with the same identity. `self_value`
@@ -106,13 +120,18 @@ Native heap samples can reference nodes absent from the exported call tree. Thos
 remain in the total counts and estimated bytes, with separate `unresolved_sample_count` and
 `unresolved_sampled_bytes` metrics, incomplete coverage, and an explicit attribution limitation.
 
+Triton listener summaries count all malformed or unavailable records and retain the first four
+distinct native unavailability messages. Unusable records and incomplete selections leave coverage
+incomplete. Truncation describes only selections withheld by a page or provider row limit.
+
 `inspect_triton_autotune` reads native `*.autotune.json` caches (`triton-cache`) emitted
 by Triton's `cache_results=True`, and listener events. Listener rows retain the reported candidate
 population, truncation flags, and nullable millisecond timings. A missing measurement or a
 truncated timing vector leaves its mean unavailable and coverage incomplete.
 Native timing values retain producer order, including positive-infinity sentinels;
 they are not averaged as repeated samples. The best configuration is derived
-using Triton's lexicographic comparison. Native caches do not prove cache hits,
+using Triton's lexicographic comparison. The selected native candidate index distinguishes
+rows with the same configuration digest. Native caches do not prove cache hits,
 device identity, semantic correctness, or representative performance improvement.
 
 The `inspect_triton_autotune` capture request uses Triton 3.7 in the declared workload interpreter.
@@ -131,7 +150,9 @@ interpreter alone does not satisfy this requirement.
 table projects only failed, errored, interrupted, and unexecuted identities. The recorder uses
 pytest’s final selection, so deselected tests do not appear as unexecuted. Each failed collection
 report retains its collector identity and originating worker when recorded. xdist controller replays
-do not add another failure. Passing tests and skipped tests are summarized in the metrics.
+do not add another failure. Both pytest projections reject malformed collection or test-phase
+identities. Test phases must identify setup, call, or teardown and report passed, failed, skipped,
+or rerun. Older records may omit the worker ID. Passing tests and skipped tests are summarized in the metrics.
 
 Native event readers bound each line before parsing: 64 KiB for pytest and 16 KiB for SDK
 observations. Observation imports share the SDK's label and value bounds: names and non-null phases
@@ -144,6 +165,21 @@ Support is honest rather than substitutive. A missing Trace Processor does not
 turn a Perfetto request into a JSON preview; a missing `ncu` does not become an
 empty kernel report.
 
+Memray attributes selected allocation records to their recorded Python frames. Selected records
+without a Python stack contribute to native byte totals and mark frame attribution incomplete.
+The metrics report both the number of these records and their bytes for the requested ranking.
+
+For coverage.py, `line_count` and `arc_count` count distinct line and branch-arc observations
+per file and measurement context. An arc executed under two contexts produces two rows carrying
+their native context names. Rows from the default unnamed context use `null`. The counts cover
+the full input when only a page of rows is returned.
+The Speedscope, NVBench, kernel, inference-export and reliability readers reject duplicate JSON
+members. Streaming previews, SARIF and V8 CPU profiles check each object as its member names
+arrive. These readers reject unpaired UTF-16 surrogate escapes in JSON keys and values.
+Across open objects, the streaming reader
+retains up to 65,536 names and object scopes and 1,048,576 characters of member names. Closing an
+object releases its names. A document that exceeds either bound returns `LIMIT_EXCEEDED`.
+
 ## Input and output ownership
 
 Handlers receive resolved paths, exact digests, explicit format/producer hints,
@@ -155,14 +191,40 @@ Semantic selection happens before bounding. A provider must filter for the reque
 before applying row, byte, or worker limits, and `rows_observed`, `complete`, and truncation must
 describe that same projected population. A bounded prefix of unrelated native rows is not evidence
 that the requested activity is absent. OTLP time windows apply their span predicate before resource
-and scope rows consume the normalization budget; only owning context for retained spans is emitted.
+and scope rows consume the normalization budget. Window queries skip spans with missing or
+reversed timestamps and flag incomplete source coverage when they encounter one. Full summaries
+retain those native spans for inspection. Only owning context for retained spans is emitted.
+OTLP operation summaries group all timed spans by operation, kind, and status before ranking
+by total duration. Integral mean durations retain exact nanoseconds, including values above the
+JSON safe-integer range. Fractional means use floating point. Lifecycle summaries count all transitions and return the earliest transitions
+across the trace. Resource, scope, and link rows consume only the inventory projection's row
+budget. The native OTLP decoder and both summaries still run within worker resource limits.
 Trace windows include instants at the start and exclude instants at the end. Positive-duration
-spans and slices match when their intervals overlap. Perfetto counts matching rows before paging.
+spans and slices match when their intervals overlap. Perfetto counts matching rows before paging. The worker
+verifies the length and digest of the native trace as it streams it to Trace Processor.
 For PyTorch, `source_slice_count` counts all positive-duration slices and `pytorch_event_count`
-counts the subset matching the PyTorch selection.
+counts the subset matching the PyTorch selection. `Bytes` and `Allocation Bytes` are alternative
+spellings of a slice allocation. Matching values contribute one signed byte count. Conflicting
+values leave `allocation_bytes` null and the slice remains in the PyTorch selection.
+Trace and PyTorch slice rows report `input_shapes_status`. With `text`, `input_shapes`
+contains the exported string. With `indexed_only`, Perfetto exposes dimensions but drops
+empty arrays, so full argument shapes and scalar positions require the native trace.
+With `unavailable`, Perfetto exposes no shape values. This includes both absent arguments
+and arrays made up entirely of empty arrays.
+
+Perfetto call graphs rank edges by the exact sum of child-slice nanoseconds before paging.
+Totals above JSON's safe-integer range use decimal strings.
+
+Perfetto slice rows preserve native `correlation_id` and `external_id` independently as text.
+Kineto can export a CUDA correlation ID and the ID of a linked CPU activity on the same slice.
+An absent ID or disagreement between spellings of the same ID yields null for that field.
 
 Nsight Systems CUDA runtime, driver, and synchronization tables feed `summarize_trace_operations`.
-`inspect_gpu_launches` selects device kernel and memory activity; CUDA API calls and profiler overhead
+MPI rank and communicator mappings, OS runtime callchains and arguments, NVTX schema and scope
+metadata, and Vulkan memory type entries remain available in `summarize_trace`. They do not
+contribute to operation counts. An empty event table contributes zero observed events.
+`inspect_gpu_launches` includes device-side graph execution, host-launch device records,
+kernels, memory transfers, and memory decompression; CUDA API calls and profiler overhead
 cannot establish that a GPU launch occurred. The native `CUPTI_ACTIVITY_KIND_*` table family
 contains both host and device evidence and must not be selected as one accelerator population.
 Lifecycle rows include session start, thread scheduling, and GPU context switches. Device inventory,
@@ -177,6 +239,10 @@ When an NVBench export supplies its device inventory, each sampled state binds i
 ordinal to the reported model name and SM version when present. Comparisons and scaling retain
 that identity.
 
+An NVBench directory contains exactly one root regular file with a case-insensitive
+`.json` extension. Nested files and empty directories do not select the report.
+NVBench reads schema major 1 and accepts a boolean skip marker on each state. Malformed
+collection types are decode failures, and oversized collections report the applicable limit.
 NVBench reads exact coordinate strings and their native types from `axis_values`. Its display
 label can round floats and print powers of two as exponents. The `axis_types` dimension keeps
 identically spelled values of different native types distinct. Axes named `device`, `device_model`,
@@ -187,7 +253,12 @@ ambiguous. These label-only inputs lack native type information for matching typ
 
 Numeric aggregation requires compatible semantic units. Providers normalize convertible units to
 one declared output unit before pooling and reject incompatible dimensions; for example, seconds
-and nanoseconds may become seconds, while bytes and elapsed time cannot share a CPU-hotspot total.
+and nanoseconds may become seconds, while bytes and elapsed time cannot share a CPU-hotspot total. Sampled time profiles require native weights for each stack.
+Count-only profiles may omit weights and then contribute one count per stack.
+Speedscope sample counts written with integral decimal or exponent notation retain their integer precision during aggregation.
+Speedscope time weights are converted to seconds before rounding each sample to binary64.
+The resulting fractional sampled weights are accumulated exactly. Reordering samples
+therefore preserves frame and caller-edge totals.
 Rows and metrics expose the normalized unit so consumers never have to infer it from the format.
 
 Native selectors such as table families, event categories, and field names require a representative
@@ -208,7 +279,10 @@ ignorable sample.
 The runtime projects provider blocks into the RFC 8785 JSON domain before
 bounding or preservation. Native integers outside JSON's interoperable safe
 integer range are represented as exact decimal strings; they are never rounded
-or allowed to fail later during canonicalization.
+or allowed to fail later during canonicalization. JSON and JSONL previews also use exact decimal
+strings for fractional or exponent-form numbers when a JSON float would change their value.
+Wide integral values in those forms use strings as well. Scientific notation keeps large
+exponents compact.
 
 Native inputs remain byte-for-byte unchanged. Capture outputs stay in bounded
 session scratch until explicit preservation. Large derived tables are immutable
@@ -225,11 +299,17 @@ descriptor-bound reads. Workers receive only declared inputs and budgets.
 Conversions are cached for the server session by input digest and provider
 version.
 
-Perf conversion accepts output only after `perf script` exits successfully. Native reports use the perf executable digest as the provider version. Their callchain parser
-preserves complete demangled symbol text and explicit unknown frames, so unresolved leaves do not
-transfer samples to callers. Failed or ambiguous decoder output is never installed in the session
+Perf conversion accepts output only after `perf script` exits successfully. Native reports use
+the perf executable digest as the provider version. Flameox requests instruction pointers, symbols, and offsets.
+Each standalone instruction pointer or first callchain frame contributes one sample. Keeping library names out of the decoder output preserves exact
+demangled symbols when a library path contains parentheses. An explicit unknown leaf keeps its
+sample. Failed or ambiguous decoder output is never installed in the session
 conversion cache. A nonzero decoder exit reports at most 4 KiB of replacement-decoded stderr with
 retained and omitted byte counts, plus its typed exit or signal termination.
+
+Nsight Systems reads top-level Parquet files in filename order, matching the extension
+case-insensitively. This order also applies after preservation. Restart pages issued before
+this ordering change from the first page.
 
 Nsight Systems prefers `parquetdir` export. Flameox does not read or create a
 Nsight SQLite export. Memray aggregation streams bounded records or uses
@@ -258,31 +338,78 @@ In-process collectors, including coverage.py, PyTorch, and
 Memray, must be installed in the declared workload interpreter; capture probes
 that interpreter before execution and never substitutes Flameox's interpreter.
 
+Coverage capture preserves literal commas, dollar signs and surrounding single quotes in
+source, include and omit selectors. Selectors that require native TOML arrays use the standard
+TOML reader on Python 3.11+ or the workload interpreter's `coverage[toml]` extra on Python 3.10.
+
+With the PyTorch profiler SDK, call `session.step()` after each scheduled workload step.
+Closing the context early can flush a partial native trace. Flameox retains that trace for
+inspection and reports an incomplete schedule as a workload failure. Selecting only
+`cuda_if_available` records CPU activity when CUDA is unavailable.
+If the workload and partial trace export both fail, the SDK raises the workload exception
+with a note identifying the secondary profiler failure.
+The PyTorch SDK session is active inside the `torch_profiler()` context. After exit,
+`step()` and entering a session phase raise `RuntimeError`, including after a workload exception.
+The PyTorch profiler SDK validates its environment before creating the output directory or
+entering the workload. Schedule bounds, activities and recording flags use the capture
+provider's request contract.
+
+The xctrace table-of-contents projection includes element text before the first nested element.
+When non-whitespace text after a nested element is omitted, coverage is incomplete and the
+result identifies the omission.
+
+The pyperf reader recognizes plain JSON and gzip suites from their bytes, including after
+preservation removes the original filename. The reader validates warmup values across the whole
+suite before applying the sample page or series projection.
+
+Pyperf benchmark names must fit on one line without leading or trailing whitespace.
+Capture validates the name before starting the workload.
+
 Pyperf command capture preserves multiline typed argv through a metadata-safe launcher because
 pyperf rejects newline characters in its display metadata. The launcher executes the original argv
 without shell parsing, but its startup is included in each command measurement; exact Flameox
-capture provenance remains authoritative for the requested argv.
+capture provenance remains authoritative for the requested argv. Pyperf workers inherit the
+collector environment assembled by Flameox, including target and experiment-case overrides.
 
 Memray frame extraction applies record, frame, and aggregate bounds to the requested high-watermark
-or retained-end population. Allocation history contributes scalar byte/operation totals without
-producing unrelated frame rows; temporary-allocation projections are not computed. Summary totals
-remain independent of which supported frame population was requested.
+or retained-end population. Each record contributes its bytes and allocation count once per
+distinct source location within the selected stack depth, including in recursive stacks.
+Allocation history counts bytes and operations for native allocations. Releases, including sized
+unmaps, contribute to neither total. Pre-aggregated captures and unknown allocator kinds leave the
+history totals unavailable. The reader streams the totals independently of the selected frame
+population. Temporary-allocation projections are not computed.
 
 OTLP encoding comes from native content rather than the artifact filename, including after
-preservation relocates JSON into an extensionless payload. Ambiguous protobuf prefixes are
-validated as protobuf when JSON decoding fails. The reader accepts native hexadecimal trace, span,
-parent, and link IDs as well as base64 IDs from generic Protobuf JSON writers. Within one span,
+preservation relocates JSON into an extensionless payload. A nonempty JSON trace request
+identifies its `resourceSpans` collection. Unknown fields in that envelope and its nested
+messages are ignored. Known fields retain protobuf validation, including enum values. Ambiguous
+protobuf prefixes are validated as protobuf when JSON decoding fails. The reader accepts native hexadecimal trace, span,
+parent, and link IDs as well as base64 IDs from generic Protobuf JSON writers. Known bytes fields accept standard
+or URL-safe base64 with optional padding. Invalid encodings fail decoding. A supplied all-zero
+identifier carries the invalid-ID prefix and a field-specific limitation. An omitted parent ID
+identifies a root span. Within one span,
 lifecycle transitions at the same timestamp place the start first, followed by events in native
 order, then the end. See the [OTLP JSON encoding](https://opentelemetry.io/docs/specs/otlp/#json-protobuf-encoding).
 
 SARIF's implicit source root is resolved into effective analysis arguments, so preserved replay
-and continuation retain the same path scope.
+and continuation retain the same path scope. A continuation also binds the selected candidates.
+If a workspace symlink changes the candidate paths or membership between sessions, restart
+from the first page. SARIF continuations issued before candidate binding also require a restart.
 Nsight Systems rows preserve colliding native `table` columns under `value`; the outer `table`
 continues to identify the actual source table.
 
+The OTLP reader checks the admitted byte count and content digest before decoding the trace.
 OTLP nonfinite double attributes remain distinguishable from strings as tagged
 `{"type":"double","value":"NaN"}` (with `"Infinity"` or `"-Infinity"` for infinite values). Nested
 attributes use the same projection; native integer attributes retain exact values.
 
-SARIF candidate coordinates index the native result within each run. Compute Sanitizer marks
-coverage incomplete when host-stack frames are omitted, separately from omitted record counts.
+SARIF counts and candidate selection are independent of whether a run lists its tool driver before or after its results.
+SARIF candidate coordinates index the native result within each run. Signed invocation exit
+codes are preserved when all reported codes agree. An explicitly unsuccessful invocation or
+invalid `executionSuccessful` flag marks candidate coverage incomplete. A malformed invocation
+collection, entry, or exit code also marks coverage incomplete and withholds the aggregate exit status. Findings already
+present in the export remain available.
+
+Compute Sanitizer counts direct `record` children of `ComputeSanitizerOutput` and reports misplaced
+nested records as a limitation. Numeric validation also covers records and host-stack frames past
+the retention limits. Coverage is incomplete when either records or host-stack frames are omitted.

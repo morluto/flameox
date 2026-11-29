@@ -10,7 +10,9 @@ from flameox.canonical import digest_model, sha256_id
 from flameox.command_binding import ExecutableResolver
 from flameox.filesystem import open_binary
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
+from flameox.source_files import NativeSource
 from flameox.workers.harness import IsolatedWorkerHarness
+from flameox.workers.input_file import WorkerInputFile
 from flameox.workers.perfetto_contract import (
     PERFETTO_WORKER,
     PerfettoCallGraphResult,
@@ -32,13 +34,13 @@ class PerfettoProvider:
         binary = self._binary()
         return digest_model(
             [str(binary), str(binary.resolve()), self._identity(binary)],
-            projection="flameox.perfetto.reader/v2",
+            projection="flameox.perfetto.reader/v5",
         )
 
     def analyze(
         self,
         operation: str,
-        path: Path,
+        admitted: NativeSource,
         arguments: Mapping[str, Any],
         *,
         max_rows: int,
@@ -48,6 +50,9 @@ class PerfettoProvider:
     ) -> ProviderAnalysis:
         binary = self._binary()
         version = self._identity(binary)
+        source = WorkerInputFile(
+            path=str(admitted.path), sha256=admitted.sha256, byte_length=admitted.size_bytes
+        )
         if operation == "inspect_trace_window":
             start_ns = arguments.get("start_ns")
             end_ns = arguments.get("end_ns")
@@ -59,7 +64,7 @@ class PerfettoProvider:
                 PERFETTO_WORKER,
                 PerfettoWindowRequest(
                     operation="window",
-                    artifact_path=str(path),
+                    source=source,
                     binary_path=str(binary),
                     start_ns=start_ns,
                     end_ns=end_ns,
@@ -87,7 +92,7 @@ class PerfettoProvider:
             PERFETTO_WORKER,
             PerfettoExtractRequest(
                 operation="extract",
-                artifact_path=str(path),
+                source=source,
                 binary_path=str(binary),
                 max_rows=max_rows,
                 projection=(
@@ -127,6 +132,13 @@ class PerfettoProvider:
             metrics = {"slice_count": response.total}
         else:
             raise ProviderFailure("DECODE_FAILURE", "Perfetto returned another operation")
+        if isinstance(response, PerfettoSlicesResult | PerfettoPytorchResult) and any(
+            row.input_shapes_status == "indexed_only" for row in response.rows
+        ):
+            limitations.append(
+                "For events with input_shapes_status=indexed_only, Perfetto exposes indexed "
+                "dimensions but omits empty array entries. Full shapes require the native trace."
+            )
         return ProviderAnalysis(
             provider_id="perfetto",
             provider_version=version,

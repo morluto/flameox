@@ -10,6 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
+import tomlkit
+
+from flameox.adapters import torch_profiler
 from flameox.runtime_contracts import (
     BenchmarkSamplesCaptureArguments,
     CaptureArguments,
@@ -38,6 +41,15 @@ class CaptureInvocation:
     # Wrapper processes cannot prove the workload's exit without a separate receipt.
     returncode_scope: Literal["workload", "collector"] = "collector"
 
+    output_directory: Path | None = None
+    support_files: tuple[tuple[Path, bytes], ...] = ()
+
+    def prepare_support(self) -> None:
+        if self.output_directory is not None:
+            self.output_directory.mkdir()
+        for path, content in self.support_files:
+            path.write_bytes(content)
+
 
 @dataclass(frozen=True, slots=True)
 class CaptureBuildRequest:
@@ -65,6 +77,7 @@ def _triton(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoca
         {**request.environment, "TRITON_CACHE_DIR": str(output), "TRITON_CACHE_AUTOTUNING": "1"},
         ((output, "triton-cache", "autotune"),),
         "workload",
+        output_directory=output,
     )
 
 
@@ -88,6 +101,7 @@ def _pyperf(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoca
         "pyperf",
         "command",
         "--quiet",
+        "--copy-env",
         "--output",
         str(output),
         "--processes",
@@ -156,7 +170,11 @@ def _node_cpu(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvo
         *request.target_argv[1:],
     )
     return CaptureInvocation(
-        argv, request.environment, ((output, "cpuprofile", "cpu-profile"),), "workload"
+        argv,
+        request.environment,
+        ((output, "cpuprofile", "cpu-profile"),),
+        "workload",
+        output_directory=output,
     )
 
 
@@ -170,7 +188,11 @@ def _node_heap(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInv
         *request.target_argv[1:],
     )
     return CaptureInvocation(
-        argv, request.environment, ((output, "heapprofile", "memory-profile"),), "workload"
+        argv,
+        request.environment,
+        ((output, "heapprofile", "memory-profile"),),
+        "workload",
+        output_directory=output,
     )
 
 
@@ -201,6 +223,7 @@ def _nvbench(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoc
         request.environment,
         ((output_root, "nvbench", "benchmark"),),
         "workload",
+        output_directory=output_root,
     )
 
 
@@ -210,29 +233,17 @@ def _torch_profiler(request: CaptureBuildRequest, _: ManagedExecutable) -> Captu
     )
     output_root = request.directory / "torch-profiler"
     output = output_root / "torch-trace-cycle-0000.json"
-    config = {
-        "mode": "sdk",
-        "activities": arguments.activities,
-        "schedule": {
-            "wait": arguments.wait,
-            "warmup": arguments.warmup,
-            "active": arguments.active,
-            "repeat": 1,
-            "skip_first": arguments.skip_first,
-        },
-        "record_shapes": arguments.record_shapes,
-        "profile_memory": arguments.profile_memory,
-        "with_stack": arguments.with_stack,
-        "with_flops": arguments.with_flops,
-        "with_modules": arguments.with_modules,
-    }
     environment = {
         **request.environment,
-        "FLAMEOX_TORCH_PROFILER_CONFIG": json.dumps(config, separators=(",", ":"), sort_keys=True),
-        "FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT": str(output_root),
+        torch_profiler.CONFIG_ENV: torch_profiler.encode_config(arguments),
+        torch_profiler.OUTPUT_ROOT_ENV: str(output_root),
     }
     return CaptureInvocation(
-        tuple(request.target_argv), environment, ((output, "pytorch", "trace"),), "workload"
+        tuple(request.target_argv),
+        environment,
+        ((output, "pytorch", "trace"),),
+        "workload",
+        output_directory=output_root,
     )
 
 
@@ -328,18 +339,6 @@ def _rocprof(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoc
     arguments = cast(RocprofCaptureArguments, _arguments(request, RocprofCaptureArguments))
     output_root = request.directory / "rocprof"
     output = output_root / "rocprofv3_results.pftrace"
-    options = [
-        flag
-        for enabled, flag in (
-            (arguments.hip_trace, "--hip-trace"),
-            (arguments.kernel_trace, "--kernel-trace"),
-            (arguments.memory_copy_trace, "--memory-copy-trace"),
-            (arguments.memory_allocation_trace, "--memory-allocation-trace"),
-            (arguments.scratch_memory_trace, "--scratch-memory-trace"),
-            (arguments.marker_trace, "--marker-trace"),
-        )
-        if enabled
-    ]
     argv = (
         "rocprofv3",
         "--output-format",
@@ -348,11 +347,16 @@ def _rocprof(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoc
         "rocprofv3",
         "-d",
         str(output_root),
-        *options,
+        *("--" + domain.replace("_", "-") for domain in arguments.enabled_domains),
         "--",
         *request.target_argv,
     )
-    return CaptureInvocation(argv, request.environment, ((output, "rocprof-pftrace", "trace"),))
+    return CaptureInvocation(
+        argv,
+        request.environment,
+        ((output, "rocprof-pftrace", "trace"),),
+        output_directory=output_root,
+    )
 
 
 def _xctrace(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvocation:
@@ -381,25 +385,54 @@ def _coverage(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvo
             "coverage capture requires a Python interpreter followed by a script or -m",
         )
     output = request.directory / ".coverage"
-    options = ["--data-file", str(output), "--rcfile", str(request.directory / "coverage.ini")]
-    if arguments.branch:
-        options.append("--branch")
-    for name, values in (
-        ("source", arguments.source),
-        ("include", arguments.include),
-        ("omit", arguments.omit),
-    ):
-        if values:
+    selectors = {
+        name: values
+        for name, values in (
+            ("source", arguments.source),
+            ("include", arguments.include),
+            ("omit", arguments.omit),
+        )
+        if values
+    }
+    options = ["--branch"] if arguments.branch else []
+    needs_array = any("," in value for values in selectors.values() for value in values)
+    if sys.platform == "win32":
+        needs_array |= any(
+            values[0].startswith("'") or values[-1].endswith("'") for values in selectors.values()
+        )
+    if needs_array:
+        # Native argv splits commas and strips surrounding quotes on Windows.
+        # TOML preserves each item, then coverage expands dollars inside it.
+        config = request.directory / "coverage.toml"
+        literal = {
+            name: [value.replace("$", "$$") for value in values]
+            for name, values in selectors.items()
+        }
+        content = tomlkit.dumps({"tool": {"coverage": {"run": literal}}}).encode("utf-8")
+    else:
+        # Python 3.10 coverage installations can read INI without an optional TOML reader.
+        config = request.directory / "coverage.ini"
+        content = b"[run]\n"
+        for name, values in selectors.items():
             options.extend((f"--{name}", ",".join(values)))
     argv = (
         request.target_argv[0],
         "-m",
         "coverage",
         "run",
+        "--data-file",
+        str(output),
+        "--rcfile",
+        str(config),
         *options,
         *request.target_argv[1:],
     )
-    return CaptureInvocation(argv, request.environment, ((output, "coverage", "coverage"),))
+    return CaptureInvocation(
+        argv,
+        request.environment,
+        ((output, "coverage", "coverage"),),
+        support_files=((config, content),),
+    )
 
 
 def _observations(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvocation:
@@ -476,21 +509,6 @@ def build_capture_invocation(
     )
 
 
-def materialize_capture_support(provider_id: str, directory: Path) -> None:
-    child_directory = {
-        "node-cpu-profile": "cpu-profiles",
-        "node-heap-profile": "heap-profiles",
-        "nvbench": "nvbench",
-        "torch-profiler": "torch-profiler",
-        "triton": "triton-cache",
-        "rocprofv3": "rocprof",
-    }.get(provider_id)
-    if child_directory is not None:
-        (directory / child_directory).mkdir()
-    if provider_id == "coverage":
-        (directory / "coverage.ini").write_text("[run]\n")
-
-
 def resolve_capture_artifacts(
     path: Path,
     *,
@@ -517,9 +535,10 @@ def resolve_capture_artifacts(
             raise RuntimeFailure(
                 "INVALID_INPUT", "Node capture directory contains unexpected output"
             )
-        digest, size, file_count = hash_path(
+        digest, size, directory_count = hash_path(
             member, max_bytes=remaining_bytes, max_files=remaining_files
         )
+        file_count = 1 if directory_count is None else directory_count
         remaining_bytes -= size
         remaining_files -= file_count
         if file_count:
@@ -531,6 +550,7 @@ def resolve_capture_artifacts(
                     format_name,
                     provider_id,
                     f"{role}/{member.name}" if profiles else role,
+                    directory_file_count=directory_count,
                 )
             )
     return sources

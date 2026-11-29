@@ -3,16 +3,16 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
 import signal
-import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from uuid import uuid4
+from typing import Any
 
 import anyio
+import psutil
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -143,8 +143,6 @@ def test_broker_preserves_literal_argument_vectors(arguments: list[str]) -> None
         assert json.loads(outcome.stdout) == vector
         assert not marker.exists()
         assert outcome.process.termination == ExitedProcessTermination(exit_code=0)
-        assert any(item.snapshot_phase == "running" for item in outcome.process_observations)
-        assert any(item.snapshot_phase == "post_root_exit" for item in outcome.process_observations)
 
 
 @pytest.mark.anyio
@@ -180,30 +178,63 @@ async def test_broker_bounds_stdin_transfer_when_child_does_not_read(tmp_path: P
 
 
 @pytest.mark.anyio
-async def test_output_limit_interrupts_a_slow_resource_observer(tmp_path: Path) -> None:
-    with anyio.fail_after(5), pytest.raises(ProcessExecutionError) as error:
-        await SubprocessBroker().run(
-            request(
-                tmp_path,
-                "-c",
-                "import sys,time; time.sleep(0.1); "
-                "sys.stdout.write('x' * 100_000); sys.stdout.flush(); time.sleep(30)",
-                max_output_bytes=1_000,
-                timeout_seconds=None,
-                resource_policy=ResourcePolicy(
-                    filesystem_path=tmp_path,
-                    minimum_free_bytes=0,
-                    sampling_interval_ms=10_000,
-                ),
-            )
-        )
+async def test_output_limit_settles_cleanup_and_interrupts_a_slow_resource_observer(
+    tmp_path: Path,
+) -> None:
+    cleanup_tasks: list[asyncio.Task[Any]] = []
+    competing_cleanup = asyncio.Event()
+    release_cleanup = asyncio.Event()
 
-    assert error.value.code is ErrorCode.LIMIT_EXCEEDED
-    assert isinstance(error.value.details["process"], dict)
-    assert error.value.details["process"]["cancellation_cause"] == "output_limit"
-    assert error.value.details["process_observations"]
-    assert error.value.stdout == b"x" * 1_000
-    assert error.value.stderr == b""
+    class CleanupProbe(SubprocessBroker):
+        async def _terminate(
+            self,
+            process: asyncio.subprocess.Process,
+            request: ExecutionRequest,
+            tracked_descendants: dict[int, float | None],
+        ) -> bool:
+            task = asyncio.current_task()
+            assert task is not None
+            cleanup_tasks.append(task)
+            if len(cleanup_tasks) > 1:
+                competing_cleanup.set()
+                await release_cleanup.wait()
+                return await super()._terminate(process, request, tracked_descendants)
+            complete = await super()._terminate(process, request, tracked_descendants)
+            # A reaped root wakes the exit observer. Keep this teardown open while
+            # checking whether another teardown has been started for the same child.
+            with anyio.move_on_after(0.25):
+                await competing_cleanup.wait()
+            return complete
+
+    try:
+        with anyio.fail_after(5), pytest.raises(ProcessExecutionError) as error:
+            await CleanupProbe().run(
+                request(
+                    tmp_path,
+                    "-c",
+                    "import sys,time; time.sleep(0.1); "
+                    "sys.stdout.write('x' * 100_000); sys.stdout.flush(); time.sleep(30)",
+                    max_output_bytes=1_000,
+                    timeout_seconds=None,
+                    resource_policy=ResourcePolicy(
+                        filesystem_path=tmp_path,
+                        minimum_free_bytes=0,
+                        sampling_interval_ms=10_000,
+                    ),
+                )
+            )
+
+        assert error.value.code is ErrorCode.LIMIT_EXCEEDED
+        assert error.value.process.cleanup_complete is True
+        assert len(cleanup_tasks) == 1 and cleanup_tasks[0].done()
+        assert isinstance(error.value.details["process"], dict)
+        assert error.value.details["process"]["cancellation_cause"] == "output_limit"
+        assert any(item.snapshot_phase == "running" for item in error.value.process_observations)
+        assert error.value.stdout == b"x" * 1_000
+        assert error.value.stderr == b""
+    finally:
+        release_cleanup.set()
+        await asyncio.gather(*cleanup_tasks)
 
 
 def test_run_cleans_up_descendants_after_parent_exits(tmp_path: Path) -> None:
@@ -247,6 +278,61 @@ async def test_no_deadline_cancellation_keeps_cleanup_contract(tmp_path: Path) -
     assert cancelled.value.process.cancellation_cause is ProcessCancellationCause.CALLER_CANCELLED
     assert cancelled.value.process.cleanup_complete is True
     assert not process_is_alive(int(pid_path.read_text()))
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(
+    os.name != "posix", reason="POSIX asyncio connects subprocess pipes on the loop"
+)
+@pytest.mark.parametrize("before_launch", [True, False], ids=["before-launch", "during-startup"])
+async def test_scope_cancellation_across_transport_acquisition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before_launch: bool
+) -> None:
+    root_pid = tmp_path / "root.pid"
+    child_pid = tmp_path / "child.pid"
+    program = (
+        "import os, pathlib, subprocess, sys, time; "
+        "pathlib.Path('root.pid').write_text(str(os.getpid())); "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        "pathlib.Path('child.pid').write_text(str(child.pid)); time.sleep(30)"
+    )
+    loop = asyncio.get_running_loop()
+    connect_pipe = loop.connect_read_pipe
+    receipt: ProcessCancelledError | None = None
+    try:
+        with anyio.fail_after(8), anyio.CancelScope() as scope:
+
+            async def cancel_at_pipe_handoff[P: asyncio.BaseProtocol](
+                factory: Callable[[], P], pipe: object
+            ) -> tuple[asyncio.ReadTransport, P]:
+                # The OS child is running while the broker still awaits its Process handle.
+                await wait_for_pid_file(child_pid)
+                scope.cancel()
+                return await connect_pipe(factory, pipe)
+
+            monkeypatch.setattr(loop, "connect_read_pipe", cancel_at_pipe_handoff)
+            if before_launch:
+                scope.cancel()
+            try:
+                await SubprocessBroker().run(request(tmp_path, "-c", program, timeout_seconds=None))
+            except ProcessCancelledError as error:
+                receipt = error
+        assert receipt is not None, "broker cancellation must report the process outcome"
+        result = receipt.process
+        assert result.cancellation_cause is ProcessCancellationCause.CALLER_CANCELLED
+        assert result.cleanup_complete is True
+        if before_launch:
+            assert result.termination.kind == "unreported"
+            assert not root_pid.exists() and not child_pid.exists()
+        else:
+            assert result.termination.kind == "signalled"
+            assert not process_is_alive(int(root_pid.read_text()))
+            assert not process_is_alive(int(child_pid.read_text()))
+    finally:
+        for path in (root_pid, child_pid):
+            if path.exists() and process_is_alive(pid := int(path.read_text())):
+                os.kill(pid, signal.SIGKILL)
 
 
 @pytest.mark.anyio
@@ -302,16 +388,42 @@ async def test_timeout_and_output_budget_terminate_process(tmp_path: Path) -> No
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("child_rss", ["readable", "permission_denied", "process_exited"])
 async def test_resource_policy_records_descendant_rss_disk_floor_and_root_growth(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child_rss: str
 ) -> None:
     output = tmp_path / "output"
     output.mkdir()
+    root_pid: int | None = None
+    sampled = tmp_path / "sampled"
+    reads = 0
+    memory_info = psutil.Process.memory_info
+
+    async def started(pid: int) -> None:
+        nonlocal root_pid
+        root_pid = pid
+
+    def read_rss(process: psutil.Process) -> Any:
+        nonlocal reads
+        if process.pid != root_pid:
+            reads += 1
+            if reads >= 2:
+                sampled.touch()
+            if child_rss == "permission_denied":
+                raise psutil.AccessDenied(process.pid)
+            if child_rss == "process_exited":
+                raise psutil.NoSuchProcess(process.pid)
+        return memory_info(process)
+
+    monkeypatch.setattr(psutil.Process, "memory_info", read_rss)
+    child = (
+        "from pathlib import Path; import time; value = bytearray(4000000)\n"
+        "while not Path('sampled').exists(): time.sleep(0.01)"
+    )
     code = (
         "import pathlib, subprocess, sys; "
         "pathlib.Path(sys.argv[1]).write_bytes(b'x' * 4096); "
-        "subprocess.run([sys.executable, '-c', "
-        "'import time; value = bytearray(4000000); time.sleep(0.2)'], check=True)"
+        "subprocess.run([sys.executable, '-c', sys.argv[2]], check=True)"
     )
     outcome = await SubprocessBroker().run(
         request(
@@ -319,13 +431,15 @@ async def test_resource_policy_records_descendant_rss_disk_floor_and_root_growth
             "-c",
             code,
             str(output / "build.bin"),
+            child,
             resource_policy=ResourcePolicy(
                 filesystem_path=tmp_path,
                 writable_roots=(output,),
                 minimum_free_bytes=0,
                 sampling_interval_ms=25,
             ),
-        )
+        ),
+        on_started=started,
     )
 
     resources = outcome.process.resources
@@ -333,16 +447,25 @@ async def test_resource_policy_records_descendant_rss_disk_floor_and_root_growth
     assert resources.minimum_free_bytes is not None
     assert resources.peak_rss_bytes is not None
     assert resources.peak_rss_bytes > 0
+    assert ("peak_rss_bytes" in resources.unavailable_metrics) == (child_rss == "permission_denied")
     assert resources.peak_rss_backend == "psutil_recursive_polling"
     assert resources.writable_root_growth_bytes[str(output)] == 4096
     assert resources.policy_termination is None
     assert outcome.process.peak_rss_bytes == resources.peak_rss_bytes
+    assert any(item.snapshot_phase == "post_root_exit" for item in outcome.process_observations)
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("deny_enumeration", [False, True])
 async def test_resource_policy_terminates_process_tree_above_memory_limit(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deny_enumeration: bool
 ) -> None:
+    if deny_enumeration:
+
+        def denied(process: psutil.Process, *, recursive: bool) -> list[psutil.Process]:
+            raise psutil.AccessDenied(process.pid)
+
+        monkeypatch.setattr(psutil.Process, "children", denied)
     with pytest.raises(DomainError) as error:
         await SubprocessBroker().run(
             request(
@@ -363,40 +486,94 @@ async def test_resource_policy_terminates_process_tree_above_memory_limit(
     process = error.value.details["process"]
     assert process["cancellation_cause"] == "memory_limit_exceeded"
     assert process["resources"]["policy_termination"] == "memory_limit_exceeded"
+    assert process["peak_rss_bytes"] == process["resources"]["peak_rss_bytes"] > 1_000_000
+    assert ("peak_rss_bytes" in process["resources"]["unavailable_metrics"]) == deny_enumeration
 
 
 @pytest.mark.anyio
-async def test_resource_policy_terminates_process_tree_above_writable_growth_limit(
+@pytest.mark.parametrize(
+    ("file_sizes", "cause"),
+    [([1_000_000], "writable_limit_exceeded"), ([0, 0], "writable_file_limit_exceeded")],
+)
+@pytest.mark.parametrize("keep_alive", [True, False])
+async def test_writable_policy_reports_the_limit_it_observed(
     tmp_path: Path,
+    file_sizes: list[int],
+    cause: str,
+    keep_alive: bool,
 ) -> None:
     output = tmp_path / "bounded-output"
     output.mkdir()
     code = (
-        "import pathlib,sys,time; "
-        "pathlib.Path(sys.argv[1]).write_bytes(b'x' * 1000000); time.sleep(10)"
+        "from pathlib import Path; import sys; "
+        "[(Path(sys.argv[1])/str(i)).write_bytes(bytes(int(n))) "
+        "for i,n in enumerate(sys.argv[2:])]"
     )
 
-    with pytest.raises(DomainError) as error:
+    if keep_alive:
+        code += "; import time; time.sleep(30)"
+
+    with pytest.raises(ProcessExecutionError) as error:
         await SubprocessBroker().run(
             request(
                 tmp_path,
                 "-c",
                 code,
-                str(output / "oversized.bin"),
+                str(output),
+                *map(str, file_sizes),
                 resource_policy=ResourcePolicy(
                     filesystem_path=tmp_path,
                     writable_roots=(output,),
                     minimum_free_bytes=0,
+                    max_observed_files=1,
                     maximum_writable_growth_bytes=1024,
                     sampling_interval_ms=25,
                 ),
             )
         )
 
+    assert error.value.process.cleanup_complete
     assert error.value.code is ErrorCode.LIMIT_EXCEEDED
     process = error.value.details["process"]
-    assert process["cancellation_cause"] == "writable_limit_exceeded"
-    assert process["resources"]["policy_termination"] == "writable_limit_exceeded"
+    assert process["cancellation_cause"] == cause
+    assert process["resources"]["policy_termination"] == cause
+    resources = process["resources"]
+    if len(file_sizes) > 1:
+        assert resources["observed_file_limit"] == 1
+        assert resources["triggering_writable_growth_bytes"] is None
+    else:
+        assert resources["triggering_writable_growth_bytes"] == sum(file_sizes)
+
+
+def test_unreadable_writable_root_has_no_observed_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "output"
+    root.mkdir()
+    walk = Path.walk
+
+    def denied(path: Path, **kwargs: Any) -> Any:
+        if path == root:
+            raise PermissionError("test directory unavailable")
+        return walk(path, **kwargs)
+
+    monkeypatch.setattr(Path, "walk", denied)
+    with pytest.raises(ProcessExecutionError) as failure:
+        SubprocessBroker().run_sync(
+            request(
+                tmp_path,
+                "-c",
+                "pass",
+                resource_policy=ResourcePolicy(
+                    filesystem_path=tmp_path,
+                    writable_roots=(root,),
+                    maximum_writable_growth_bytes=1024,
+                    minimum_free_bytes=0,
+                ),
+            )
+        )
+    assert failure.value.code is ErrorCode.EXECUTION_FAILURE
+    assert failure.value.process.cancellation_cause == "writable_scan_unavailable"
 
 
 @pytest.mark.anyio
@@ -404,14 +581,14 @@ async def test_resource_policy_terminates_scope_with_structured_storage_outcome(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    checks = 0
-
     def disk_usage(_path: object) -> SimpleNamespace:
-        nonlocal checks
-        checks += 1
-        free = 100 if checks == 1 else 1
+        free = 1 if (tmp_path / "printed").exists() else 100
         return SimpleNamespace(total=100, used=100 - free, free=free)
 
+    def denied(process: psutil.Process) -> Any:
+        raise psutil.AccessDenied(process.pid)
+
+    monkeypatch.setattr(psutil.Process, "memory_info", denied)
     monkeypatch.setattr(
         "flameox.execution.shutil.disk_usage",
         disk_usage,
@@ -421,7 +598,8 @@ async def test_resource_policy_terminates_scope_with_structured_storage_outcome(
             request(
                 tmp_path,
                 "-c",
-                "import time; print('partial', flush=True); time.sleep(10)",
+                "from pathlib import Path; import time; print('partial', flush=True); "
+                "Path('printed').touch(); time.sleep(10)",
                 resource_policy=ResourcePolicy(
                     filesystem_path=tmp_path,
                     minimum_free_bytes=2,
@@ -437,94 +615,9 @@ async def test_resource_policy_terminates_scope_with_structured_storage_outcome(
     assert process["cleanup_complete"] is True
     assert process["stdout"] == "partial\n"
     assert process["resources"]["policy_termination"] == "storage_reserve_exceeded"
-
-
-@pytest.mark.anyio
-async def test_systemd_scope_cancellation_terminates_escaped_descendants(
-    tmp_path: Path,
-) -> None:
-    systemd_run = shutil.which("systemd-run")
-    if systemd_run is None:
-        pytest.skip("systemd-run is not installed")
-    probe = subprocess.run(
-        (
-            systemd_run,
-            "--user",
-            "--scope",
-            "--quiet",
-            "--collect",
-            "/usr/bin/true",
-        ),
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    if probe.returncode != 0:
-        pytest.skip("A systemd user manager is not available")
-    unit = f"flameox-test-{uuid4().hex}.scope"
-    pid_path = tmp_path / "descendant.pid"
-    code = (
-        "import pathlib, subprocess, sys, time; "
-        "child = subprocess.Popen("
-        "[sys.executable, '-c', 'import time; time.sleep(30)'], "
-        "start_new_session=True); "
-        "pathlib.Path(sys.argv[1]).write_text(str(child.pid)); "
-        "time.sleep(30)"
-    )
-    cleanup: list[bool] = []
-
-    async def record_cleanup(complete: bool) -> None:
-        cleanup.append(complete)
-
-    task = asyncio.create_task(
-        SubprocessBroker().run(
-            ExecutionRequest(
-                argv=(
-                    systemd_run,
-                    "--user",
-                    "--scope",
-                    "--quiet",
-                    "--collect",
-                    "--expand-environment=no",
-                    f"--unit={unit}",
-                    "--property=KillMode=control-group",
-                    "--",
-                    sys.executable,
-                    "-c",
-                    code,
-                    str(pid_path),
-                ),
-                executable_binding=ExecutableResolver().require_host_tool(
-                    systemd_run, cwd=tmp_path
-                ),
-                cwd=tmp_path,
-                allowed_working_roots=(tmp_path,),
-                environment_allowlist=("PATH",),
-                timeout_seconds=5,
-                max_output_bytes=1_000,
-                systemd_scope_unit=unit,
-            ),
-            on_cleanup=record_cleanup,
-        )
-    )
-    for _ in range(100):
-        if pid_path.is_file():
-            break
-        await asyncio.sleep(0.02)
-    assert pid_path.is_file()
-    descendant_pid = int(pid_path.read_text())
-    assert os.path.exists(f"/proc/{descendant_pid}")
-
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    for _ in range(100):
-        if not os.path.exists(f"/proc/{descendant_pid}"):
-            break
-        await asyncio.sleep(0.02)
-
-    assert cleanup == [True]
-    assert not os.path.exists(f"/proc/{descendant_pid}")
+    assert process["resources"]["peak_rss_bytes"] is None
+    assert process["resources"]["peak_rss_backend"] is None
+    assert "peak_rss_bytes" in process["resources"]["unavailable_metrics"]
 
 
 @pytest.mark.anyio

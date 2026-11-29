@@ -1,13 +1,81 @@
 from __future__ import annotations
 
+import sys
+from fractions import Fraction
 from itertools import product
+from pathlib import Path
+from statistics import median
 from typing import Literal
 
-from hypothesis import given
+import pytest
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from flameox.experiments import capture_sequence, experiment_blocks
-from flameox.runtime_contracts import ExperimentCase, ExperimentDesign
+from flameox.capture_plan import capture_sequence
+from flameox.experiments import experiment_blocks
+from flameox.runtime import AnalysisRuntime
+from flameox.runtime_contracts import CaptureTarget, ExperimentCase, ExperimentDesign, RequestLimits
+
+
+@given(st.permutations(list("ABCDE")))
+def test_signed_block_seed_orders_are_reproducible_across_zero(labels: list[str]) -> None:
+    design = ExperimentDesign(
+        cases=[ExperimentCase(name=label) for label in labels],
+        blocks=5,
+        seed=-2,
+        metric="wall_time_ns",
+        estimand="mean_difference",
+        practical_threshold=0,
+    )
+    # Positions in declaration order. Blocks 3 through 5 pin the historical nonnegative orders.
+    expected = ["30142", "24310", "21043", "23401", "21340"]
+    blocks: list[list[str]] = [[] for _ in expected]
+    for _, block, case in capture_sequence(design):
+        blocks[block - 1].append(str(labels.index(case.name)))
+    assert ["".join(order) for order in blocks] == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.process
+async def test_signed_schedule_matches_workload_order_and_durable_receipts(tmp_path: Path) -> None:
+    order_file = tmp_path / "order.txt"
+    command = [
+        sys.executable,
+        "-c",
+        "import sys\nwith open(sys.argv[1], 'a') as log:\n    log.write(sys.argv[2])",
+        str(order_file),
+    ]
+    design = ExperimentDesign(
+        cases=[ExperimentCase(name=name, argv=[*command, name]) for name in "ABCDE"],
+        blocks=2,
+        seed=-2,
+        metric="wall_time_ns",
+        estimand="mean_difference",
+        practical_threshold=0,
+    )
+    store = tmp_path / "store"
+    runtime = AnalysisRuntime(evidence_directory=store)
+    try:
+        captured = await runtime.capture_and_analyze(
+            CaptureTarget(argv=command, provider_id="direct", cwd=str(tmp_path)),
+            "preview_artifact",
+            limits=RequestLimits(max_output_bytes=1024),
+            experiment=design,
+            preserve=True,
+        )
+        evidence_id = captured["preserved"]["evidence_id"]
+    finally:
+        runtime.close()
+
+    assert order_file.read_text() == "DABECCEDBA"
+    reopened = AnalysisRuntime(evidence_directory=store)
+    try:
+        receipts = reopened.read_evidence(evidence_id)["body"]["capture_request"]["executions"]
+        assert [(r["block"], r["case"]) for r in receipts] == [
+            (block, case) for block, cases in enumerate(("DABEC", "CEDBA"), 1) for case in cases
+        ]
+    finally:
+        reopened.close()
 
 
 @given(
@@ -35,7 +103,7 @@ def test_paired_wall_time_is_independent_of_clock_origin_and_run_order(
         estimand=estimand,
         practical_threshold=threshold,
     )
-    sequence = capture_sequence(cases, blocks, design)
+    sequence = capture_sequence(design)
     assert [(i, b) for i, b, _ in sequence] == list(
         enumerate(sorted([*range(1, blocks + 1)] * 2), 1)
     )
@@ -66,6 +134,58 @@ def test_paired_wall_time_is_independent_of_clock_origin_and_run_order(
     assert (row["confidence_low"], row["confidence_high"]) == expected_interval
 
 
+@given(
+    low=st.integers(-1_000, 1_000),
+    spread=st.integers(1, 100),
+    seed=st.integers(-100, 100),
+    estimand=st.sampled_from(("median_difference", "mean_difference")),
+    failed_case=st.sampled_from(("before", "after")),
+)
+def test_paired_interval_retains_variation_and_excludes_failed_blocks(
+    low: int,
+    spread: int,
+    seed: int,
+    estimand: Literal["median_difference", "mean_difference"],
+    failed_case: str,
+) -> None:
+    high = low + 10 * spread
+    design = ExperimentDesign(
+        cases=[ExperimentCase(name=name) for name in ("before", "after")],
+        blocks=11,
+        seed=seed,
+        metric="wall_time_ns",
+        estimand=estimand,
+        practical_threshold=0,
+    )
+    executions = []
+    for block, delta in enumerate([low, high] * 5 + [1_000_000], 1):
+        baseline = 2**54 + block * 100_000
+        for name, elapsed in (("after", baseline + delta), ("before", baseline)):
+            executions.append(
+                {
+                    "case": name,
+                    "block": block,
+                    "wall_time_ns": elapsed,
+                    "status": "failed" if block == 11 and name == failed_case else "succeeded",
+                }
+            )
+    report, _ = experiment_blocks(design, list(reversed(executions)))
+    (row,) = report[1]["rows"]
+    middle = (low + high) / 2
+    assert row["paired_blocks"] == 10
+    assert row["estimate"] == middle
+    assert row["confidence_level"] == 0.95
+    lower, upper = row["confidence_low"], row["confidence_high"]
+    if estimand == "mean_difference":
+        # Five low and five high differences. An extreme resampled mean requires
+        # ten identical draws (probability 1/1024 at each end).
+        assert low < lower < middle < upper < high
+    else:
+        # A strict majority determines the median. Each population value is
+        # the median in more than 2.5% of the possible resamples.
+        assert (lower, upper) == (low, high)
+
+
 @given(magnitude=st.integers(2**53, 2**62), residual=st.integers(1, 128))
 def test_paired_mean_retains_residual_after_large_opposing_differences(
     magnitude: int, residual: int
@@ -86,3 +206,64 @@ def test_paired_mean_retains_residual_after_large_opposing_differences(
     ]
     report, _ = experiment_blocks(design, executions)
     assert report[1]["rows"][0]["estimate"] == residual / 2
+
+
+@settings(max_examples=20, deadline=None)
+@given(
+    st.lists(st.integers(-(2**56), 2**56), min_size=1, max_size=5),
+    st.sampled_from(("mean_difference", "median_difference")),
+)
+@example([0, 0, 1], "mean_difference")
+@example([2**53 + 1], "median_difference")
+def test_paired_classification_uses_exact_estimate_at_a_rounded_threshold(
+    deltas: list[int], estimand: Literal["median_difference", "mean_difference"]
+) -> None:
+    exact = (
+        Fraction(sum(deltas), len(deltas))
+        if estimand == "mean_difference"
+        else Fraction(median(list(map(Fraction, deltas))))
+    )
+    threshold = abs(float(exact))
+    design = ExperimentDesign(
+        cases=[ExperimentCase(name=n) for n in ("base", "candidate")],
+        blocks=len(deltas),
+        seed=0,
+        metric="wall_time_ns",
+        estimand=estimand,
+        practical_threshold=threshold,
+    )
+    executions = [
+        {"case": n, "block": i, "wall_time_ns": v, "status": "succeeded"}
+        for i, delta in enumerate(deltas, 1)
+        for n, v in (("base", max(-delta, 0)), ("candidate", max(delta, 0)))
+    ]
+    report, _ = experiment_blocks(design, executions)
+    row = report[1]["rows"][0]
+    assert row["point_estimate_classification"] == (
+        "within_threshold"
+        if abs(exact) <= threshold
+        else "practically_improved"
+        if exact < 0
+        else "practically_regressed"
+    )
+    if exact.denominator == 1:
+        assert row["estimate"] == exact.numerator
+
+
+@given(st.integers(2**53, 10**400))
+@example(10**400)
+def test_wide_integer_threshold_round_trips_through_canonical_capture_metadata(
+    threshold: int,
+) -> None:
+    from flameox.canonical import canonical_bytes
+
+    design = ExperimentDesign(
+        cases=[ExperimentCase(name=n) for n in ("a", "b")],
+        blocks=1,
+        seed=0,
+        metric="wall_time_ns",
+        estimand="mean_difference",
+        practical_threshold=threshold,
+    )
+    payload = canonical_bytes(design.model_dump(mode="json"))
+    assert ExperimentDesign.model_validate_json(payload).practical_threshold == threshold
