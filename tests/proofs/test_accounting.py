@@ -22,6 +22,7 @@ import pytest
         ("allocation_aliases", 2),
         ("perfetto_duration", 2),
         ("sanitizer_population", 2),
+        ("client_config_creation", 2),
     ],
 )
 def test_accounting_has_no_counterexample(problem: str, obligations: int) -> None:

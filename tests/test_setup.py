@@ -4,8 +4,10 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import json5
 import pytest
@@ -21,6 +23,46 @@ from flameox.setup import (
     plan_client_setup,
     read_client_installations,
 )
+
+
+@pytest.mark.parametrize("client", [SetupClient.CURSOR, SetupClient.CODEX])
+@settings(max_examples=5, deadline=None)
+@given(preference=st.integers(0, 1024))
+def test_setup_creation_preserves_a_configuration_published_concurrently(
+    client: SetupClient, preference: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        patch.delenv("CODEX_HOME", raising=False)
+        (plan,) = plan_client_setup([client], [], home=Path(directory))
+        assert plan.original is None
+        competing = (
+            f"preference = {preference}\n"
+            if client is SetupClient.CODEX
+            else json.dumps({"preference": preference})
+        ).encode()
+        published = False
+
+        def publish(destination: Path) -> None:
+            nonlocal published
+            if destination == plan.path and not published:
+                with destination.open("xb") as stream:
+                    stream.write(competing)
+                published = True
+
+        def competing_publication(operation: Callable[..., None]) -> Callable[..., None]:
+            def attempt(source: Path, destination: Path, *args: Any, **kwargs: Any) -> None:
+                publish(destination)
+                operation(source, destination, *args, **kwargs)
+
+            return attempt
+
+        for operation in ("replace", "rename", "link"):
+            patch.setattr(os, operation, competing_publication(getattr(os, operation)))
+        with pytest.raises(SetupFailure, match="configuration changed"):
+            apply_client_setup([plan])
+        assert published
+        assert plan.path.read_bytes() == competing
+        assert not list(plan.path.parent.glob(f".{plan.path.name}.*.tmp"))
 
 
 @pytest.mark.process

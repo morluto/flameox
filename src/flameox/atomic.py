@@ -40,7 +40,9 @@ def fsync_directory(path: Path, *, missing_ok: bool = True) -> None:
         os.close(descriptor)
 
 
-def atomic_write_bytes(path: Path, payload: bytes, *, mode: int = 0o600) -> None:
+def atomic_write_bytes(
+    path: Path, payload: bytes, *, mode: int = 0o600, replace_existing: bool = True
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path: Path | None = None
     try:
@@ -56,15 +58,23 @@ def atomic_write_bytes(path: Path, payload: bytes, *, mode: int = 0o600) -> None
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary_path, path)
+        if replace_existing:
+            os.replace(temporary_path, path)
+        elif os.name == "nt":
+            os.rename(temporary_path, path)
+        else:
+            os.link(temporary_path, path)
+            temporary_path.unlink()
         fsync_directory(path.parent)
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
 
 
-def atomic_write_text(path: Path, text: str, *, mode: int = 0o600) -> None:
-    atomic_write_bytes(path, text.encode(), mode=mode)
+def atomic_write_text(
+    path: Path, text: str, *, mode: int = 0o600, replace_existing: bool = True
+) -> None:
+    atomic_write_bytes(path, text.encode(), mode=mode, replace_existing=replace_existing)
 
 
 def atomic_write_json(path: Path, value: Any, *, mode: int = 0o600) -> None:

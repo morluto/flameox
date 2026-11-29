@@ -678,7 +678,16 @@ def apply_client_setup(plans: list[ClientSetupPlan]) -> list[ClientSetupResult]:
     for index, plan in enumerate(writes):
         try:
             _verify_client_original(plan)
-            atomic_write_text(plan.path, plan.content)
+            if plan.original is None:
+                try:
+                    atomic_write_text(plan.path, plan.content, replace_existing=False)
+                except FileExistsError as error:
+                    raise SetupFailure(
+                        f"{plan.client.display_name} configuration changed during setup: "
+                        f"{plan.path}"
+                    ) from error
+            else:
+                atomic_write_text(plan.path, plan.content)
         except SetupFailure as error:
             if index:
                 raise SetupFailure(
