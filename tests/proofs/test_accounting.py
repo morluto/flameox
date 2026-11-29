@@ -18,6 +18,7 @@ import pytest
         ("query_pagination", ["unsat"] * 2),
         ("scratch_files", ["unsat"]),
         ("native_input", ["unsat"] * 4),
+        ("converter_inventory_bound", ["sat", "unsat", "unsat"]),
         ("trace_window", ["unsat"] * 2),
         ("int96_range", ["unsat"]),
         ("allocation_aliases", ["unsat"] * 2),
