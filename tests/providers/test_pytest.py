@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 import sys
 import venv
 from itertools import product
@@ -26,10 +27,28 @@ from flameox.runtime_contracts import (
 
 
 @pytest.mark.process
-def test_pytest_capture_checks_the_exact_workload_interpreter_dependency(tmp_path: Path) -> None:
+@pytest.mark.parametrize("has_unusable_release", [False, True], ids=["missing", "unusable-version"])
+def test_pytest_capture_checks_the_exact_workload_interpreter_dependency(
+    tmp_path: Path, has_unusable_release: bool
+) -> None:
     environment = tmp_path / "without-pytest"
     venv.EnvBuilder(with_pip=False).create(environment)
     python = environment / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    if has_unusable_release:
+        site = Path(
+            subprocess.check_output(
+                [str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                text=True,
+                timeout=10,
+            ).strip()
+        )
+        (site / "pytest.py").write_text("# importable workload fixture\n")
+        metadata = site / "pytest-0.dist-info"
+        metadata.mkdir()
+        version = "9" * (sys.int_info.str_digits_check_threshold + 1)
+        (metadata / "METADATA").write_text(
+            f"Metadata-Version: 2.3\nName: pytest\nVersion: {version}\n"
+        )
     marker = tmp_path / "collected"
     test_file = tmp_path / "test_marker.py"
     test_file.write_text(
@@ -58,7 +77,12 @@ def test_pytest_capture_checks_the_exact_workload_interpreter_dependency(tmp_pat
         finally:
             runtime.close()
 
-    anyio.run(exercise)
+    prior_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(sys.int_info.str_digits_check_threshold)
+        anyio.run(exercise)
+    finally:
+        sys.set_int_max_str_digits(prior_limit)
 
 
 @pytest.mark.process
@@ -1060,3 +1084,56 @@ def test_pytest_completion_model_reaches_a_fixed_point() -> None:
             if node not in seen:
                 queue.append(node)
                 seen.add(node)
+
+
+@pytest.mark.parametrize("format_name", ["pytest", "observations"])
+@given(value=st.integers(2, 99))
+def test_reliability_reads_admitted_event_bytes(format_name: str, value: int) -> None:
+    def report(digit: int) -> bytes:
+        events: list[dict[str, object]]
+        if format_name == "pytest":
+            nodeid = f"native.py::test_{digit}"
+            events = [
+                {"event": "test_collected", "nodeid": nodeid},
+                {"event": "test_phase", "nodeid": nodeid, "phase": "call", "outcome": "failed"},
+                {"event": "run_finished"},
+            ]
+        else:
+            events = [
+                {"name": "work", "phase": None, "monotonic_ns": 0, "values": {"count": digit}}
+            ]
+        return ("\n".join(map(json.dumps, events)) + "\n").encode()
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "native.jsonl"
+        admitted, revised = report(value), report(value ^ 1)
+        assert len(admitted) == len(revised) and admitted != revised
+        artifact.write_bytes(admitted)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        source = [PathSource(path=str(artifact), format=format_name)]
+        analyze = runtime.reliability.analyze
+
+        def substitute(*args: Any, **kwargs: Any) -> Any:
+            artifact.write_bytes(revised)
+            try:
+                return analyze(*args, **kwargs)
+            finally:
+                artifact.write_bytes(admitted)
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime.reliability, "analyze", substitute)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("summarize_failures", source, {})
+                assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            for payload, expected in ((admitted, value), (revised, value ^ 1)):
+                artifact.write_bytes(payload)
+                result = runtime.analyze("summarize_failures", source, {})
+                [row] = result["blocks"][1]["rows"]
+                if format_name == "pytest":
+                    assert row["nodeid"] == f"native.py::test_{expected}"
+                else:
+                    assert row["values"]["count"] == expected
+        finally:
+            runtime.close()
