@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
+import tomlkit
+
 from flameox.adapters import torch_profiler
 from flameox.runtime_contracts import (
     BenchmarkSamplesCaptureArguments,
@@ -28,7 +30,7 @@ from flameox.runtime_contracts import (
     TorchProfilerCaptureArguments,
     XctraceCaptureArguments,
 )
-from flameox.source_files import NativeSource, directory_files, hash_path
+from flameox.source_files import NativeSource, directory_files, hash_path_members
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +101,7 @@ def _pyperf(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoca
         "pyperf",
         "command",
         "--quiet",
+        "--copy-env",
         "--output",
         str(output),
         "--processes",
@@ -382,22 +385,45 @@ def _coverage(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvo
             "coverage capture requires a Python interpreter followed by a script or -m",
         )
     output = request.directory / ".coverage"
-    config = request.directory / "coverage.ini"
-    options = ["--data-file", str(output), "--rcfile", str(config)]
-    if arguments.branch:
-        options.append("--branch")
-    for name, values in (
-        ("source", arguments.source),
-        ("include", arguments.include),
-        ("omit", arguments.omit),
-    ):
-        if values:
+    selectors = {
+        name: values
+        for name, values in (
+            ("source", arguments.source),
+            ("include", arguments.include),
+            ("omit", arguments.omit),
+        )
+        if values
+    }
+    options = ["--branch"] if arguments.branch else []
+    needs_array = any("," in value for values in selectors.values() for value in values)
+    if sys.platform == "win32":
+        needs_array |= any(
+            values[0].startswith("'") or values[-1].endswith("'") for values in selectors.values()
+        )
+    if needs_array:
+        # Native argv splits commas and strips surrounding quotes on Windows.
+        # TOML preserves each item, then coverage expands dollars inside it.
+        config = request.directory / "coverage.toml"
+        literal = {
+            name: [value.replace("$", "$$") for value in values]
+            for name, values in selectors.items()
+        }
+        content = tomlkit.dumps({"tool": {"coverage": {"run": literal}}}).encode("utf-8")
+    else:
+        # Python 3.10 coverage installations can read INI without an optional TOML reader.
+        config = request.directory / "coverage.ini"
+        content = b"[run]\n"
+        for name, values in selectors.items():
             options.extend((f"--{name}", ",".join(values)))
     argv = (
         request.target_argv[0],
         "-m",
         "coverage",
         "run",
+        "--data-file",
+        str(output),
+        "--rcfile",
+        str(config),
         *options,
         *request.target_argv[1:],
     )
@@ -405,7 +431,7 @@ def _coverage(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvo
         argv,
         request.environment,
         ((output, "coverage", "coverage"),),
-        support_files=((config, b"[run]\n"),),
+        support_files=((config, content),),
     )
 
 
@@ -509,10 +535,10 @@ def resolve_capture_artifacts(
             raise RuntimeFailure(
                 "INVALID_INPUT", "Node capture directory contains unexpected output"
             )
-        digest, size, directory_count = hash_path(
+        digest, size, directory_members = hash_path_members(
             member, max_bytes=remaining_bytes, max_files=remaining_files
         )
-        file_count = 1 if directory_count is None else directory_count
+        file_count = 1 if directory_members is None else len(directory_members)
         remaining_bytes -= size
         remaining_files -= file_count
         if file_count:
@@ -524,7 +550,10 @@ def resolve_capture_artifacts(
                     format_name,
                     provider_id,
                     f"{role}/{member.name}" if profiles else role,
-                    directory_file_count=directory_count,
+                    directory_file_count=(
+                        None if directory_members is None else len(directory_members)
+                    ),
+                    directory_members=directory_members,
                 )
             )
     return sources

@@ -5,13 +5,13 @@ import json
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 from pathlib import Path
 from typing import Annotated, Literal, cast
 
-from pydantic import AfterValidator, Field, JsonValue, TypeAdapter, ValidationError
+from pydantic import AfterValidator, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
-from flameox.canonical import unique_json_object
+from flameox.canonical import finite_json_float, unique_json_object
 from flameox.filesystem import read_regular_bytes
 from flameox.models import ContractModel
 from flameox.paths import normalized_relative_path
@@ -20,6 +20,12 @@ from flameox.runtime_errors import DomainError, ErrorCode
 _MAX_REQUEST_BYTES = 4 * 1024 * 1024
 WORKER_TRANSPORT: Literal["flameox.artifact-worker/v1"] = "flameox.artifact-worker/v1"
 WORKER_NATIVE_INPUT = "native-input"
+
+
+class WorkerExitCode(IntEnum):
+    SUCCESS = 0
+    FAILURE = 1
+    REJECTED_REQUEST = 2
 
 
 class WorkerOperationId(StrEnum):
@@ -75,6 +81,8 @@ class TypedWorkerFailure(ContractModel):
 
 
 class WorkerSucceeded(ContractModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     transport: Literal["flameox.artifact-worker/v1"] = WORKER_TRANSPORT
     request_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     operation: WorkerOperationId
@@ -136,7 +144,13 @@ def decode_worker_envelope[T](raw: bytes, validate_json: Callable[[bytes], T]) -
     # Let the wire schema enforce its JSON syntax and nesting limits before checking
     # the original object members, which its typed result no longer distinguishes.
     envelope = validate_json(raw)
-    json.loads(raw, object_pairs_hook=unique_json_object, parse_int=str)
+    json.loads(
+        raw,
+        object_pairs_hook=unique_json_object,
+        parse_int=str,
+        parse_float=finite_json_float,
+        parse_constant=finite_json_float,
+    )
     return envelope
 
 
@@ -152,14 +166,14 @@ def run_typed_worker[RequestT, ResponseT](
         raw = read_regular_bytes(arguments.request, max_bytes=_MAX_REQUEST_BYTES)
         envelope = decode_worker_envelope(raw, WorkerRequestEnvelope.model_validate_json)
     except (OSError, ValueError, RecursionError):
-        return 2
+        return WorkerExitCode.REJECTED_REQUEST
     if envelope.operation is not application.definition.operation:
-        return 2
+        return WorkerExitCode.REJECTED_REQUEST
     if envelope.implementation != application.definition.implementation:
-        return 2
+        return WorkerExitCode.REJECTED_REQUEST
     outgoing = _execute_request(application, envelope, arguments.request.parent)
     _write_typed_response(arguments.response, outgoing)
-    return int(isinstance(outgoing, WorkerFailed))
+    return WorkerExitCode.FAILURE if isinstance(outgoing, WorkerFailed) else WorkerExitCode.SUCCESS
 
 
 def _execute_request[RequestT, ResponseT](
@@ -215,6 +229,8 @@ def _failure_kind(code: ErrorCode) -> WorkerFailureKind:
         return WorkerFailureKind.ROW_OR_OUTPUT_LIMIT
     if code is ErrorCode.INVALID_INPUT:
         return WorkerFailureKind.INVALID_REQUEST
+    if code is ErrorCode.MISSING_OR_CHANGED_INPUT:
+        return WorkerFailureKind.INPUT_UNAVAILABLE
     if code is ErrorCode.UNSUPPORTED_FORMAT:
         return WorkerFailureKind.PROVIDER_INCOMPATIBLE
     if code is ErrorCode.INTERNAL_FAILURE:

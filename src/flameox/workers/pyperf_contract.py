@@ -5,11 +5,12 @@ from typing import Annotated, Literal
 from pydantic import Field, JsonValue, TypeAdapter
 
 from flameox.models import ContractModel
+from flameox.workers.input_file import WorkerInputFile
 from flameox.workers.protocol import WorkerDefinition, WorkerOperationId
 
 
 class PyperfWorkerRequest(ContractModel):
-    artifact_path: str = Field(min_length=1, max_length=4_096)
+    source: WorkerInputFile
     max_rows: Annotated[int, Field(gt=0, le=100_000)]
     projection: Literal["samples", "series"] = "samples"
     input_dimension: str | None = Field(default=None, min_length=1, max_length=120)
@@ -32,5 +33,5 @@ PYPERF_WORKER = WorkerDefinition(
     request=TypeAdapter(PyperfWorkerRequest),
     response=TypeAdapter(PyperfWorkerResult),
     name="pyperf",
-    implementation="flameox.workers.pyperf/v2",
+    implementation="flameox.workers.pyperf/v3",
 )

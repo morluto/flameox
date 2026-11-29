@@ -23,6 +23,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.process, pytest.mark.serial]
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("cwd_name", ["nested", f"left{os.pathsep}right"])
 @pytest.mark.parametrize(
     "token",
     [
@@ -36,22 +37,25 @@ pytestmark = [pytest.mark.integration, pytest.mark.process, pytest.mark.serial]
 async def test_broker_executes_the_bound_executable_without_repeating_path_search(
     tmp_path: Path,
     token: str,
+    cwd_name: str,
 ) -> None:
-    executable = tmp_path / "bin" / (f"{token}.exe" if os.name == "nt" else token)
+    cwd = tmp_path / cwd_name
+    cwd.mkdir()
+    executable = cwd / "bin" / (f"{token}.exe" if os.name == "nt" else token)
     executable.parent.mkdir()
     try:
         executable.symlink_to(sys.executable)
     except OSError:
         pytest.skip("creating an executable symlink is unavailable on this host")
     if os.name == "posix":
-        shadow = tmp_path / token
+        shadow = cwd / token
         shadow.write_text("#!/bin/sh\necho cwd executable\n")
         shadow.chmod(0o755)
     binding = ExecutableResolver().resolve(
         ExecutableResolutionRequest(
             token=token,
-            cwd=tmp_path,
-            environment={"PATH": "bin"},
+            cwd=cwd,
+            environment={"PATH": os.pathsep.join(("missing", "bin"))},
             policy=ExecutableTrustPolicy.TRUSTED_HOST_TOOL,
         )
     )
@@ -60,15 +64,16 @@ async def test_broker_executes_the_bound_executable_without_repeating_path_searc
         ExecutionRequest(
             argv=(token, "-c", "print('bound executable')"),
             executable_binding=binding,
-            cwd=tmp_path,
+            cwd=cwd,
             environment_allowlist=(),
             environment_overrides={"PATH": ""},
-            allowed_working_roots=(tmp_path,),
+            allowed_working_roots=(cwd,),
         )
     )
 
     assert outcome.stdout == b"bound executable\n"
     assert outcome.executable_binding == binding
+    assert binding.matched_path_entry == (cwd / "bin").resolve()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX executable and filesystem timestamps")
@@ -252,25 +257,79 @@ async def test_executable_symlink_loops_return_typed_failures_before_launch(tmp_
 
 
 @pytest.mark.anyio
-@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink fixture")
-@pytest.mark.parametrize("boundary", ["cwd", "allowed_root"])
-async def test_working_directory_symlink_loops_return_typed_failures(
-    tmp_path: Path, boundary: str
+@pytest.mark.skipif(os.name != "posix", reason="POSIX path traversal semantics")
+@pytest.mark.parametrize("boundary", ["capture", "broker_cwd", "broker_root", "resolver"])
+@pytest.mark.parametrize("obstruction", ["loop", "file", "missing"])
+async def test_working_directories_require_native_traversal(
+    tmp_path: Path, boundary: str, obstruction: str
 ) -> None:
-    loop = tmp_path / "loop"
-    loop.symlink_to(loop)
-    binding = ExecutableResolver().require_host_tool(sys.executable, cwd=tmp_path)
-    with pytest.raises(DomainError) as failure:
-        await SubprocessBroker().run(
-            ExecutionRequest(
-                argv=(sys.executable, "-c", "raise SystemExit('must not launch')"),
-                executable_binding=binding,
-                cwd=loop if boundary == "cwd" else tmp_path,
-                allowed_working_roots=(loop if boundary == "allowed_root" else tmp_path,),
+    from flameox.runtime import AnalysisRuntime
+    from flameox.runtime_contracts import CaptureTarget, RuntimeFailure
+
+    entry = tmp_path / "entry"
+    if obstruction == "loop":
+        entry.symlink_to(entry)
+    elif obstruction == "file":
+        entry.touch()
+    invalid = entry / ".."
+    marker = tmp_path / "launched"
+    argv = (sys.executable, "-c", "from pathlib import Path; Path('launched').touch()")
+    resolver = ExecutableResolver()
+    if boundary == "capture":
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+        try:
+            with pytest.raises(RuntimeFailure) as admission:
+                await runtime.capture_and_analyze(
+                    CaptureTarget(argv=list(argv), cwd=str(invalid), provider_id="direct"),
+                    "preview_artifact",
+                )
+        finally:
+            runtime.close()
+        assert admission.value.code == "INVALID_INPUT"
+    elif boundary == "resolver":
+        with pytest.raises(DomainError) as resolution:
+            resolver.require_host_tool(sys.executable, cwd=invalid)
+        assert resolution.value.code is ErrorCode.EXECUTION_FAILURE
+    else:
+        binding = resolver.require_host_tool(sys.executable, cwd=tmp_path)
+        with pytest.raises(DomainError) as execution:
+            await SubprocessBroker().run(
+                ExecutionRequest(
+                    argv=argv,
+                    executable_binding=binding,
+                    cwd=invalid if boundary == "broker_cwd" else tmp_path,
+                    allowed_working_roots=(invalid if boundary == "broker_root" else tmp_path,),
+                )
             )
+        assert execution.value.code is ErrorCode.INVALID_INPUT
+        assert str(tmp_path) not in execution.value.message
+    assert not marker.exists()
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="POSIX path traversal semantics")
+async def test_capture_cwd_can_traverse_a_directory_symlink_before_parent(tmp_path: Path) -> None:
+    from flameox.runtime import AnalysisRuntime
+    from flameox.runtime_contracts import CaptureTarget
+
+    physical = tmp_path / "physical"
+    leaf = physical / "child"
+    leaf.mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(leaf, target_is_directory=True)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        result = await runtime.capture_and_analyze(
+            CaptureTarget(
+                argv=[sys.executable, "-c", "from pathlib import Path; print(Path.cwd().name)"],
+                cwd=str(link / ".."),
+                provider_id="direct",
+            ),
+            "preview_artifact",
         )
-    assert failure.value.code is ErrorCode.INVALID_INPUT
-    assert str(tmp_path) not in failure.value.message
+    finally:
+        runtime.close()
+    assert [row["text"] for row in result["blocks"][1]["rows"]] == ["physical"]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="FIFOs require POSIX")
