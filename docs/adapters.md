@@ -183,6 +183,7 @@ perf script, Nsight Systems export, and xctrace export read verified private cop
 admitted native inputs. Conversion outputs become reusable only after the staged input is
 rechecked. Reuse takes a verified snapshot of the cached output. When an admitted output has
 changed or disappeared, the runtime discards it and rebuilds the conversion from native input.
+The cache key binds source kind, the working directory, converter identity, and decoder ceilings.
 Direct Nsight Systems Parquet analysis also uses a verified private directory
 because its table readers seek.
 

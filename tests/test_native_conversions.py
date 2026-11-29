@@ -345,3 +345,52 @@ def test_warm_conversion_rebuilds_a_changed_output(
             assert not artifact.exists()
         finally:
             runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Uses a local converter executable")
+@pytest.mark.parametrize("different_kind", [False, True], ids=["working-directory", "input-kind"])
+@settings(max_examples=4, deadline=None)
+@given(tag=st.text(alphabet="abcdef", min_size=1, max_size=6))
+def test_conversion_reuse_distinguishes_its_input_context(different_kind: bool, tag: str) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        tool = root / "xcrun"
+        tool.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            "source = Path(sys.argv[sys.argv.index('--input')+1])\n"
+            f"label = ('directory' if source.is_dir() else 'file') if {different_kind!r} "
+            "else Path.cwd().name\n"
+            "output = Path(sys.argv[sys.argv.index('--output')+1])\n"
+            "output.write_text('<trace><run label=\"' + label + '\"/></trace>')\n"
+        )
+        tool.chmod(0o755)
+        if different_kind:
+            first, second = root / "file", root / "directory"
+            first.touch()
+            second.mkdir()
+            labels = ["file", "directory"]
+        else:
+            labels = [f"first-{tag}", f"second-{tag}"]
+            first, second = [root / label / "trace" for label in labels]
+            for source in (first, second):
+                source.parent.mkdir()
+                source.touch()
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])
+                results = [
+                    runtime.analyze(
+                        "summarize_trace", [PathSource(path=str(path), format="xctrace")], {}
+                    )
+                    for path in (first, second)
+                ]
+            assert results[0]["inputs"][0]["sha256"] == results[1]["inputs"][0]["sha256"]
+            assert [
+                result["blocks"][1]["rows"][0]["attributes"]["label"] for result in results
+            ] == labels
+        finally:
+            runtime.close()

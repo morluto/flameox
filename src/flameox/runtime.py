@@ -202,6 +202,18 @@ class _CachedConversion:
     output: NativeSource
 
 
+@dataclass(frozen=True, slots=True)
+class _ConversionKey:
+    source_sha256: str
+    source_is_directory: bool
+    working_directory: str
+    decoder: str
+    timeout_seconds: float
+    max_memory_bytes: int
+    max_output_bytes: int
+
+
+type _ScratchKey = tuple[str, str] | _ConversionKey
 type _ScratchArtifact = NativeSource | _CachedConversion
 
 
@@ -264,7 +276,7 @@ class AnalysisRuntime:
         self.analyses: OrderedDict[str, CachedAnalysis] = OrderedDict()
         self.projections: OrderedDict[str, tuple[ProviderAnalysis, int]] = OrderedDict()
         self.rescues: OrderedDict[tuple[str, str], RescueReceipt] = OrderedDict()
-        self.scratch_artifacts: OrderedDict[tuple[str, str], _ScratchArtifact] = OrderedDict()
+        self.scratch_artifacts: OrderedDict[_ScratchKey, _ScratchArtifact] = OrderedDict()
         self._protected_sources: set[Path] = set()
         self._capture_reservations: dict[Path, tuple[int, int]] = {}
         self._request_lock = anyio.Lock()
@@ -424,7 +436,7 @@ class AnalysisRuntime:
         else:
             path.unlink(missing_ok=True)
 
-    def _retain_conversion(self, key: tuple[str, str], path: Path, output: NativeSource) -> None:
+    def _retain_conversion(self, key: _ConversionKey, path: Path, output: NativeSource) -> None:
         self.scratch_artifacts[key] = _CachedConversion(path, output)
         self.scratch_artifacts.move_to_end(key)
         try:
@@ -504,9 +516,7 @@ class AnalysisRuntime:
         finally:
             self._protected_sources = protected
 
-    def _discard_unretained_scratch(
-        self, previous: Mapping[tuple[str, str], _ScratchArtifact]
-    ) -> None:
+    def _discard_unretained_scratch(self, previous: Mapping[_ScratchKey, _ScratchArtifact]) -> None:
         for key, entry in tuple(self.scratch_artifacts.items()):
             if previous.get(key) != entry and not self._analysis_retains_scratch(entry.path):
                 self._remove_scratch_artifact(self.scratch_artifacts.pop(key).path)
@@ -2722,11 +2732,15 @@ class AnalysisRuntime:
     @staticmethod
     def _conversion_key(
         source: NativeSource, decoder: str, limits: RequestLimits
-    ) -> tuple[str, str]:
-        # A warm session must enforce the same decoder budgets as a cold request.
-        return (
-            source.sha256,
-            f"{decoder}:{limits.timeout_seconds}:{limits.max_memory_bytes}:{limits.max_output_bytes}",
+    ) -> _ConversionKey:
+        return _ConversionKey(
+            source_sha256=source.sha256,
+            source_is_directory=source.is_directory,
+            working_directory=str(source.path.parent),
+            decoder=decoder,
+            timeout_seconds=limits.timeout_seconds,
+            max_memory_bytes=limits.max_memory_bytes,
+            max_output_bytes=limits.max_output_bytes,
         )
 
     @contextmanager
@@ -2782,7 +2796,7 @@ class AnalysisRuntime:
         )
 
     def _reuse_conversion(
-        self, key: tuple[str, str], project: Callable[[Path], ProviderAnalysis]
+        self, key: _ConversionKey, project: Callable[[Path], ProviderAnalysis]
     ) -> ProviderAnalysis | None:
         cached = self.scratch_artifacts.get(key)
         if not isinstance(cached, _CachedConversion):
@@ -2815,6 +2829,7 @@ class AnalysisRuntime:
 
         if reused := self._reuse_conversion(key, project):
             return reused
+        cwd = Path(key.working_directory)
         conversion_root = self.scratch / "conversions"
         conversion_root.mkdir(exist_ok=True)
         with (
@@ -2833,9 +2848,9 @@ class AnalysisRuntime:
                     str(staged),
                 ),
                 executable_binding=binding,
-                cwd=source.path.parent,
+                cwd=cwd,
                 environment_allowlist=("PATH",),
-                allowed_working_roots=(source.path.parent,),
+                allowed_working_roots=(cwd,),
                 timeout_seconds=limits.timeout_seconds,
                 max_output_bytes=limits.max_output_bytes,
                 resource_policy=self._conversion_resource_policy(Path(writable), limits),
@@ -2908,6 +2923,7 @@ class AnalysisRuntime:
             )
         if reused := self._reuse_conversion(key, project):
             return reused
+        cwd = Path(key.working_directory)
 
         conversions = self.scratch / "conversions"
         conversions.mkdir(exist_ok=True)
@@ -2922,9 +2938,9 @@ class AnalysisRuntime:
                         *exporter.arguments(staged, conversion_root),
                     ),
                     executable_binding=binding,
-                    cwd=source.path.parent,
+                    cwd=cwd,
                     environment_allowlist=("PATH",),
-                    allowed_working_roots=(source.path.parent,),
+                    allowed_working_roots=(cwd,),
                     timeout_seconds=limits.timeout_seconds,
                     max_output_bytes=min(limits.max_output_bytes, 1024 * 1024),
                     resource_policy=self._conversion_resource_policy(conversion_root, limits),
