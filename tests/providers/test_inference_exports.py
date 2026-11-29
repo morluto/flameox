@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
-from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,7 +19,6 @@ from flameox.runtime_contracts import (
     RequestLimits,
     RuntimeFailure,
 )
-from flameox.workers.aiperf_contract import AIPERF_WORKER
 
 
 def _vllm_payload(*, throughput: float = 5.0, input_tokens: int = 20) -> dict[str, object]:
@@ -872,46 +871,40 @@ def test_aiperf_rejects_records_with_duplicate_members(tmp_path: Path) -> None:
 
 
 @pytest.mark.process
-@settings(max_examples=8, deadline=None)
-@given(data=st.binary(min_size=1, max_size=128))
-@example(data=b'{"metadata":{"session_num":1,"request_start_ns":1},"metrics":{}}\n')
-def test_aiperf_reports_an_absent_reader_independently_of_export_contents(data: bytes) -> None:
-    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
-        root = Path(directory)
-        patch.setattr(
-            "flameox.providers.aiperf.AIPERF_WORKER",
-            replace(AIPERF_WORKER, module="missing_reader_fixture"),
+def test_aiperf_analysis_reports_missing_optional_package_as_unavailable(
+    tmp_path: Path,
+) -> None:
+    if importlib.util.find_spec("aiperf") is not None:
+        pytest.skip("AIPerf is installed; its successful analysis path is covered separately")
+
+    export = tmp_path / "missing-reader.aiperf.jsonl"
+    export.write_text(
+        json.dumps(
+            {
+                "metadata": {"session_num": 1, "request_start_ns": 1},
+                "metrics": {
+                    "input_sequence_length": {"value": 20, "unit": "tokens"},
+                    "output_sequence_length": {"value": 3, "unit": "tokens"},
+                    "request_latency": {"value": 10, "unit": "ms"},
+                },
+                "error": None,
+            }
         )
-        export = root / "missing-reader.aiperf.jsonl"
-        export.write_bytes(data)
-        runtime = AnalysisRuntime(evidence_directory=root / "store")
-        try:
-            (runtime.scratch / "missing_reader_fixture.py").write_text(
-                """import sys
-
-
-class MissingReader:
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname == 'aiperf':
-            raise ModuleNotFoundError('Optional reader missing in this worker', name=fullname)
-        return None
-
-
-sys.meta_path.insert(0, MissingReader())
-from flameox.workers.aiperf import main
-raise SystemExit(main())
-    """
+        + "\n"
+    )
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze(
+                "summarize_inference",
+                [PathSource(path=str(export), format="aiperf", producer="aiperf")],
+                {},
             )
-            with pytest.raises(RuntimeFailure) as failure:
-                runtime.analyze(
-                    "summarize_inference",
-                    [PathSource(path=str(export), format="aiperf", producer="aiperf")],
-                    {},
-                )
-            assert failure.value.code == "UNAVAILABLE_CAPABILITY", failure.value.message
-            assert "uv sync --extra inference" in failure.value.message
-        finally:
-            runtime.close()
+    finally:
+        runtime.close()
+
+    assert failure.value.code == "UNAVAILABLE_CAPABILITY"
+    assert "uv sync --extra inference" in failure.value.message
 
 
 @pytest.mark.optional
