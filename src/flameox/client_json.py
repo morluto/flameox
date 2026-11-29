@@ -1,4 +1,4 @@
-"""Token-preserving edits to the OpenCode JSONC registration."""
+"""Token-preserving edits to JSON and JSONC client registrations."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ def _jsonc_skip_trivia(source: str, index: int) -> int:
         if source.startswith("/*", index):
             comment_end = source.find("*/", index + 2)
             if comment_end == -1:
-                raise SetupFailure("OpenCode configuration contains an unterminated comment.")
+                raise SetupFailure("Client configuration contains an unterminated comment.")
             index = comment_end + 2
             continue
         return index
@@ -53,13 +53,13 @@ def _jsonc_string_end(source: str, index: int) -> int:
             return index + 1
         else:
             index += 1
-    raise SetupFailure("OpenCode configuration contains an unterminated string.")
+    raise SetupFailure("Client configuration contains an unterminated string.")
 
 
 def _jsonc_value_end(source: str, index: int) -> int:
     index = _jsonc_skip_trivia(source, index)
     if index == len(source):
-        raise SetupFailure("OpenCode configuration ends before a value.")
+        raise SetupFailure("Client configuration ends before a value.")
     if source[index] in "\"'":
         return _jsonc_string_end(source, index)
     if source[index] not in "[{":
@@ -75,7 +75,7 @@ def _jsonc_value_end(source: str, index: int) -> int:
     while stack:
         index = _jsonc_skip_trivia(source, index)
         if index == len(source):
-            raise SetupFailure("OpenCode configuration ends before a value is complete.")
+            raise SetupFailure("Client configuration ends before a value is complete.")
         character = source[index]
         if character in "\"'":
             index = _jsonc_string_end(source, index)
@@ -92,7 +92,7 @@ def _jsonc_value_end(source: str, index: int) -> int:
 
 def _jsonc_object_properties(source: str, object_start: int) -> tuple[list[_JsoncProperty], int]:
     if object_start == len(source) or source[object_start] != "{":
-        raise SetupFailure("OpenCode configuration must contain a JSON object.")
+        raise SetupFailure("Client configuration must contain a JSON object.")
     properties: list[_JsoncProperty] = []
     index = _jsonc_skip_trivia(source, object_start + 1)
     while index < len(source) and source[index] != "}":
@@ -101,7 +101,7 @@ def _jsonc_object_properties(source: str, object_start: int) -> tuple[list[_Json
             key_end = _jsonc_string_end(source, index)
             key = json5.loads(source[index:key_end])
             if not isinstance(key, str):
-                raise SetupFailure("OpenCode configuration contains an invalid property name.")
+                raise SetupFailure("Client configuration contains an invalid property name.")
         else:
             key_end = index
             while (
@@ -115,7 +115,7 @@ def _jsonc_object_properties(source: str, object_start: int) -> tuple[list[_Json
             key = next(iter(json5.loads("{" + source[index:key_end] + ":null}")))
         index = _jsonc_skip_trivia(source, key_end)
         if index == len(source) or source[index] != ":":
-            raise SetupFailure("OpenCode configuration is missing a property separator.")
+            raise SetupFailure("Client configuration is missing a property separator.")
         value_start = _jsonc_skip_trivia(source, index + 1)
         value_end = _jsonc_value_end(source, value_start)
         index = _jsonc_skip_trivia(source, value_end)
@@ -128,7 +128,7 @@ def _jsonc_object_properties(source: str, object_start: int) -> tuple[list[_Json
         if index == len(source) or source[index] == "}":
             break
     if index == len(source) or source[index] != "}":
-        raise SetupFailure("OpenCode configuration contains an incomplete JSON object.")
+        raise SetupFailure("Client configuration contains an incomplete JSON object.")
     return properties, index
 
 

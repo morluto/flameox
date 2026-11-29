@@ -5,14 +5,22 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import json5
 import pytest
 import tomlkit
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from flameox import __version__
 from flameox.providers.environment import SetupFailure
-from flameox.setup import SetupClient, apply_client_setup, plan_client_setup
+from flameox.setup import (
+    SetupClient,
+    apply_client_setup,
+    plan_client_setup,
+    read_client_installations,
+)
 
 
 @pytest.mark.process
@@ -80,6 +88,26 @@ def test_json_launcher_lifecycle_preserves_neighbors_and_current_bytes(
     repeated = plan_client_setup([client], [], home=tmp_path)[0]
     assert apply_client_setup([repeated])[0].action == "already_current"
     assert repeated.content.encode() == path.read_bytes() == reformatted
+
+
+@settings(max_examples=20, deadline=None)
+@given(st.integers(1, 999999), st.integers(-600, 600))
+@example(1, 400)
+def test_setup_and_update_preserve_unrelated_json_tokens(mantissa: int, exponent: int) -> None:
+    with TemporaryDirectory() as directory:
+        home = Path(directory)
+        path = SetupClient.CURSOR.active_config_path(home)
+        path.parent.mkdir(parents=True)
+        neighbor = f'"scale" : {mantissa}.0000000000000000001e{exponent}'
+        path.write_text("{" + neighbor + ',"mcpServers":{}}')
+        apply_client_setup(plan_client_setup([SetupClient.CURSOR], [], home=home))
+        assert neighbor in path.read_text()
+        (installation,) = read_client_installations([SetupClient.CURSOR], home=home)
+        update = installation.plan_update("9.9.9")
+        apply_client_setup([update.setup])
+        assert neighbor in path.read_text()
+        (updated,) = read_client_installations([SetupClient.CURSOR], home=home)
+        assert updated.version == "9.9.9"
 
 
 @pytest.mark.parametrize("prefix", ["", "\ufeff"])

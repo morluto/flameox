@@ -19,11 +19,11 @@ from tomlkit.items import InlineTable
 
 from flameox import __version__
 from flameox.atomic import atomic_write_text
+from flameox.client_json import update_mcp_entry
 from flameox.command_binding import ExecutableResolver
 from flameox.execution import ExecutionRequest, SubprocessBroker
 from flameox.filesystem import BoundedFileSystem
 from flameox.installation import verify_releases
-from flameox.opencode_config import update_mcp_entry
 from flameox.providers.availability import MANAGED_PROVIDER_EXTRAS
 from flameox.providers.environment import (
     DEFAULT_PREPARATION_TIMEOUT_SECONDS,
@@ -177,8 +177,6 @@ class ClientInstallation:
         return str(Version(next(iter(self.requirement.specifier)).version))
 
     def plan_update(self, version: str) -> ClientUpdatePlan:
-        document = deepcopy(self.document)
-        entry = document[self.client.server_section]["flameox"]
         extras = f"[{','.join(sorted(self.requirement.extras))}]" if self.requirement.extras else ""
         requirement = f"flameox{extras}=={Version(version)}"
         updated = [*self.command_line]
@@ -189,16 +187,17 @@ class ClientInstallation:
         if action == "already_current":
             content = self.original
         elif self.client is SetupClient.CODEX:
-            args = entry["args"]
+            document = deepcopy(self.document)
+            args = document[self.client.server_section]["flameox"]["args"]
             args[5] = requirement
             content = tomlkit.dumps(document)
-        elif self.client is SetupClient.OPENCODE:
-            content = update_mcp_entry(
-                self.original, self.client.server_section, {"command": updated}
-            )
         else:
-            entry["args"] = updated[1:]
-            content = f"{json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True)}\n"
+            fields: dict[str, object] = (
+                {"command": updated}
+                if self.client is SetupClient.OPENCODE
+                else {"args": updated[1:]}
+            )
+            content = update_mcp_entry(self.original, self.client.server_section, fields)
         return ClientUpdatePlan(
             ClientSetupPlan(self.client, self.path, action, True, self.original, content),
             self.version,
@@ -357,11 +356,10 @@ def _json_plan(
     ):
         return source, source or "", "already_current"
     action: Literal["create", "update"] = "update" if existing is not None else "create"
-    section["flameox"] = {**existing, **entry} if isinstance(existing, dict) else entry
-    if client is SetupClient.OPENCODE and source is not None:
-        content = update_mcp_entry(source, section_name, entry)
+    if source is None:
+        content = json.dumps({section_name: {"flameox": entry}}, indent=2, sort_keys=True) + "\n"
     else:
-        content = f"{json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True)}\n"
+        content = update_mcp_entry(source, section_name, entry)
     return source, content, action
 
 
