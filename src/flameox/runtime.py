@@ -2230,10 +2230,16 @@ class AnalysisRuntime:
             observed = process.peak_rss_bytes
             unit = "bytes"
             recovery = "Adjust target.budget.max_memory_bytes only if the workload is trusted."
+        elif cause.value == "writable_file_limit_exceeded":
+            if resources is None or resources.observed_file_limit is None:
+                return None
+            configured = resources.observed_file_limit
+            unit = "files"
+            recovery = "Reduce the number of regular files produced in each writable root."
         elif cause.value == "writable_limit_exceeded":
             configured = limits.max_output_bytes
-            if resources is not None and resources.writable_root_growth_bytes:
-                observed = sum(resources.writable_root_growth_bytes.values())
+            if resources is not None:
+                observed = resources.triggering_writable_growth_bytes
             unit = "bytes"
             recovery = (
                 "Reduce capture artifacts or raise limits.max_output_bytes within the server "

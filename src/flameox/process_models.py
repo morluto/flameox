@@ -14,6 +14,8 @@ class ProcessCancellationCause(StrEnum):
     OUTPUT_LIMIT = "output_limit"
     IO_FAILURE = "io_failure"
     STORAGE_RESERVE_EXCEEDED = "storage_reserve_exceeded"
+    WRITABLE_FILE_LIMIT_EXCEEDED = "writable_file_limit_exceeded"
+    WRITABLE_SCAN_UNAVAILABLE = "writable_scan_unavailable"
     WRITABLE_LIMIT_EXCEEDED = "writable_limit_exceeded"
     MEMORY_LIMIT_EXCEEDED = "memory_limit_exceeded"
     PROCESS_ERROR = "process_error"
@@ -67,6 +69,8 @@ def process_returncode(termination: ProcessTermination) -> int | None:
 type ResourcePolicyCancellationCause = Literal[
     ProcessCancellationCause.STORAGE_RESERVE_EXCEEDED,
     ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED,
+    ProcessCancellationCause.WRITABLE_FILE_LIMIT_EXCEEDED,
+    ProcessCancellationCause.WRITABLE_SCAN_UNAVAILABLE,
     ProcessCancellationCause.MEMORY_LIMIT_EXCEEDED,
 ]
 
@@ -74,6 +78,8 @@ type ResourcePolicyCancellationCause = Literal[
 class RuntimeResourceSummary(ContractModel):
     sampling_interval_ms: Annotated[int, Field(gt=0)]
     minimum_free_bytes: Annotated[int, Field(ge=0)] | None = None
+    observed_file_limit: Annotated[int, Field(gt=0)] | None = None
+    triggering_writable_growth_bytes: Annotated[int, Field(ge=0)] | None = None
     staging_growth_bytes: Annotated[int, Field(ge=0)] | None = None
     writable_root_growth_bytes: dict[str, Annotated[int, Field(ge=0)]] = Field(default_factory=dict)
     peak_rss_bytes: Annotated[int, Field(ge=0)] | None = None

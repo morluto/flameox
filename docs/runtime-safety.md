@@ -50,7 +50,9 @@ periods and reader-settlement bounds remain finite; they are not workload budget
 Writable-root growth checks account for the pre-launch baseline and perform a final persistent-output
 check after process exit. The broker and session sample regular file sizes without charging
 static symlink targets. Staging growth excludes writable subtrees. Read failures make the broker
-measurement unavailable and prevent admission when session scratch usage cannot be established.
+measurement unavailable. A scan that encounters an extra regular file reports the configured
+file-count ceiling. A byte-limit termination retains the triggering growth sample. Read failures
+prevent admission when session scratch usage cannot be established.
 Enforcement is sampled, not an atomic filesystem snapshot or strict disk
 quota. RSS remains unavailable when the process exits without a sample.
 
