@@ -522,25 +522,27 @@ def test_listener_retains_declared_candidate_population_and_partial_timings(
     assert row["candidates"][0]["timings_ms"] == native_timings
     assert row["candidates"][0]["mean_ms"] == (None if truncated or missing_time else 2)
     assert result["coverage"]["complete"] is (not (extra or truncated or missing_time))
+    assert result["truncation"] is None
 
 
 def test_triton_listener_counts_cover_events_beyond_the_returned_population(tmp_path: Path) -> None:
     artifact = tmp_path / "triton.jsonl"
     event = {**_triton_event(), "cache_hit": True, "duration_ms": None}
-    artifact.write_text((json.dumps(event) + "\n") * 1_002)
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    artifact.write_text((json.dumps(event) + "\n") * 1_002 + '{"listener_unavailable":"offline"}\n')
+    limits = RequestLimits(max_rows=1_000)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store", limits=limits)
     try:
         first = runtime.analyze(
             "inspect_triton_autotune",
             [PathSource(path=str(artifact), format="triton")],
             {},
-            limits=RequestLimits(max_rows=1),
+            limits=limits,
         )
         second = runtime.analyze(
             "inspect_triton_autotune",
             [PathSource(path=str(artifact), format="triton")],
             {},
-            limits=RequestLimits(max_rows=1),
+            limits=limits,
             continuation=first["continuation"],
         )
     finally:
@@ -550,48 +552,67 @@ def test_triton_listener_counts_cover_events_beyond_the_returned_population(tmp_
         "cache_hit_count": 1_002,
     }
     assert second["blocks"][0] == first["blocks"][0]
-    assert first["coverage"] == {"rows_returned": 1, "rows_observed": 1_002, "complete": False}
+    assert first["coverage"] == {"rows_returned": 1_000, "rows_observed": 1_002, "complete": False}
+    assert first["truncation"] == {"reason": "row_limit", "next_offset": 1_000}
+    assert second["coverage"] == {"rows_returned": 1, "rows_observed": 1_002, "complete": False}
+    assert second["truncation"] == {"reason": "provider_limit", "next_offset": 1_001}
+    assert second["continuation"] is None
 
 
-@pytest.mark.parametrize(
-    "unusable_record",
-    ["{bad json}", json.dumps({"listener_unavailable": "Listener was unavailable"})],
+@settings(max_examples=20, deadline=None)
+@given(
+    reasons=st.lists(st.integers(0, 9), max_size=20), invalid=st.integers(0, 3), valid=st.booleans()
 )
-def test_triton_listener_retains_valid_selections_without_claiming_complete_coverage(
-    unusable_record: str,
+@example(reasons=[0, 0, 1, 2, 3, 4, 5], invalid=0, valid=True)
+@example(reasons=[0, 0, 1, 2, 3, 4, 5], invalid=1, valid=False)
+@example(reasons=[], invalid=1, valid=True)
+@example(reasons=[], invalid=0, valid=False)
+def test_listener_reports_all_source_gaps_with_bounded_reason_examples(
+    reasons: list[int], invalid: int, valid: bool
 ) -> None:
-    result = _inspect_listener(json.dumps(_triton_event()), unusable_record)
-    assert result["blocks"][0]["values"] == {"selection_count": 1, "cache_hit_count": 0}
-    assert result["blocks"][1]["rows"][0]["function_name"] == "workload.kernel"
-    assert result["coverage"] == {"rows_returned": 1, "rows_observed": 1, "complete": False}
-    assert result["continuation"] is None
-    assert result["limitations"]
-
-
-@pytest.mark.parametrize(
-    ("native", "expected_code"),
-    [
-        ("{bad json}\n", "DECODE_FAILURE"),
-        (json.dumps({"listener_unavailable": "Listener was unavailable"}), "UNSUPPORTED_FORMAT"),
-        ("", "UNSUPPORTED_FORMAT"),
-    ],
-)
-def test_triton_listener_without_usable_selections_reports_typed_failure(
-    tmp_path: Path, native: str, expected_code: str
-) -> None:
-    artifact = tmp_path / "triton.jsonl"
-    artifact.write_text(native)
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(
-                "inspect_triton_autotune", [PathSource(path=str(artifact), format="triton")], {}
-            )
-        assert failure.value.code == expected_code
-        assert "no usable autotune selections" in failure.value.message
-        assert artifact.read_text() == native
-    finally:
-        runtime.close()
+    messages = [f"listener reason {reason}" for reason in reasons]
+    records = [json.dumps({"listener_unavailable": message}) for message in messages]
+    records.extend(["{bad json}"] * invalid)
+    if valid:
+        records.append(json.dumps(_triton_event()))
+    native = "\n".join(records)
+    with TemporaryDirectory() as directory:
+        artifact = Path(directory) / "triton.jsonl"
+        artifact.write_text(native)
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        sources = [PathSource(path=str(artifact), format="triton")]
+        try:
+            if valid:
+                result = runtime.analyze("inspect_triton_autotune", sources, {})
+                assert result["blocks"][0]["values"] == {"selection_count": 1, "cache_hit_count": 0}
+                assert result["blocks"][1]["rows"][0]["function_name"] == "workload.kernel"
+                assert result["coverage"] == {
+                    "rows_returned": 1,
+                    "rows_observed": 1,
+                    "complete": not (reasons or invalid),
+                }
+                assert result["continuation"] is None and result["truncation"] is None
+                limitations = result["limitations"]
+            else:
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("inspect_triton_autotune", sources, {})
+                assert failure.value.code == ("DECODE_FAILURE" if invalid else "UNSUPPORTED_FORMAT")
+                assert "no usable autotune selections" in failure.value.message
+                assert failure.value.details["unavailable_event_count"] == len(reasons)
+                assert failure.value.details["invalid_event_count"] == invalid
+                limitations = failure.value.details["limitations"]
+            assert artifact.read_text() == native
+        finally:
+            runtime.close()
+    assert [msg for msg in limitations if msg.startswith("listener reason")] == list(
+        dict.fromkeys(messages)
+    )[:4]
+    if reasons:
+        assert (
+            f"{len(reasons)} event(s) reported unavailable Triton listener evidence." in limitations
+        )
+    if invalid:
+        assert f"{invalid} invalid Triton event(s) were omitted." in limitations
 
 
 @pytest.mark.parametrize(

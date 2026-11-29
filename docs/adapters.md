@@ -106,6 +106,10 @@ Native heap samples can reference nodes absent from the exported call tree. Thos
 remain in the total counts and estimated bytes, with separate `unresolved_sample_count` and
 `unresolved_sampled_bytes` metrics, incomplete coverage, and an explicit attribution limitation.
 
+Triton listener summaries count all malformed or unavailable records and retain the first four
+distinct native unavailability messages. Unusable records and incomplete selections leave coverage
+incomplete. Truncation describes only selections withheld by a page or provider row limit.
+
 `inspect_triton_autotune` reads native `*.autotune.json` caches (`triton-cache`) emitted
 by Triton's `cache_results=True`, and listener events. Listener rows retain the reported candidate
 population, truncation flags, and nullable millisecond timings. A missing measurement or a
