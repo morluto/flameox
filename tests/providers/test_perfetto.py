@@ -126,6 +126,7 @@ def test_chrome_trace_projects_native_perfetto_evidence(tmp_path: Path) -> None:
         "event_loop",
     ]
     assert summary_rows[2]["input_shapes"] == "[2, 3]"
+    assert summary_rows[2]["input_shapes_status"] == "text"
     assert summary_rows[2]["filename"] == "model.py"
     assert summary_rows[2]["line"] == 42
     assert call_graph["blocks"][1]["rows"] == [
@@ -179,12 +180,13 @@ def test_projection_counts_and_window_membership_precede_pagination(
             json.dumps(
                 {
                     "traceEvents": [
-                        event("ends-at-start", origin - 2, 2),
+                        event("ends-at-start", origin - 2, 2) | {"args": {"Input Dims": [[], []]}},
                         event("left-instant", origin, 0),
                         event("right-instant", origin + 1, 0),
                         *[event("ATEN::other", origin + 2 + i * 2, 1) for i in range(others)],
                         *[
-                            event(f"aten::{i}", origin + 2 + (others + i) * 2, 1)
+                            event(f"shape-{i}", origin + 2 + (others + i) * 2, 1)
+                            | {"args": {"Input Dims": [[], [i, origin], *([[]] * (i % 3))]}}
                             for i in range(matches)
                         ],
                     ]
@@ -210,6 +212,11 @@ def test_projection_counts_and_window_membership_precede_pagination(
             )
         finally:
             runtime.close()
+    empty_arrays = summary["blocks"][1]["rows"][0]
+    assert (empty_arrays["input_shapes"], empty_arrays["input_shapes_status"]) == (
+        None,
+        "unavailable",
+    )
     positive = 1 + others + matches
     assert (
         summary["blocks"][0]["values"]["slice_count"]
@@ -226,6 +233,9 @@ def test_projection_counts_and_window_membership_precede_pagination(
         "complete": matches <= 3,
     }
     assert [r["name"] for r in torch["blocks"][1]["rows"]] == [
-        f"aten::{i}" for i in range(min(matches, 3))
+        f"shape-{i}" for i in range(min(matches, 3))
     ]
+    for row in torch["blocks"][1]["rows"]:
+        assert row["input_shapes"] is None
+        assert row["input_shapes_status"] == "indexed_only"
     assert [r["name"] for r in window["blocks"][1]["rows"]] == ["left-instant"]

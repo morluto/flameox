@@ -8,9 +8,9 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, BinaryIO
 
-import ijson
 from ijson.common import ObjectBuilder
 
+from flameox.adapters.json_events import checked_json_events
 from flameox.filesystem import open_binary
 
 type Event = tuple[str, Any]
@@ -40,9 +40,9 @@ def _array_rows(events: Iterator[Event]) -> Iterator[dict[str, Any]]:
         yield value if isinstance(value, dict) else {"value": value}
 
 
-def _number_events(stream: BinaryIO) -> Iterator[Event]:
+def _preview_events(stream: BinaryIO) -> Iterator[Event]:
     # The float-mode backend also restricts integer tokens to machine width.
-    for event, value in ijson.basic_parse(stream):
+    for event, value in checked_json_events(stream):
         if isinstance(value, Decimal):
             value = float(value)
             if not math.isfinite(value):
@@ -53,7 +53,7 @@ def _number_events(stream: BinaryIO) -> Iterator[Event]:
 def iter_json_rows(path: Path) -> Iterator[dict[str, Any]]:
     """Stream array elements, object sections, or a scalar root in document order."""
     with open_binary(path) as stream:
-        events = _number_events(stream)
+        events = _preview_events(stream)
         first = next(events)
         if first[0] == "start_array":
             yield from _array_rows(events)

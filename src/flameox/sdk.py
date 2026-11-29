@@ -3,14 +3,14 @@ from __future__ import annotations
 import contextvars
 import json
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from flameox.adapters.torch_benchmark import TorchBenchmarkOptions, parse_torch_benchmark_options
 from flameox.atomic import atomic_write_json
 from flameox.benchmark_samples import (
     BenchmarkDevice,
@@ -23,6 +23,10 @@ from flameox.observations import (
     bounded_observation_value,
     validate_observation_label,
 )
+
+if TYPE_CHECKING:
+    from flameox.runtime_contracts import TorchBenchmarkRuntimeArguments
+
 
 _PHASE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "flameox_phase",
@@ -99,6 +103,7 @@ def torch_benchmark(
 
     Setup, lazy initialization, and correctness checks belong to the workload before this call.
     The optional CUDA-event series is deliberately a separately named device metric.
+    Processes sharing a capture append their completed series to one benchmark document.
     """
 
     if not callable(operation):
@@ -163,13 +168,15 @@ def torch_benchmark(
     )
 
 
-def _torch_benchmark_config() -> TorchBenchmarkOptions:
+def _torch_benchmark_config() -> TorchBenchmarkRuntimeArguments:
+    from flameox.runtime_contracts import TorchBenchmarkRuntimeArguments
+
     raw = os.environ.get(_TORCH_BENCHMARK_CONFIG)
     if raw is None:
         raise RuntimeError("torch_benchmark() requires Flameox benchmark capture configuration")
     try:
-        return parse_torch_benchmark_options(json.loads(raw))
-    except (json.JSONDecodeError, ValueError) as exc:
+        return TorchBenchmarkRuntimeArguments.model_validate(json.loads(raw), strict=True)
+    except ValueError as exc:
         raise RuntimeError("Flameox torch.benchmark configuration is invalid") from exc
 
 
@@ -228,13 +235,33 @@ def _cuda_event_samples(
     return device, tuple(samples)
 
 
+@contextmanager
+def _benchmark_output_lock(output: Path) -> Iterator[None]:
+    # Atomic publication replaces the output inode. Keep a stable lock in request scratch.
+    output.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = output.with_name(f".{output.name}.lock")
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
 def _append_torch_benchmark_document(
     output: Path,
     *,
     producer_version: str,
     benchmarks: tuple[BenchmarkSeries, ...],
 ) -> None:
-    with _WRITE_LOCK:
+    with _benchmark_output_lock(output):
         if output.exists():
             try:
                 existing = BenchmarkSamplesV1.model_validate_json(
@@ -269,16 +296,25 @@ class TorchProfilerSession:
     """Narrow scheduled-profiler handle exposed to an approved workload."""
 
     def __init__(self, profile: Any, torch: Any) -> None:
-        self._profile = profile
+        self._profile: Any | None = profile
         self._torch = torch
+
+    def _close(self) -> None:
+        self._profile = None
+
+    def _active_profile(self) -> Any:
+        if self._profile is None:
+            raise RuntimeError("torch profiler session is closed")
+        return self._profile
 
     def step(self) -> None:
         """Advance one declared workload step in the configured schedule."""
-        self._profile.step()
+        self._active_profile().step()
 
     @contextmanager
     def phase(self, name: str) -> Iterator[None]:
         """Emit both a semantic phase and a trace-visible record-function range."""
+        self._active_profile()
         with ExitStack() as stack:
             stack.enter_context(phase(name))
             stack.enter_context(self._torch.profiler.record_function(f"flameox.phase:{name}"))
@@ -307,12 +343,13 @@ def torch_profiler() -> Iterator[TorchProfilerSession]:
     selected_activities = []
     if "cpu" in activities:
         selected_activities.append(torch.profiler.ProfilerActivity.CPU)
-    if "cuda" in activities and not torch.cuda.is_available():
-        raise RuntimeError("the Flameox capture request requires CUDA, but CUDA is unavailable")
-    if "cuda" in activities:
-        selected_activities.append(torch.profiler.ProfilerActivity.CUDA)
-    if "cuda_if_available" in activities and torch.cuda.is_available():
-        selected_activities.append(torch.profiler.ProfilerActivity.CUDA)
+    if "cuda" in activities or "cuda_if_available" in activities:
+        if torch.cuda.is_available():
+            selected_activities.append(torch.profiler.ProfilerActivity.CUDA)
+        elif "cuda" in activities:
+            raise RuntimeError("the Flameox capture request requires CUDA, but CUDA is unavailable")
+        elif not selected_activities:
+            selected_activities.append(torch.profiler.ProfilerActivity.CPU)
     if not selected_activities:
         raise RuntimeError("no requested torch.profiler activity is available")
     output_root = Path(output_root_value)
@@ -346,8 +383,15 @@ def torch_profiler() -> Iterator[TorchProfilerSession]:
         with_modules=config.with_modules,
     )
     with profile:
-        yield TorchProfilerSession(profile, torch)
-    if cycle != cycle_count:
+        session = TorchProfilerSession(profile, torch)
+        try:
+            yield session
+        finally:
+            session._close()
+        # PyTorch can also export an unfinished recording when the context closes.
+        completed_cycles = cycle
+    if completed_cycles != cycle_count:
         raise RuntimeError(
-            f"torch.profiler emitted {cycle} of {cycle_count} requested trace cycles"
+            f"torch.profiler completed {completed_cycles} of {cycle_count} requested trace cycles. "
+            "Call session.step() after each scheduled workload step."
         )
