@@ -30,7 +30,7 @@ class CapturePlan:
 
 
 def capture_sequence(
-    experiment: ExperimentDesign | None, *, legacy_integer_seeds: bool = False
+    experiment: ExperimentDesign | None,
 ) -> tuple[tuple[int, int, ExperimentCase], ...]:
     if experiment is None:
         return ((1, 1, ExperimentCase(name="single")),)
@@ -40,7 +40,7 @@ def capture_sequence(
         seed = experiment.seed + block - 1
         # Random treats integer seeds with the same magnitude identically. Preserve the
         # historical nonnegative sequence and give negative seeds distinct seed material.
-        random.Random(str(seed) if seed < 0 and not legacy_integer_seeds else seed).shuffle(cases)
+        random.Random(str(seed) if seed < 0 else seed).shuffle(cases)
         for case in cases:
             sequence.append((len(sequence) + 1, block, case))
     return tuple(sequence)

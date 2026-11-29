@@ -8,10 +8,8 @@ from typing import Literal
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
-from pydantic import ValidationError
 
 from flameox.capture_plan import capture_sequence
-from flameox.evidence_models import CaptureRequest
 from flameox.experiments import experiment_blocks
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import CaptureTarget, ExperimentCase, ExperimentDesign, RequestLimits
@@ -37,53 +35,45 @@ def test_signed_block_seed_orders_are_reproducible_across_zero(labels: list[str]
 
 @pytest.mark.anyio
 @pytest.mark.process
-async def test_reader_accepts_only_complete_current_or_historical_experiment_orders(
-    tmp_path: Path,
-) -> None:
+async def test_signed_schedule_matches_workload_order_and_durable_receipts(tmp_path: Path) -> None:
+    order_file = tmp_path / "order.txt"
+    command = [
+        sys.executable,
+        "-c",
+        "import sys\nwith open(sys.argv[1], 'a') as log:\n    log.write(sys.argv[2])",
+        str(order_file),
+    ]
     design = ExperimentDesign(
-        cases=[ExperimentCase(name=name) for name in "ABCDE"],
+        cases=[ExperimentCase(name=name, argv=[*command, name]) for name in "ABCDE"],
         blocks=2,
         seed=-2,
         metric="wall_time_ns",
         estimand="mean_difference",
         practical_threshold=0,
     )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    store = tmp_path / "store"
+    runtime = AnalysisRuntime(evidence_directory=store)
     try:
         captured = await runtime.capture_and_analyze(
-            CaptureTarget(
-                argv=[sys.executable, "-c", "pass"], provider_id="direct", cwd=str(tmp_path)
-            ),
+            CaptureTarget(argv=command, provider_id="direct", cwd=str(tmp_path)),
             "preview_artifact",
             limits=RequestLimits(max_output_bytes=1024),
             experiment=design,
             preserve=True,
         )
-        request = runtime.read_evidence(captured["preserved"]["evidence_id"])["body"][
-            "capture_request"
-        ]
+        evidence_id = captured["preserved"]["evidence_id"]
     finally:
         runtime.close()
 
-    receipts = {(r["block"], r["case"]): r for r in request["executions"]}
-    for orders, valid in (
-        (("DABEC", "CEDBA"), True),
-        (("CBDEA", "CDEAB"), True),
-        (("DABEC", "CDEAB"), False),
-        (("CBDEA", "CEDBA"), False),
-        (("ABCDE", "ABCDE"), False),
-    ):
-        ordered = [
-            receipts[(block, case)] for block, cases in enumerate(orders, 1) for case in cases
+    assert order_file.read_text() == "DABECCEDBA"
+    reopened = AnalysisRuntime(evidence_directory=store)
+    try:
+        receipts = reopened.read_evidence(evidence_id)["body"]["capture_request"]["executions"]
+        assert [(r["block"], r["case"]) for r in receipts] == [
+            (block, case) for block, cases in enumerate(("DABEC", "CEDBA"), 1) for case in cases
         ]
-        document = {**request, "executions": ordered}
-        if valid:
-            assert [r.case for r in CaptureRequest.model_validate(document).executions] == list(
-                "".join(orders)
-            )
-        else:
-            with pytest.raises(ValidationError):
-                CaptureRequest.model_validate(document)
+    finally:
+        reopened.close()
 
 
 @given(

@@ -97,10 +97,6 @@ invalid nested request is repository corruption.
 Published capture executions carry terminal verdicts. Capture and oracle verdicts must agree
 with their process outcomes, required artifacts and retained failure reasons.
 
-Experiment receipts must follow the case and block order derived from the recorded design.
-Format 4 readers also recognize complete historical schedules produced with signed integer
-seeds. A capture must match one schedule across all of its blocks.
-
 The stored envelope adds `format_version` and `evidence_id`. The canonical manifest remains the
 local repository and CLI contract. The MCP `inspect_evidence` tool exposes a separate redacted
 projection inline so durable provenance is not confused with agent-visible metadata.
