@@ -694,6 +694,73 @@ async def test_broker_storage_samples_allow_other_loop_work(stage: str, size: in
 
 
 @pytest.mark.anyio
+async def test_cancel_joins_the_baseline_before_the_run_can_unwind(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    writable = root / "writable"
+    writable.mkdir()
+    sink = root / "console"
+    marker = root / "spawned"
+    loop = asyncio.get_running_loop()
+    sample_started = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    scope = anyio.CancelScope()
+    receipts: list[ProcessCancelledError] = []
+
+    def sample(
+        path: Path, *, max_files: int, exclude: tuple[Path, ...] = ()
+    ) -> int | TreeScanFailure:
+        if path == writable:
+            loop.call_soon_threadsafe(sample_started.set)
+            if not release.wait(3):
+                raise TimeoutError("test could not cancel the pending sample")
+            finished.set()
+        return bounded_tree_size(path, max_files=max_files, exclude=exclude)
+
+    job = request(
+        root,
+        "-c",
+        "from pathlib import Path; Path('spawned').touch()",
+        timeout_seconds=None,
+        output_directory=sink,
+        output_root=root,
+        resource_policy=ResourcePolicy(
+            filesystem_path=root,
+            writable_roots=(writable,),
+            maximum_writable_growth_bytes=1024,
+            minimum_free_bytes=0,
+        ),
+    )
+
+    async def execute() -> None:
+        with scope, pytest.raises(ProcessCancelledError) as cancelled:
+            await SubprocessBroker().run(job)
+        receipts.append(cancelled.value)
+
+    with pytest.MonkeyPatch.context() as patch, anyio.fail_after(7):
+        patch.setattr("flameox.execution.bounded_tree_size", sample)
+        async with anyio.create_task_group() as group:
+            group.start_soon(execute)
+            try:
+                await sample_started.wait()
+                scope.cancel()
+                await anyio.wait_all_tasks_blocked()
+                assert not finished.is_set()
+                assert not receipts
+                assert not sink.exists()
+            finally:
+                release.set()
+
+    assert finished.is_set()
+    assert len(receipts) == 1
+    assert receipts[0].process.cancellation_cause is ProcessCancellationCause.CALLER_CANCELLED
+    assert receipts[0].process.cleanup_complete
+    assert isinstance(receipts[0].process.termination, UnreportedProcessTermination)
+    assert not sink.exists()
+    assert not marker.exists()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("file_ceiling", [False, True], ids=["bytes", "files"])
 @settings(max_examples=4, deadline=None)
 @given(limit=st.integers(1, 8))
