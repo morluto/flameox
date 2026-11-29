@@ -6,16 +6,22 @@ import math
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from flameox.canonical import unique_json_object
 from flameox.runtime_errors import DomainError, ErrorCode
-from flameox.workers.otlp_contract import OtlpRow
+from flameox.workers.input_file import open_verified_worker_input
+from flameox.workers.otlp_contract import OtlpRow, OtlpWorkerInput
 
 
-def read_otlp(path: Path) -> Any:
-    payload = path.read_bytes()
+def read_otlp(source: OtlpWorkerInput) -> Any:
+    try:
+        with open_verified_worker_input(source) as stream:
+            payload = stream.read()
+    except DomainError as error:
+        raise DomainError(
+            error.code, "The OTLP artifact changed after source admission."
+        ) from error
     try:
         from google.protobuf import json_format  # type: ignore[import-untyped]
         from google.protobuf.message import DecodeError  # type: ignore[import-untyped]

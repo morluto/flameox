@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import secrets
 import shutil
 import sys
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar, cast
@@ -23,10 +24,14 @@ from flameox.executable_models import (
 from flameox.execution import ExecutionRequest, ResourcePolicy, SubprocessBroker
 from flameox.filesystem import BoundedFileSystem
 from flameox.process_models import process_exit_code
+from flameox.runtime_contracts import RuntimeFailure
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.source_files import NativeSource, copy_verified_file, sha256_file
 from flameox.workers.protocol import (
     TYPED_WORKER_RESPONSE,
+    WORKER_NATIVE_INPUT,
     WorkerDefinition,
+    WorkerExitCode,
     WorkerFailed,
     WorkerOutputFile,
     WorkerRequestEnvelope,
@@ -75,6 +80,95 @@ class IsolatedWorkerHarness:
         )
 
     @contextmanager
+    def run_staged_input_session(
+        self,
+        definition: WorkerDefinition[RequestT, ResponseT],
+        request: RequestT,
+        source: NativeSource,
+        *,
+        timeout_seconds: float | None = None,
+        maximum_rss_bytes: int | None = None,
+        maximum_writable_growth_bytes: int | None = None,
+    ) -> Iterator[tuple[ResponseT, Path]]:
+        """Keep verified input staging and worker outputs until the consumer finishes."""
+        if source.is_directory:
+            raise DomainError(ErrorCode.INVALID_INPUT, "The worker requires a native file.")
+        with self._job_scope(definition.name) as job_root:
+            if (
+                shutil.disk_usage(job_root).free - source.size_bytes
+                < self.runtime.minimum_free_bytes
+            ):
+                raise DomainError(
+                    ErrorCode.LIMIT_EXCEEDED, "Insufficient space to stage native input."
+                )
+            staged = job_root / WORKER_NATIVE_INPUT
+            copy_verified_file(source, staged)
+            if os.name == "posix":
+                staged.chmod(0o400)
+            response = self._execute_typed(
+                definition,
+                request,
+                job_root,
+                timeout_seconds=timeout_seconds,
+                maximum_rss_bytes=maximum_rss_bytes,
+                maximum_writable_growth_bytes=maximum_writable_growth_bytes,
+            )
+            try:
+                observed = sha256_file(staged, max_bytes=source.size_bytes)
+            except (OSError, RuntimeFailure) as error:
+                raise DomainError(
+                    ErrorCode.DECODE_FAILURE, "Reader modified its private native input."
+                ) from error
+            if observed != (source.sha256, source.size_bytes):
+                raise DomainError(
+                    ErrorCode.DECODE_FAILURE, "Reader modified its private native input."
+                )
+            yield response, job_root
+
+    @contextmanager
+    def _job_scope(self, name: str) -> Iterator[Path]:
+        job_root = self._job_root(name)
+        job_root.mkdir(parents=True, exist_ok=False)
+        try:
+            yield job_root
+        finally:
+            shutil.rmtree(job_root, ignore_errors=True)
+
+    def _execute_typed(
+        self,
+        definition: WorkerDefinition[RequestT, ResponseT],
+        request: RequestT,
+        job_root: Path,
+        *,
+        timeout_seconds: float | None,
+        maximum_rss_bytes: int | None,
+        maximum_writable_growth_bytes: int | None,
+    ) -> ResponseT:
+        request_path, response_path, request_id = self._prepare_request(
+            definition, request, job_root
+        )
+        outcome = self.broker.run_sync(
+            self._execution_request(
+                definition.module,
+                request_path,
+                response_path,
+                job_root,
+                timeout_seconds=(
+                    definition.timeout_seconds if timeout_seconds is None else timeout_seconds
+                ),
+                maximum_rss_bytes=maximum_rss_bytes,
+                maximum_writable_growth_bytes=maximum_writable_growth_bytes,
+            )
+        )
+        return self._load_typed_response(
+            process_exit_code(outcome.process.termination),
+            outcome.stderr,
+            response_path,
+            definition=definition,
+            request_id=request_id,
+        )
+
+    @contextmanager
     def run_typed_sync_session(
         self,
         definition: WorkerDefinition[RequestT, ResponseT],
@@ -85,35 +179,16 @@ class IsolatedWorkerHarness:
         maximum_writable_growth_bytes: int | None = None,
     ) -> Iterator[tuple[ResponseT, Path]]:
         """Run one closed typed protocol and retain staged outputs during consumption."""
-        job_root = self._job_root(definition.name)
-        job_root.mkdir(parents=True, exist_ok=False)
-        try:
-            request_path, response_path, request_id = self._prepare_request(
-                definition, request, job_root
-            )
-            outcome = self.broker.run_sync(
-                self._execution_request(
-                    definition.module,
-                    request_path,
-                    response_path,
-                    job_root,
-                    timeout_seconds=(
-                        definition.timeout_seconds if timeout_seconds is None else timeout_seconds
-                    ),
-                    maximum_rss_bytes=maximum_rss_bytes,
-                    maximum_writable_growth_bytes=maximum_writable_growth_bytes,
-                )
-            )
-            response = self._load_typed_response(
-                process_exit_code(outcome.process.termination),
-                outcome.stderr,
-                response_path,
-                definition=definition,
-                request_id=request_id,
+        with self._job_scope(definition.name) as job_root:
+            response = self._execute_typed(
+                definition,
+                request,
+                job_root,
+                timeout_seconds=timeout_seconds,
+                maximum_rss_bytes=maximum_rss_bytes,
+                maximum_writable_growth_bytes=maximum_writable_growth_bytes,
             )
             yield response, job_root
-        finally:
-            shutil.rmtree(job_root, ignore_errors=True)
 
     def run_typed_sync(
         self,
@@ -133,31 +208,44 @@ class IsolatedWorkerHarness:
         ) as (response, _job_root):
             return response
 
-    def validate_output_file(self, job_root: Path, output: WorkerOutputFile) -> Path:
-        """Open and identify one declared worker output through the trusted-root boundary."""
-        path = job_root / output.relative_path
+    @contextmanager
+    def open_verified_outputs(
+        self, job_root: Path, outputs: Sequence[WorkerOutputFile], *, max_bytes: int
+    ) -> Iterator[Mapping[str, io.BytesIO]]:
+        """Keep the exact verified bytes available for one bounded consumption scope."""
+        if sum(output.byte_length for output in outputs) > max_bytes:
+            raise DomainError(ErrorCode.LIMIT_EXCEEDED, "Worker outputs exceed the byte budget.")
+        if len({output.role for output in outputs}) != len(outputs):
+            raise DomainError(ErrorCode.DECODE_FAILURE, "Worker output roles must be unique.")
         filesystem = BoundedFileSystem((job_root,))
-        with filesystem.open_regular(
-            path,
-            max_bytes=output.byte_length,
-            require_single_link=True,
-        ) as descriptor:
-            metadata = os.fstat(descriptor)
-            digest = hashlib.sha256()
-            while chunk := os.read(descriptor, 1024 * 1024):
-                digest.update(chunk)
-        if metadata.st_size != output.byte_length:
-            raise DomainError(
-                ErrorCode.MISSING_OR_CHANGED_INPUT,
-                "Worker output size does not match its declaration.",
-            )
-        actual = sha256_id(digest.hexdigest())
-        if actual != output.sha256:
-            raise DomainError(
-                ErrorCode.MISSING_OR_CHANGED_INPUT,
-                "Worker output digest does not match its declaration.",
-            )
-        return path
+        with ExitStack() as scope:
+            snapshots: dict[str, io.BytesIO] = {}
+            for output in outputs:
+                snapshot = scope.enter_context(io.BytesIO())
+                with filesystem.open_regular(
+                    job_root / output.relative_path,
+                    max_bytes=output.byte_length,
+                    require_single_link=True,
+                ) as descriptor:
+                    remaining = output.byte_length
+                    digest = hashlib.sha256()
+                    while remaining and (chunk := os.read(descriptor, min(1024 * 1024, remaining))):
+                        digest.update(chunk)
+                        snapshot.write(chunk)
+                        remaining -= len(chunk)
+                    if remaining or os.read(descriptor, 1):
+                        raise DomainError(
+                            ErrorCode.MISSING_OR_CHANGED_INPUT,
+                            "Worker output size does not match its declaration.",
+                        )
+                if sha256_id(digest.hexdigest()) != output.sha256:
+                    raise DomainError(
+                        ErrorCode.MISSING_OR_CHANGED_INPUT,
+                        "Worker output digest does not match its declaration.",
+                    )
+                snapshot.seek(0)
+                snapshots[output.role] = snapshot
+            yield snapshots
 
     def _job_root(self, name: str) -> Path:
         return self.runtime.staging_root / "artifact-workers" / f"{name}-{secrets.token_hex(16)}"
@@ -237,7 +325,10 @@ class IsolatedWorkerHarness:
         definition: WorkerDefinition[RequestT, ResponseT],
         request_id: str,
     ) -> ResponseT:
-        if exit_code not in {0, 1} or not response_path.is_file():
+        if (
+            exit_code not in {WorkerExitCode.SUCCESS, WorkerExitCode.FAILURE}
+            or not response_path.is_file()
+        ):
             raise DomainError(
                 ErrorCode.DECODE_FAILURE,
                 f"{definition.name} worker transport failed before a trustworthy response.",
@@ -268,7 +359,7 @@ class IsolatedWorkerHarness:
                 f"{definition.name} worker response is bound to another request.",
             )
         if isinstance(envelope, WorkerSucceeded):
-            if exit_code != 0:
+            if exit_code != WorkerExitCode.SUCCESS:
                 raise DomainError(
                     ErrorCode.DECODE_FAILURE,
                     f"{definition.name} worker success envelope has a failure exit status.",
@@ -280,7 +371,7 @@ class IsolatedWorkerHarness:
                     ErrorCode.DECODE_FAILURE,
                     f"{definition.name} worker success payload violates its exact schema.",
                 ) from exc
-        if not isinstance(envelope, WorkerFailed) or exit_code != 1:
+        if not isinstance(envelope, WorkerFailed) or exit_code != WorkerExitCode.FAILURE:
             raise DomainError(
                 ErrorCode.DECODE_FAILURE,
                 f"{definition.name} worker failure envelope has an invalid exit status.",
