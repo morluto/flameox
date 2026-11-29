@@ -581,7 +581,8 @@ class AnalysisRuntime:
             validated = validated.model_copy(update={"source_root": str(resolved[0].path.parent)})
         if isinstance(validated, CpuHotspotArguments):
             validated.validate_formats(item.format for item in resolved)
-        identity = {
+        implementation = self._projection_runtime_identity(operation, resolved)
+        identity: dict[str, Any] = {
             "operation": operation,
             "inputs": [
                 {
@@ -596,8 +597,28 @@ class AnalysisRuntime:
             ],
             "arguments": validated.model_dump(mode="json"),
             "limits": selected_limits.model_dump(mode="json"),
-            "projection_implementation": self._projection_runtime_identity(operation, resolved),
+            "projection_implementation": implementation,
         }
+        projection_key = hashlib.sha256(canonical_bytes(identity)).hexdigest()
+
+        def project() -> ProviderAnalysis | None:
+            return self._provider_projection(
+                projection_key,
+                operation=operation,
+                sources=resolved,
+                arguments=validated.model_dump(mode="python"),
+                limits=selected_limits,
+            )
+
+        # SARIF resolves source paths against the live workspace. The same native
+        # report and filters can select different rows when a symlink changes.
+        provider_analysis = project() if isinstance(validated, StaticArguments) else None
+        if provider_analysis is not None:
+            population = hashlib.sha256(canonical_bytes(provider_analysis.blocks)).hexdigest()
+            identity = {
+                **identity,
+                "projection_implementation": {**implementation, "candidate_population": population},
+            }
         default_offset = validated.offset if isinstance(validated, PreviewArguments) else 0
         offset = analysis_offset(continuation, identity, default_offset)
         analysis_request = {**identity, "offset": offset}
@@ -621,14 +642,8 @@ class AnalysisRuntime:
         if cached := self.analyses.get(analysis_id):
             self.analyses.move_to_end(analysis_id)
             return self._copy_result(cached.result)
-        projection_key = hashlib.sha256(canonical_bytes(identity)).hexdigest()
-        provider_analysis = self._provider_projection(
-            projection_key,
-            operation=operation,
-            sources=resolved,
-            arguments=validated.model_dump(mode="python"),
-            limits=selected_limits,
-        )
+        if provider_analysis is None:
+            provider_analysis = project()
         if provider_analysis is None and spec.name != "preview_artifact":
             raise RuntimeFailure(
                 "UNSUPPORTED_FORMAT",
@@ -809,6 +824,10 @@ class AnalysisRuntime:
         self, operation: str, sources: Sequence[NativeSource]
     ) -> dict[str, str]:
         identity = {"flameox": __version__}
+        if operation in NSYS_OPERATIONS and any(
+            source.format in {"nsys-parquet", "nsys-rep"} for source in sources
+        ):
+            identity["nsys_table_order"] = "filename-v1"
         required_tools: list[tuple[str, NativeSource]] = []
         for source in sources:
             if source.format == "perf-data" and operation in {
@@ -2451,18 +2470,15 @@ class AnalysisRuntime:
                 for member in source.directory_members
             )
         elif source.format == "parquet":
-            from flameox.adapters.parquet import open_parquet, parquet_rows
+            from flameox.adapters.parquet import open_parquet
 
             # The Arrow reader seeks, so give it a verified private snapshot.
             self._prune_scratch(reserved_bytes=source.size_bytes, reserved_files=1)
             with tempfile.TemporaryDirectory(prefix="parquet-preview-", dir=self.scratch) as job:
                 snapshot = Path(job) / "input.parquet"
                 copy_verified_file(source, snapshot)
-                with (
-                    open_parquet(snapshot) as parquet,
-                    closing(parquet_rows(parquet, batch_size=256)) as rows,
-                ):
-                    yield rows
+                with open_parquet(snapshot, batch_size=256) as parquet:
+                    yield parquet.rows
         else:
             with (
                 source.open_verified() as stream,
