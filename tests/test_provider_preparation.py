@@ -8,13 +8,23 @@ from pathlib import Path
 
 import anyio
 import pytest
-from mcp import Client
+from mcp import Client, StdioServerParameters
+from mcp.client.session import ClientSession
+from mcp.client.stdio import stdio_client
 from mcp_types import TextContent
 
 from flameox import __version__
 from flameox.mcp.server import FlameoxServer
 from flameox.providers.environment import ProviderActivation, active_provider_status
 from flameox.providers.preparation import PY_SPY_VERSION
+
+
+def _install_metadata(root: Path, name: str, version: str, fields: list[str]) -> None:
+    info = root / f"{name}-{version}.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text(
+        "\n".join(["Metadata-Version: 2.3", f"Name: {name}", f"Version: {version}", *fields, ""])
+    )
 
 
 @pytest.mark.parametrize("advertised", [True, False])
@@ -27,21 +37,12 @@ def test_active_environment_requires_the_release_extra_and_matching_dependencies
     release_matches: bool,
     dependency: str | None,
 ) -> None:
-    def distribution(name: str, version: str, fields: list[str]) -> None:
-        info = tmp_path / f"{name}-{version}.dist-info"
-        info.mkdir()
-        (info / "METADATA").write_text(
-            "\n".join(
-                ["Metadata-Version: 2.3", f"Name: {name}", f"Version: {version}", *fields, ""]
-            )
-        )
-
     fields = ["Requires-Dist: flameox-test-dep>=1"]
     if advertised:
         fields.append("Provides-Extra: memory")
-    distribution("flameox", __version__ if release_matches else "0", fields)
+    _install_metadata(tmp_path, "flameox", __version__ if release_matches else "0", fields)
     if dependency:
-        distribution("flameox_test_dep", dependency, [])
+        _install_metadata(tmp_path, "flameox_test_dep", dependency, [])
     monkeypatch.syspath_prepend(str(tmp_path))
     assert importlib.metadata.distribution("flameox").version == (
         __version__ if release_matches else "0"
@@ -52,6 +53,46 @@ def test_active_environment_requires_the_release_extra_and_matching_dependencies
         else ("ready" if dependency == "1.0" else "restart_required")
     )
     assert active_provider_status(["memray"]) == expected
+
+
+@pytest.mark.e2e
+@pytest.mark.process
+@pytest.mark.skipif(os.name == "nt", reason="POSIX launcher fixture")
+def test_stdio_returns_conditional_reconnect_for_an_unadvertised_extra(tmp_path: Path) -> None:
+    _install_metadata(tmp_path, "flameox", __version__, ["Requires-Dist: anyio"])
+    uvx = tmp_path / "uvx"
+    uvx.write_text(
+        f"#!{sys.executable}\nimport sys\n"
+        f"assert 'flameox[memory]=={__version__}' in sys.argv and sys.argv[-1] == '--version'\n"
+        f"print({__version__!r})\n"
+    )
+    uvx.chmod(0o755)
+
+    async def exercise() -> None:
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "flameox", "mcp", "serve"],
+            cwd=tmp_path,
+            env={
+                "PATH": str(tmp_path) + os.pathsep + os.environ.get("PATH", ""),
+                "PYTHONPATH": str(tmp_path),
+                "FLAMEOX_DATA_DIR": str(tmp_path / "store"),
+            },
+        )
+        async with stdio_client(params) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            await session.list_tools()
+            result = await session.call_tool("prepare_providers", {"provider_ids": ["memray"]})
+            await session.validate_tool_result("prepare_providers", result)
+            assert not result.is_error
+            value = result.structured_content
+            assert value["activation_status"] == "unknown"
+            action = value["next_action"]
+            assert action["kind"] == "reconnect_mcp"
+            assert action["necessity"] == "conditional"
+            assert action["launcher"] == value["launcher"]
+
+    anyio.run(exercise)
 
 
 @pytest.mark.integration
