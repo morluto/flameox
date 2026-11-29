@@ -86,6 +86,12 @@ executed program and its forwarded `PATH`. The cache argument assumes collision-
 digests and unchanged dependencies of the invoked program. Generated tests exercise
 installation changes, symlink retargeting, and a `PATH` change after admission.
 
+The [converter inventory model](../tests/proofs/converter_inventory_bound.smt2) checks
+that file admission uses the same member count as the verified copy. The model assumes
+that a successful copy materializes exactly the admitted inventory and checks the regular
+file and empty-directory cases. The Nsight property pages multi-table directories and
+verifies reused output from a generated exporter without running it again.
+
 ## Evidence and limits
 
 Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with
