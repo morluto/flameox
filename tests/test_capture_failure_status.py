@@ -35,6 +35,7 @@ class ExitedBeforeCollectionBroker(SubprocessBroker):
         request: ExecutionRequest,
         *,
         on_started: Callable[[int], Awaitable[None]] | None = None,
+        on_cleanup: Callable[[bool], Awaitable[None]] | None = None,
     ) -> ExecutionOutcome:
         async def wait_for_exit(pid: int) -> None:
             if on_started is not None:
@@ -49,7 +50,7 @@ class ExitedBeforeCollectionBroker(SubprocessBroker):
                     await anyio.sleep(0.01)
             await anyio.sleep(0)
 
-        return await super().run(request, on_started=wait_for_exit)
+        return await super().run(request, on_started=wait_for_exit, on_cleanup=on_cleanup)
 
 
 @pytest.mark.process

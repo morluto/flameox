@@ -73,7 +73,9 @@ Artifact analysis and typed capture are separate contracts:
 
 An em dash means callers provide an explicit artifact path; it does not mean
 the format is unsupported. The offline inference readers omit prompts,
-generations, error text, endpoints, tools, payloads, and prefix-hash values.
+generations, error text, endpoints, tools, payloads, and prefix-hash values. The AIPerf worker
+verifies the complete native byte stream before returning a projection, even when the row limit
+leaves part of the export unparsed.
 
 Pstats ranks integer call counts at native precision. On recursive cProfile edges, total calls
 include every invocation and primitive calls exclude recursive re-entry. The standard-library
@@ -150,7 +152,7 @@ pytest’s final selection, so deselected tests do not appear as unexecuted. Eac
 report retains its collector identity and originating worker when recorded. xdist controller replays
 do not add another failure. Both pytest projections reject malformed collection or test-phase
 identities. Test phases must identify setup, call, or teardown and report passed, failed, skipped,
-or rerun. Older records may omit the worker ID. Passing tests and skipped tests are summarized in the metrics.
+or rerun. Subtest reports belong to the next enclosing phase for the same test and worker. A failed subtest makes that phase fail even if pytest reports it as passed. If recording ends before the enclosing report, the summary keeps the subtest failure or marks the phase incomplete. Captures made before subtest reports were labeled retain their original phase interpretation. Older records may omit the worker ID. Passing tests and skipped tests are summarized in the metrics.
 
 Native event readers bound each line before parsing: 64 KiB for pytest and 16 KiB for SDK
 observations. Observation imports share the SDK's label and value bounds: names and non-null phases
@@ -203,7 +205,11 @@ JSON safe-integer range. Fractional means use floating point. Lifecycle summarie
 across the trace. Resource, scope, and link rows consume only the inventory projection's row
 budget. The native OTLP decoder and both summaries still run within worker resource limits.
 Trace windows include instants at the start and exclude instants at the end. Positive-duration
-spans and slices match when their intervals overlap. Perfetto counts matching rows before paging.
+spans and slices match when their intervals overlap. Perfetto counts matching rows before paging. The worker
+verifies the length and digest of the native trace as it streams it to Trace Processor.
+Perfetto and AIPerf finish checking the admitted bytes when a decoder rejects a prefix.
+A size or digest mismatch reports changed input. A decoder error on verified bytes
+reports a decode failure.
 For PyTorch, `source_slice_count` counts all positive-duration slices and `pytorch_event_count`
 counts the subset matching the PyTorch selection. `Bytes` and `Allocation Bytes` are alternative
 spellings of a slice allocation. Matching values contribute one signed byte count. Conflicting
@@ -360,8 +366,9 @@ result identifies the omission.
 
 Benchmark sample and pyperf workers verify the admitted native bytes before returning results.
 The pyperf reader recognizes plain JSON and gzip suites from their bytes, including after
-preservation removes the original filename. The reader validates warmup values across the whole
-suite before applying the sample page or series projection.
+preservation removes the original filename. It finishes verifying admitted bytes before reporting
+a decoder failure. The reader validates warmup values across the whole suite before applying the
+sample page or series projection.
 
 Pyperf benchmark names must fit on one line without leading or trailing whitespace.
 Capture validates the name before starting the workload.
@@ -399,6 +406,7 @@ from the first page. SARIF continuations issued before candidate binding also re
 Nsight Systems rows preserve colliding native `table` columns under `value`; the outer `table`
 continues to identify the actual source table.
 
+The OTLP reader checks the admitted byte count and content digest before decoding the trace.
 OTLP nonfinite double attributes remain distinguishable from strings as tagged
 `{"type":"double","value":"NaN"}` (with `"Infinity"` or `"-Infinity"` for infinite values). Nested
 attributes use the same projection; native integer attributes retain exact values.
@@ -408,5 +416,8 @@ SARIF candidate coordinates index the native result within each run. Signed invo
 codes are preserved when all reported codes agree. An explicitly unsuccessful invocation or
 invalid `executionSuccessful` flag marks candidate coverage incomplete. A malformed invocation
 collection, entry, or exit code also marks coverage incomplete and withholds the aggregate exit status. Findings already
-present in the export remain available. Compute Sanitizer counts direct `record` children of `ComputeSanitizerOutput` and reports misplaced nested records as a limitation. It marks
-coverage incomplete when host-stack frames are omitted, separately from omitted record counts.
+present in the export remain available.
+
+Compute Sanitizer counts direct `record` children of `ComputeSanitizerOutput` and reports misplaced
+nested records as a limitation. Numeric validation also covers records and host-stack frames past
+the retention limits. Coverage is incomplete when either records or host-stack frames are omitted.
