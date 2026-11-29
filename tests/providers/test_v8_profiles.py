@@ -3,9 +3,11 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, Literal
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
@@ -14,6 +16,9 @@ from flameox.runtime_contracts import (
     RequestLimits,
     RuntimeFailure,
 )
+from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
+from flameox.workers.v8_profiles_contract import V8_PROFILE_WORKER, V8ProfileRequest
 
 
 @pytest.mark.process
@@ -628,7 +633,6 @@ def test_native_v8_tree_attributes_each_sample_to_its_call_path(
     data: st.DataObject, node_count: int
 ) -> None:
     from collections import Counter
-    from tempfile import TemporaryDirectory
 
     parents = [data.draw(st.integers(0, child - 1)) for child in range(1, node_count)]
     names = data.draw(
@@ -677,3 +681,52 @@ def test_native_v8_tree_attributes_each_sample_to_its_call_path(
         row["function"]: (row["self_value"], row["inclusive_value"])
         for row in result["blocks"][1]["rows"]
     } == {name: (self_counts[name], inclusive[name]) for name in names}
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("profile_kind", ["cpu", "heap"])
+@settings(max_examples=4, deadline=None)
+@given(
+    parents=st.lists(st.integers(0, 9), min_size=1, max_size=8),
+    samples=st.lists(st.integers(0, 9), min_size=2, max_size=10),
+)
+@example(parents=[0, 0, 1], samples=[3, 1])
+def test_v8_reader_enforces_node_and_sample_budgets_before_frame_aggregation(
+    profile_kind: Literal["cpu", "heap"], parents: list[int], samples: list[int]
+) -> None:
+    nodes: list[dict[str, Any]] = [
+        {"id": index + 1, "callFrame": {"functionName": "shared"}, "selfSize": 0, "children": []}
+        for index in range(len(parents) + 1)
+    ]
+    for child, parent in enumerate(parents, 1):
+        nodes[parent % child]["children"].append(
+            nodes[child]["id"] if profile_kind == "cpu" else nodes[child]
+        )
+    sampled_ids = [nodes[i % len(nodes)]["id"] for i in samples]
+    payload = (
+        {"nodes": nodes, "samples": sampled_ids}
+        if profile_kind == "cpu"
+        else {"head": nodes[0], "samples": [{"nodeId": i, "size": 1} for i in sampled_ids]}
+    )
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "profile.json"
+        path.write_text(json.dumps(payload))
+        harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
+        request = V8ProfileRequest(
+            profile_kind=profile_kind,
+            artifact_path=str(path),
+            artifact_id=hashlib.sha256(path.read_bytes()).hexdigest(),
+            max_nodes=len(nodes),
+            max_samples=len(samples),
+            max_rows=1,
+        )
+        result = harness.run_typed_sync(V8_PROFILE_WORKER, request)
+        assert (result.node_count, result.sample_count) == (len(nodes), len(samples))
+        assert result.frame_count == 1 and not result.truncated
+        for bound, count in (("max_nodes", len(nodes)), ("max_samples", len(samples))):
+            with pytest.raises(DomainError) as failure:
+                harness.run_typed_sync(
+                    V8_PROFILE_WORKER, request.validated_copy(update={bound: count - 1})
+                )
+            assert failure.value.code == ErrorCode.LIMIT_EXCEEDED
