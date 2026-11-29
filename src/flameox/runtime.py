@@ -2576,9 +2576,11 @@ class AnalysisRuntime:
                 and sources[0].format == "memray"
                 and operation in {"rank_allocation_hotspots", "rank_retained_memory"}
             ):
+                source = sources[0]
+                self._prune_scratch(reserved_bytes=source.size_bytes, reserved_files=1)
                 return self.memray.analyze(
                     operation,
-                    sources[0].path,
+                    source,
                     max_rows=max_rows,
                     max_input_bytes=limits.max_input_bytes,
                     max_output_bytes=limits.max_output_bytes,

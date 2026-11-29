@@ -164,6 +164,8 @@ empty kernel report.
 
 Memray attributes selected allocation records to their recorded Python frames. Selected records
 without a Python stack contribute to native byte totals and mark frame attribution incomplete.
+The native reader consumes a request-owned copy verified against the admitted size and digest.
+The copy stays available until verified worker outputs have been read.
 The metrics report both the number of these records and their bytes for the requested ranking.
 
 For coverage.py, `line_count` and `arc_count` count distinct line and branch-arc observations

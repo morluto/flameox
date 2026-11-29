@@ -81,10 +81,14 @@ def test_worker_success_requires_the_staged_input_to_remain_identical(
         )
         harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
         if revision == "unchanged":
-            assert harness.run_with_staged_input(worker_definition(), 1, source) == 1
+            with harness.run_staged_input_session(worker_definition(), 1, source) as (result, _):
+                assert result == 1
         else:
-            with pytest.raises(DomainError) as failure:
-                harness.run_with_staged_input(worker_definition(), 1, source)
+            with (
+                pytest.raises(DomainError) as failure,
+                harness.run_staged_input_session(worker_definition(), 1, source),
+            ):
+                pytest.fail("a changed staged input was admitted")
             assert failure.value.code is ErrorCode.DECODE_FAILURE
         assert path.read_bytes() == original
         assert not list((root / "artifact-workers").iterdir())

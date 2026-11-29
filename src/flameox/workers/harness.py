@@ -77,7 +77,8 @@ class IsolatedWorkerHarness:
             )
         )
 
-    def run_with_staged_input(
+    @contextmanager
+    def run_staged_input_session(
         self,
         definition: WorkerDefinition[RequestT, ResponseT],
         request: RequestT,
@@ -86,8 +87,8 @@ class IsolatedWorkerHarness:
         timeout_seconds: float | None = None,
         maximum_rss_bytes: int | None = None,
         maximum_writable_growth_bytes: int | None = None,
-    ) -> ResponseT:
-        """Run a path-based reader against a private verified copy of its input."""
+    ) -> Iterator[tuple[ResponseT, Path]]:
+        """Keep verified input staging and worker outputs until the consumer finishes."""
         if source.is_directory:
             raise DomainError(ErrorCode.INVALID_INPUT, "The worker requires a native file.")
         with self._job_scope(definition.name) as job_root:
@@ -120,7 +121,7 @@ class IsolatedWorkerHarness:
                 raise DomainError(
                     ErrorCode.DECODE_FAILURE, "Reader modified its private native input."
                 )
-            return response
+            yield response, job_root
 
     @contextmanager
     def _job_scope(self, name: str) -> Iterator[Path]:

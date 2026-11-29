@@ -22,6 +22,7 @@ from flameox.runtime_contracts import (
     PathSource,
     RequestLimits,
 )
+from flameox.source_files import NativeSource, sha256_file
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
 from flameox.workers.memray_contract import (
     MEMRAY_WORKER,
@@ -124,8 +125,9 @@ def test_memray_worker_emits_only_frames_referenced_by_bounded_measurements(
     with memray.Tracker(str(capture)):
         retained = [allocate() for allocate in allocators]
     assert len(retained) == 100
+    digest, size = sha256_file(capture)
+    source = NativeSource(capture, digest, size, "memray", None, "memory")
     request = MemrayWorkerRequest(
-        artifact_path=str(capture),
         metric="memory.high_watermark",
         limits=MemrayExtractionLimits(
             max_input_bytes=1 << 20,
@@ -137,13 +139,14 @@ def test_memray_worker_emits_only_frames_referenced_by_bounded_measurements(
         ),
     )
     harness = IsolatedWorkerHarness(WorkerRuntimeConfig(tmp_path, tmp_path, tmp_path))
-    with harness.run_typed_sync_session(MEMRAY_WORKER, request) as (result, job_root):
+    with harness.run_staged_input_session(MEMRAY_WORKER, request, source) as (result, job_root):
         frames = pq.read_table(job_root / "frames.parquet").to_pylist()
         measurements = pq.read_table(job_root / "frame_measurements.parquet").to_pylist()
         assert 0 < len(frames) <= frame_limit
         assert 0 < len(measurements) <= row_limit
         assert {row["frame_id"] for row in frames} == {row["frame_id"] for row in measurements}
         assert result.coverage.frame_contributions_dropped > 0
+    assert not job_root.exists()
 
 
 @pytest.mark.process

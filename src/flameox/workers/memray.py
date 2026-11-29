@@ -24,6 +24,7 @@ from flameox.workers.memray_contract import (
 )
 from flameox.workers.parquet_schemas import SCHEMAS
 from flameox.workers.protocol import (
+    WORKER_NATIVE_INPUT,
     WorkerApplication,
     WorkerFailureKind,
     WorkerOutputFile,
@@ -388,7 +389,8 @@ def _handle(request: MemrayWorkerRequest, job_root: Path) -> MemrayWorkerResult:
             "Memray reader is unavailable.",
         ) from error
     try:
-        if Path(request.artifact_path).stat().st_size > request.limits.max_input_bytes:
+        artifact = job_root / WORKER_NATIVE_INPUT
+        if artifact.stat().st_size > request.limits.max_input_bytes:
             raise DomainError(
                 ErrorCode.LIMIT_EXCEEDED,
                 "Memray capture exceeds the extraction input-byte limit.",
@@ -397,7 +399,7 @@ def _handle(request: MemrayWorkerRequest, job_root: Path) -> MemrayWorkerResult:
             limits=request.limits,
         )
         try:
-            with memray.FileReader(request.artifact_path) as reader:
+            with memray.FileReader(str(artifact)) as reader:
                 metadata = reader.metadata
                 if request.metric == "memory.high_watermark":
                     _, metric_coverage = _aggregate(

@@ -47,7 +47,6 @@ class MemrayExtractionCoverage(ContractModel):
 
 
 class MemrayWorkerRequest(ContractModel):
-    artifact_path: str = Field(min_length=1, max_length=4_096)
     metric: Literal["memory.high_watermark", "memory.retained_end"]
     limits: MemrayExtractionLimits
 
@@ -70,6 +69,6 @@ MEMRAY_WORKER = WorkerDefinition(
     request=TypeAdapter(MemrayWorkerRequest),
     response=TypeAdapter(MemrayWorkerResult),
     name="Memray",
-    implementation="flameox.workers.memray/v3",
+    implementation="flameox.workers.memray/v4",
     timeout_seconds=300,
 )

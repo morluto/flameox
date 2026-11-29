@@ -27,33 +27,33 @@ class SourceEvidenceProvider:
         maximum_rss_bytes: int,
         maximum_output_bytes: int,
     ) -> ProviderAnalysis:
-        result = self.harness.run_with_staged_input(
+        with self.harness.run_staged_input_session(
             COVERAGE_WORKER,
             CoverageWorkerRequest(max_rows=max_rows),
             source,
             timeout_seconds=timeout_seconds,
             maximum_rss_bytes=maximum_rss_bytes,
             maximum_writable_growth_bytes=maximum_output_bytes,
-        )
-        observed = result.line_count + result.arc_count
-        return ProviderAnalysis(
-            provider_id="coverage.py",
-            provider_version=result.reader_version,
-            blocks=[
-                {
-                    "type": "metrics",
-                    "values": {
-                        "file_count": result.file_count,
-                        "line_count": result.line_count,
-                        "arc_count": result.arc_count,
+        ) as (result, _job_root):
+            observed = result.line_count + result.arc_count
+            return ProviderAnalysis(
+                provider_id="coverage.py",
+                provider_version=result.reader_version,
+                blocks=[
+                    {
+                        "type": "metrics",
+                        "values": {
+                            "file_count": result.file_count,
+                            "line_count": result.line_count,
+                            "arc_count": result.arc_count,
+                        },
                     },
-                },
-                {"type": "table", "rows": [dict(row) for row in result.rows]},
-            ],
-            rows_observed=observed,
-            complete=not result.truncated,
-            limitations=list(result.limitations),
-        )
+                    {"type": "table", "rows": [dict(row) for row in result.rows]},
+                ],
+                rows_observed=observed,
+                complete=not result.truncated,
+                limitations=list(result.limitations),
+            )
 
     @staticmethod
     def sarif(path: Path, arguments: Mapping[str, Any], *, max_rows: int) -> ProviderAnalysis:
