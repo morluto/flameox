@@ -507,12 +507,12 @@ def test_benchmark_compare_retains_series_dimensions_and_timing_protocol(tmp_pat
 @given(small_count=st.integers(1, 16))
 @example(small_count=1)
 @pytest.mark.parametrize(
-    ("expected", "rest"),
-    [(1, 0.25), (10**308, 1), (1.7e308, 1.7e308)],
+    ("expected", "rest", "power"),
+    [(1, 0.25, 2), (10**308, 1, 0), (1.7e308, 1.7e308, 0)],
     ids=["fractional", "wide-integer", "large-float"],
 )
 def test_scaling_pools_positive_samples_before_converting_the_axis_mean(
-    small_count: int, expected: int | float, rest: int | float
+    small_count: int, expected: int | float, rest: int | float, power: int
 ) -> None:
     first = expected if expected == rest else (small_count + 1) * expected - small_count * rest
     with TemporaryDirectory() as directory:
@@ -524,8 +524,8 @@ def test_scaling_pools_positive_samples_before_converting_the_axis_mean(
             "synchronization": "not_required",
         }
         one = {**template, "dimensions": {"N": "1"}}
-        two = {**template, "dimensions": {"N": "2"}, "samples": [expected]}
-        rest_samples = [rest] * small_count + [0] * small_count
+        two = {**template, "dimensions": {"N": "2"}, "samples": [expected * 2**power, -1]}
+        rest_samples = [rest] * small_count + [0, -1] * small_count
         missing = {**template, "samples": [0, 1, 2]}
         pooled = [[{**one, "samples": [first, *rest_samples]}, two, missing]]
         split = [[{**one, "samples": [first]}], [{**one, "samples": rest_samples}, two, missing]]
@@ -555,7 +555,7 @@ def test_scaling_pools_positive_samples_before_converting_the_axis_mean(
                     result["blocks"][0]["values"]["scaling_status"] == row["status"] == "estimated"
                 )
                 assert any(
-                    item.startswith(f"{small_count + 3} measurement(s) lacked")
+                    item.startswith(f"{2 * small_count + 4} measurement(s) lacked")
                     for item in result["limitations"]
                 )
                 assert row["point_count"] == 2
@@ -563,7 +563,7 @@ def test_scaling_pools_positive_samples_before_converting_the_axis_mean(
                     "measurement_clock": "host_monotonic",
                     "synchronization": "not_required",
                 }
-                assert row["exponent"] == 0
+                assert row["exponent"] == pytest.approx(power)
                 assert row["coefficient"] == pytest.approx(float(expected), rel=1e-12)
         finally:
             runtime.close()
@@ -712,45 +712,6 @@ def test_benchmark_compare_aggregates_beyond_the_sample_row_ceiling(tmp_path: Pa
     assert row["baseline_mean"] == 10
     assert row["candidate_mean"] == 5
     assert row["ratio"] == 0.5
-
-
-@pytest.mark.process
-def test_benchmark_scaling_excludes_nonpositive_samples_from_series_aggregates(
-    tmp_path: Path,
-) -> None:
-    artifact = tmp_path / "scaling.samples.json"
-    artifact.write_text(
-        json.dumps(
-            {
-                "schema_version": "flameox.benchmark-samples.v1",
-                "producer": "example-benchmark",
-                "benchmarks": [
-                    {
-                        "name": "operation",
-                        "unit": "ns",
-                        "measurement_clock": "host_monotonic",
-                        "synchronization": "not_required",
-                        "dimensions": {"elements": str(elements)},
-                        "samples": samples,
-                    }
-                    for elements, samples in ((10, [10, -10]), (20, [40, -1]))
-                ],
-            }
-        )
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "analyze_benchmark_scaling",
-            [PathSource(path=str(artifact), format="samples")],
-            {"input_dimension": "elements", "metric": "operation"},
-        )
-    finally:
-        runtime.close()
-
-    row = result["blocks"][1]["rows"][0]
-    assert row["point_count"] == 2
-    assert row["exponent"] == pytest.approx(2.0)
 
 
 @pytest.mark.process
