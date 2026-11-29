@@ -80,8 +80,8 @@ during a scan.
 
 The [console retention model](../tests/proofs/console_retention.smt2) checks the
 association between native stream files and full-output receipts. Generated workload
-and oracle captures are reopened through inspection and inventory query after a
-receipt or an oracle record is removed or a byte count is changed.
+and oracle captures are reopened through inspection and inventory query after changing
+byte counts, removing receipts or outcomes, or moving a stream pair to an unrecorded execution.
 
 The [group settlement model](../tests/proofs/process_group_settlement.smt2) checks
 that a graceful root exit or a pending signal alone cannot yield complete cleanup.

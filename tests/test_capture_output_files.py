@@ -171,6 +171,8 @@ def test_capture_failure_preserves_stream_prefix_and_marks_sink_incomplete(
         "missing_workload_receipt",
         "missing_oracle_receipt",
         "missing_oracle",
+        "orphan_workload",
+        "orphan_oracle",
     ],
 )
 @settings(max_examples=3, deadline=None)
@@ -200,7 +202,9 @@ def test_persisted_console_receipts_match_native_bytes(corruption: str, prefix_l
             )
             saved = result["preserved"]["evidence_id"]
             manifest = runtime.read_evidence(saved)
-            execution = manifest["body"]["capture_request"]["executions"][-1]
+            body = manifest["body"]
+            executions = body["capture_request"]["executions"]
+            execution = executions[-1]
             oracle = execution["semantic_oracle"]
             if corruption == "workload_size":
                 execution["output_streams"]["stdout_bytes"] += 1
@@ -214,6 +218,16 @@ def test_persisted_console_receipts_match_native_bytes(corruption: str, prefix_l
                 execution.update(
                     semantic_oracle=None, status="failed", failure_code="EXECUTION_FAILURE"
                 )
+            elif corruption.startswith("orphan_"):
+                receipt = oracle if corruption.endswith("oracle") else execution
+                receipt["output_streams"] = None
+                stream_prefix = "oracle_" if receipt is oracle else ""
+                attempt = len(executions)
+                for source in (*body["source_layout"]["sources"], *body["artifacts"]):
+                    for stream in ("stdout", "stderr"):
+                        suffix = stream_prefix + stream
+                        if source["role"] == f"capture-{attempt:04d}/{suffix}":
+                            source["role"] = f"capture-{attempt + 1:04d}/{suffix}"
             else:
                 diagnostics = oracle["console_diagnostics"]
                 assert diagnostics["stdout"] == prefix + "é�"
@@ -225,7 +239,7 @@ def test_persisted_console_receipts_match_native_bytes(corruption: str, prefix_l
                         stdout="�" * 4096, stdout_observed_bytes=4097, stdout_retained_bytes=4097
                     )
 
-            changed_id = hashlib.sha256(canonical_bytes(manifest["body"])).hexdigest()
+            changed_id = hashlib.sha256(canonical_bytes(body)).hexdigest()
             manifest["evidence_id"] = changed_id
             inventory = store / "evidence" / "sha256"
             changed = inventory / changed_id[:2] / changed_id

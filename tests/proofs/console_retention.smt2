@@ -32,3 +32,19 @@
 (assert (and (not has_stream) (not has_receipt) (not accepts)))
 (check-sat)
 (pop 1)
+
+(declare-const recorded_execution Bool)
+(define-fun validates_known_executions () Bool (=> recorded_execution accepts))
+(define-fun validates_inventory () Bool
+  (and validates_known_executions (=> has_stream recorded_execution)))
+
+; Checking only the listed executions can miss a console role outside the schedule.
+(push 1)
+(assert (and has_stream (not recorded_execution) validates_known_executions))
+(check-sat)
+(pop 1)
+
+(push 1)
+(assert (and validates_inventory has_stream (not recorded_execution)))
+(check-sat)
+(pop 1)

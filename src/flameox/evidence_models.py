@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import datetime
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Literal
@@ -44,6 +45,7 @@ type Count = Annotated[int, Field(ge=0)]
 
 
 MAX_CAPTURE_DIAGNOSTIC_BYTES = 4096
+_CAPTURE_CONSOLE_ROLE = re.compile(r"capture-[0-9]{4,}/(?:oracle_)?(?:stdout|stderr)")
 
 
 def capture_role_prefix(sequence_number: int) -> str:
@@ -503,7 +505,10 @@ class ManifestBody(EvidenceModel):
                 (prefix, execution.output_streams),
                 (prefix + "oracle_", oracle.output_streams if oracle is not None else None),
             ):
-                sources = (by_role.get(role_prefix + "stdout"), by_role.get(role_prefix + "stderr"))
+                sources = (
+                    by_role.pop(role_prefix + "stdout", None),
+                    by_role.pop(role_prefix + "stderr", None),
+                )
                 if streams is None:
                     if any(source is not None for source in sources):
                         raise ValueError("Retained full console files require their stream receipt")
@@ -521,6 +526,8 @@ class ManifestBody(EvidenceModel):
                     raise ValueError(
                         "Full console byte counts must match the retained stream files"
                     )
+        if any(_CAPTURE_CONSOLE_ROLE.fullmatch(role) for role in by_role):
+            raise ValueError("Retained console files must belong to a recorded execution")
         return self
 
 
