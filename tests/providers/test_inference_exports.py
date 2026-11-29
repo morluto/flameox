@@ -778,3 +778,39 @@ def test_repeating_a_measurement_preserves_its_mean_and_ratio(
     diluted = [measurement] + [0.0] * (count - 1)
     ratios = mean_ratios([diluted, diluted], baseline)
     assert all(ratio == expected[1] for _, ratio in ratios)
+
+
+@given(
+    separators=st.text(alphabet="\u0085\u2028\u2029", min_size=1, max_size=6),
+    newline=st.sampled_from(("\n", "\r\n")),
+)
+@settings(max_examples=12, deadline=None)
+def test_sglang_unicode_escaping_preserves_aggregate_evidence(
+    separators: str, newline: str
+) -> None:
+    record = {
+        "duration": 1,
+        "completed": 1,
+        "total_input_tokens": 4,
+        "total_output_tokens": 2,
+        "model": f"model{separators}v1",
+    }
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        export = root / "aggregate.jsonl"
+        sources = [PathSource(path=str(export), format="sglang-benchmark")]
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            escaped = json.dumps(record, ensure_ascii=True)
+            literal = json.dumps(record, ensure_ascii=False)
+            export.write_bytes((escaped + newline).encode())
+            expected = runtime.analyze("summarize_inference", sources, {})
+            export.write_bytes((literal + newline).encode())
+            actual = runtime.analyze("summarize_inference", sources, {})
+            assert actual["blocks"] == expected["blocks"]
+            export.write_bytes((literal + newline + escaped).encode())
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze("summarize_inference", sources, {})
+            assert failure.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
