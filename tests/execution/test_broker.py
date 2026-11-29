@@ -821,3 +821,42 @@ sys.exit(7)
             assert probes >= 3
     finally:
         _settle_group_fixture(pid_path)
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin can return EPERM for zombie groups")
+async def test_output_limit_retains_exit_when_group_is_already_zombie(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop = asyncio.get_running_loop()
+    get_watcher = getattr(asyncio, "get_child_watcher", None)
+    if get_watcher is None:
+        pytest.skip("The test controls reaping through the Python 3.12 or 3.13 child watcher.")
+    watcher = get_watcher()
+    register = watcher.add_child_handler
+    handlers: list[tuple[int, Callable[..., object], tuple[object, ...]]] = []
+
+    def defer_reaping(pid: int, callback: Callable[..., object], *args: object) -> None:
+        handlers.append((pid, callback, args))
+
+    async def observe_unreaped_exit(pid: int) -> None:
+        try:
+            with anyio.fail_after(2):
+                while psutil.Process(pid).status() != psutil.STATUS_ZOMBIE:
+                    await anyio.sleep(0.005)
+        finally:
+            for handle_pid, callback, args in handlers:
+                loop.call_later(0.5, register, handle_pid, callback, *args)
+
+    monkeypatch.setattr(watcher, "add_child_handler", defer_reaping)
+    with pytest.raises(ProcessExecutionError) as constrained:
+        await SubprocessBroker().run(
+            request(tmp_path, "-c", "print('x' * 2000); raise SystemExit(7)"),
+            on_started=observe_unreaped_exit,
+        )
+
+    error = constrained.value
+    assert error.code is ErrorCode.LIMIT_EXCEEDED
+    assert error.process.cancellation_cause is ProcessCancellationCause.OUTPUT_LIMIT
+    assert error.process.termination == ExitedProcessTermination(exit_code=7)
+    assert error.process.cleanup_complete
