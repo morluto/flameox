@@ -493,15 +493,67 @@ def test_hard_linked_configurations_publish_each_clients_registration(
     assert not cursor.samefile(opencode)
 
 
-def test_missing_case_variant_registrations_follow_the_host_filesystem(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("nested", [".claude.json/inside.json", ".claude.json/more/inside.json"])
+def test_setup_rejects_file_and_parent_destinations_before_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: str, reverse: bool
 ) -> None:
-    shared = tmp_path / ".claude.json"
-    other = tmp_path / ".CLAUDE.JSON"
-    shared.touch()
-    aliases = other.exists()
-    shared.unlink()
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(tmp_path / nested))
+    clients = [SetupClient.CLAUDE, SetupClient.OPENCODE]
+    with pytest.raises(SetupFailure, match="directory"):
+        plan_client_setup(clients[::-1] if reverse else clients, [], home=tmp_path)
+    assert not (tmp_path / ".claude.json").exists()
+
+
+@pytest.mark.parametrize(
+    "ancestor_kind", ["file", "symlink_to_file", "dangling_symlink", "directory_symlink"]
+)
+def test_setup_revalidates_existing_ancestor_before_any_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ancestor_kind: str
+) -> None:
+    ancestor = tmp_path / "selected"
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(ancestor / "nested" / "opencode.jsonc"))
+    clients = [SetupClient.CURSOR, SetupClient.OPENCODE]
+    plans = plan_client_setup(clients, [], home=tmp_path)
+    if ancestor_kind == "file":
+        ancestor.write_text("occupied")
+    else:
+        target = tmp_path / "target"
+        if ancestor_kind == "symlink_to_file":
+            target.write_text("occupied")
+        elif ancestor_kind == "directory_symlink":
+            target.mkdir()
+        try:
+            ancestor.symlink_to(target, target_is_directory=ancestor_kind == "directory_symlink")
+        except (OSError, NotImplementedError):
+            pytest.skip("The filesystem does not allow symlinks")
+    if ancestor_kind == "directory_symlink":
+        apply_client_setup(plan_client_setup(clients, [], home=tmp_path))
+        assert plans[0].path.is_file()
+        assert (target / "nested" / "opencode.jsonc").is_file()
+        return
+    with pytest.raises(SetupFailure, match="directory"):
+        plan_client_setup(clients, [], home=tmp_path)
+    with pytest.raises(SetupFailure, match="directory"):
+        apply_client_setup(plans)
+    assert not plans[0].path.exists()
+
+
+@pytest.mark.parametrize("parent", ["Clients", "Café"])
+def test_missing_case_variant_registrations_follow_the_host_filesystem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parent: str
+) -> None:
+    directory = tmp_path / parent
+    other_directory = tmp_path / parent.lower()
+    directory.mkdir()
+    aliases = other_directory.exists()
+    directory.rmdir()
+    shared = directory / ".claude.json"
+    other = other_directory / ".CLAUDE.JSON"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(directory))
     monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
     monkeypatch.setenv("OPENCODE_CONFIG", str(other))
     clients = [SetupClient.CLAUDE, SetupClient.OPENCODE]

@@ -97,6 +97,7 @@ def _operations(spans: Iterator[Any], diagnostics: SpanDiagnostics, limit: int) 
     for (name, kind, status), (calls, total, maximum) in nsmallest(
         limit, aggregates.items(), key=lambda item: (-item[1][1], item[0])
     ):
+        whole_ns, remainder = divmod(total, calls)
         rows.append(
             {
                 "operation": name,
@@ -104,7 +105,7 @@ def _operations(spans: Iterator[Any], diagnostics: SpanDiagnostics, limit: int) 
                 "status_code": status,
                 "call_count": calls,
                 "total_duration_ns": total,
-                "mean_duration_ns": total / calls,
+                "mean_duration_ns": total / calls if remainder else whole_ns,
                 "max_duration_ns": maximum,
             }
         )
