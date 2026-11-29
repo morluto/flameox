@@ -29,9 +29,12 @@ def test_xctrace_toc_projects_a_bounded_native_format_example(tmp_path: Path) ->
 
 
 @pytest.mark.golden
-def test_xctrace_rejects_malformed_toc(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "native", ["<trace><run></trace>", '<?xml version="1.0" encoding="x-unknown"?><trace/>']
+)
+def test_xctrace_rejects_malformed_toc(tmp_path: Path, native: str) -> None:
     toc = tmp_path / "toc.xml"
-    toc.write_text("<trace><run></trace>")
+    toc.write_text(native)
 
     with pytest.raises(ProviderFailure, match="table-of-contents XML is invalid") as failure:
         XctraceProvider.analyze(toc, max_rows=10, provider_version="fixture")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import signal
 import sys
@@ -51,20 +52,111 @@ class ExitedBeforeCollectionBroker(SubprocessBroker):
 
 
 @pytest.mark.process
-@pytest.mark.parametrize("noisy_oracle", [False, True])
-def test_zero_exit_output_limit_is_preserved_as_failed_capture(
-    tmp_path: Path, noisy_oracle: bool
+@pytest.mark.skipif(os.name != "posix", reason="Uses a script with a stale interpreter path")
+@pytest.mark.parametrize("failed_launch", ["single", "scheduled", "oracle"])
+@pytest.mark.anyio
+async def test_launch_failure_preserves_completed_work_and_unreported_exit(
+    tmp_path: Path, failed_launch: str
 ) -> None:
-    async def exercise() -> None:
+    stale = tmp_path / "report"
+    stale.write_text(f"#!{tmp_path}/removed-venv/bin/python\n")
+    stale.chmod(0o755)
+    good = [sys.executable, "-c", "print('measured')"]
+    target = CaptureTarget(
+        cwd=str(tmp_path),
+        provider_id="direct",
+        argv=[str(stale)] if failed_launch == "single" else good,
+    )
+    experiment = None
+    if failed_launch != "single":
+        experiment = ExperimentDesign(
+            cases=[
+                ExperimentCase(name="baseline"),
+                ExperimentCase(
+                    name="candidate", argv=[str(stale)] if failed_launch == "scheduled" else None
+                ),
+            ],
+            blocks=1,
+            seed=0,
+            metric="wall_time_ns",
+            estimand="mean_difference",
+            practical_threshold=0,
+            semantic_oracle=[str(stale)] if failed_launch == "oracle" else None,
+        )
+    store = tmp_path / "evidence"
+    runtime = AnalysisRuntime(evidence_directory=store)
+    try:
+        result = await runtime.capture_and_analyze(
+            target, "preview_artifact", experiment=experiment, preserve=True
+        )
+        evidence_id = result["preserved"]["evidence_id"]
+    finally:
+        runtime.close()
+
+    reopened = AnalysisRuntime(evidence_directory=store)
+    try:
+        body = reopened.read_evidence(evidence_id)["body"]
+        executions = body["capture_request"]["executions"]
+        if failed_launch == "scheduled":
+            healthy, failure = executions
+            assert (healthy["case"], healthy["status"], healthy["returncode"]) == (
+                "baseline",
+                "succeeded",
+                0,
+            )
+            assert failure["case"] == "candidate"
+            failures = [failure]
+        elif failed_launch == "oracle":
+            assert len(executions) == 2
+            assert all(
+                x["returncode"] == 0 and x["failure_code"] == "SEMANTIC_ORACLE_FAILED"
+                for x in executions
+            )
+            failures = [x["semantic_oracle"] for x in executions]
+        else:
+            failures = executions
+
+        assert failures
+        for failure in failures:
+            assert failure["status"] == "failed"
+            assert failure["failure_code"] == "EXECUTION_FAILURE"
+            assert failure["returncode"] is None
+            assert failure["limit"] is None
+            if failed_launch == "oracle":
+                console = failure["console_diagnostics"]
+                assert console["stdout_observed_bytes"] == console["stderr_observed_bytes"] == 0
+            else:
+                console = failure["output_streams"]
+                assert console["stdout_bytes"] == console["stderr_bytes"] == 0
+            assert not console["stdout_complete"] and not console["stderr_complete"]
+        measured_outputs = [
+            a for a in body["artifacts"] if a["role"].endswith("/stdout") and a["size_bytes"]
+        ]
+        assert len(measured_outputs) == {"single": 0, "scheduled": 1, "oracle": 2}[failed_launch]
+        for artifact in measured_outputs:
+            assert artifact["sha256"] == hashlib.sha256(b"measured\n").hexdigest()
+    finally:
+        reopened.close()
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("noisy_oracle", [False, True])
+@settings(max_examples=5, deadline=None)
+@given(stdout_bytes=st.integers(513, 1024), stderr_bytes=st.integers(512, 1024))
+def test_zero_exit_output_limit_is_preserved_as_failed_capture(
+    noisy_oracle: bool, stdout_bytes: int, stderr_bytes: int
+) -> None:
+    async def exercise(tmp_path: Path) -> None:
         runtime = AnalysisRuntime(evidence_directory=tmp_path / "evidence")
         runtime.broker = ExitedBeforeCollectionBroker()
+        noisy = f"import os; os.write(1, b'x' * {stdout_bytes}); os.write(2, b'y' * {stderr_bytes})"
         try:
             result = await runtime.capture_and_analyze(
                 CaptureTarget(
                     argv=[
                         sys.executable,
                         "-c",
-                        "print('ok')" if noisy_oracle else "import os; os.write(1, b'x' * 2048)",
+                        "print('ok')" if noisy_oracle else noisy,
                     ],
                     cwd=str(tmp_path),
                     provider_id="direct",
@@ -79,8 +171,8 @@ def test_zero_exit_output_limit_is_preserved_as_failed_capture(
                     seed=7,
                     metric="wall_time_ns",
                     estimand="median_difference",
-                    practical_threshold=0,
-                    semantic_oracle=[sys.executable, "-c", "import os; os.write(1, b'x' * 2048)"],
+                    practical_threshold=1.0000000000000001e18 if noisy_oracle else 2**53 + 1,
+                    semantic_oracle=[sys.executable, "-c", noisy],
                 ),
             )
             for execution in result["capture"]["executions"]:
@@ -95,18 +187,43 @@ def test_zero_exit_output_limit_is_preserved_as_failed_capture(
                 else:
                     assert execution["failure_code"] == "LIMIT_EXCEEDED"
                     assert execution["semantic_oracle"] is None
+                failed = execution["semantic_oracle"] if noisy_oracle else execution
+                assert failed["limit"]["observed"] == stdout_bytes + stderr_bytes
+                assert failed["limit"]["observation_available"]
+                streams = failed["output_streams"]
+                assert streams["stdout_bytes"] + streams["stderr_bytes"] == 1024
             evidence_id = result["preserved"]["evidence_id"]
         finally:
             runtime.close()
         reopened = AnalysisRuntime(evidence_directory=tmp_path / "evidence")
         try:
             manifest = reopened.read_evidence(evidence_id)
-            stored = manifest["body"]["capture_request"]["executions"]
+            from pydantic import ValidationError
+
+            from flameox.evidence_models import CaptureRequest
+
+            request = manifest["body"]["capture_request"]
+            assert request["experiment"]["practical_threshold"] == (
+                1.0000000000000001e18 if noisy_oracle else str(2**53 + 1)
+            )
+            stored = request["executions"]
             assert stored == result["capture"]["executions"]
+            assert CaptureRequest.model_validate(request | {"executions": stored[::-1]})
+            for mutation in (
+                {"experiment": None},
+                {"mode": "single"},
+                {"executions": stored[:-1]},
+                {"executions": [*stored, stored[0]]},
+                {"executions": [stored[0], stored[0]]},
+                {"executions": [stored[0], stored[1] | {"block": 2}]},
+            ):
+                with pytest.raises(ValidationError):
+                    CaptureRequest.model_validate(request | mutation)
         finally:
             reopened.close()
 
-    anyio.run(exercise)
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory))
 
 
 @pytest.mark.process

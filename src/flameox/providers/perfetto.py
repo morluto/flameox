@@ -32,7 +32,7 @@ class PerfettoProvider:
         binary = self._binary()
         return digest_model(
             [str(binary), str(binary.resolve()), self._identity(binary)],
-            projection="flameox.perfetto.reader/v2",
+            projection="flameox.perfetto.reader/v3",
         )
 
     def analyze(
@@ -127,6 +127,13 @@ class PerfettoProvider:
             metrics = {"slice_count": response.total}
         else:
             raise ProviderFailure("DECODE_FAILURE", "Perfetto returned another operation")
+        if isinstance(response, PerfettoSlicesResult | PerfettoPytorchResult) and any(
+            row.input_shapes_status == "indexed_only" for row in response.rows
+        ):
+            limitations.append(
+                "For events with input_shapes_status=indexed_only, Perfetto exposes indexed "
+                "dimensions but omits empty array entries. Full shapes require the native trace."
+            )
         return ProviderAnalysis(
             provider_id="perfetto",
             provider_version=version,
