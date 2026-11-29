@@ -64,6 +64,11 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The [group settlement model](../tests/proofs/process_group_settlement.smt2) checks
+that a graceful root exit or a pending signal alone cannot yield complete cleanup.
+The broker test reparents a group member between polls and generates root exit statuses.
+The model treats the OS observation of live group members as authoritative.
+
 ## Evidence and limits
 
 Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with

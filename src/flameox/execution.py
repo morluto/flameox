@@ -78,6 +78,9 @@ INSTALLER_ENVIRONMENT_ALLOWLIST = (
 )
 
 
+_PROCESS_SETTLE_SECONDS = 0.25
+
+
 class ProcessContainment(StrEnum):
     BROKER = "broker"
     PROCESS = "process"
@@ -1149,14 +1152,52 @@ class SubprocessBroker:
                 async with asyncio.timeout(request.graceful_shutdown_seconds):
                     await self._wait_root_exit(process)
 
-        # The root's graceful exit leaves reparented members in the owned group.
-        with suppress(ProcessLookupError):
-            if os.name == "posix":
+        # A graceful root exit can leave reparented members in the owned group.
+        group_may_exist = False
+        if os.name == "posix":
+            group_may_exist = True
+            try:
                 os.killpg(process.pid, signal.SIGKILL)
-            elif process.returncode is None:
+            except ProcessLookupError:
+                group_may_exist = False
+            except PermissionError:
+                # macOS can report EPERM for a group that only has zombies.
+                if process.returncode is None:
+                    raise
+        elif process.returncode is None:
+            with suppress(ProcessLookupError):
                 process.kill()
         await self._wait_root_exit(process)
-        return await self._finish_descendant_cleanup(descendants)
+        descendants_stopped = await self._finish_descendant_cleanup(descendants)
+        group_stopped = not group_may_exist or await self._confirm_group_exit(process.pid)
+        return descendants_stopped and group_stopped
+
+    @staticmethod
+    async def _confirm_group_exit(group_id: int) -> bool:
+        # killpg only queues the signal. A surviving PID can still be runnable
+        # during cleanup, and zombies can keep a settled group in the process table.
+        try:
+            async with asyncio.timeout(_PROCESS_SETTLE_SECONDS):
+                while await asyncio.to_thread(SubprocessBroker._group_has_live_members, group_id):
+                    await asyncio.sleep(0.01)
+        except TimeoutError:
+            return False
+        return True
+
+    @staticmethod
+    def _group_has_live_members(group_id: int) -> bool:
+        with suppress(PermissionError):
+            try:
+                os.killpg(group_id, 0)
+            except ProcessLookupError:
+                return False
+        for pid in psutil.pids():
+            with suppress(ProcessLookupError, PermissionError, psutil.NoSuchProcess):
+                if os.getpgid(pid) == group_id and not SubprocessBroker._process_stopped(
+                    psutil.Process(pid)
+                ):
+                    return True
+        return False
 
     @staticmethod
     async def _wait_root_exit(process: asyncio.subprocess.Process) -> None:
@@ -1226,7 +1267,7 @@ class SubprocessBroker:
                 if descendant.is_running() and descendant.status() != psutil.STATUS_ZOMBIE:
                     descendant.kill()
         if descendants:
-            await asyncio.to_thread(psutil.wait_procs, descendants, timeout=0.25)
+            await asyncio.to_thread(psutil.wait_procs, descendants, timeout=_PROCESS_SETTLE_SECONDS)
         return all(SubprocessBroker._process_stopped(item) for item in descendants)
 
     @staticmethod

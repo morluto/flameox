@@ -6,6 +6,7 @@ import os
 import signal
 import sys
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -736,6 +737,7 @@ time.sleep(20)
             assert not process_is_alive(child)
         finally:
             if pid_path.exists() and process_is_alive(child := int(pid_path.read_text())):
-                process = psutil.Process(child)
-                if program in process.cmdline():
-                    process.kill()
+                with suppress(psutil.NoSuchProcess):
+                    process = psutil.Process(child)
+                    if program in process.cmdline():
+                        process.kill()
