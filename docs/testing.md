@@ -53,6 +53,10 @@ and request-limit recovery. The Compute Sanitizer proof checks the prefix length
 counts after every record, assuming each parsed record has exactly one class. Generated XML
 tests connect that model to the worker and runtime. The architecture CI job also runs those proofs.
 
+The Perfetto allocation proof checks the empty aggregate and each additional slice argument.
+Given SQL integer extrema that ignore nulls, the projection reports a byte count exactly when
+all observed counts agree. The trace tests exercise that assumption with the native reader.
+
 For a fixed inventory and predicate, the pagination proof checks the initial state and each
 scan transition. The emitted count stays within capacity and equals the number of matches
 consumed. A continuation starts at the first unread match and advances beyond the previous

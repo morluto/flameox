@@ -408,8 +408,9 @@ def test_profiler_handle_expires_on_context_exit(
 @pytest.mark.optional
 @pytest.mark.requires_torch
 @pytest.mark.serial
-def test_workload_exception_preserves_its_partial_cpu_trace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("export_collision", [False, True])
+def test_workload_exception_during_partial_cpu_trace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, export_collision: bool
 ) -> None:
     torch = pytest.importorskip("torch")
     monkeypatch.setenv("FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT", str(tmp_path))
@@ -428,6 +429,9 @@ def test_workload_exception_preserves_its_partial_cpu_trace(
             }
         ),
     )
+    output = tmp_path / "torch-trace-cycle-0000.json"
+    if export_collision:
+        output.write_bytes(b"prior trace")
     failure = LookupError("workload stopped during recording")
     with pytest.raises(LookupError) as caught, torch_profiler() as session:
         session.step()
@@ -436,5 +440,9 @@ def test_workload_exception_preserves_its_partial_cpu_trace(
             raise failure
 
     assert caught.value is failure
-    trace = json.loads((tmp_path / "torch-trace-cycle-0000.json").read_bytes())
+    if export_collision:
+        assert output.read_bytes() == b"prior trace"
+        assert any("profiler" in note and "RuntimeError" in note for note in caught.value.__notes__)
+        return
+    trace = json.loads(output.read_bytes())
     assert any(event.get("name") == "flameox.phase:interrupted" for event in trace["traceEvents"])
