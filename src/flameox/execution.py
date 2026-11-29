@@ -418,6 +418,12 @@ class _ProcessMembership:
     access_denied: bool
 
 
+class _GroupState(StrEnum):
+    MEMBER_UNSETTLED = "member_unsettled"
+    SETTLED = "settled"
+    UNAVAILABLE = "unavailable"
+
+
 @dataclass(frozen=True, slots=True)
 class _RssSample:
     size_bytes: int | None
@@ -1350,21 +1356,30 @@ class SubprocessBroker:
         # during cleanup, and zombies can keep a settled group in the process table.
         try:
             async with asyncio.timeout(_PROCESS_SETTLE_SECONDS):
-                while await asyncio.to_thread(SubprocessBroker._group_has_live_members, group_id):
+                while (
+                    await asyncio.to_thread(SubprocessBroker._group_state, group_id)
+                    is not _GroupState.SETTLED
+                ):
                     await asyncio.sleep(0.01)
         except TimeoutError:
             return False
         return True
 
     @staticmethod
-    def _group_has_live_members(group_id: int) -> bool:
+    def _group_state(group_id: int) -> _GroupState:
         with suppress(PermissionError):
             try:
                 os.killpg(group_id, 0)
             except ProcessLookupError:
-                return False
-        group, _ = SubprocessBroker._group_members(group_id)
-        return any(not SubprocessBroker._process_stopped(member) for member in group)
+                return _GroupState.SETTLED
+        group, access_denied = SubprocessBroker._group_members(group_id)
+        if any(not SubprocessBroker._process_stopped(member) for member in group):
+            return _GroupState.MEMBER_UNSETTLED
+        # An existing group with incomplete or empty enumeration has not
+        # established that the visible zombies are its entire membership.
+        if access_denied or not group:
+            return _GroupState.UNAVAILABLE
+        return _GroupState.SETTLED
 
     @staticmethod
     def _group_members(group_id: int) -> tuple[list[psutil.Process], bool]:

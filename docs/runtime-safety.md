@@ -28,8 +28,10 @@ Capture and analysis run inside the live MCP request. Progress uses the request
 context. Cancellation propagates to the broker, which terminates the process
 group and settles bounded output readers before unwinding. On POSIX the broker checks
 for live members of its group after the root settles. A reparented member can retain
-that group. Zombie processes count as settled in the cleanup receipt. An incomplete
-cleanup retains the root's observed termination and the retained console output.
+that group. Zombie processes count as settled when the broker can establish group membership.
+If the group still exists and enumeration is incomplete or finds no members, cleanup remains
+unconfirmed until a later sample establishes settlement. An incomplete cleanup retains the
+root's observed termination and console output.
 The broker signals the root, joins any resource sample in progress, and settles
 descendants whose identities became available during that sample. In-progress work cannot be polled or
 resumed after restart. Analysis continuations require available inputs with matching identities

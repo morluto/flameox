@@ -1338,9 +1338,11 @@ sys.exit(7)
 
 @pytest.mark.anyio
 @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX group signals")
-@pytest.mark.parametrize("deliver_signal", [True, False], ids=["delayed", "unconfirmed"])
+@pytest.mark.parametrize(
+    "settlement", ["delayed", "visible", "hidden", "unreadable", "unreadable-then-settled"]
+)
 async def test_group_cleanup_preserves_receipt_while_signal_is_pending(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deliver_signal: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settlement: str
 ) -> None:
     pid_path = tmp_path / "reparented.pid"
     exit_after_reparent = """
@@ -1362,7 +1364,25 @@ sys.exit(7)
     )
     group_id: int | None = None
     probes = 0
+    eventually_settles = settlement in {"delayed", "unreadable-then-settled"}
     killpg = os.killpg
+    getpgid = os.getpgid
+    pids = psutil.pids
+
+    def visible_pids() -> list[int]:
+        visible = pids()
+        if settlement == "hidden" and pid_path.exists():
+            owner = pid_path.read_text().strip()
+            if owner:
+                return [pid for pid in visible if pid != int(owner)]
+        return visible
+
+    def group_id_of(pid: int) -> int:
+        if settlement.startswith("unreadable") and pid_path.exists():
+            owner = pid_path.read_text().strip()
+            if owner and pid == int(owner):
+                raise PermissionError("test cannot inspect the reparented member")
+        return getpgid(pid)
 
     async def observe_root(pid: int) -> None:
         nonlocal group_id
@@ -1375,15 +1395,17 @@ sys.exit(7)
                 return
             if sig == 0:
                 probes += 1
-                if deliver_signal and probes == 3:
+                if eventually_settles and probes == 3:
                     killpg(pid, signal.SIGKILL)
         killpg(pid, sig)
 
     monkeypatch.setattr(os, "killpg", defer_group_signal)
+    monkeypatch.setattr(os, "getpgid", group_id_of)
+    monkeypatch.setattr(psutil, "pids", visible_pids)
     try:
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(_release_group_fixture, tmp_path)
-            if deliver_signal:
+            if eventually_settles:
                 outcome = await SubprocessBroker().run(execution, on_started=observe_root)
                 assert outcome.process.cleanup_complete is True
                 assert outcome.process.termination == ExitedProcessTermination(exit_code=7)
@@ -1391,7 +1413,8 @@ sys.exit(7)
                 assert not process_is_alive(int(pid_path.read_text()))
             else:
                 with pytest.raises(ProcessExecutionError) as failure:
-                    await SubprocessBroker().run(execution, on_started=observe_root)
+                    outcome = await SubprocessBroker().run(execution, on_started=observe_root)
+                    assert not outcome.process.cleanup_complete
                 error = failure.value
                 assert error.code is ErrorCode.EXECUTION_FAILURE
                 assert error.process.cleanup_complete is False

@@ -33,6 +33,33 @@
 (pop)
 
 ; The group check covers graceful and forced shutdown, even with pending signals.
+(push)
 (assert (receipt true true))
 (assert (distinct (group-after-dispatch true) empty))
 (check-sat)
+(pop)
+
+(declare-const group-exists Bool)
+(declare-const enumeration-complete Bool)
+(declare-const found-members Bool)
+(declare-const found-live-member Bool)
+(declare-const actual-live-member Bool)
+(assert (=> actual-live-member group-exists))
+(assert (=> found-live-member (and found-members actual-live-member)))
+(assert (=> (and enumeration-complete found-members actual-live-member) found-live-member))
+(define-fun old-observation () Bool (not found-live-member))
+(define-fun settled-observation () Bool
+  (or (not group-exists) (and enumeration-complete found-members (not found-live-member))))
+
+; A probe reports a group still exists, while enumeration misses its live member.
+(push)
+(assert actual-live-member)
+(assert old-observation)
+(check-sat)
+(pop)
+
+(push)
+(assert actual-live-member)
+(assert settled-observation)
+(check-sat)
+(pop)

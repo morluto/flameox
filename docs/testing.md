@@ -67,7 +67,9 @@ during a scan.
 The [group settlement model](../tests/proofs/process_group_settlement.smt2) checks
 that a graceful root exit or a pending signal alone cannot yield complete cleanup.
 The broker test reparents a group member between polls and generates root exit statuses.
-The model treats the OS observation of live group members as authoritative.
+It also exercises hidden or unreadable members, and recovery when a later probe confirms
+settlement. The model distinguishes an existing group with incomplete enumeration from an
+authoritative absence or fully observed stopped membership.
 
 The [process population model](../tests/proofs/process_population.smt2) checks the
 union of current descendants, process-group membership, and retained identities.
