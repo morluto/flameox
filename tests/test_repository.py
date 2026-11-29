@@ -21,7 +21,6 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from flameox.adapters.artifact_preview import iter_preview_rows
 from flameox.canonical import canonical_bytes
 from flameox.filesystem import BoundedFileSystem
 from flameox.runtime import AnalysisRuntime
@@ -136,8 +135,14 @@ def test_source_changed_after_decoding_cannot_return_successful_analysis(
     store = tmp_path / "store"
     runtime = AnalysisRuntime(evidence_directory=store)
 
-    def replaced(admitted: NativeSource) -> Iterator[dict[str, Any]]:
-        yield from iter_preview_rows(admitted)
+    preview_rows = runtime._preview_rows
+
+    @contextmanager
+    def replaced(
+        admitted: NativeSource, *, text_fragment_chars: int | None
+    ) -> Iterator[Iterator[dict[str, Any]]]:
+        with preview_rows(admitted, text_fragment_chars=text_fragment_chars) as rows:
+            yield rows
         path = admitted.path
         if mutation == "dir-to-file":
             path.rmdir()
@@ -150,7 +155,7 @@ def test_source_changed_after_decoding_cannot_return_successful_analysis(
         else:
             (path / "new").write_bytes(b"")
 
-    monkeypatch.setattr("flameox.runtime.iter_preview_rows", replaced)
+    monkeypatch.setattr(runtime, "_preview_rows", replaced)
     try:
         with pytest.raises(RuntimeFailure) as failure:
             runtime.analyze(
@@ -176,10 +181,16 @@ def test_source_revalidation_does_not_read_bytes_beyond_admission(
     grew = False
     revalidated_sizes: list[int] = []
     open_regular = BoundedFileSystem.open_regular
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    preview_rows = runtime._preview_rows
 
-    def grows_after_decode(admitted: NativeSource) -> Iterator[dict[str, Any]]:
+    @contextmanager
+    def grows_after_decode(
+        admitted: NativeSource, *, text_fragment_chars: int | None
+    ) -> Iterator[Iterator[dict[str, Any]]]:
         nonlocal grew
-        yield from iter_preview_rows(admitted)
+        with preview_rows(admitted, text_fragment_chars=text_fragment_chars) as rows:
+            yield rows
         if admitted.path == changed:
             with changed.open("ab") as stream:
                 stream.write(b"y" * growth)
@@ -192,9 +203,8 @@ def test_source_revalidation_does_not_read_bytes_beyond_admission(
                 revalidated_sizes.append(os.fstat(descriptor).st_size)
             yield descriptor
 
-    monkeypatch.setattr("flameox.runtime.iter_preview_rows", grows_after_decode)
+    monkeypatch.setattr(runtime, "_preview_rows", grows_after_decode)
     monkeypatch.setattr(BoundedFileSystem, "open_regular", observe_open)
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
     try:
         with pytest.raises(RuntimeFailure) as failure:
             runtime.analyze(
@@ -218,14 +228,24 @@ def test_directory_preview_rejects_members_added_after_admission(
     (source / "original").write_bytes(b"")
     rows: list[dict[str, Any]] = []
 
-    def grows_before_preview(admitted: NativeSource) -> Iterator[dict[str, Any]]:
-        (admitted.path / "new").write_bytes(b"")
-        for row in iter_preview_rows(admitted):
-            rows.append(row)
-            yield row
-
-    monkeypatch.setattr("flameox.runtime.iter_preview_rows", grows_before_preview)
     runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    preview_rows = runtime._preview_rows
+
+    @contextmanager
+    def grows_before_preview(
+        admitted: NativeSource, *, text_fragment_chars: int | None
+    ) -> Iterator[Iterator[dict[str, Any]]]:
+        (admitted.path / "new").write_bytes(b"")
+        with preview_rows(admitted, text_fragment_chars=text_fragment_chars) as items:
+
+            def recorded() -> Iterator[dict[str, Any]]:
+                for row in items:
+                    rows.append(row)
+                    yield row
+
+            yield recorded()
+
+    monkeypatch.setattr(runtime, "_preview_rows", grows_before_preview)
     try:
         with pytest.raises(RuntimeFailure) as failure:
             runtime.analyze(

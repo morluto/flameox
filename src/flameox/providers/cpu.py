@@ -40,7 +40,7 @@ class CpuProfileProvider:
         if source.format == "py-spy":
             return self._speedscope(operation, source, arguments, max_rows=max_rows)
         if source.format == "perf" and operation == "rank_cpu_hotspots":
-            with source.open_verified() as stream:
+            with source.open_verified(verify_on_error=(ProviderFailure,)) as stream:
                 return rank_collapsed_stacks(stream, max_rows=max_rows)
         return None
 

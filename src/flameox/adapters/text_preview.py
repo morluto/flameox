@@ -3,13 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from pathlib import Path
-from typing import Any
-
-from flameox.filesystem import open_text
+from typing import Any, TextIO
 
 
-def iter_text_fragments(path: Path, text_fragment_chars: int) -> Iterator[dict[str, Any]]:
+def iter_text_fragments(stream: TextIO, text_fragment_chars: int) -> Iterator[dict[str, Any]]:
     """Yield bounded fragments, retaining LF delimiters and replacing invalid UTF-8.
 
     Lines are one-based and fragment indices within each line are zero-based.
@@ -21,17 +18,16 @@ def iter_text_fragments(path: Path, text_fragment_chars: int) -> Iterator[dict[s
 
     line = 1
     fragment = 0
-    with open_text(path, encoding="utf-8", errors="replace", newline="\n") as stream:
-        while text := stream.readline(text_fragment_chars):
-            terminated = text.endswith("\n")
-            yield {
-                "line": line,
-                "fragment": fragment,
-                "text": text,
-                "line_terminated": terminated,
-            }
-            if terminated:
-                line += 1
-                fragment = 0
-            else:
-                fragment += 1
+    while text := stream.readline(text_fragment_chars):
+        terminated = text.endswith("\n")
+        yield {
+            "line": line,
+            "fragment": fragment,
+            "text": text,
+            "line_terminated": terminated,
+        }
+        if terminated:
+            line += 1
+            fragment = 0
+        else:
+            fragment += 1
