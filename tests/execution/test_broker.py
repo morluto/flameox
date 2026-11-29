@@ -205,6 +205,7 @@ async def test_output_limit_settles_cleanup_and_interrupts_a_slow_resource_obser
             request: ExecutionRequest,
             tracked_descendants: dict[int, float | None],
             *,
+            root_identity: psutil.Process | None,
             finish_sampling: Callable[[], Awaitable[None]],
         ) -> bool:
             task = asyncio.current_task()
@@ -214,10 +215,18 @@ async def test_output_limit_settles_cleanup_and_interrupts_a_slow_resource_obser
                 competing_cleanup.set()
                 await release_cleanup.wait()
                 return await super()._terminate(
-                    process, request, tracked_descendants, finish_sampling=finish_sampling
+                    process,
+                    request,
+                    tracked_descendants,
+                    root_identity=root_identity,
+                    finish_sampling=finish_sampling,
                 )
             complete = await super()._terminate(
-                process, request, tracked_descendants, finish_sampling=finish_sampling
+                process,
+                request,
+                tracked_descendants,
+                root_identity=root_identity,
+                finish_sampling=finish_sampling,
             )
             # A reaped root wakes the exit observer. Keep this teardown open while
             # checking whether another teardown has been started for the same child.
@@ -1634,31 +1643,52 @@ async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
 
 @pytest.mark.anyio
 @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX group signals")
-@pytest.mark.parametrize("root_denied", [False, True], ids=["owned-root", "signals-denied"])
+@pytest.mark.parametrize("root_signal", ["available", "denied", "identity-changed"])
 @settings(max_examples=3, deadline=None)
 @given(output_size=st.integers(1_200, 3_000))
 async def test_signal_denial_keeps_the_primary_execution_receipt(
-    root_denied: bool, output_size: int
+    root_signal: str, output_size: int
 ) -> None:
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
         root = Path(directory).resolve()
         child: psutil.Process | None = None
         original_killpg, original_kill = os.killpg, os.kill
+        create_time = psutil.Process.create_time
+        group_signal_attempted = False
 
         async def started(pid: int) -> None:
             nonlocal child
             child = psutil.Process(pid)
 
         def signal_group(pid: int, signum: int) -> None:
+            nonlocal group_signal_attempted
             if child is not None and pid == child.pid and signum:
+                group_signal_attempted = True
                 raise PermissionError(errno.EPERM, "test group signal refused")
             original_killpg(pid, signum)
 
         def signal_process(pid: int, signum: int) -> None:
-            if root_denied and child is not None and pid == child.pid and signum:
-                raise PermissionError(errno.EPERM, "test root signal refused")
+            if child is not None and pid == child.pid and signum:
+                if root_signal == "denied":
+                    raise PermissionError(errno.EPERM, "test root signal refused")
+                if root_signal == "identity-changed" and signum == signal.SIGKILL:
+                    # The actual fixture is still alive. Keep asyncio's transport
+                    # from killing it while the synthetic identity is active.
+                    raise PermissionError(errno.EPERM, "test transport force signal refused")
             original_kill(pid, signum)
 
+        def read_birth(process: psutil.Process) -> float:
+            born = create_time(process)
+            if (
+                root_signal == "identity-changed"
+                and group_signal_attempted
+                and child is not None
+                and process.pid == child.pid
+            ):
+                return born + 10
+            return born
+
+        patch.setattr(psutil.Process, "create_time", read_birth)
         patch.setattr(os, "killpg", signal_group)
         patch.setattr(os, "kill", signal_process)
         try:
@@ -1676,8 +1706,8 @@ async def test_signal_denial_keeps_the_primary_execution_receipt(
             assert receipt.code is ErrorCode.LIMIT_EXCEEDED
             assert receipt.process.cancellation_cause is ProcessCancellationCause.OUTPUT_LIMIT
             assert receipt.process.observed_output_bytes == output_size + 1
-            assert receipt.process.cleanup_complete is not root_denied
-            if root_denied:
+            assert receipt.process.cleanup_complete == (root_signal == "available")
+            if root_signal != "available":
                 assert isinstance(receipt.process.termination, UnreportedProcessTermination)
             else:
                 assert isinstance(receipt.process.termination, SignalledProcessTermination)

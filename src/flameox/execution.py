@@ -639,6 +639,14 @@ class SubprocessBroker:
             ProcessContainment.PROCESS_GROUP if start_new_session else ProcessContainment.PROCESS
         )
 
+        root_identity: psutil.Process | None = None
+        if start_new_session and process.returncode is None:
+            with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                candidate = psutil.Process(process.pid)
+                candidate.create_time()
+                if candidate.ppid() == os.getpid():
+                    root_identity = candidate
+
         output_budget = OutputBudget(request.max_output_bytes)
         stdout_buffer = bytearray()
         stderr_buffer = bytearray()
@@ -689,7 +697,11 @@ class SubprocessBroker:
             if teardown_task is None:
                 teardown_task = asyncio.create_task(
                     self._terminate(
-                        process, request, tracked_descendants, finish_sampling=finish_sampling
+                        process,
+                        request,
+                        tracked_descendants,
+                        root_identity=root_identity,
+                        finish_sampling=finish_sampling,
                     )
                 )
             return teardown_task
@@ -1328,6 +1340,7 @@ class SubprocessBroker:
         request: ExecutionRequest,
         tracked_descendants: dict[int, float | None],
         *,
+        root_identity: psutil.Process | None,
         finish_sampling: Callable[[], Awaitable[None]],
     ) -> bool:
         descendants = tuple(
@@ -1341,7 +1354,7 @@ class SubprocessBroker:
         if process.returncode is None:
             if os.name == "posix":
                 if self._signal_group(process.pid, signal.SIGTERM) is _GroupSignal.DENIED:
-                    self._signal_root(process.pid, signal.SIGTERM)
+                    self._signal_root(root_identity, signal.SIGTERM)
             else:
                 with suppress(ProcessLookupError, PermissionError):
                     process.terminate()
@@ -1354,7 +1367,7 @@ class SubprocessBroker:
         if os.name == "posix":
             group_signal = self._signal_group(process.pid, signal.SIGKILL)
             if group_signal is _GroupSignal.DENIED and process.returncode is None:
-                self._signal_root(process.pid, signal.SIGKILL)
+                self._signal_root(root_identity, signal.SIGKILL)
         elif process.returncode is None:
             with suppress(ProcessLookupError, PermissionError):
                 process.kill()
@@ -1376,11 +1389,12 @@ class SubprocessBroker:
         return process.returncode is not None and descendants_stopped and group_stopped
 
     @staticmethod
-    def _signal_root(pid: int, signum: signal.Signals) -> None:
-        # Leave reaping to the asyncio child watcher. Popen's signal methods can
-        # consume a pending exit status when they poll before signalling.
-        with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
-            psutil.Process(pid).send_signal(signum)
+    def _signal_root(root: psutil.Process | None, signum: signal.Signals) -> None:
+        # The launch-time handle checks identity across PID reuse and leaves
+        # reaping to the asyncio child watcher.
+        if root is not None:
+            with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                root.send_signal(signum)
 
     @staticmethod
     def _signal_group(group_id: int, signum: signal.Signals) -> _GroupSignal:

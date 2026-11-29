@@ -34,7 +34,8 @@ that group. Zombie processes count as settled when the broker can establish grou
 If the group still exists and enumeration is incomplete or finds no members, cleanup remains
 unconfirmed until a later sample establishes settlement. An incomplete cleanup retains the
 root's observed termination and console output.
-When the operating system denies a group signal, the broker tries the owned root directly.
+When the operating system denies a group signal, the broker tries the root directly using its
+launch-time process identity. An unreadable or recycled identity precludes direct signalling.
 The forceful shutdown wait is bounded. A denied signal preserves the original failure and
 records incomplete cleanup if the root exit or group settlement cannot be confirmed.
 The broker signals the root, joins any resource sample in progress, and settles

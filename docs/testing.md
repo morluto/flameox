@@ -85,6 +85,7 @@ The [signal denial model](../tests/proofs/process_signal_denial.smt2) finds how 
 system permission error can replace an existing limit failure. It checks receipt selection
 and cleanup completeness from the root, descendant, and group observations. Generated
 workloads exercise a denied group signal with and without permission to signal the root.
+They also simulate PID reuse and require the launch-time identity to match before signalling.
 The model takes operating system observations as inputs.
 
 The [process population model](../tests/proofs/process_population.smt2) checks the

@@ -38,3 +38,20 @@
 (assert cleanup-complete)
 (check-sat)
 (pop)
+
+(declare-const launch-identity-matches Bool)
+(define-fun old-root-signal () Bool (= force-signal denied))
+(define-fun root-signal () Bool (and old-root-signal launch-identity-matches))
+
+; Reacquiring a root by PID would admit a different identity.
+(push)
+(assert (not launch-identity-matches))
+(assert old-root-signal)
+(check-sat)
+(pop)
+
+(push)
+(assert (not launch-identity-matches))
+(assert root-signal)
+(check-sat)
+(pop)
