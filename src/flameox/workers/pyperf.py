@@ -3,9 +3,11 @@ from __future__ import annotations
 import gzip
 import io
 import math
+import sys
 import zlib
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from fractions import Fraction
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, cast
@@ -24,8 +26,10 @@ def _normalized_value(value: int | float, unit: str) -> tuple[int | float, str]:
     if isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):
         raise ValueError("pyperf measurements must be finite numbers")
     if unit == "second":
-        nanoseconds = value * 1_000_000_000
-        if isinstance(nanoseconds, float) and not math.isfinite(nanoseconds):
+        if isinstance(value, int):
+            return value * 1_000_000_000, "ns"
+        nanoseconds = Fraction(value) * 1_000_000_000
+        if abs(nanoseconds) > Fraction(sys.float_info.max):
             raise DomainError(
                 ErrorCode.LIMIT_EXCEEDED, "pyperf duration exceeds the finite nanosecond range"
             )
