@@ -1271,7 +1271,7 @@ class AnalysisRuntime:
                             ),
                         )
                 except RuntimeFailure as error:
-                    result = self._capture_failure_result(
+                    cached = self._failed_capture_analysis(
                         target=target,
                         operation=operation,
                         mode=mode,
@@ -1282,6 +1282,7 @@ class AnalysisRuntime:
                         limits=selected_limits,
                         failure=error,
                     )
+                    result = cached.result
                 else:
                     cached = self.analyses[str(result["analysis_id"])]
                     if target.provider_id == "py-spy":
@@ -1299,14 +1300,14 @@ class AnalysisRuntime:
                     cached.analysis_source_indices = self._captured_source_indices(
                         captured, analysis_sources
                     )
-                    result = self._finalize_capture_result(
-                        result,
-                        cached,
-                        operation=operation,
-                        mode=mode,
-                        experiment=experiment,
-                        executions=executions,
-                    )
+                result = self._finalize_capture_result(
+                    result,
+                    cached,
+                    operation=operation,
+                    mode=mode,
+                    experiment=experiment,
+                    executions=executions,
+                )
                 if preserve:
                     try:
                         result["preserved"] = self.preserve_evidence(str(result["analysis_id"]))
@@ -1381,7 +1382,7 @@ class AnalysisRuntime:
             io_error=sink.io_error,
         )
 
-    def _capture_failure_result(
+    def _failed_capture_analysis(
         self,
         *,
         target: CaptureTarget,
@@ -1393,7 +1394,7 @@ class AnalysisRuntime:
         analysis_sources: list[NativeSource],
         limits: RequestLimits,
         failure: RuntimeFailure,
-    ) -> dict[str, Any]:
+    ) -> CachedAnalysis:
         capture_request = self._capture_request_body(target, mode, experiment, executions)
         failure_body = {
             "code": failure.code,
@@ -1442,24 +1443,15 @@ class AnalysisRuntime:
             "truncation": None,
             "limitations": [
                 "Requested analysis failed; inspect the capture outcome and retained diagnostics. "
-                "No analysis claims are available."
+                "Artifact analysis produced no claims."
             ],
             "continuation": None,
-            "capture": {
-                "mode": mode,
-                "requested_operation": operation,
-                "executions": executions,
-                "outcome": self._capture_outcome(executions),
-            },
             "analysis_failure": failure_body,
         }
-        validated = AnalysisResult.model_validate(result).model_dump(
-            mode="json", exclude_none=False
-        )
         manifest_body = {
             "evidence_kind": "capture",
             "operation": operation,
-            "provider": validated["provider"],
+            "provider": result["provider"],
             "inputs": [
                 {
                     "sha256": item.sha256,
@@ -1472,21 +1464,17 @@ class AnalysisRuntime:
             "capture_request": capture_request,
             "analysis_request": analysis_request,
             "episode": {"created_at": datetime.now(UTC).isoformat()},
-            "coverage": validated["coverage"],
-            "limitations": validated["limitations"],
+            "coverage": result["coverage"],
+            "limitations": result["limitations"],
         }
         analysis_source_indices = self._captured_source_indices(captured, analysis_sources)
-        self._cache_analysis(
-            analysis_id,
-            CachedAnalysis(
-                validated,
-                captured,
-                manifest_body,
-                replay_sources=[],
-                analysis_source_indices=analysis_source_indices,
-            ),
+        return CachedAnalysis(
+            result,
+            captured,
+            manifest_body,
+            replay_sources=[],
+            analysis_source_indices=analysis_source_indices,
         )
-        return self._copy_result(validated)
 
     def _finalize_capture_result(
         self,
@@ -1514,6 +1502,7 @@ class AnalysisRuntime:
         cached.result = validated_result
         cached.manifest_body["coverage"] = self._copy_result(validated_result["coverage"])
         cached.manifest_body["limitations"] = list(validated_result["limitations"])
+        self._cache_analysis(validated_result["analysis_id"], cached)
         return self._copy_result(validated_result)
 
     @staticmethod

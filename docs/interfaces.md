@@ -322,7 +322,8 @@ never converted into empty successful evidence.
 
 An `experiment` runs 2–16 cases across 1–100 blocks. Flameox evaluates
 `wall_time_ns` with a paired `median_difference` or `mean_difference`. The result's estimate and
-classification are descriptive; experiment limits and interpretation are defined in
+classification are descriptive. Eligible process timings remain available when artifact analysis
+fails. Experiment limits and interpretation are defined in
 [investigations and evidence quality](investigations.md). Work remains owned by this request and
 supports progress and cancellation.
 
