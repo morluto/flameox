@@ -50,3 +50,24 @@
 (assert (> (+ prior hashed) budget))
 (check-sat)
 (pop)
+
+; The AIPerf writer starts with an empty projection and a positive budget.
+(declare-const projection-budget Int)
+(declare-const written Int)
+(declare-const encoded-row Int)
+(define-fun append-size () Int (+ written encoded-row))
+(define-fun after-write () Int
+  (ite (<= append-size projection-budget) append-size written))
+(assert (> projection-budget 0))
+
+(push)
+(assert (> 0 projection-budget))
+(check-sat)
+(pop)
+
+; A positive UTF-8 row may be appended only within the admitted total.
+(push)
+(assert (and (>= written 0) (<= written projection-budget) (> encoded-row 0)))
+(assert (> after-write projection-budget))
+(check-sat)
+(pop)

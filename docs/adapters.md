@@ -74,8 +74,11 @@ Artifact analysis and typed capture are separate contracts:
 An em dash means callers provide an explicit artifact path; it does not mean
 the format is unsupported. The offline inference readers omit prompts,
 generations, error text, endpoints, tools, payloads, and prefix-hash values. The AIPerf worker
-verifies the complete native byte stream before returning a projection, even when the row limit
-leaves part of the export unparsed.
+verifies the complete native byte stream before returning a projection. After filling the row
+budget, it scans remaining bytes for nonblank input in fixed-size chunks. The native line size
+bound applies while looking for rows to project. The worker checks each encoded row against
+the projection's byte budget before writing it.
+AIPerf projection storage failures report `IO_FAILURE`.
 
 Pstats ranks integer call counts at native precision. On recursive cProfile edges, total calls
 include every invocation and primitive calls exclude recursive re-entry. The standard-library
@@ -176,6 +179,7 @@ per file and measurement context. An arc executed under two contexts produces tw
 their native context names. Rows from the default unnamed context use `null`. The counts cover
 the full input when only a page of rows is returned. The reader opens a verified private copy
 and the harness checks that the bytes are unchanged before admitting successful results.
+Filesystem errors while preparing or verifying the private native copy report `IO_FAILURE`.
 The Speedscope, NVBench, kernel, inference-export and reliability readers reject duplicate JSON
 members. Streaming previews, SARIF and V8 CPU profiles check each object as its member names
 arrive. These readers reject unpaired UTF-16 surrogate escapes in JSON keys and values.
@@ -219,6 +223,11 @@ budget. The native OTLP decoder and both summaries still run within worker resou
 Trace windows include instants at the start and exclude instants at the end. Positive-duration
 spans and slices match when their intervals overlap. Perfetto counts matching rows before paging. The worker
 verifies the length and digest of the native trace as it streams it to Trace Processor.
+Trace Processor selection and its forwarded `PATH` are bound at admission. The worker
+checks the admitted executable before launch and again before accepting query results.
+On POSIX the decoder joins the broker's process group. The worker connects to the
+loopback listener opened by the decoder process family. It keeps using Perfetto's
+Python API for parsing and queries.
 Perfetto, AIPerf, and collapsed perf stacks finish checking the admitted bytes when a decoder rejects a prefix.
 A size or digest mismatch reports changed input. A decoder error on verified bytes
 reports a decode failure.
@@ -337,7 +346,8 @@ Nsight Systems prefers `parquetdir` export. Flameox does not read or create a
 Nsight SQLite export. Memray aggregation streams bounded records or uses
 session-local in-memory DuckDB; it does not create a temporary SQLite database.
 Its worker returns only frame identities and frame measurements consumed by the
-provider. Scalar metrics travel in the typed worker result; native captures stay
+provider. Filesystem errors while writing or verifying these tables report `IO_FAILURE`.
+Scalar metrics travel in the typed worker result; native captures stay
 authoritative. Timeout and RSS enforcement remain at the worker harness boundary.
 
 ## Provider setup boundary
@@ -349,7 +359,12 @@ System and vendor packages remain externally installed. Setup creates no
 project state and is not a prerequisite for explicit-path analysis.
 Nsight Compute capture requires both the `ncu` executable and NVIDIA's vendor-shipped
 `extras/python/ncu_report.py` reader. Flameox resolves both before workload execution and returns
-external setup guidance if the installation is incomplete.
+external setup guidance if the installation is incomplete. Capture uses the admitted reader for
+decoding and for its continuation while the session retains the capture. After restart, configure
+the same reader in the server environment to resume a preserved page.
+Both capture and direct analysis give the reader a verified private copy of the admitted report.
+The worker path carries the vendor extension inferred from the report bytes, including when a
+preserved artifact's storage path has no extension.
 
 Provider ownership is explicit during capture. py-spy executes from a verified session binding
 prepared independently with `uvx --from py-spy==0.4.2`, or from beside the server interpreter.
