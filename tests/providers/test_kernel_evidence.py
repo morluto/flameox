@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import PathSource, RequestLimits, RuntimeFailure
@@ -102,6 +105,81 @@ def test_kernel_validation_summary_and_comparison_use_typed_rows(tmp_path: Path,
     assert comparison["blocks"][1]["rows"][0]["ratio"] == 2.0
     assert comparison["blocks"][1]["rows"][0]["seed"] == (seed if seed == 42 else str(seed))
     assert not (tmp_path / ".flameox").exists()
+
+
+@settings(max_examples=30, deadline=None)
+@given(st.integers(-(2**100), 2**100), st.sampled_from([-1, 0, 1]), st.sampled_from(["<=", ">="]))
+@example(2**53, 1, "<=")
+@example(-(2**53), -1, ">=")
+def test_kernel_integer_verdict_and_delta_follow_native_values(
+    threshold: int, offset: int, comparator: str
+) -> None:
+    with TemporaryDirectory() as directory:
+        sources = []
+        for index, value in enumerate((threshold, threshold + offset)):
+            document: Any = _kernel_document(value)
+            metric = document["cases"][0]["outputs"][0]["metrics"][0]
+            metric.update(threshold=threshold, comparator=comparator)
+            path = Path(directory) / f"{index}.json"
+            path.write_text(json.dumps(document))
+            sources.append(PathSource(path=str(path), format="kernel-validation"))
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            summary = runtime.analyze("inspect_kernel_validation", sources[1:], {})
+            comparison = runtime.analyze("compare_kernel_validation", sources, {})
+        finally:
+            runtime.close()
+    passes = offset <= 0 if comparator == "<=" else offset >= 0
+    metrics = summary["blocks"][0]["values"]
+    assert metrics["status"] == ("pass" if passes else "inconclusive")
+    assert metrics["consistency_failure_count"] == int(not passes)
+    row = comparison["blocks"][1]["rows"][0]
+    assert int(row["baseline_value"]) == threshold
+    assert int(row["candidate_value"]) == threshold + offset
+    assert row["delta"] == offset
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+def test_kernel_comparison_matches_exact_thresholds_across_numeric_notation(
+    tmp_path: Path, offset: int
+) -> None:
+    sources = []
+    for index, threshold in enumerate((float(2**55), 2**55 + offset)):
+        document: Any = _kernel_document(0)
+        document["cases"][0]["outputs"][0]["metrics"][0]["threshold"] = threshold
+        path = tmp_path / f"{index}.json"
+        path.write_text(json.dumps(document))
+        sources.append(PathSource(path=str(path), format="kernel-validation"))
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        compared = runtime.analyze("compare_kernel_validation", sources, {})
+    finally:
+        runtime.close()
+    metrics = compared["blocks"][0]["values"]
+    assert metrics["compatible_metric_count"] == int(offset == 0)
+    assert metrics["unmatched_identity_count"] == (2 if offset else 0)
+
+
+def test_kernel_comparison_counts_contradictions_beyond_the_witness_limit(tmp_path: Path) -> None:
+    sources = []
+    for index, count in enumerate((11, 17)):
+        doc: Any = _kernel_document(1)
+        case = doc["cases"][0]
+        doc["cases"] = [{**case, "case_id": str(i)} for i in range(count)]
+        path = tmp_path / f"{index}.json"
+        path.write_text(json.dumps(doc))
+        sources.append(PathSource(path=str(path), format="kernel-validation"))
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        result = runtime.analyze(
+            "compare_kernel_validation", sources, {}, limits=RequestLimits(max_rows=1)
+        )
+    finally:
+        runtime.close()
+    metrics = result["blocks"][0]["values"]
+    assert metrics["consistency_failure_count"] == 28
+    assert [row["input_index"] for row in metrics["consistency_failures"]] == [0] * 11 + [1] * 9
+    assert metrics["compatible_metric_count"] == 11
 
 
 @pytest.mark.parametrize("baseline_value", [1e-308, -1e308])
@@ -297,11 +375,21 @@ def test_kernel_validation_marks_producer_contradictions_inconclusive(
         metric["comparator"] = ">=" if kind == "infinite_fail" else "<="
         metric["threshold"] = 30
     artifact.write_text(json.dumps(document))
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(_kernel_document(0.0)))
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
         result = runtime.analyze(
             "inspect_kernel_validation",
             [PathSource(path=str(artifact), format="kernel-validation")],
+            {},
+        )
+        compared = runtime.analyze(
+            "compare_kernel_validation",
+            [
+                PathSource(path=str(baseline), format="kernel-validation"),
+                PathSource(path=str(artifact), format="kernel-validation"),
+            ],
             {},
         )
     finally:
@@ -312,21 +400,6 @@ def test_kernel_validation_marks_producer_contradictions_inconclusive(
     assert metrics["producer_status"] == ("fail" if kind == "infinite_fail" else "pass")
     assert metrics["consistency_failure_count"] == 1
     assert metrics["consistency_failures"][0]["rule"] == "numeric_comparator"
-
-    comparison = AnalysisRuntime(evidence_directory=tmp_path / "comparison-store")
-    baseline = tmp_path / "baseline.json"
-    baseline.write_text(json.dumps(_kernel_document(0.0)))
-    try:
-        compared = comparison.analyze(
-            "compare_kernel_validation",
-            [
-                PathSource(path=str(baseline), format="kernel-validation"),
-                PathSource(path=str(artifact), format="kernel-validation"),
-            ],
-            {},
-        )
-    finally:
-        comparison.close()
     compared_metrics = compared["blocks"][0]["values"]
     assert compared_metrics["status"] == "inconclusive"
     assert compared_metrics["consistency_failure_count"] == 1

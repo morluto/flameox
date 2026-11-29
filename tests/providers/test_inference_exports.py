@@ -3,11 +3,13 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+from fractions import Fraction
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
@@ -97,6 +99,30 @@ def test_vllm_summary_and_comparison_are_prompt_free(tmp_path: Path) -> None:
         "workload.num_prompts",
         "workload.request_rate",
     ]
+
+
+@settings(max_examples=24, deadline=None)
+@given(st.integers(1, 2**62), st.integers(1, 2**62))
+@example(2**53 + 1, 2**53 + 2)
+def test_token_count_comparison_uses_the_native_counts(baseline: int, candidate: int) -> None:
+    with TemporaryDirectory() as directory:
+        sources = []
+        for index, value in enumerate((baseline, candidate)):
+            path = Path(directory) / f"{index}.json"
+            path.write_text(json.dumps(_vllm_payload(input_tokens=value)))
+            sources.append(PathSource(path=str(path), format="vllm-benchmark"))
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            result = runtime.analyze(
+                "compare_inference",
+                sources,
+                {"metric": "vllm.total_input_tokens", "allow_heterogeneous": True},
+            )
+        finally:
+            runtime.close()
+    row = result["blocks"][1]["rows"][0]
+    assert (int(row["baseline_mean"]), int(row["candidate_mean"])) == (baseline, candidate)
+    assert row["ratio"] == float(Fraction(candidate, baseline))
 
 
 def test_inference_comparison_rejects_unrepresentable_derived_ratio(tmp_path: Path) -> None:
@@ -578,6 +604,19 @@ def test_aiperf_export_is_projected_without_prompts_or_repository(
             [PathSource(path=str(export), format="aiperf", producer="aiperf")],
             {},
         )
+        if mode == "exact":
+            candidate = tmp_path / "candidate.jsonl"
+            metrics["input_sequence_length"]["value"] = 2**53 + 3
+            candidate.write_text(json.dumps(payload) + "\n")
+            compared = runtime.analyze(
+                "compare_inference",
+                [PathSource(path=str(path), format="aiperf") for path in (export, candidate)],
+                {"metric": "input_tokens", "allow_heterogeneous": True},
+            )
+            compared_row = compared["blocks"][1]["rows"][0]
+            assert compared_row["baseline_mean"] == str(2**53 + 1)
+            assert compared_row["candidate_mean"] == str(2**53 + 3)
+            assert compared_row["ratio"] == float(Fraction(2**53 + 3, 2**53 + 1))
         if mode == "giant_tokens":
             with pytest.raises(RuntimeFailure) as failure:
                 runtime.analyze(
@@ -728,6 +767,7 @@ def test_mooncake_comparison_preserves_prefix_reuse_identity(
     count=st.integers(2, 16),
     baseline=st.integers(0, 1),
 )
+@example(measurement=5e-324, count=3, baseline=0)
 def test_repeating_a_measurement_preserves_its_mean_and_ratio(
     measurement: float, count: int, baseline: int
 ) -> None:
@@ -735,3 +775,6 @@ def test_repeating_a_measurement_preserves_its_mean_and_ratio(
 
     expected = (measurement, 1.0 if measurement else None)
     assert mean_ratios([[measurement] * count, [measurement]], baseline) == [expected, expected]
+    diluted = [measurement] + [0.0] * (count - 1)
+    ratios = mean_ratios([diluted, diluted], baseline)
+    assert all(ratio == expected[1] for _, ratio in ratios)
