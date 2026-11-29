@@ -341,13 +341,8 @@ class InferenceExportProvider:
         try:
             if path.stat().st_size > _SGLANG_MAX_BYTES:
                 raise ValueError("SGLang export exceeds its document-size bound")
-            lines = [
-                line
-                for line in read_regular_bytes(path, max_bytes=_SGLANG_MAX_BYTES)
-                .decode()
-                .splitlines()
-                if line.strip()
-            ]
+            document = read_regular_bytes(path, max_bytes=_SGLANG_MAX_BYTES).decode()
+            lines = [line for line in document.split("\n") if line.strip(" \t\r")]
             if len(lines) != 1:
                 raise ValueError("SGLang export must contain one aggregate JSONL record")
             payload = json.loads(lines[0])
