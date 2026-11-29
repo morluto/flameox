@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 
 import anyio
@@ -48,10 +50,12 @@ class ProviderDependencies:
         *,
         limits: RequestLimits,
         state_lock: anyio.Lock | None = None,
+        preparation_scope: Callable[[], AbstractContextManager[None]] = nullcontext,
     ) -> None:
         self.broker = broker
         self.scratch = scratch
         self._limits = limits
+        self._preparation_scope = preparation_scope
         self._py_spy: ResolvedExecutable | None = None
         self._state_lock = state_lock or anyio.Lock()
 
@@ -165,13 +169,14 @@ class ProviderDependencies:
         providers: list[str],
         timeout_seconds: int = DEFAULT_PREPARATION_TIMEOUT_SECONDS,
     ) -> ProviderPreparation:
-        if not 1 <= timeout_seconds <= MAX_PREPARATION_TIMEOUT_SECONDS:
-            raise SetupFailure("Invalid provider preparation timeout.")
-        try:
-            with anyio.fail_after(timeout_seconds):
-                return await self._prepare(providers, timeout_seconds)
-        except TimeoutError as error:
-            raise SetupFailure("Provider preparation exceeded its overall timeout.") from error
+        with self._preparation_scope():
+            if not 1 <= timeout_seconds <= MAX_PREPARATION_TIMEOUT_SECONDS:
+                raise SetupFailure("Invalid provider preparation timeout.")
+            try:
+                with anyio.fail_after(timeout_seconds):
+                    return await self._prepare(providers, timeout_seconds)
+            except TimeoutError as error:
+                raise SetupFailure("Provider preparation exceeded its overall timeout.") from error
 
     async def _prepare(self, providers: list[str], timeout_seconds: int) -> ProviderPreparation:
         requested = list(dict.fromkeys(providers))

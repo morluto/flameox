@@ -12,7 +12,7 @@ from jsonschema import Draft202012Validator
 from mcp import Client, StdioServerParameters
 from mcp.client.session import ClientSession
 from mcp.client.stdio import stdio_client
-from mcp_types import TextContent
+from mcp_types import CallToolResult, TextContent
 
 from flameox import __version__
 from flameox.mcp.server import FlameoxServer
@@ -168,27 +168,30 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
                 assert by_name[name].input_schema["additionalProperties"] is False
                 assert "sources" in by_name[name].input_schema["required"]
 
+            async def call(name: str, arguments: dict[str, Any]) -> CallToolResult:
+                result = await session.call_tool(name, arguments)
+                await session.validate_tool_result(name, result)
+                inline = result.content[0]
+                assert isinstance(inline, TextContent)
+                assert json.loads(inline.text) == result.structured_content
+                return result
+
             evidence_source = {"kind": "evidence", "evidence_id": "0" * 64}
 
             query_schema = Draft202012Validator(by_name["query_evidence"].input_schema)
             obsolete_query = {"capability_id": "cpu.hotspots"}
             assert not query_schema.is_valid(obsolete_query)
-            rejected_query = await session.call_tool("query_evidence", obsolete_query)
+            rejected_query = await call("query_evidence", obsolete_query)
             assert rejected_query.is_error is True
             assert rejected_query.structured_content["code"] == "INVALID_REQUEST"
             iso_query = {"created_after": "2026-01-01T00:00:00.123456000Z"}
             assert query_schema.is_valid(iso_query)
-            queried = await session.call_tool("query_evidence", iso_query)
-            await session.validate_tool_result("query_evidence", queried)
-            inline = queried.content[0]
-            assert isinstance(inline, TextContent)
-            assert json.loads(inline.text) == queried.structured_content
+            queried = await call("query_evidence", iso_query)
             assert queried.is_error is False
             for bound in (0, "0", "1234567", "2026-01-01 00:00:00", "2026-01-01T00:00:00.0000009Z"):
                 timestamp_query = {"created_after": bound}
                 assert not query_schema.is_valid(timestamp_query)
-                invalid_timestamp = await session.call_tool("query_evidence", timestamp_query)
-                await session.validate_tool_result("query_evidence", invalid_timestamp)
+                invalid_timestamp = await call("query_evidence", timestamp_query)
                 assert invalid_timestamp.is_error is True
                 assert invalid_timestamp.structured_content["code"] == "INVALID_REQUEST"
                 assert invalid_timestamp.structured_content["field_path"] == ["created_after"]
@@ -200,8 +203,7 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
                 "created_before": "2025-01-01T00:00:00Z",
             }
             assert query_schema.is_valid(reversed_query)
-            reversed_result = await session.call_tool("query_evidence", reversed_query)
-            await session.validate_tool_result("query_evidence", reversed_result)
+            reversed_result = await call("query_evidence", reversed_query)
             assert reversed_result.is_error is True
             assert reversed_result.structured_content["code"] == "INVALID_REQUEST"
             assert reversed_result.structured_content["field_path"] == ["created_before"]
@@ -234,27 +236,23 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
                     for key, value in window_args.items()
                 }
                 assert window_schema.is_valid(bounds)
-                window = await session.call_tool("inspect_trace_window", bounds)
-                await session.validate_tool_result("inspect_trace_window", window)
+                window = await call("inspect_trace_window", bounds)
                 assert not window.is_error
-                kept = await session.call_tool(
+                kept = await call(
                     "preserve_evidence", {"analysis_id": window.structured_content["analysis_id"]}
                 )
-                await session.validate_tool_result("preserve_evidence", kept)
                 assert not kept.is_error
                 next_page = kept.structured_content["next_page"]
                 assert next_page["arguments"]["start_ns"] == str(epoch_ns + 150)
                 assert next_page["arguments"]["end_ns"] == str(epoch_ns + 250)
-                continued = await session.call_tool(next_page["tool"], next_page["arguments"])
-                await session.validate_tool_result(next_page["tool"], continued)
+                continued = await call(next_page["tool"], next_page["arguments"])
                 assert not continued.is_error
                 rows = continued.structured_content["blocks"][1]["rows"]
                 assert [row["name"] for row in rows] == ["epoch-span-2"]
                 assert rows[0]["start_time_unix_nano"] == str(epoch_ns + 200)
             integral_window = {**window_args, "start_ns": 2.0}
             assert window_schema.is_valid(integral_window)
-            integral = await session.call_tool("inspect_trace_window", integral_window)
-            await session.validate_tool_result("inspect_trace_window", integral)
+            integral = await call("inspect_trace_window", integral_window)
             assert not integral.is_error
             for invalid_bound in (
                 True,
@@ -270,21 +268,16 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
             ):
                 invalid_window = {**window_args, "start_ns": invalid_bound}
                 assert not window_schema.is_valid(invalid_window)
-                rejected = await session.call_tool("inspect_trace_window", invalid_window)
-                await session.validate_tool_result("inspect_trace_window", rejected)
+                rejected = await call("inspect_trace_window", invalid_window)
                 assert rejected.is_error
                 assert rejected.structured_content["field_path"] == ["start_ns"]
-            preview = await session.call_tool(
+            preview = await call(
                 "preview_artifact",
                 {"sources": [{"path": str(artifact)}], "page_size": 2.0},
             )
             assert Draft202012Validator(by_name["preview_artifact"].input_schema).is_valid(
                 {"sources": [{"path": str(artifact)}], "page_size": 2}
             )
-            await session.validate_tool_result("preview_artifact", preview)
-            inline = preview.content[0]
-            assert isinstance(inline, TextContent)
-            assert json.loads(inline.text) == preview.structured_content
             assert preview.is_error is False
             previewed_values = [
                 row["value"] for row in preview.structured_content["blocks"][1]["rows"]
@@ -516,11 +509,7 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
                 assert not Draft202012Validator(by_name[tool_name].input_schema).is_valid(
                     arguments
                 ), (tool_name, arguments)
-                result = await session.call_tool(tool_name, arguments)
-                await session.validate_tool_result(tool_name, result)
-                inline = result.content[0]
-                assert isinstance(inline, TextContent)
-                assert json.loads(inline.text) == result.structured_content
+                result = await call(tool_name, arguments)
                 assert result.is_error is True
                 assert result.structured_content["code"] == "INVALID_REQUEST"
                 if expected_field_path is not None:
@@ -552,10 +541,7 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
             assert Draft202012Validator(by_name["preview_artifact"].input_schema).is_valid(
                 evidence_source_arguments
             )
-            missing_evidence = await session.call_tool(
-                "preview_artifact", evidence_source_arguments
-            )
-            await session.validate_tool_result("preview_artifact", missing_evidence)
+            missing_evidence = await call("preview_artifact", evidence_source_arguments)
             assert missing_evidence.is_error is True
             assert missing_evidence.structured_content["code"] == "MISSING_EVIDENCE"
 
@@ -570,11 +556,7 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
             assert Draft202012Validator(
                 by_name["capture_and_preview_artifact"].input_schema
             ).is_valid(capture_arguments)
-            captured = await session.call_tool("capture_and_preview_artifact", capture_arguments)
-            await session.validate_tool_result("capture_and_preview_artifact", captured)
-            inline = captured.content[0]
-            assert isinstance(inline, TextContent)
-            assert json.loads(inline.text) == captured.structured_content
+            captured = await call("capture_and_preview_artifact", capture_arguments)
             assert captured.is_error is False
             assert marker.read_text().splitlines() == ["started"]
             assert captured.structured_content["blocks"][1]["rows"][0]["text"] == "stdio capture"
@@ -583,35 +565,30 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
             assert capture_page is not None
             assert capture_page["tool"] == "preview_artifact"
             assert capture_page["arguments"]["sources"][0]["kind"] == "path"
-            page = await session.call_tool(capture_page["tool"], capture_page["arguments"])
-            await session.validate_tool_result(capture_page["tool"], page)
+            page = await call(capture_page["tool"], capture_page["arguments"])
             assert page.is_error is False
             assert page.structured_content["blocks"][1]["rows"][0]["text"] == "second row"
             assert marker.read_text().splitlines() == ["started"]
-            preserved = await session.call_tool(
+            preserved = await call(
                 "preserve_evidence",
                 {"analysis_id": captured.structured_content["analysis_id"]},
             )
-            await session.validate_tool_result("preserve_evidence", preserved)
-            inline = preserved.content[0]
-            assert isinstance(inline, TextContent)
-            assert json.loads(inline.text) == preserved.structured_content
             assert preserved.is_error is False
             assert preserved.structured_content["next_page"] is not None
+            assert preserved.structured_content["next_page"]["tool"] == "preview_artifact"
             assert (
                 preserved.structured_content["next_page"]["arguments"]["sources"][0]["kind"]
                 == "evidence"
             )
-            analysis = await session.call_tool(
+            analysis = await call(
                 preserved.structured_content["next_page"]["tool"],
                 preserved.structured_content["next_page"]["arguments"],
             )
-            await session.validate_tool_result("preview_artifact", analysis)
             assert analysis.is_error is False
             assert analysis.structured_content["blocks"][1]["rows"][0]["text"] == "second row"
             assert marker.read_text().splitlines() == ["started"]
 
-            failed = await session.call_tool(
+            failed = await call(
                 "capture_and_preview_artifact",
                 {
                     "target": {
@@ -623,30 +600,21 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
                     "page_size": 1,
                 },
             )
-            await session.validate_tool_result("capture_and_preview_artifact", failed)
-            inline = failed.content[0]
-            assert isinstance(inline, TextContent)
-            assert json.loads(inline.text) == failed.structured_content
             assert failed.structured_content["status"] == "partial"
             assert failed.structured_content["capture"]["workload_status"] == "failed"
             failed_page = failed.structured_content["next_page"]
             assert failed_page["tool"] == "preview_artifact"
             assert failed_page["arguments"]["sources"][0]["kind"] == "evidence"
-            second = await session.call_tool(failed_page["tool"], failed_page["arguments"])
-            await session.validate_tool_result("preview_artifact", second)
+            second = await call(failed_page["tool"], failed_page["arguments"])
             assert second.is_error is False
             assert second.structured_content["blocks"][1]["rows"][0]["text"] == "second row"
             assert marker.read_text().splitlines() == ["started", "started"]
-            inspected = await session.call_tool(
+            inspected = await call(
                 "inspect_evidence", {"evidence_id": preserved.structured_content["evidence_id"]}
             )
-            await session.validate_tool_result("inspect_evidence", inspected)
             assert inspected.is_error is False
-            inline = inspected.content[0]
-            assert isinstance(inline, TextContent)
-            assert json.loads(inline.text) == inspected.structured_content
             assert "uri" not in preserved.structured_content
-            replay = await session.call_tool(
+            replay = await call(
                 "preview_artifact", {"sources": inspected.structured_content["analysis_sources"]}
             )
             assert replay.is_error is False
