@@ -411,12 +411,14 @@ def test_capture_replay_accepts_working_directories_from_the_recording_host(
             "preview_artifact", [EvidenceSource.model_validate(ref) for ref in refs], {}
         )
         assert replay["blocks"][1]["rows"][0]["text"] == "done"
-        for invalid in ("relative", "C:relative", "/bad\x00name"):
-            capture_request["executions"][0]["cwd"] = invalid
-            changed = _rehash_bundle(changed, manifest)
-            with pytest.raises(RuntimeFailure) as failure:
-                runtime.read_evidence(changed.name)
-            assert failure.value.code == "REPOSITORY_CORRUPTION"
+        for record in (capture_request["target"], capture_request["executions"][0]):
+            for invalid in ("relative", "C:relative", "/bad\x00name"):
+                record["cwd"] = invalid
+                changed = _rehash_bundle(changed, manifest)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.read_evidence(changed.name)
+                assert failure.value.code == "REPOSITORY_CORRUPTION"
+            record["cwd"] = recorded_cwd
     finally:
         runtime.close()
 
