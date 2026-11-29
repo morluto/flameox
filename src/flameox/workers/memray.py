@@ -267,6 +267,8 @@ def _aggregate(
     records_seen = 0
     records_selected = 0
     dropped_stack_frames = 0
+    stackless_records = 0
+    stackless_bytes = 0
 
     retained: list[tuple[int, int, Any]] = []
     for ordinal, record in enumerate(records):
@@ -282,7 +284,11 @@ def _aggregate(
     for size, _ordinal, record in sorted(retained, reverse=True, key=lambda item: item[:2]):
         allocations = int(record.n_allocations)
         records_selected += 1
-        for index, (function, filename, line) in enumerate(record.stack_trace()):
+        stack = record.stack_trace()
+        if not stack:
+            stackless_records += 1
+            stackless_bytes += size
+        for index, (function, filename, line) in enumerate(stack):
             if index >= state.limits.max_stack_depth:
                 dropped_stack_frames += 1
                 continue
@@ -298,6 +304,8 @@ def _aggregate(
         records_seen=records_seen,
         records_selected=records_selected,
         dropped_stack_frames=dropped_stack_frames,
+        stackless_records=stackless_records,
+        stackless_bytes=stackless_bytes,
     )
 
 

@@ -8,9 +8,9 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from flameox.canonical import digest_model, sha256_id
+from flameox.canonical import digest_model, sha256_id, unique_json_object
 from flameox.filesystem import open_binary, read_regular_bytes
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.providers.inference_comparison import compare_inference_metric, field_identities
@@ -49,22 +49,24 @@ class _VllmMetrics(_Model):
     std_e2el_ms: float = Field(ge=0)
     percentiles_e2el_ms: list[list[int | float]] = Field(default_factory=list)
 
+    @field_validator(
+        "percentiles_ttft_ms", "percentiles_tpot_ms", "percentiles_itl_ms", "percentiles_e2el_ms"
+    )
+    @classmethod
+    def distinct_percentiles(cls, pairs: list[list[int | float]]) -> list[list[int | float]]:
+        by_rank: dict[int | float, list[int | float]] = {}
+        for pair in pairs:
+            if len(pair) != 2 or not 0 <= pair[0] <= 100 or not 0 <= pair[1] <= sys.float_info.max:
+                raise ValueError("percentiles must contain a rank from 0 to 100 and a value >= 0")
+            if by_rank.setdefault(pair[0], pair)[1] != pair[1]:
+                raise ValueError("a percentile rank has conflicting values for the same metric")
+        return list(by_rank.values())
+
     @model_validator(mode="after")
     def numbers_are_finite(self) -> _VllmMetrics:
         for name, value in self:
             if isinstance(value, float) and not math.isfinite(value):
                 raise ValueError(f"{name} must contain only finite numbers")
-        for pairs in (
-            self.percentiles_ttft_ms,
-            self.percentiles_tpot_ms,
-            self.percentiles_itl_ms,
-            self.percentiles_e2el_ms,
-        ):
-            if any(
-                len(pair) != 2 or not 0 <= pair[0] <= 100 or not 0 <= pair[1] <= sys.float_info.max
-                for pair in pairs
-            ):
-                raise ValueError("percentiles must contain a rank from 0 to 100 and a value >= 0")
         return self
 
 
@@ -187,7 +189,10 @@ class InferenceExportProvider:
         try:
             if path.stat().st_size > maximum_bytes:
                 raise ValueError(f"{label} exceeds its document-size bound")
-            payload = json.loads(read_regular_bytes(path, max_bytes=maximum_bytes))
+            payload = json.loads(
+                read_regular_bytes(path, max_bytes=maximum_bytes),
+                object_pairs_hook=unique_json_object,
+            )
             if not isinstance(payload, dict):
                 raise ValueError(f"{label} must be a JSON object")
             return payload
@@ -356,7 +361,7 @@ class InferenceExportProvider:
             lines = [line for line in document.split("\n") if line.strip(" \t\r")]
             if len(lines) != 1:
                 raise ValueError("SGLang export must contain one aggregate JSONL record")
-            payload = json.loads(lines[0])
+            payload = json.loads(lines[0], object_pairs_hook=unique_json_object)
             if not isinstance(payload, dict) or not _SGLANG_REQUIRED.issubset(payload):
                 raise ValueError("SGLang aggregate fields are missing")
             if _SENSITIVE_SGLANG_FIELDS.intersection(payload) or any(
@@ -389,38 +394,16 @@ class InferenceExportProvider:
                 "max_concurrency",
             ),
         )
-        system: dict[str, Any] = {
-            name: observed[name] for name in ("model", "tokenizer", "backend") if name in observed
-        }
-        workload: dict[str, Any] = {
-            name: selected[name]
-            for name in (
-                "completed",
-                "num_prompts",
-                "total_input_tokens",
-                "total_output_tokens",
-                "concurrency",
-            )
-            if name in selected
-        }
-        workload.update(
-            {
-                name: observed[name]
-                for name in ("dataset_name", "request_rate", "max_concurrency")
-                if name in observed
-            }
-        )
         comparison_identity, unavailable = field_identities(
             {
-                "system": (system, ("model", "tokenizer", "backend")),
+                "system": (observed, ("model", "tokenizer", "backend")),
                 "workload": (
-                    workload,
+                    {**observed, **selected},
                     (
                         "completed",
                         "num_prompts",
                         "total_input_tokens",
                         "total_output_tokens",
-                        "concurrency",
                         "dataset_name",
                         "request_rate",
                         "max_concurrency",
@@ -430,7 +413,7 @@ class InferenceExportProvider:
         )
         return ProviderAnalysis(
             provider_id="sglang-benchmark",
-            provider_version="aggregate-v1",
+            provider_version="aggregate-v2",
             blocks=[
                 {
                     "type": "metrics",
@@ -479,6 +462,7 @@ class InferenceExportProvider:
         rows: list[dict[str, Any]] = []
         limitations: list[str] = []
         observed = 0
+        timestamp_regressions = 0
         previous_timestamp: int | None = None
         first_timestamp: int | None = None
         max_input_length = 0
@@ -493,14 +477,16 @@ class InferenceExportProvider:
                         raise ValueError("Mooncake trace line exceeds its byte bound")
                     if not raw.strip():
                         continue
-                    payload = json.loads(raw)
+                    payload = json.loads(raw, object_pairs_hook=unique_json_object)
                     row = self._mooncake_row(payload, line_index)
                     if first_timestamp is None:
                         first_timestamp = int(row["timestamp_ms"])
                     if previous_timestamp is not None and row["timestamp_ms"] < previous_timestamp:
-                        limitations.append(
-                            f"Request {line_index} timestamp regressed below the prior row."
-                        )
+                        if timestamp_regressions == 0:
+                            limitations.append(
+                                f"The first timestamp regression occurs at line index {line_index}."
+                            )
+                        timestamp_regressions += 1
                     previous_timestamp = int(row["timestamp_ms"])
                     observed += 1
                     max_input_length = max(max_input_length, int(row["input_length"]))
@@ -535,6 +521,7 @@ class InferenceExportProvider:
                     "type": "metrics",
                     "values": {
                         "request_count": observed,
+                        "timestamp_regressions": timestamp_regressions,
                         "max_input_length": max_input_length,
                         "max_output_length": max_output_length,
                         "comparison_identity": {"workload": sha256_id(workload_digest.hexdigest())},
