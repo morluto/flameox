@@ -2,7 +2,7 @@
 
 The baseline is `c7ea167`. Its ancestry contains 523 commits, including 189 non-merge commits
 with subjects starting with `fix`. Individual commits can repair several independent behaviors.
-Across all locally available Git refs there are 550 commits and 200 such fix subjects. Eleven
+At the time of the audit the available Git refs contained 550 commits and 200 such fix subjects. Eleven
 fix commits outside the baseline ancestry are recorded under their squash commits below.
 The tables index those commits and selected fixes embedded in squash or breaking-change commits.
 The index describes the evidence for each **behavior**. Sharing a row with a generated test does
