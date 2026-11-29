@@ -145,13 +145,6 @@ class OutputStreams(EvidenceModel):
             raise ValueError("Output I/O failures cannot claim complete streams")
         return self
 
-    def validate_source_sizes(self, sizes: dict[str, int], prefix: str) -> None:
-        if (self.stdout_bytes, self.stderr_bytes) != (
-            sizes.get(prefix + "stdout"),
-            sizes.get(prefix + "stderr"),
-        ):
-            raise ValueError("Full console byte counts must match the retained stream files")
-
 
 class ConsoleDiagnostics(EvidenceModel):
     stdout: str = Field(max_length=MAX_CAPTURE_DIAGNOSTIC_BYTES)
@@ -502,20 +495,32 @@ class ManifestBody(EvidenceModel):
         capture = self.capture_request
         if capture is None:
             return self
-        sizes = {
-            source.role: source.size_bytes
-            for source in self.source_layout.sources
-            if not source.is_directory
-            and source.format == "text"
-            and source.producer == capture.target.provider_id
-        }
+        by_role = {source.role: source for source in self.source_layout.sources}
         for number, execution in enumerate(capture.executions, 1):
             prefix = capture_role_prefix(number)
-            if execution.output_streams is not None:
-                execution.output_streams.validate_source_sizes(sizes, prefix)
             oracle = execution.semantic_oracle
-            if oracle is not None and oracle.output_streams is not None:
-                oracle.output_streams.validate_source_sizes(sizes, prefix + "oracle_")
+            for role_prefix, streams in (
+                (prefix, execution.output_streams),
+                (prefix + "oracle_", oracle.output_streams if oracle is not None else None),
+            ):
+                sources = (by_role.get(role_prefix + "stdout"), by_role.get(role_prefix + "stderr"))
+                if streams is None:
+                    if any(source is not None for source in sources):
+                        raise ValueError("Retained full console files require their stream receipt")
+                    continue
+                sizes = tuple(
+                    source.size_bytes
+                    if source is not None
+                    and not source.is_directory
+                    and source.format == "text"
+                    and source.producer == capture.target.provider_id
+                    else None
+                    for source in sources
+                )
+                if sizes != (streams.stdout_bytes, streams.stderr_bytes):
+                    raise ValueError(
+                        "Full console byte counts must match the retained stream files"
+                    )
         return self
 
 

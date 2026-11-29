@@ -78,6 +78,11 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The [console retention model](../tests/proofs/console_retention.smt2) checks the
+association between native stream files and full-output receipts. Generated workload
+and oracle captures are reopened through inspection and inventory query after a
+receipt or an oracle record is removed or a byte count is changed.
+
 The [group settlement model](../tests/proofs/process_group_settlement.smt2) checks
 that a graceful root exit or a pending signal alone cannot yield complete cleanup.
 The broker test reparents a group member between polls and generates root exit statuses.
