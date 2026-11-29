@@ -296,7 +296,8 @@ entering the workload. Schedule bounds, activities and recording flags use the c
 provider's request contract.
 
 Pyperf command capture preserves multiline typed argv through a metadata-safe launcher because
-pyperf rejects newline characters in its display metadata. The launcher executes the original argv
+The pyperf reader recognizes plain JSON and gzip suites from their bytes, including after
+preservation removes the original filename. pyperf rejects newline characters in its display metadata. The launcher executes the original argv
 without shell parsing, but its startup is included in each command measurement; exact Flameox
 capture provenance remains authoritative for the requested argv.
 
