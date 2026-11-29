@@ -183,9 +183,7 @@ def _verified_processor(request: PerfettoWorkerRequest) -> Iterator[Any]:
             os.environ.pop("PATH", None)
         else:
             os.environ["PATH"] = os.fsdecode(bytes.fromhex(request.reader.search_path_hex))
-        with open_verified_worker_input(
-            request.source, verify_on_error=(TraceProcessorException,)
-        ) as stream:
+        with open_verified_worker_input(request.source) as stream:
             binding = resolver.revalidate(request.reader.executable)
             processor = TraceProcessor(
                 trace=trace_chunks(stream),
