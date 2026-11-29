@@ -179,39 +179,6 @@ class IsolatedWorkerHarness:
         maximum_writable_growth_bytes: int | None = None,
     ) -> Iterator[tuple[ResponseT, Path]]:
         """Run one closed typed protocol and retain staged outputs during consumption."""
-<<<<<<< HEAD
-        job_root = self._job_root(definition.name)
-        with ExitStack() as cleanup:
-            try:
-                job_root.mkdir(parents=True, exist_ok=False)
-                cleanup.callback(shutil.rmtree, job_root, ignore_errors=True)
-                request_path, response_path, request_id = self._prepare_request(
-                    definition, request, job_root
-                )
-            except OSError as error:
-                raise DomainError(
-                    ErrorCode.IO_FAILURE, f"Could not prepare the {definition.name} worker request."
-                ) from error
-            outcome = self.broker.run_sync(
-                self._execution_request(
-                    definition.module,
-                    request_path,
-                    response_path,
-                    job_root,
-                    timeout_seconds=(
-                        definition.timeout_seconds if timeout_seconds is None else timeout_seconds
-                    ),
-                    maximum_rss_bytes=maximum_rss_bytes,
-                    maximum_writable_growth_bytes=maximum_writable_growth_bytes,
-                )
-            )
-            response = self._load_typed_response(
-                process_exit_code(outcome.process.termination),
-                outcome.stderr,
-                response_path,
-                definition=definition,
-                request_id=request_id,
-=======
         with self._job_scope(definition.name) as job_root:
             response = self._execute_typed(
                 definition,
@@ -220,7 +187,6 @@ class IsolatedWorkerHarness:
                 timeout_seconds=timeout_seconds,
                 maximum_rss_bytes=maximum_rss_bytes,
                 maximum_writable_growth_bytes=maximum_writable_growth_bytes,
->>>>>>> codex/classify-aiperf-projection-io
             )
             yield response, job_root
 
