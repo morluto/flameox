@@ -132,7 +132,7 @@ class NvbenchProvider:
                 "UNSUPPORTED_FORMAT",
                 "NVBench evidence must be the explicit JSON-bin directory so sidecars are bound.",
             )
-        json_files = sorted(path.glob("*.json"))
+        json_files = [item for item in path.glob("*.json", case_sensitive=False) if item.is_file()]
         if len(json_files) != 1:
             raise ProviderFailure(
                 "UNSUPPORTED_FORMAT", "NVBench directory must contain exactly one root JSON file"
