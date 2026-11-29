@@ -315,10 +315,18 @@ class _ResourcePolicyExceeded(Exception):
 
 
 @dataclass(frozen=True, slots=True)
+class _ProcessMembership:
+    members: dict[int, psutil.Process]
+    expired: set[int]
+    access_denied: bool
+
+
+@dataclass(frozen=True, slots=True)
 class _RssSample:
     size_bytes: int | None
     access_denied: bool
     identities: dict[int, float]
+    expired: set[int]
 
 
 class _ProcessCleanupIncomplete(Exception):
@@ -997,9 +1005,11 @@ class SubprocessBroker:
                 minimum_free = free if minimum_free is None else min(minimum_free, cast(int, free))
             rss = None
             if process.returncode is None:
-                sample = await asyncio.to_thread(
-                    self._sample_rss, process.pid, tracked_descendants.copy()
-                )
+                retained = tracked_descendants.copy()
+                sample = await asyncio.to_thread(self._sample_rss, process.pid, retained)
+                for pid in sample.expired:
+                    if tracked_descendants.get(pid) == retained[pid]:
+                        tracked_descendants.pop(pid, None)
                 tracked_descendants.update(sample.identities)
                 rss = sample.size_bytes
                 if sample.access_denied:
@@ -1059,7 +1069,7 @@ class SubprocessBroker:
         try:
             root = psutil.Process(pid)
         except psutil.NoSuchProcess:
-            return _RssSample(None, False, {})
+            return _RssSample(None, False, {}, set())
 
         current: list[psutil.Process] = []
         access_denied = False
@@ -1070,19 +1080,15 @@ class SubprocessBroker:
         except psutil.AccessDenied:
             access_denied = True
 
-        descendants = {
-            member.pid: member
-            for member in self._tracked_processes(current, tracked_descendants, root_pid=pid)
-        }
         if os.name == "posix":
-            for member in self._group_members(pid):
-                if member.pid != pid:
-                    descendants.setdefault(member.pid, member)
+            current.extend(member for member in self._group_members(pid) if member.pid != pid)
+        population = self._tracked_processes(current, tracked_descendants, root_pid=pid)
+        access_denied |= population.access_denied
         identities: dict[int, float | None] = {}
-        self._remember_descendants(descendants.values(), identities)
+        self._remember_descendants(population.members.values(), identities)
 
         rss: int | None = None
-        for observed in (root, *descendants.values()):
+        for observed in (root, *population.members.values()):
             try:
                 measured = observed.memory_info().rss
             except psutil.NoSuchProcess:
@@ -1095,6 +1101,7 @@ class SubprocessBroker:
             rss,
             access_denied,
             {pid: birth for pid, birth in identities.items() if birth is not None},
+            population.expired,
         )
 
     def _writable_growth(
@@ -1171,10 +1178,10 @@ class SubprocessBroker:
         request: ExecutionRequest,
         tracked_descendants: dict[int, float | None],
     ) -> bool:
-        descendants = self._tracked_processes(
-            (*self._descendants(process.pid),),
-            tracked_descendants,
-            root_pid=process.pid,
+        descendants = tuple(
+            self._tracked_processes(
+                self._descendants(process.pid), tracked_descendants, root_pid=process.pid
+            ).members.values()
         )
         for descendant in descendants:
             with suppress(psutil.Error):
@@ -1290,19 +1297,27 @@ class SubprocessBroker:
         tracked_descendants: Mapping[int, float | None],
         *,
         root_pid: int,
-    ) -> tuple[psutil.Process, ...]:
-        processes = {item.pid: item for item in current if item.pid != root_pid}
+    ) -> _ProcessMembership:
+        members = {item.pid: item for item in current if item.pid != root_pid}
+        expired: set[int] = set()
+        access_denied = False
         for pid, expected_create_time in tracked_descendants.items():
-            if pid == root_pid or pid in processes or expected_create_time is None:
+            if pid == root_pid or pid in members:
+                continue
+            if expected_create_time is None:
+                expired.add(pid)
                 continue
             try:
                 candidate = psutil.Process(pid)
                 if candidate.create_time() != expected_create_time:
-                    continue
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
-            processes[pid] = candidate
-        return tuple(processes.values())
+                    expired.add(pid)
+                else:
+                    members[pid] = candidate
+            except psutil.NoSuchProcess:
+                expired.add(pid)
+            except psutil.AccessDenied:
+                access_denied = True
+        return _ProcessMembership(members, expired, access_denied)
 
     @staticmethod
     async def _finish_descendant_cleanup(descendants: tuple[psutil.Process, ...]) -> bool:

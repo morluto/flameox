@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
@@ -910,7 +911,7 @@ sys.exit(0)
 
 @pytest.mark.anyio
 @pytest.mark.skipif(os.name != "posix", reason="Requires separate process groups")
-@pytest.mark.parametrize("identity", ["matching", "reused", "unknown"])
+@pytest.mark.parametrize("identity", ["matching", "reused", "unknown", "denied"])
 async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, identity: str
 ) -> None:
@@ -922,7 +923,12 @@ async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
     ) as candidate:
         try:
             born = psutil.Process(candidate.pid).create_time()
-            retained_birth = {"matching": born, "reused": born - 1, "unknown": None}[identity]
+            retained_birth = {
+                "matching": born,
+                "reused": born - 1,
+                "unknown": None,
+                "denied": born,
+            }[identity]
             retained = ProcessObservation(
                 pid=candidate.pid,
                 create_time=retained_birth,
@@ -932,6 +938,11 @@ async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
             broker = SubprocessBroker()
             snapshot = broker._snapshot_processes
             memory_info = psutil.Process.memory_info
+            create_time = psutil.Process.create_time
+            event_loop = threading.get_ident()
+            root_reads = 0
+            retained_lookups = 0
+            release = tmp_path / "sampled"
             resident = 256 * 1024**2
 
             def record_prior_member(*args: Any, **kwargs: Any) -> tuple[ProcessObservation, ...]:
@@ -941,17 +952,33 @@ async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
                 return observations
 
             def read_rss(process: psutil.Process) -> Any:
+                nonlocal root_reads
                 if process.pid == candidate.pid:
                     return SimpleNamespace(rss=resident)
+                if threading.get_ident() != event_loop:
+                    root_reads += 1
+                    if root_reads >= 4:
+                        release.touch()
                 return memory_info(process)
+
+            def read_birth(process: psutil.Process) -> float:
+                nonlocal retained_lookups
+                if process.pid == candidate.pid:
+                    if threading.get_ident() != event_loop:
+                        retained_lookups += 1
+                    if identity == "denied":
+                        raise psutil.AccessDenied(process.pid)
+                return create_time(process)
 
             monkeypatch.setattr(broker, "_snapshot_processes", record_prior_member)
             monkeypatch.setattr(psutil.Process, "memory_info", read_rss)
+            monkeypatch.setattr(psutil.Process, "create_time", read_birth)
             outcome = await broker.run(
                 request(
                     tmp_path,
                     "-c",
-                    "import time; time.sleep(.15)",
+                    "import time; from pathlib import Path\n"
+                    "while not Path('sampled').exists(): time.sleep(.01)",
                     resource_policy=ResourcePolicy(
                         filesystem_path=tmp_path, minimum_free_bytes=0, sampling_interval_ms=25
                     ),
@@ -961,6 +988,11 @@ async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
             assert resources is not None
             assert resources.peak_rss_bytes is not None
             assert (resources.peak_rss_bytes >= resident) == (identity == "matching")
+            assert ("peak_rss_bytes" in resources.unavailable_metrics) == (identity == "denied")
+            if identity == "reused":
+                assert 1 <= retained_lookups <= 2
+            elif identity == "unknown":
+                assert retained_lookups == 0
             assert process_is_alive(candidate.pid) == (identity != "matching")
             assert outcome.process.cleanup_complete
         finally:
