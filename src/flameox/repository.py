@@ -120,12 +120,37 @@ class _RepositoryState(Enum):
     READY = auto()
 
 
+def _resolve_parent_traversal(path: Path) -> Path:
+    if ".." not in path.parts:
+        return path
+    trailing: list[str] = []
+    while path.name != "..":
+        trailing.append(path.name)
+        path = path.parent
+    # Check the native prefix before realpath can fold traversal through a file.
+    if not path.is_dir():
+        raise NotADirectoryError(str(path))
+    return path.resolve(strict=True).joinpath(*reversed(trailing))
+
+
 class EvidenceRepository:
     """Content-addressed repository with no mutable catalog or control plane."""
 
     def __init__(self, root: Path, session_id: str) -> None:
         self.root = root.expanduser().absolute()
         self.session_id = session_id
+        self._traversal_failure: OSError | ValueError | RuntimeError | None = None
+        try:
+            self.root = _resolve_parent_traversal(self.root)
+        except (OSError, ValueError, RuntimeError) as error:
+            # Session-only analysis can still run and rescue to a different store.
+            self._traversal_failure = error
+
+    def _require_resolved_root(self) -> None:
+        if self._traversal_failure is not None:
+            raise RepositoryError(
+                "REPOSITORY_IO_FAILURE", "Evidence directory parent traversal is unavailable."
+            ) from self._traversal_failure
 
     @property
     def exists(self) -> bool:
@@ -152,6 +177,7 @@ class EvidenceRepository:
         return False
 
     def _inspect_state(self) -> _RepositoryState:
+        self._require_resolved_root()
         if not self.exists:
             if not self._metadata_missing_is_corruption():
                 return _RepositoryState.UNINITIALIZED
@@ -925,6 +951,7 @@ class EvidenceRepository:
         return manifests
 
     def _assert_no_symlink_path(self, path: Path) -> None:
+        self._require_resolved_root()
         try:
             relative = path.relative_to(self.root)
         except ValueError as exc:
