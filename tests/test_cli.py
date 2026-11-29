@@ -51,7 +51,7 @@ def test_analyze_resumes_pagination_from_its_emitted_command(tmp_path: Path) -> 
 
     first = runner.invoke(
         app,
-        ["analyze", "preview_artifact", str(artifact), "--limits", '{"max_rows":100}'],
+        ["analyze", "preview_artifact", str(artifact), "--limits", '{"max_rows":100.0}'],
     )
     assert first.exit_code == 0, first.output
     first_payload = json.loads(first.output)
@@ -99,7 +99,19 @@ def test_analyze_can_rescue_a_page_and_continue_from_the_alternate_store(tmp_pat
     assert manifest["body"]["operation"] == "preview_artifact"
 
 
-def test_capture_rejects_two_evidence_destinations_before_running_target(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "destination_options",
+    [
+        ["--preserve", "--rescue-to", "{root}/rescue"],
+        ["--rescue-to", "relative/rescue"],
+        ["--rescue-to", "~/rescue"],
+        ["--rescue-to", "~flameox-unknown-user/rescue"],
+    ],
+)
+def test_capture_rejects_invalid_destinations_before_running_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, destination_options: list[str]
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     marker = tmp_path / "executed"
     result = CliRunner().invoke(
         app,
@@ -109,9 +121,7 @@ def test_capture_rejects_two_evidence_destinations_before_running_target(tmp_pat
             "direct",
             "--cwd",
             str(tmp_path),
-            "--preserve",
-            "--rescue-to",
-            str(tmp_path / "rescue"),
+            *(option.format(root=tmp_path) for option in destination_options),
             "--",
             sys.executable,
             "-c",
@@ -122,6 +132,7 @@ def test_capture_rejects_two_evidence_destinations_before_running_target(tmp_pat
     assert result.exit_code == 1
     assert json.loads(result.stderr)["code"] == "INVALID_INPUT"
     assert not marker.exists()
+    assert not (tmp_path / "rescue").exists()
 
 
 def test_setup_requires_an_explicit_client_without_a_tty(tmp_path: Path) -> None:

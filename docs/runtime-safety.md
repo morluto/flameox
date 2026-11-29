@@ -79,9 +79,10 @@ bundle is published. All remaining scratch disappears at shutdown.
 
 Capture admission reserves bytes and files until the request unwinds. Other captures and evidence
 materializations count that reservation even before its output exists; written bytes consume the
-reservation rather than being counted twice. Active capture roots cannot be evicted. One capture
-scope releases the reservation and removes unretained scratch on every exit, including cancellation
-and progress-callback failure.
+reservation rather than being counted twice. When new and active reservations alone exceed a
+session ceiling, admission fails before evicting any analysis or native scratch. Active capture
+roots cannot be evicted. The capture scope releases the reservation and removes unretained scratch
+on every exit, including cancellation and progress-callback failure.
 
 Evidence requests admit all selected source sizes and file counts before materializing any bundle.
 Active analysis inputs stay pinned during subsequent input acquisition and conversion. Evicting a

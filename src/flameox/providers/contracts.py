@@ -71,7 +71,7 @@ def canonical_result_value(value: Any) -> Any:
         if math.isnan(value):
             return "NaN"
         return "Infinity" if value > 0 else "-Infinity"
-    if isinstance(value, list):
+    if isinstance(value, list | tuple):
         return [canonical_result_value(item) for item in value]
     if isinstance(value, dict):
         return {

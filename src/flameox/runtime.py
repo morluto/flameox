@@ -7,19 +7,20 @@ import csv
 import hashlib
 import json
 import os
-import re
 import secrets
 import shutil
 import sys
 import tempfile
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
+from enum import Enum, auto
 from functools import partial
+from io import BytesIO
 from pathlib import Path
 from typing import Any, cast
 
@@ -48,7 +49,7 @@ from flameox.execution import (
 from flameox.experiments import capture_sequence, experiment_blocks
 from flameox.filesystem import open_binary
 from flameox.paths import default_data_directory
-from flameox.process_models import ProcessResult, process_exit_code
+from flameox.process_models import ProcessResult, process_exit_code, process_returncode
 from flameox.providers.aiperf import AIPerfProvider
 from flameox.providers.availability import (
     SYSTEM_PROVIDER_GUIDANCE,
@@ -75,11 +76,13 @@ from flameox.providers.nsight_compute import NsightComputeProvider
 from flameox.providers.nsight_systems import NsightSystemsParquetProvider
 from flameox.providers.nvbench import NvbenchProvider
 from flameox.providers.otlp import OtlpProvider
+from flameox.providers.perf import rank_script_output
 from flameox.providers.perfetto import PerfettoProvider
 from flameox.providers.preparation import ProviderDependencies
 from flameox.providers.reliability import ReliabilityProvider
 from flameox.providers.source_evidence import SourceEvidenceProvider
 from flameox.providers.structured_workers import StructuredWorkerProviders
+from flameox.providers.trace_export import NSYS_OPERATIONS, TraceExport
 from flameox.providers.xctrace import XctraceProvider
 from flameox.repository import (
     EvidenceRepository,
@@ -170,6 +173,12 @@ class BoundCapture:
     oracle_binding: ResolvedExecutable | None
 
 
+class _SessionState(Enum):
+    ACTIVE = auto()
+    CLOSING = auto()
+    CLOSED = auto()
+
+
 class AnalysisRuntime:
     """Own registry, broker, scratch artifacts, and the session analysis cache."""
 
@@ -179,6 +188,7 @@ class AnalysisRuntime:
         evidence_directory: Path | None = None,
         limits: RequestLimits | None = None,
     ) -> None:
+        self._session_state = _SessionState.ACTIVE
         self.limits = limits or RequestLimits()
         self.session_id = f"{os.getpid()}-{secrets.token_hex(8)}"
         self._temporary = tempfile.TemporaryDirectory(prefix="flameox-session-")
@@ -237,6 +247,7 @@ class AnalysisRuntime:
         async def execute() -> None:
             try:
                 async with self._request_lock:
+                    self._require_active_session()
                     result.set_result(await anyio.to_thread.run_sync(operation))
             except BaseException as error:
                 # Preserve domain exceptions without adding an ExceptionGroup envelope.
@@ -249,7 +260,23 @@ class AnalysisRuntime:
         return result.result()
 
     def close(self) -> None:
+        """Expire the session after its requests settle. A failed cleanup can be retried."""
+        if self._session_state is _SessionState.CLOSED:
+            return
+        if self._request_lock.statistics().locked or self._capture_reservations:
+            raise RuntimeFailure("SESSION_BUSY", "Finish or cancel active requests before closing")
+        self._session_state = _SessionState.CLOSING
+        self.analyses.clear()
+        self.projections.clear()
+        self.rescues.clear()
+        self.scratch_artifacts.clear()
+        self._protected_sources.clear()
         self._temporary.cleanup()
+        self._session_state = _SessionState.CLOSED
+
+    def _require_active_session(self) -> None:
+        if self._session_state is not _SessionState.ACTIVE:
+            raise RuntimeFailure("SESSION_CLOSED", "Open a new runtime to start another session")
 
     def _cache_analysis(self, analysis_id: str, cached: CachedAnalysis) -> None:
         self.analyses[analysis_id] = cached
@@ -356,6 +383,14 @@ class AnalysisRuntime:
         reserved_bytes: int = 0,
         reserved_files: int = 0,
     ) -> None:
+        commitments = self._capture_reservations.values()
+        if (
+            reserved_bytes + sum(size for size, _ in commitments) > MAX_SESSION_SCRATCH_BYTES
+            or reserved_files + sum(count for _, count in commitments) > MAX_SESSION_SCRATCH_FILES
+        ):
+            raise RuntimeFailure(
+                "LIMIT_EXCEEDED", "Reservations exceed the session scratch ceiling"
+            )
         used_bytes, used_files = self._scratch_commitment()
         protected = (
             self._protected_sources
@@ -396,12 +431,18 @@ class AnalysisRuntime:
         limits: RequestLimits | None = None,
         continuation: str | None = None,
     ) -> dict[str, Any]:
-        protected = self._protected_sources.copy()
-        retained_artifacts = set(self.scratch_artifacts)
-        try:
+        with self._analysis_scope():
             return self._analyze(
                 operation, sources, arguments, limits=limits, continuation=continuation
             )
+
+    @contextmanager
+    def _analysis_scope(self) -> Iterator[None]:
+        self._require_active_session()
+        protected = self._protected_sources.copy()
+        retained_artifacts = set(self.scratch_artifacts)
+        try:
+            yield
         except BaseException:
             for key in self.scratch_artifacts.keys() - retained_artifacts:
                 path = self.scratch_artifacts[key]
@@ -423,6 +464,7 @@ class AnalysisRuntime:
         *,
         limits: RequestLimits | None = None,
         continuation: str | None = None,
+        capture_request: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         spec = OPERATION_BY_NAME.get(operation)
         if spec is None:
@@ -437,7 +479,8 @@ class AnalysisRuntime:
             )
         spec.validate_source_count(len(sources))
         selected_limits = limits.lowered_against(self.limits) if limits else self.limits
-        validated = spec.model.model_validate(arguments)
+        options = dict(arguments) if isinstance(arguments, Mapping) else arguments
+        validated = spec.model.model_validate(options, strict=True)
         for source_index, request_source in enumerate(sources):
             if isinstance(request_source, PathSource) and request_source.format not in (
                 None,
@@ -514,14 +557,16 @@ class AnalysisRuntime:
             else {
                 "kind": "path",
                 "path": str(item.path),
-                "format": item.format,
+                # Generic previews can infer a native reader outside the public format enum.
+                "format": item.format if item.format in spec.formats else None,
                 "producer": item.producer,
                 "expected_sha256": item.sha256,
             }
             for requested, item in zip(sources, resolved, strict=True)
         ]
         analysis_id = hashlib.sha256(
-            self.session_id.encode() + canonical_bytes([analysis_request, replay_sources])
+            self.session_id.encode()
+            + canonical_bytes([analysis_request, replay_sources, capture_request])
         ).hexdigest()
         if cached := self.analyses.get(analysis_id):
             self.analyses.move_to_end(analysis_id)
@@ -639,7 +684,7 @@ class AnalysisRuntime:
                 "next_offset": offset + len(rows),
             }
         body = {
-            "evidence_kind": "analysis",
+            "evidence_kind": "capture" if capture_request is not None else "analysis",
             "operation": operation,
             "provider": result["provider"],
             "inputs": [
@@ -651,7 +696,7 @@ class AnalysisRuntime:
                 }
                 for item in resolved
             ],
-            "capture_request": None,
+            "capture_request": capture_request,
             "analysis_request": analysis_request,
             "episode": {"created_at": datetime.now(UTC).isoformat()},
             "coverage": result["coverage"],
@@ -718,15 +763,8 @@ class AnalysisRuntime:
                 "inspect_cpu_callers",
             }:
                 required_tools.append(("perf", source))
-            elif source.format == "nsys-rep" and operation in {
-                "summarize_trace",
-                "summarize_trace_operations",
-                "summarize_trace_lifecycle",
-                "inspect_gpu_launches",
-            }:
-                required_tools.append(("nsys", source))
-            elif source.format == "xctrace" and operation == "summarize_trace":
-                required_tools.append(("xcrun", source))
+            elif exporter := TraceExport.for_projection(source.format, operation):
+                required_tools.append((exporter.value, source))
         for executable, source in required_tools:
             binding = self._require_host_tool(
                 executable,
@@ -787,7 +825,7 @@ class AnalysisRuntime:
         capture_arguments = self._capture_arguments(
             target.provider_id, target.capture_arguments, operation=operation
         )
-        analysis_arguments = spec.model.model_validate(target.analysis_arguments)
+        analysis_arguments = spec.model.model_validate(target.analysis_arguments, strict=True)
         output_formats = set(self._capture_output_formats(target.provider_id))
         compatible_provider_ids = [contract.id for contract in compatible_capture_providers(spec)]
         if target.provider_id not in compatible_provider_ids:
@@ -891,6 +929,7 @@ class AnalysisRuntime:
         preserve: bool = False,
         include_next_request: bool,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        self._require_active_session()
         validated_capture = self._validate_capture_request(
             target, operation, experiment=experiment, limits=limits
         )
@@ -1169,9 +1208,9 @@ class AnalysisRuntime:
                         )
                         captured.append(captured_native)
                         analysis_sources.append(captured_native)
-                exit_code = process_exit_code(process.termination) if process else None
+                returncode = process_returncode(process.termination) if process else None
                 verdict = assess_capture(
-                    exit_code,
+                    returncode,
                     failure_code,
                     missing_artifacts=bool(missing_artifact_roles),
                     rejected_artifacts=bool(artifact_rejections),
@@ -1240,16 +1279,16 @@ class AnalysisRuntime:
                             )
                         )
                         captured.extend(oracle_sources)
-                    oracle_exit_code = (
-                        process_exit_code(oracle_process.termination)
+                    oracle_returncode = (
+                        process_returncode(oracle_process.termination)
                         if oracle_process is not None
                         else None
                     )
-                    oracle_verdict = oracle_status(oracle_exit_code, oracle_failure_code)
+                    oracle_verdict = oracle_status(oracle_returncode, oracle_failure_code)
                     verdict = verdict.after_oracle(oracle_verdict)
                     oracle = {
                         "argv": oracle_argv,
-                        "returncode": oracle_exit_code,
+                        "returncode": oracle_returncode,
                         "status": oracle_verdict,
                         "failure_code": oracle_failure_code,
                         "limit": self._terminated_limit(
@@ -1269,7 +1308,7 @@ class AnalysisRuntime:
                         "argv": argv,
                         "capture_argv": list(invocation.argv),
                         "cwd": str(cwd),
-                        "returncode": exit_code,
+                        "returncode": returncode,
                         "collector_executable_sha256": (
                             binding.identity.sha256.removeprefix("sha256:")
                         ),
@@ -1277,7 +1316,7 @@ class AnalysisRuntime:
                             item.workload_binding.identity.sha256.removeprefix("sha256:")
                         ),
                         "returncode_scope": invocation.returncode_scope,
-                        "workload_returncode": exit_code
+                        "workload_returncode": returncode
                         if invocation.returncode_scope == "workload"
                         else None,
                         "status": verdict.status,
@@ -1311,20 +1350,24 @@ class AnalysisRuntime:
                             "Capture produced no native artifacts for the requested analysis.",
                             details={"provider_id": target.provider_id},
                         )
-                    result = self.analyze(
-                        operation,
-                        [
-                            PathSource(
-                                path=str(item.path),
-                                format=item.format,
-                                producer=item.producer,
-                                expected_sha256=item.sha256,
-                            )
-                            for item in analysis_sources
-                        ],
-                        target.analysis_arguments,
-                        limits=selected_limits,
-                    )
+                    with self._analysis_scope():
+                        result = self._analyze(
+                            operation,
+                            [
+                                PathSource(
+                                    path=str(item.path),
+                                    format=item.format,
+                                    producer=item.producer,
+                                    expected_sha256=item.sha256,
+                                )
+                                for item in analysis_sources
+                            ],
+                            target.analysis_arguments,
+                            limits=selected_limits,
+                            capture_request=self._capture_request_body(
+                                target, mode, experiment, executions
+                            ),
+                        )
                 except RuntimeFailure as error:
                     result = self._capture_failure_result(
                         target=target,
@@ -1354,12 +1397,6 @@ class AnalysisRuntime:
                     cached.analysis_source_indices = self._captured_source_indices(
                         captured, analysis_sources
                     )
-                    cached.manifest_body["capture_request"] = {
-                        "target": target.model_dump(mode="json"),
-                        "mode": mode,
-                        "experiment": experiment.model_dump(mode="json") if experiment else None,
-                        "executions": executions,
-                    }
                     result = self._finalize_capture_result(
                         result,
                         cached,
@@ -1573,7 +1610,6 @@ class AnalysisRuntime:
             mode="json", exclude_none=False
         )
         cached.result = validated_result
-        cached.manifest_body["evidence_kind"] = "capture"
         cached.manifest_body["coverage"] = self._copy_result(validated_result["coverage"])
         cached.manifest_body["limitations"] = list(validated_result["limitations"])
         return self._copy_result(validated_result)
@@ -1794,7 +1830,7 @@ class AnalysisRuntime:
 
     @staticmethod
     def _capture_arguments(
-        provider_id: str, arguments: Mapping[str, Any], *, operation: str
+        provider_id: str, arguments: dict[str, Any], *, operation: str
     ) -> CaptureArguments:
         contract = CAPTURE_PROVIDER_CONTRACTS.get(provider_id)
         if contract is None:
@@ -1810,7 +1846,9 @@ class AnalysisRuntime:
                     ),
                 },
             )
-        return cast(CaptureArguments, contract.argument_model.model_validate(arguments))
+        return cast(
+            CaptureArguments, contract.argument_model.model_validate(arguments, strict=True)
+        )
 
     def _reserve_capture_capacity(
         self,
@@ -1831,6 +1869,7 @@ class AnalysisRuntime:
         self._capture_reservations[request_scratch] = (reserved_bytes, reserved_files)
 
     def preserve_evidence(self, analysis_id: str) -> dict[str, Any]:
+        self._require_active_session()
         cached = self.analyses.get(analysis_id)
         if cached is None:
             raise RuntimeFailure(
@@ -1907,6 +1946,7 @@ class AnalysisRuntime:
     ) -> dict[str, Any] | None:
         """Return the complete replayable request for a result's next evidence page."""
 
+        self._require_active_session()
         continuation = result.get("continuation")
         analysis_id = result.get("analysis_id")
         if not isinstance(continuation, str) or not isinstance(analysis_id, str):
@@ -1935,6 +1975,7 @@ class AnalysisRuntime:
 
     def preflight_rescue_destination(self, destination: str) -> str:
         """Validate a new rescue store before an expensive request begins."""
+        self._require_active_session()
         selected = self._rescue_destination(destination)
         try:
             parent_is_directory = selected.parent.is_dir()
@@ -1952,6 +1993,7 @@ class AnalysisRuntime:
         return str(selected)
 
     def rescue_evidence(self, analysis_id: str, destination: str) -> dict[str, Any]:
+        self._require_active_session()
         selected = self._rescue_destination(destination)
         rescue_key = (analysis_id, str(selected))
         rescues = self.rescues
@@ -2055,7 +2097,7 @@ class AnalysisRuntime:
         )
 
     def _rescue_destination(self, destination: str) -> Path:
-        supplied = Path(destination).expanduser()
+        supplied = Path(destination)
         if not supplied.is_absolute():
             raise RuntimeFailure("INVALID_INPUT", "Rescue destination must be an absolute path")
         selected = Path(os.path.abspath(supplied))
@@ -2227,6 +2269,7 @@ class AnalysisRuntime:
         limit: int = 50,
         cursor: str | None = None,
     ) -> dict[str, Any]:
+        self._require_active_session()
         try:
             return self.repository.query(
                 evidence_kind=evidence_kind,
@@ -2246,6 +2289,7 @@ class AnalysisRuntime:
             ) from exc
 
     def read_evidence(self, evidence_id: str) -> dict[str, Any]:
+        self._require_active_session()
         try:
             return self.repository.read(evidence_id)
         except RepositoryError as exc:
@@ -2256,6 +2300,7 @@ class AnalysisRuntime:
             ) from exc
 
     def read_evidence_agent_projection(self, evidence_id: str) -> dict[str, Any]:
+        self._require_active_session()
         try:
             return self.repository.read_agent_projection(evidence_id)
         except RepositoryError as exc:
@@ -2516,22 +2561,7 @@ class AnalysisRuntime:
         limits: RequestLimits,
     ) -> ProviderAnalysis | None:
         try:
-            if (
-                operation in {"rank_cpu_hotspots", "inspect_cpu_callers"}
-                and len(sources) == 1
-                and (
-                    cpu_profile := self.cpu_profiles.analyze(
-                        operation,
-                        *(
-                            self._perf_collapsed(sources[0], limits)
-                            if sources[0].format == "perf-data"
-                            else (sources[0].path, sources[0].format)
-                        ),
-                        arguments,
-                        max_rows=max_rows,
-                    )
-                )
-            ):
+            if cpu_profile := self._cpu_profile(operation, sources, arguments, limits, max_rows):
                 return cpu_profile
             if kernel_evidence := self.kernel_evidence.analyze(
                 operation,
@@ -2738,28 +2768,41 @@ class AnalysisRuntime:
         if len(sources) != 1:
             return None
         source = sources[0]
-        if source.format in {"nsys-rep", "nsys-parquet"} and operation in {
-            "summarize_trace",
-            "summarize_trace_operations",
-            "summarize_trace_lifecycle",
-            "inspect_gpu_launches",
-        }:
-            provider_version = "parquetdir-v1"
-            path = source.path
-            if source.format == "nsys-rep":
-                path, provider_version = self._nsys_parquetdir(source, limits)
-            return self.nsight_systems.analyze(
-                path,
-                operation=operation,
-                max_rows=max_rows,
-                provider_version=provider_version,
-            )
-        if source.format == "xctrace" and operation == "summarize_trace":
-            path, provider_version = self._xctrace_toc(source, limits)
-            return self.xctrace.analyze(path, max_rows=max_rows, provider_version=provider_version)
-        return None
+        exporter = TraceExport.for_projection(source.format, operation)
+        if exporter is not None:
+            path, provider_version = self._export_trace(exporter, source, limits)
+            if exporter is TraceExport.XCTRACE_TOC:
+                return self.xctrace.analyze(
+                    path, max_rows=max_rows, provider_version=provider_version
+                )
+        elif source.format == "nsys-parquet" and operation in NSYS_OPERATIONS:
+            path, provider_version = source.path, "parquetdir-v1"
+        else:
+            return None
+        return self.nsight_systems.analyze(
+            path, operation=operation, max_rows=max_rows, provider_version=provider_version
+        )
 
-    def _perf_collapsed(self, source: NativeSource, limits: RequestLimits) -> tuple[Path, str]:
+    def _cpu_profile(
+        self,
+        operation: str,
+        sources: list[NativeSource],
+        arguments: Mapping[str, Any],
+        limits: RequestLimits,
+        max_rows: int,
+    ) -> ProviderAnalysis | None:
+        if len(sources) != 1 or operation not in {"rank_cpu_hotspots", "inspect_cpu_callers"}:
+            return None
+        source = sources[0]
+        if source.format == "perf-data" and operation == "rank_cpu_hotspots":
+            return self._perf_data_hotspots(source, limits, max_rows=max_rows)
+        return self.cpu_profiles.analyze(
+            operation, source.path, source.format, arguments, max_rows=max_rows
+        )
+
+    def _perf_data_hotspots(
+        self, source: NativeSource, limits: RequestLimits, *, max_rows: int
+    ) -> ProviderAnalysis:
         binding = ExecutableResolver().require_host_tool(
             "perf", cwd=source.path.parent, environment=dict(os.environ)
         )
@@ -2768,10 +2811,10 @@ class AnalysisRuntime:
         cached = self.scratch_artifacts.get(key)
         if cached is not None and cached.is_file():
             self.scratch_artifacts.move_to_end(key)
-            return cached, "perf"
+            with open_binary(cached) as stream:
+                return rank_script_output(stream, max_rows=max_rows, version=provider_version)
         conversion_root = self.scratch / "conversions"
         conversion_root.mkdir(exist_ok=True)
-        output = conversion_root / f"perf-{source.sha256[:20]}-{provider_version[:12]}.folded"
         request = ExecutionRequest(
             argv=(str(binding.invocation_path), "script", "--input", str(source.path)),
             executable_binding=binding,
@@ -2808,184 +2851,71 @@ class AnalysisRuntime:
                     "decoder_stderr_omitted_bytes": len(outcome.stderr) - len(retained_stderr),
                 },
             )
+        result = rank_script_output(
+            BytesIO(outcome.stdout), max_rows=max_rows, version=provider_version
+        )
+        # Only validated decoder output may become a reusable session artifact.
+        descriptor, name = tempfile.mkstemp(dir=conversion_root, prefix="perf-")
+        output = Path(name)
         try:
-            self._write_collapsed_perf_script(outcome.stdout, output)
+            with os.fdopen(descriptor, "wb") as saved:
+                saved.write(outcome.stdout)
+            self._cache_scratch_artifact(key, output)
         except BaseException:
             output.unlink(missing_ok=True)
             raise
-        self._cache_scratch_artifact(key, output)
-        return output, "perf"
+        return result
 
-    @staticmethod
-    def _write_collapsed_perf_script(payload: bytes, output: Path) -> None:
-        stacks: dict[tuple[str, ...], int] = {}
-        frames: list[str] = []
-
-        def finish() -> None:
-            if frames:
-                stack = tuple(reversed(frames))
-                stacks[stack] = stacks.get(stack, 0) + 1
-                frames.clear()
-
-        try:
-            for raw_line in payload.decode("utf-8").splitlines():
-                if not raw_line.strip():
-                    finish()
-                    continue
-                if not raw_line[0].isspace():
-                    finish()
-                    continue
-                frame = raw_line.strip()
-                address_and_symbol, separator, dso = frame.rpartition(" (")
-                address, separator_after_address, symbol = address_and_symbol.partition(" ")
-                if (
-                    not separator
-                    or not dso.endswith(")")
-                    or not separator_after_address
-                    or re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", address) is None
-                ):
-                    raise RuntimeFailure(
-                        "DECODE_FAILURE", "perf script returned an unsupported callchain frame"
-                    )
-                symbol = re.sub(r"\+0x[0-9a-fA-F]+(?:/0x[0-9a-fA-F]+)?$", "", symbol)
-                if not symbol or symbol == "[unknown]":
-                    symbol = "[unknown]"
-                frames.append(symbol.replace(";", ":"))
-        except UnicodeDecodeError as error:
-            raise RuntimeFailure("DECODE_FAILURE", "perf script output is not UTF-8") from error
-        finish()
-        if not stacks:
-            raise RuntimeFailure("DECODE_FAILURE", "perf script returned no stack samples")
-        output.write_text(
-            "".join(f"{';'.join(stack)} {count}\n" for stack, count in sorted(stacks.items()))
-        )
-
-    def _nsys_parquetdir(self, source: NativeSource, limits: RequestLimits) -> tuple[Path, str]:
+    def _export_trace(
+        self, exporter: TraceExport, source: NativeSource, limits: RequestLimits
+    ) -> tuple[Path, str]:
         binding = ExecutableResolver().require_host_tool(
-            "nsys", cwd=source.path.parent, environment=dict(os.environ)
+            exporter.value, cwd=source.path.parent, environment=dict(os.environ)
         )
-        provider_version = binding.identity.sha256
-        key = (source.sha256, provider_version)
+        version = binding.identity.sha256
+        key = (source.sha256, f"{exporter.value}:{version}")
         cached = self.scratch_artifacts.get(key)
         if cached is not None:
-            exported = next(
-                (
-                    path
-                    for path in (cached / "report.parquetdir", cached / "report")
-                    if path.is_dir()
-                ),
-                None,
-            )
+            exported = exporter.output(cached)
             if exported is not None:
                 self.scratch_artifacts.move_to_end(key)
-                return exported, provider_version
+                return exported, version
             self._remove_scratch_artifact(self.scratch_artifacts.pop(key))
-        conversions = self.scratch / "conversions"
-        conversions.mkdir(exist_ok=True)
-        conversion_root = Path(tempfile.mkdtemp(prefix="nsys-", dir=conversions))
-        output_base = conversion_root / "report"
-        request = ExecutionRequest(
-            argv=(
-                str(binding.invocation_path),
-                "export",
-                "--type",
-                "parquetdir",
-                "--output",
-                str(output_base),
-                "--force-overwrite",
-                "true",
-                "--quiet",
-                "true",
-                str(source.path),
-            ),
-            executable_binding=binding,
-            cwd=source.path.parent,
-            environment_allowlist=("PATH",),
-            allowed_working_roots=(source.path.parent,),
-            timeout_seconds=limits.timeout_seconds,
-            max_output_bytes=min(limits.max_output_bytes, 1024 * 1024),
-            resource_policy=ResourcePolicy(
-                filesystem_path=self.scratch,
-                staging_root=self.scratch,
-                writable_roots=(conversion_root,),
-                minimum_free_bytes=MINIMUM_FREE_STORAGE_BYTES,
-                maximum_rss_bytes=limits.max_memory_bytes,
-                maximum_writable_growth_bytes=limits.max_output_bytes,
-            ),
-        )
-        try:
-            outcome = self.broker.run_sync(request)
-            if process_exit_code(outcome.process.termination) != 0:
-                raise RuntimeFailure(
-                    "DECODE_FAILURE",
-                    "Nsight Systems export failed before producing trustworthy evidence",
-                )
-            candidates = (output_base.with_suffix(".parquetdir"), output_base)
-            exported = next((candidate for candidate in candidates if candidate.is_dir()), None)
-            if exported is None:
-                raise RuntimeFailure(
-                    "EXECUTION_FAILURE", "Nsight Systems did not create a parquetdir export"
-                )
-            self._cache_scratch_artifact(key, conversion_root)
-            return exported, provider_version
-        except BaseException:
-            shutil.rmtree(conversion_root, ignore_errors=True)
-            raise
 
-    def _xctrace_toc(self, source: NativeSource, limits: RequestLimits) -> tuple[Path, str]:
-        binding = ExecutableResolver().require_host_tool(
-            "xcrun", cwd=source.path.parent, environment=dict(os.environ)
-        )
-        provider_version = binding.identity.sha256
-        key = (source.sha256, f"xctrace-toc:{provider_version}")
-        cached = self.scratch_artifacts.get(key)
-        if cached is not None and (cached / "toc.xml").is_file():
-            self.scratch_artifacts.move_to_end(key)
-            return cached / "toc.xml", provider_version
-        if cached is not None:
-            self._remove_scratch_artifact(self.scratch_artifacts.pop(key))
         conversions = self.scratch / "conversions"
         conversions.mkdir(exist_ok=True)
-        conversion_root = Path(tempfile.mkdtemp(prefix="xctrace-", dir=conversions))
-        output = conversion_root / "toc.xml"
-        request = ExecutionRequest(
-            argv=(
-                str(binding.invocation_path),
-                "xctrace",
-                "export",
-                "--input",
-                str(source.path),
-                "--toc",
-                "--output",
-                str(output),
-            ),
-            executable_binding=binding,
-            cwd=source.path.parent,
-            environment_allowlist=("PATH",),
-            allowed_working_roots=(source.path.parent,),
-            timeout_seconds=limits.timeout_seconds,
-            max_output_bytes=min(limits.max_output_bytes, 1024 * 1024),
-            resource_policy=ResourcePolicy(
-                filesystem_path=self.scratch,
-                staging_root=self.scratch,
-                writable_roots=(conversion_root,),
-                minimum_free_bytes=MINIMUM_FREE_STORAGE_BYTES,
-                maximum_rss_bytes=limits.max_memory_bytes,
-                maximum_writable_growth_bytes=limits.max_output_bytes,
-            ),
-        )
+        conversion_root = Path(tempfile.mkdtemp(prefix=f"{exporter.value}-", dir=conversions))
         try:
+            request = ExecutionRequest(
+                argv=(
+                    str(binding.invocation_path),
+                    *exporter.arguments(source.path, conversion_root),
+                ),
+                executable_binding=binding,
+                cwd=source.path.parent,
+                environment_allowlist=("PATH",),
+                allowed_working_roots=(source.path.parent,),
+                timeout_seconds=limits.timeout_seconds,
+                max_output_bytes=min(limits.max_output_bytes, 1024 * 1024),
+                resource_policy=ResourcePolicy(
+                    filesystem_path=self.scratch,
+                    staging_root=self.scratch,
+                    writable_roots=(conversion_root,),
+                    minimum_free_bytes=MINIMUM_FREE_STORAGE_BYTES,
+                    maximum_rss_bytes=limits.max_memory_bytes,
+                    maximum_writable_growth_bytes=limits.max_output_bytes,
+                ),
+            )
             outcome = self.broker.run_sync(request)
             if process_exit_code(outcome.process.termination) != 0:
+                raise RuntimeFailure("DECODE_FAILURE", f"{exporter.value} trace export failed")
+            output = exporter.output(conversion_root)
+            if output is None:
                 raise RuntimeFailure(
-                    "DECODE_FAILURE", "xctrace export failed before producing trustworthy evidence"
-                )
-            if not output.is_file():
-                raise RuntimeFailure(
-                    "EXECUTION_FAILURE", "xctrace did not create a table-of-contents export"
+                    "EXECUTION_FAILURE", f"{exporter.value} did not create its trace export"
                 )
             self._cache_scratch_artifact(key, conversion_root)
-            return output, provider_version
+            return output, version
         except BaseException:
             shutil.rmtree(conversion_root, ignore_errors=True)
             raise

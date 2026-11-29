@@ -16,8 +16,13 @@ from flameox.observations import (
 )
 from flameox.providers import pytest_session
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
+from flameox.providers.pytest_attempts import TestAttempts
 
 _MAX_LINE_BYTES = 64 * 1024
+_FIXTURE_OUTCOMES = {
+    "setup": {"passed", "failed", "skipped", "xfailed"},
+    "teardown": {"observed", "incomplete"},
+}
 
 
 def _finite_float(value: str) -> float:
@@ -90,8 +95,15 @@ class ReliabilityProvider:
             ):
                 raise ProviderFailure("DECODE_FAILURE", "Fixture invocation identity changed")
             phase = str(event["phase"])
-            if phase not in {"setup", "teardown"} or invocation[f"{phase}_outcome"] is not None:
-                raise ProviderFailure("DECODE_FAILURE", "Fixture phase is invalid or repeated")
+            if event["outcome"] not in _FIXTURE_OUTCOMES.get(phase, set()):
+                raise ProviderFailure("DECODE_FAILURE", "Fixture phase or outcome is invalid")
+            if (
+                invocation["teardown_outcome"] is not None
+                or invocation[f"{phase}_outcome"] is not None
+            ):
+                raise ProviderFailure(
+                    "DECODE_FAILURE", "Fixture phases are repeated or out of order"
+                )
             invocation[f"{phase}_duration_ns"] = duration
             invocation[f"{phase}_outcome"] = str(event["outcome"])
 
@@ -203,9 +215,7 @@ class ReliabilityProvider:
 
     def _pytest(self, path: Path, *, max_rows: int) -> ProviderAnalysis:
         collected: set[str] = set()
-        phase_events: dict[tuple[str | None, str], dict[str, list[dict[str, Any]]]] = defaultdict(
-            dict
-        )
+        executions: dict[tuple[str | None, str], TestAttempts] = {}
         collection_errors: list[dict[str, Any]] = []
         global_failures: list[dict[str, Any]] = []
         state: pytest_session.SessionState = pytest_session.Running.ACTIVE
@@ -220,10 +230,10 @@ class ReliabilityProvider:
                 outcome = event.get("outcome")
                 if all(isinstance(item, str) for item in (nodeid, phase, outcome)):
                     worker = event.get("worker_id")
-                    reports = phase_events[
-                        (worker if isinstance(worker, str) else None, str(nodeid))
-                    ]
-                    reports.setdefault(str(phase), []).append(self._pytest_row(index, event))
+                    identity = (worker if isinstance(worker, str) else None, str(nodeid))
+                    if identity not in executions:
+                        executions[identity] = TestAttempts(index)
+                    executions[identity].observe(str(phase), str(outcome))
             elif event_name == "collection_error" and isinstance(event.get("nodeid"), str):
                 collection_errors.append(
                     {
@@ -231,6 +241,11 @@ class ReliabilityProvider:
                         "nodeid": str(event["nodeid"]),
                         "classification": "errored",
                         "failing_phase": "collection",
+                        **(
+                            {"worker_id": event["worker_id"]}
+                            if isinstance(event.get("worker_id"), str)
+                            else {}
+                        ),
                         "phase_outcomes": {"collection": str(event.get("outcome", "failed"))},
                     }
                 )
@@ -238,32 +253,22 @@ class ReliabilityProvider:
                 global_failures.append(
                     {"index": index, "classification": str(event_name), "nodeid": None}
                 )
-        phases = {
-            nodeid: {phase: str(events[-1]["outcome"]) for phase, events in reports.items()}
-            for nodeid, reports in phase_events.items()
-        }
-        unexecuted = collected.difference(nodeid for _, nodeid in phases)
-        outcomes = {"passed": 0, "failed": 0, "skipped": 0, "errored": 0}
-        for final_reports in phases.values():
-            outcomes[self._pytest_classification(final_reports)] += 1
-        outcomes["errored"] += len(collection_errors)
-        retried = sum(
-            max(0, len(events) - 1)
-            for reports in phase_events.values()
-            for events in reports.values()
-        )
-        outcome_rows = [
-            self._pytest_outcome_row(nodeid, reports)
-            | ({"worker_id": worker} if worker is not None else {})
-            for (worker, nodeid), reports in phase_events.items()
-        ]
-        flaky = sum(row["classification"] == "flaky" for row in outcome_rows)
+        unexecuted = collected.difference(nodeid for _, nodeid in executions)
+        outcomes = {"passed": 0, "failed": 0, "skipped": 0, "errored": len(collection_errors)}
+        diagnostic_rows: list[dict[str, Any]] = []
+        retried = flaky = 0
+        for (worker, nodeid), execution in executions.items():
+            row = execution.outcome_row(nodeid)
+            classification = row["classification"]
+            outcomes["passed" if classification == "flaky" else classification] += 1
+            retried += len(execution.attempts) - 1
+            flaky += int(classification == "flaky")
+            if classification in {"failed", "errored", "flaky"}:
+                if worker is not None:
+                    row["worker_id"] = worker
+                diagnostic_rows.append(row)
         if retried:
-            outcomes["retried"] = retried
-            outcomes["flaky"] = flaky
-        diagnostic_rows = [
-            row for row in outcome_rows if row["classification"] in {"failed", "errored", "flaky"}
-        ]
+            outcomes.update(retried=retried, flaky=flaky)
         diagnostic_rows.extend(global_failures)
         diagnostic_rows.extend(collection_errors)
         diagnostic_rows.extend(
@@ -294,7 +299,7 @@ class ReliabilityProvider:
         metrics: dict[str, Any] = {
             **pytest_session.completion_metrics(state),
             "collected": len(collected),
-            "executed": len(phases),
+            "executed": len(executions),
             "unexecuted": len(unexecuted),
             **outcomes,
         }
@@ -318,54 +323,6 @@ class ReliabilityProvider:
                 "Unexecuted IDs were not observed on any worker; replica coverage is unknown.",
             ],
         )
-
-    @staticmethod
-    def _pytest_classification(reports: dict[str, str]) -> str:
-        if reports.get("setup") in {"failed", "rerun"} or reports.get("teardown") in {
-            "failed",
-            "rerun",
-        }:
-            return "errored"
-        if reports.get("call") in {"failed", "rerun"}:
-            return "failed"
-        if "skipped" in reports.values():
-            return "skipped"
-        if reports.get("call") == "passed":
-            return "passed"
-        return "errored"
-
-    @classmethod
-    def _pytest_outcome_row(
-        cls, nodeid: str, reports: dict[str, list[dict[str, Any]]]
-    ) -> dict[str, Any]:
-        attempts = {
-            phase: [str(event["outcome"]) for event in events] for phase, events in reports.items()
-        }
-        outcomes = {phase: values[-1] for phase, values in attempts.items()}
-        classification = cls._pytest_classification(outcomes)
-        failed_attempts = {"failed", "rerun"}
-        if classification == "passed" and any(
-            failed_attempts.intersection(values) for values in attempts.values()
-        ):
-            classification = "flaky"
-        failing_phase = next(
-            (
-                phase
-                for phase in ("setup", "call", "teardown")
-                if failed_attempts.intersection(attempts.get(phase, []))
-            ),
-            None,
-        )
-        row = {
-            "index": min(int(event["index"]) for events in reports.values() for event in events),
-            "nodeid": nodeid,
-            "classification": classification,
-            "failing_phase": failing_phase,
-            "phase_outcomes": outcomes,
-        }
-        if any(len(values) > 1 for values in attempts.values()):
-            row["phase_attempts"] = attempts
-        return row
 
     def _observations(self, path: Path, *, max_rows: int) -> ProviderAnalysis:
         rows: list[dict[str, Any]] = []
@@ -437,17 +394,3 @@ class ReliabilityProvider:
                     yield index, event
         except (OSError, ValueError, RecursionError) as error:
             raise ProviderFailure("DECODE_FAILURE", "Event stream is invalid") from error
-
-    @staticmethod
-    def _pytest_row(index: int, event: dict[str, Any]) -> dict[str, Any]:
-        allowed = (
-            "event",
-            "nodeid",
-            "phase",
-            "outcome",
-            "duration_ns",
-            "worker_id",
-            "fixture",
-            "scope",
-        )
-        return {"index": index, **{key: event[key] for key in allowed if key in event}}

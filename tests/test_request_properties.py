@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import sys
 from itertools import product
 
+import anyio
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
@@ -10,12 +12,44 @@ from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
 from flameox.mcp.request_contracts import QueryArguments, analysis_arguments
+from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     OPERATION_BY_NAME,
+    CaptureTarget,
+    PathSource,
     RequestLimits,
     RuntimeFailure,
     WindowArguments,
 )
+
+
+@pytest.mark.parametrize("entry", ["analysis", "captured_analysis", "collector"])
+@given(value=st.one_of(st.just(True), st.integers(min_value=1, max_value=10).map(str)))
+def test_runtime_rejects_coercible_nonintegers_in_raw_options(
+    entry: str, value: bool | str
+) -> None:
+    field = "rate" if entry == "collector" else "text_fragment_chars"
+    options = {field: value}
+    runtime = AnalysisRuntime()
+    try:
+        with pytest.raises(ValidationError) as failure:
+            if entry == "analysis":
+                runtime.analyze(
+                    "preview_artifact", [PathSource(path=__file__, format="text")], options
+                )
+            else:
+                target = CaptureTarget(
+                    provider_id="py-spy" if entry == "collector" else "direct",
+                    argv=[sys.executable, "-c", "pass"],
+                    cwd=str(runtime.scratch),
+                    capture_arguments=options if entry == "collector" else {},
+                    analysis_arguments=options if entry == "captured_analysis" else {},
+                )
+                operation = "rank_cpu_hotspots" if entry == "collector" else "preview_artifact"
+                anyio.run(runtime.capture_and_analyze, target, operation)
+        assert failure.value.errors()[0]["loc"] == (field,)
+    finally:
+        runtime.close()
 
 
 @given(start=st.integers(0, 2**63 - 2), width=st.integers(1, 10000))

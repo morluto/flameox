@@ -10,7 +10,7 @@ from pydantic import ValidationError
 from flameox.canonical import digest_model
 from flameox.filesystem import open_binary
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
-from flameox.providers.inference_comparison import assess_comparison, mean_ratios
+from flameox.providers.inference_comparison import compare_inference_metric
 from flameox.workers.aiperf_contract import (
     AIPERF_WORKER,
     AIPerfProjectionRow,
@@ -150,16 +150,6 @@ class AIPerfProvider:
         *,
         max_rows: int,
     ) -> ProviderAnalysis:
-        if len(analyses) < 2:
-            raise ProviderFailure("INVALID_INPUT", "compare_inference requires at least 2 inputs")
-        if any(not item.complete for item in analyses):
-            raise ProviderFailure(
-                "LIMIT_EXCEEDED",
-                "compare_inference requires complete request projections within the row limit",
-            )
-        baseline_index = int(arguments.get("baseline_index", 0))
-        if baseline_index >= len(analyses):
-            raise ProviderFailure("INVALID_INPUT", "baseline_index does not select an input")
         metric = str(arguments.get("metric") or "latency_ns")
         if metric not in {
             "input_tokens",
@@ -170,66 +160,13 @@ class AIPerfProvider:
             "mean_itl_ns",
         }:
             raise ProviderFailure("INVALID_INPUT", f"Unsupported inference metric: {metric}")
-        series = [AIPerfProvider._metric_values(item, metric) for item in analyses]
-        if any(not values for values in series):
-            raise ProviderFailure(
-                "INVALID_INPUT", f"Every input must contain successful {metric} observations"
-            )
-        comparisons = mean_ratios(series, baseline_index)
-        baseline = comparisons[baseline_index][0]
-        compatibility, identity_differences, identity_unavailable = assess_comparison(
-            analyses, arguments
-        )
-        rows: list[dict[str, Any]] = []
-        for index, values in enumerate(series):
-            if index == baseline_index:
-                continue
-            candidate, ratio = comparisons[index]
-            rows.append(
-                {
-                    "metric": metric,
-                    "baseline_index": baseline_index,
-                    "candidate_index": index,
-                    "baseline_mean": baseline,
-                    "candidate_mean": candidate,
-                    "ratio": ratio,
-                    "baseline_samples": len(series[baseline_index]),
-                    "candidate_samples": len(values),
-                    "compatibility": compatibility,
-                    "identity_differences": identity_differences,
-                    "identity_unavailable": identity_unavailable,
-                }
-            )
-        return ProviderAnalysis(
-            provider_id="aiperf",
-            provider_version=analyses[0].provider_version,
-            blocks=[
-                {
-                    "type": "metrics",
-                    "values": {
-                        "input_count": len(analyses),
-                        "metric": metric,
-                        "compatibility": compatibility,
-                        "identity_differences": identity_differences,
-                        "identity_unavailable": identity_unavailable,
-                    },
-                },
-                {"type": "table", "rows": rows[:max_rows]},
-            ],
-            rows_observed=len(rows),
-            complete=len(rows) <= max_rows,
-            limitations=[
-                "Ratios compare arithmetic means of successful prompt-free request projections.",
-                "The inference system identity is unavailable from AIPerf request records.",
-                *(
-                    [
-                        "Known-different identities were compared only because heterogeneous "
-                        "mode was explicit."
-                    ]
-                    if compatibility == "heterogeneous"
-                    else []
-                ),
-            ],
+        return compare_inference_metric(
+            analyses,
+            arguments,
+            metric=metric,
+            metric_values=AIPerfProvider._metric_values,
+            max_rows=max_rows,
+            measurement_scope="Ratios compare arithmetic means of successful prompt-free requests.",
         )
 
     @staticmethod

@@ -11,6 +11,9 @@ package on Python 3.12 through `uvx`; it does not install a persistent global `u
 detects supported MCP clients, asks which configurations to update, and preserves unrelated
 settings. Changed clients need a restart or reconnect.
 
+The launcher forwards the child’s exit status. On POSIX, a child terminated by SIGPIPE or SIGUSR1
+produces the shell status 128 plus the signal number.
+
 For non-interactive use, select clients explicitly with `--client codex --yes`, repeat `--client`,
 or use `--all --yes`. `--dry-run` reports the selected paths and planned actions without writing.
 Detection does not select clients automatically in non-interactive mode. Optional `--provider`

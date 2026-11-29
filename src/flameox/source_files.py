@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from flameox.filesystem import BoundedFileSystem
+from flameox.paths import normalized_relative_path
 from flameox.runtime_contracts import RuntimeFailure
 from flameox.runtime_errors import DomainError, ErrorCode
 
@@ -107,6 +108,7 @@ def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
                     if entry.is_dir(follow_symlinks=False):
                         pending.append(item)
                     elif entry.is_file(follow_symlinks=False):
+                        normalized_relative_path(item.relative_to(path).as_posix())
                         files.append(item)
                         if max_files is not None and len(files) > max_files:
                             raise RuntimeFailure("LIMIT_EXCEEDED", "Input exceeds max_input_files")
@@ -115,6 +117,10 @@ def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
                             "INVALID_INPUT",
                             f"Directory sources cannot contain special files: {item}",
                         )
+    except ValueError as error:
+        raise RuntimeFailure(
+            "INVALID_INPUT", "Directory members must have normalized relative POSIX paths"
+        ) from error
     except OSError as error:
         raise RuntimeFailure(
             "INVALID_INPUT", "Could not enumerate the complete source directory"

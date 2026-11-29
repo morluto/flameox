@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from flameox.canonical import digest_model, sha256_id
 from flameox.filesystem import open_binary, read_regular_bytes
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
-from flameox.providers.inference_comparison import assess_comparison, field_identities, mean_ratios
+from flameox.providers.inference_comparison import compare_inference_metric, field_identities
 
 _VLLM_MAX_BYTES = 16 * 1024 * 1024
 _SGLANG_MAX_BYTES = 1024 * 1024
@@ -148,10 +148,14 @@ class InferenceExportProvider:
         *,
         max_rows: int,
     ) -> ProviderAnalysis | None:
-        supported = {"vllm-benchmark", "sglang-benchmark", "mooncake-trace"}
+        default_metrics = {
+            "vllm-benchmark": "vllm.request_throughput",
+            "sglang-benchmark": "sglang.request_throughput",
+            "mooncake-trace": "input_length",
+        }
         if operation not in {"summarize_inference", "compare_inference"} or not formats:
             return None
-        if any(format_name not in supported for format_name in formats):
+        if any(format_name not in default_metrics for format_name in formats):
             return None
         if operation == "summarize_inference":
             if len(paths) != 1:
@@ -162,7 +166,14 @@ class InferenceExportProvider:
                 "INVALID_INPUT", "compare_inference requires one compatible export format"
             )
         analyses = [self._summary(path, formats[0], max_rows=max_rows) for path in paths]
-        return self._compare(analyses, formats[0], arguments, max_rows=max_rows)
+        return compare_inference_metric(
+            analyses,
+            arguments,
+            metric=str(arguments.get("metric") or default_metrics[formats[0]]),
+            metric_values=self._values,
+            max_rows=max_rows,
+            measurement_scope="Comparisons use arithmetic means of prompt-free normalized metrics.",
+        )
 
     def _summary(self, path: Path, format_name: str, *, max_rows: int) -> ProviderAnalysis:
         if format_name == "vllm-benchmark":
@@ -341,13 +352,8 @@ class InferenceExportProvider:
         try:
             if path.stat().st_size > _SGLANG_MAX_BYTES:
                 raise ValueError("SGLang export exceeds its document-size bound")
-            lines = [
-                line
-                for line in read_regular_bytes(path, max_bytes=_SGLANG_MAX_BYTES)
-                .decode()
-                .splitlines()
-                if line.strip()
-            ]
+            document = read_regular_bytes(path, max_bytes=_SGLANG_MAX_BYTES).decode()
+            lines = [line for line in document.split("\n") if line.strip(" \t\r")]
             if len(lines) != 1:
                 raise ValueError("SGLang export must contain one aggregate JSONL record")
             payload = json.loads(lines[0])
@@ -570,95 +576,6 @@ class InferenceExportProvider:
         }
 
     @staticmethod
-    def _compare(
-        analyses: Sequence[ProviderAnalysis],
-        format_name: str,
-        arguments: Mapping[str, Any],
-        *,
-        max_rows: int,
-    ) -> ProviderAnalysis:
-        if len(analyses) < 2:
-            raise ProviderFailure("INVALID_INPUT", "compare_inference requires at least 2 inputs")
-        if any(not analysis.complete for analysis in analyses):
-            raise ProviderFailure(
-                "LIMIT_EXCEEDED", "compare_inference requires complete bounded inputs"
-            )
-        baseline_index = int(arguments.get("baseline_index", 0))
-        if baseline_index >= len(analyses):
-            raise ProviderFailure("INVALID_INPUT", "baseline_index does not select an input")
-        defaults = {
-            "vllm-benchmark": "vllm.request_throughput",
-            "sglang-benchmark": "sglang.request_throughput",
-            "mooncake-trace": "input_length",
-        }
-        metric = str(arguments.get("metric") or defaults[format_name])
-        series = [InferenceExportProvider._values(analysis, metric) for analysis in analyses]
-        if any(not values for values in series):
-            raise ProviderFailure(
-                "INVALID_INPUT", f"Every input must expose the numeric metric {metric}"
-            )
-        comparisons = mean_ratios(series, baseline_index)
-        baseline = comparisons[baseline_index][0]
-        compatibility, identity_differences, identity_unavailable = assess_comparison(
-            analyses, arguments
-        )
-        rows = []
-        for index, values in enumerate(series):
-            if index == baseline_index:
-                continue
-            candidate, ratio = comparisons[index]
-            rows.append(
-                {
-                    "metric": metric,
-                    "baseline_index": baseline_index,
-                    "candidate_index": index,
-                    "baseline_mean": baseline,
-                    "candidate_mean": candidate,
-                    "ratio": ratio,
-                    "baseline_samples": len(series[baseline_index]),
-                    "candidate_samples": len(values),
-                    "compatibility": compatibility,
-                    "identity_differences": identity_differences,
-                    "identity_unavailable": identity_unavailable,
-                }
-            )
-        return ProviderAnalysis(
-            provider_id=format_name,
-            provider_version=analyses[0].provider_version,
-            blocks=[
-                {
-                    "type": "metrics",
-                    "values": {
-                        "input_count": len(analyses),
-                        "metric": metric,
-                        "compatibility": compatibility,
-                        "identity_differences": identity_differences,
-                        "identity_unavailable": identity_unavailable,
-                    },
-                },
-                {"type": "table", "rows": rows[:max_rows]},
-            ],
-            rows_observed=len(rows),
-            complete=len(rows) <= max_rows,
-            limitations=[
-                "Comparisons use arithmetic means of prompt-free normalized metrics.",
-                *(
-                    ["The inference system identity is unavailable from one or more exports."]
-                    if identity_unavailable
-                    else []
-                ),
-                *(
-                    [
-                        "Known-different identities were compared only because heterogeneous "
-                        "mode was explicit."
-                    ]
-                    if compatibility == "heterogeneous"
-                    else []
-                ),
-            ],
-        )
-
-    @staticmethod
     def _values(analysis: ProviderAnalysis, metric: str) -> list[int | float]:
         rows = analysis.blocks[-1].get("rows")
         if not isinstance(rows, list):
@@ -667,7 +584,19 @@ class InferenceExportProvider:
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            value = row.get("value") if row.get("name") == metric else row.get(metric)
+            if analysis.provider_id == "mooncake-trace":
+                if metric not in {
+                    "timestamp_ms",
+                    "input_length",
+                    "output_length",
+                    "prefix_hash_count",
+                }:
+                    continue
+                value = row.get(metric)
+            elif row.get("name") == metric:
+                value = row.get("value")
+            else:
+                continue
             if isinstance(value, int | float) and not isinstance(value, bool):
                 values.append(value)
         return values
