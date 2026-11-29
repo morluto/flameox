@@ -911,7 +911,7 @@ sys.exit(0)
 
 @pytest.mark.anyio
 @pytest.mark.skipif(os.name != "posix", reason="Requires separate process groups")
-@pytest.mark.parametrize("identity", ["matching", "reused", "unknown", "denied"])
+@pytest.mark.parametrize("identity", ["matching", "reused", "unknown", "denied", "group-denied"])
 async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, identity: str
 ) -> None:
@@ -928,6 +928,7 @@ async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
                 "reused": born - 1,
                 "unknown": None,
                 "denied": born,
+                "group-denied": None,
             }[identity]
             retained = ProcessObservation(
                 pid=candidate.pid,
@@ -939,6 +940,7 @@ async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
             snapshot = broker._snapshot_processes
             memory_info = psutil.Process.memory_info
             create_time = psutil.Process.create_time
+            getpgid = os.getpgid
             event_loop = threading.get_ident()
             root_reads = 0
             retained_lookups = 0
@@ -947,7 +949,7 @@ async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
 
             def record_prior_member(*args: Any, **kwargs: Any) -> tuple[ProcessObservation, ...]:
                 observations = snapshot(*args, **kwargs)
-                if args[1] is ProcessSnapshotPhase.RUNNING:
+                if args[1] is ProcessSnapshotPhase.RUNNING and identity != "group-denied":
                     return (*observations, retained)
                 return observations
 
@@ -970,7 +972,13 @@ async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
                         raise psutil.AccessDenied(process.pid)
                 return create_time(process)
 
+            def read_group(pid: int) -> int:
+                if pid == candidate.pid and identity == "group-denied":
+                    raise PermissionError("Process group access denied")
+                return getpgid(pid)
+
             monkeypatch.setattr(broker, "_snapshot_processes", record_prior_member)
+            monkeypatch.setattr(os, "getpgid", read_group)
             monkeypatch.setattr(psutil.Process, "memory_info", read_rss)
             monkeypatch.setattr(psutil.Process, "create_time", read_birth)
             outcome = await broker.run(
@@ -988,7 +996,9 @@ async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
             assert resources is not None
             assert resources.peak_rss_bytes is not None
             assert (resources.peak_rss_bytes >= resident) == (identity == "matching")
-            assert ("peak_rss_bytes" in resources.unavailable_metrics) == (identity == "denied")
+            assert ("peak_rss_bytes" in resources.unavailable_metrics) == (
+                identity in {"denied", "group-denied"}
+            )
             if identity == "reused":
                 assert 1 <= retained_lookups <= 2
             elif identity == "unknown":

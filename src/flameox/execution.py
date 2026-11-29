@@ -7,7 +7,7 @@ import signal
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from concurrent.futures import CancelledError as FutureCancelledError
 from contextlib import suppress
 from dataclasses import dataclass
@@ -1093,7 +1093,9 @@ class SubprocessBroker:
             access_denied = True
 
         if os.name == "posix":
-            current.extend(member for member in self._group_members(pid) if member.pid != pid)
+            group, group_access_denied = self._group_members(pid)
+            current.extend(group)
+            access_denied |= group_access_denied
         population = self._tracked_processes(current, tracked_descendants, root_pid=pid)
         access_denied |= population.access_denied
         identities: dict[int, float | None] = {}
@@ -1263,17 +1265,22 @@ class SubprocessBroker:
                 os.killpg(group_id, 0)
             except ProcessLookupError:
                 return False
-        return any(
-            not SubprocessBroker._process_stopped(member)
-            for member in SubprocessBroker._group_members(group_id)
-        )
+        group, _ = SubprocessBroker._group_members(group_id)
+        return any(not SubprocessBroker._process_stopped(member) for member in group)
 
     @staticmethod
-    def _group_members(group_id: int) -> Iterator[psutil.Process]:
+    def _group_members(group_id: int) -> tuple[list[psutil.Process], bool]:
+        members: list[psutil.Process] = []
+        access_denied = False
         for pid in psutil.pids():
-            with suppress(ProcessLookupError, PermissionError, psutil.NoSuchProcess):
+            try:
                 if os.getpgid(pid) == group_id:
-                    yield psutil.Process(pid)
+                    members.append(psutil.Process(pid))
+            except (ProcessLookupError, psutil.NoSuchProcess):
+                continue
+            except (PermissionError, psutil.AccessDenied):
+                access_denied = True
+        return members, access_denied
 
     @staticmethod
     async def _wait_root_exit(process: asyncio.subprocess.Process) -> None:
