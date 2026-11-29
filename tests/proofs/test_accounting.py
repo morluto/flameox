@@ -22,7 +22,7 @@ import pytest
         ("allocation_aliases", ["unsat"] * 2),
         ("perfetto_duration", ["unsat"] * 2),
         ("sanitizer_population", ["unsat"] * 2),
-        ("client_config_creation", ["sat", "unsat", "unsat", "sat"]),
+        ("client_config_creation", ["sat", "unsat", "unsat", "unsat", "sat"]),
     ],
 )
 def test_model_verdicts_match(problem: str, verdicts: list[str]) -> None:

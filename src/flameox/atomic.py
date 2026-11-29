@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +42,12 @@ def fsync_directory(path: Path, *, missing_ok: bool = True) -> None:
 
 
 def atomic_write_bytes(
-    path: Path, payload: bytes, *, mode: int = 0o600, replace_existing: bool = True
+    path: Path,
+    payload: bytes,
+    *,
+    mode: int = 0o600,
+    replace_existing: bool = True,
+    before_publish: Callable[[], None] | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path: Path | None = None
@@ -58,6 +64,8 @@ def atomic_write_bytes(
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
+        if before_publish is not None:
+            before_publish()
         if replace_existing:
             os.replace(temporary_path, path)
         elif os.name == "nt":
@@ -72,9 +80,20 @@ def atomic_write_bytes(
 
 
 def atomic_write_text(
-    path: Path, text: str, *, mode: int = 0o600, replace_existing: bool = True
+    path: Path,
+    text: str,
+    *,
+    mode: int = 0o600,
+    replace_existing: bool = True,
+    before_publish: Callable[[], None] | None = None,
 ) -> None:
-    atomic_write_bytes(path, text.encode(), mode=mode, replace_existing=replace_existing)
+    atomic_write_bytes(
+        path,
+        text.encode(),
+        mode=mode,
+        replace_existing=replace_existing,
+        before_publish=before_publish,
+    )
 
 
 def atomic_write_json(path: Path, value: Any, *, mode: int = 0o600) -> None:

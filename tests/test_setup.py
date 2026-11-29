@@ -65,6 +65,47 @@ def test_setup_creation_preserves_a_configuration_published_concurrently(
         assert not list(plan.path.parent.glob(f".{plan.path.name}.*.tmp"))
 
 
+@pytest.mark.parametrize("client", [SetupClient.CURSOR, SetupClient.CODEX])
+@settings(max_examples=5, deadline=None)
+@given(preference=st.integers(0, 1024))
+def test_setup_rejects_edits_to_an_existing_configuration_during_staging(
+    client: SetupClient, preference: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        patch.delenv("CODEX_HOME", raising=False)
+        home = Path(directory)
+        destination = client.config_path(home)
+        destination.parent.mkdir(parents=True)
+        original, edit = [
+            f"preference = {value}\n"
+            if client is SetupClient.CODEX
+            else json.dumps({"preference": value})
+            for value in (preference, preference + 1)
+        ]
+        destination.write_text(original)
+        (plan,) = plan_client_setup([client], [], home=home)
+        assert plan.original == original and plan.action == "create"
+        synced = os.fsync
+        edited = False
+
+        def edit_after_staging(descriptor: int) -> None:
+            nonlocal edited
+            synced(descriptor)
+            staging = destination.parent.glob(f".{destination.name}.*.tmp")
+            if not edited and any(
+                os.path.samestat(path.stat(), os.fstat(descriptor)) for path in staging
+            ):
+                destination.write_text(edit)
+                edited = True
+
+        patch.setattr(os, "fsync", edit_after_staging)
+        with pytest.raises(SetupFailure, match="configuration changed"):
+            apply_client_setup([plan])
+        assert edited
+        assert destination.read_text() == edit
+        assert not list(destination.parent.glob(f".{destination.name}.*.tmp"))
+
+
 @pytest.mark.process
 @pytest.mark.skipif(os.name != "posix", reason="FIFOs require POSIX")
 @pytest.mark.parametrize("client", ["claude", "codex"])

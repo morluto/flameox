@@ -28,6 +28,16 @@
 (check-sat)
 (pop)
 
+; An edit already visible at the post-staging check invalidates publication.
+(push)
+(assert ((_ is present) planned))
+(assert ((_ is present) checked))
+(assert (= checked at-publication))
+(assert (distinct planned checked))
+(assert (distinct (publish false) at-publication))
+(check-sat)
+(pop)
+
 (push)
 (assert competes-with-create)
 (assert (distinct (publish true) at-publication))

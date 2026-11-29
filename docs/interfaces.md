@@ -439,8 +439,8 @@ download, and compatibility failures retain bounded local uvx stderr. Setup veri
 release even without optional providers. The release probe must return the planned version and
 a list of extra names. Release discovery, collector receipts, and tool catalogs require unique
 JSON object members. The catalog must contain at least one tool, and every entry must have a
-nonempty name. Setup checks the original configuration bytes again before writing. A plan for
-an absent file publishes only while that path remains absent, so it preserves a configuration
+nonempty name. Setup checks the original configuration bytes again after staging the replacement.
+A plan for an absent file publishes only while that path remains absent, preserving a configuration
 created by another writer. Setup and update share the broker execution boundary, including
 output limits and descendant cleanup. System and
 vendor providers receive external installation guidance. Setup does not create a persistent global

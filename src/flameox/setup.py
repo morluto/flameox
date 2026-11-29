@@ -8,6 +8,7 @@ from collections.abc import MutableMapping
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, Never
 
@@ -682,7 +683,6 @@ def apply_client_setup(plans: list[ClientSetupPlan]) -> list[ClientSetupResult]:
         _verify_client_original(plan)
     for index, plan in enumerate(writes):
         try:
-            _verify_client_original(plan)
             if plan.original is None:
                 try:
                     atomic_write_text(plan.path, plan.content, replace_existing=False)
@@ -692,7 +692,9 @@ def apply_client_setup(plans: list[ClientSetupPlan]) -> list[ClientSetupResult]:
                         f"{plan.path}"
                     ) from error
             else:
-                atomic_write_text(plan.path, plan.content)
+                atomic_write_text(
+                    plan.path, plan.content, before_publish=partial(_verify_client_original, plan)
+                )
         except SetupFailure as error:
             if index:
                 raise SetupFailure(
