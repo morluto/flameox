@@ -2777,16 +2777,14 @@ class AnalysisRuntime:
                 maximum_output_bytes=limits.max_output_bytes,
             )
         if operation == "inspect_performance_candidates" and source.format == "sarif":
-            return self.source_evidence.sarif(source.path, arguments, max_rows=max_rows)
+            return self.source_evidence.sarif(source, arguments, max_rows=max_rows)
         if source.format in {"pytest", "observations"} and operation in {
             "summarize_failures",
             "inspect_pytest_fixtures",
             "summarize_coverage",
             "inspect_performance_candidates",
         }:
-            return self.reliability.analyze(
-                operation, source.path, source.format, max_rows=max_rows
-            )
+            return self.reliability.analyze(operation, source, max_rows=max_rows)
         return None
 
     def _platform_trace_analysis(
@@ -2828,9 +2826,7 @@ class AnalysisRuntime:
         source = sources[0]
         if source.format == "perf-data" and operation == "rank_cpu_hotspots":
             return self._perf_data_hotspots(source, limits, max_rows=max_rows)
-        return self.cpu_profiles.analyze(
-            operation, source.path, source.format, arguments, max_rows=max_rows
-        )
+        return self.cpu_profiles.analyze(operation, source, arguments, max_rows=max_rows)
 
     @staticmethod
     def _conversion_key(
