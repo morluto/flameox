@@ -250,6 +250,10 @@ In-process collectors, including coverage.py, PyTorch, and
 Memray, must be installed in the declared workload interpreter; capture probes
 that interpreter before execution and never substitutes Flameox's interpreter.
 
+The PyTorch profiler SDK validates its environment before creating the output directory or
+entering the workload. Schedule bounds, activities and recording flags use the capture
+provider's request contract.
+
 Pyperf command capture preserves multiline typed argv through a metadata-safe launcher because
 pyperf rejects newline characters in its display metadata. The launcher executes the original argv
 without shell parsing, but its startup is included in each command measurement; exact Flameox

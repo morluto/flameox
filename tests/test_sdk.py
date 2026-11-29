@@ -10,10 +10,10 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from flameox.sdk import observe, phase
+from flameox.sdk import observe, phase, torch_profiler
 
 
 @pytest.mark.e2e
@@ -101,6 +101,68 @@ def test_capture_analyzes_real_sdk_observations(tmp_path: Path) -> None:
         assert rejected.returncode == 1
         assert rejected.stdout == ""
         assert json.loads(rejected.stderr)["code"] == "DECODE_FAILURE"
+
+
+@settings(max_examples=16, deadline=None)
+@given(
+    fault=st.one_of(
+        st.tuples(
+            st.sampled_from(
+                ("record_shapes", "profile_memory", "with_stack", "with_flops", "with_modules")
+            ),
+            st.sampled_from(("false", 0, 1)),
+        ),
+        st.tuples(
+            st.sampled_from(("wait", "warmup", "active", "skip_first")),
+            st.integers(max_value=-1, min_value=-1000),
+        ),
+        st.tuples(
+            st.just("activities"),
+            st.lists(st.sampled_from(("cpu", "cuda_if_available")), min_size=1, max_size=2).map(
+                lambda items: [*items, "unknown"]
+            ),
+        ),
+    )
+)
+@example(fault=("activities", ["cpu", "unknown"]))
+@example(fault=("wait", True))
+def test_invalid_profiler_settings_fail_before_creating_output_or_entering_workload(
+    fault: tuple[str, object],
+) -> None:
+    key, value = fault
+    schedule: dict[str, object] = {
+        "wait": 0,
+        "warmup": 0,
+        "active": 1,
+        "skip_first": 0,
+        "repeat": 1,
+    }
+    config: dict[str, object] = {
+        "mode": "sdk",
+        "activities": ["cpu"],
+        "schedule": schedule,
+        "record_shapes": False,
+        "profile_memory": False,
+        "with_stack": False,
+        "with_flops": False,
+        "with_modules": False,
+    }
+    (schedule if key in schedule else config)[key] = value
+    with TemporaryDirectory() as directory:
+        output = Path(directory) / "trace"
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "FLAMEOX_TORCH_PROFILER_CONFIG": json.dumps(config),
+                    "FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT": str(output),
+                },
+            ),
+            pytest.raises(RuntimeError, match="configuration is invalid"),
+            torch_profiler(),
+        ):
+            pytest.fail("invalid profiler configuration entered the workload")
+        assert not output.exists()
 
 
 @given(st.lists(st.sampled_from(("load", "build", "emit")), max_size=8), st.booleans())

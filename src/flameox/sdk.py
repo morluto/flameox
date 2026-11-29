@@ -29,8 +29,6 @@ _PHASE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     default=None,
 )
 _WRITE_LOCK = threading.Lock()
-_TORCH_PROFILER_CONFIG = "FLAMEOX_TORCH_PROFILER_CONFIG"
-_TORCH_PROFILER_OUTPUT_ROOT = "FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT"
 _TORCH_BENCHMARK_CONFIG = "FLAMEOX_TORCH_BENCHMARK_CONFIG"
 _TORCH_BENCHMARK_OUTPUT = "FLAMEOX_BENCHMARK_OUTPUT"
 
@@ -290,27 +288,17 @@ class TorchProfilerSession:
 @contextmanager
 def torch_profiler() -> Iterator[TorchProfilerSession]:
     """Run the scheduled profiler configuration bound into the live capture request."""
-    raw_config = os.environ.get(_TORCH_PROFILER_CONFIG)
-    output_root_value = os.environ.get(_TORCH_PROFILER_OUTPUT_ROOT)
+    from flameox.adapters import torch_profiler as config_adapter
+
+    raw_config = os.environ.get(config_adapter.CONFIG_ENV)
+    output_root_value = os.environ.get(config_adapter.OUTPUT_ROOT_ENV)
     if raw_config is None or output_root_value is None:
         raise RuntimeError("torch_profiler() requires Flameox profiler capture configuration")
     try:
-        config = json.loads(raw_config)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError("invalid Flameox torch.profiler configuration") from exc
-    if not isinstance(config, dict) or config.get("mode") != "sdk":
-        raise RuntimeError("Flameox torch.profiler SDK configuration is invalid")
-    schedule = config.get("schedule")
-    activities = config.get("activities")
-    cycle_count = schedule.get("repeat") if isinstance(schedule, dict) else None
-    if (
-        not isinstance(schedule, dict)
-        or not isinstance(activities, list)
-        or not isinstance(cycle_count, int)
-        or isinstance(cycle_count, bool)
-        or cycle_count < 1
-    ):
-        raise RuntimeError("Flameox torch.profiler SDK configuration is incomplete")
+        config, cycle_count = config_adapter.decode_config(raw_config)
+    except (ValueError, RecursionError) as exc:
+        raise RuntimeError("Flameox torch.profiler SDK configuration is invalid") from exc
+    activities = config.activities
     try:
         import torch
     except ImportError as exc:
@@ -344,18 +332,18 @@ def torch_profiler() -> Iterator[TorchProfilerSession]:
     profile = torch.profiler.profile(
         activities=selected_activities,
         schedule=torch.profiler.schedule(
-            wait=schedule["wait"],
-            warmup=schedule["warmup"],
-            active=schedule["active"],
-            repeat=schedule["repeat"],
-            skip_first=schedule["skip_first"],
+            wait=config.wait,
+            warmup=config.warmup,
+            active=config.active,
+            repeat=cycle_count,
+            skip_first=config.skip_first,
         ),
         on_trace_ready=export_trace,
-        record_shapes=config["record_shapes"],
-        profile_memory=config["profile_memory"],
-        with_stack=config["with_stack"],
-        with_flops=config["with_flops"],
-        with_modules=config["with_modules"],
+        record_shapes=config.record_shapes,
+        profile_memory=config.profile_memory,
+        with_stack=config.with_stack,
+        with_flops=config.with_flops,
+        with_modules=config.with_modules,
     )
     with profile:
         yield TorchProfilerSession(profile, torch)
