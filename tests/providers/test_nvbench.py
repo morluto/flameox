@@ -142,7 +142,11 @@ def test_nvbench_comparison_binds_the_device_ordinal_to_its_declared_model(
 ) -> None:
     sources = []
     for n, model in enumerate(("GPU", candidate_model)):
-        root = _bundle(tmp_path / str(n), [1.0 + n])
+        root = _bundle(
+            tmp_path / str(n),
+            [1.0 + n],
+            axis_values=[{"name": "device_model", "type": "int64", "value": "8"}],
+        )
         path = root / "results.json"
         doc = json.loads(path.read_bytes())
         devices = [
@@ -160,6 +164,9 @@ def test_nvbench_comparison_binds_the_device_ordinal_to_its_declared_model(
     rows = result["blocks"][1]["rows"]
     assert result["blocks"][0]["values"]["compatible_metric_count"] == int(compatible)
     assert [row["ratio"] for row in rows] == ([2.0] if compatible else [])
+    if compatible:
+        assert rows[0]["dimensions"]["device_model"] == {"name": "GPU", "sm_version": 900}
+        assert rows[0]["dimensions"]["axis.device_model"] == "8"
 
 
 @pytest.mark.parametrize("device_ids", [[], [1], [0, 0], [False]])
