@@ -423,6 +423,52 @@ def test_v8_assigns_repeated_locations_to_their_native_scripts(
 
 
 @pytest.mark.process
+@pytest.mark.parametrize("kind", ["cpu", "heap"])
+@given(weight=st.integers(1, 8))
+@settings(max_examples=3, deadline=None)
+def test_v8_anonymous_display_label_preserves_native_attribution(kind: str, weight: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        children = [
+            {
+                "id": node,
+                "children": [],
+                "selfSize": size,
+                "callFrame": {"functionName": name, "url": "work.js", "scriptId": "1"},
+            }
+            for node, name, size in ((2, "", weight), (3, "(anonymous)", weight + 1))
+        ]
+        parent = {"id": 1, "selfSize": 0, "callFrame": {"functionName": "root", "url": "work.js"}}
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        identities = []
+        try:
+            for order in (children, children[::-1]):
+                if kind == "cpu":
+                    path = root / "work.cpuprofile"
+                    operation = "rank_cpu_hotspots"
+                    profile = {
+                        "nodes": [{**parent, "children": [item["id"] for item in order]}, *order],
+                        "samples": [2] * weight + [3] * (weight + 1),
+                    }
+                else:
+                    path = root / "work.heapprofile"
+                    operation = "rank_allocation_hotspots"
+                    profile = {"head": {**parent, "children": order}, "samples": []}
+                path.write_text(json.dumps(profile))
+                result = runtime.analyze(operation, [PathSource(path=str(path))], {})
+                rows = [r for r in result["blocks"][1]["rows"] if r["function"] == "(anonymous)"]
+                assert {r["symbolization"]: r["self_value"] for r in rows} == {
+                    "partial": weight,
+                    "complete": weight + 1,
+                }
+                assert len({r["frame_id"] for r in rows}) == 2
+                identities.append({r["symbolization"]: r["frame_id"] for r in rows})
+        finally:
+            runtime.close()
+        assert identities[0] == identities[1]
+
+
+@pytest.mark.process
 def test_v8_heap_profile_reports_unresolved_samples_without_guessing_frames(tmp_path: Path) -> None:
     profile = tmp_path / "memory.heapprofile"
     profile.write_text(
