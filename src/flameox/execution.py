@@ -312,15 +312,6 @@ _RESOURCE_FAILURE_MESSAGES = {
 }
 
 
-_RESOURCE_FAILURE_MESSAGES = {
-    ProcessCancellationCause.WRITABLE_SCAN_UNAVAILABLE: "Could not measure the writable roots.",
-    ProcessCancellationCause.WRITABLE_FILE_LIMIT_EXCEEDED: "Writable root exceeded its file limit.",
-    ProcessCancellationCause.STORAGE_RESERVE_EXCEEDED: "Free space fell below the storage reserve.",
-    ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED: "Runtime writable-byte policy was exceeded.",
-    ProcessCancellationCause.MEMORY_LIMIT_EXCEEDED: "Process tree exceeded the memory budget.",
-}
-
-
 class _ResourcePolicyExceeded(Exception):
     def __init__(
         self,
