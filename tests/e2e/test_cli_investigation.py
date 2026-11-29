@@ -22,10 +22,12 @@ from mcp_types import TextContent
 pytestmark = [pytest.mark.e2e, pytest.mark.process]
 
 
-def run_cli(store: Path, *argv: str, exit_code: int = 0) -> dict[str, Any]:
+def run_cli(
+    store: Path, *argv: str, exit_code: int = 0, environment: dict[str, str] | None = None
+) -> dict[str, Any]:
     result = subprocess.run(
         [str(Path(sys.executable).with_name("flameox")), *argv],
-        env={**os.environ, "FLAMEOX_DATA_DIR": str(store)},
+        env={**os.environ, "FLAMEOX_DATA_DIR": str(store), **(environment or {})},
         capture_output=True,
         text=True,
         timeout=30,
@@ -34,6 +36,48 @@ def run_cli(store: Path, *argv: str, exit_code: int = 0) -> dict[str, Any]:
     assert result.returncode == exit_code, result.stdout + result.stderr
     payload: dict[str, Any] = json.loads(result.stdout)
     return payload
+
+
+@pytest.mark.parametrize("rescue", [False, True], ids=["original-path", "rescued-evidence"])
+def test_analyze_resumes_in_a_fresh_cli_from_the_emitted_handoff(
+    tmp_path: Path, rescue: bool
+) -> None:
+    store = tmp_path / "configured"
+    store.mkdir()
+    marker = store / "unrelated"
+    marker.write_text("keep")
+    artifact = tmp_path / "rows.json"
+    artifact.write_text(json.dumps([{"value": value} for value in range(104)]))
+    destination = tmp_path / "rescue"
+    first = run_cli(
+        store,
+        "analyze",
+        "preview_artifact",
+        str(artifact),
+        "--limits",
+        '{"max_rows":100.0}',
+        *(["--rescue-to", str(destination)] if rescue else []),
+    )
+
+    assert "analysis_id" not in first
+    assert [row["value"] for row in first["blocks"][1]["rows"]] == list(range(100))
+    handoff = first["next_page"]
+    assert handoff["command"] == "flameox"
+    if rescue:
+        assert first["rescued"]["rescue_destination"] == str(destination)
+        assert handoff["environment"] == {"FLAMEOX_DATA_DIR": str(destination)}
+        evidence_id = first["rescued"]["evidence_id"]
+        assert evidence_id in handoff["argv"]
+        artifact.unlink()
+        manifest = run_cli(
+            store, "evidence", "show", evidence_id, environment=handoff["environment"]
+        )
+        assert manifest["body"]["operation"] == "preview_artifact"
+
+    second = run_cli(store, *handoff["argv"], environment=handoff.get("environment"))
+    assert [row["value"] for row in second["blocks"][1]["rows"]] == list(range(100, 104))
+    assert second["continuation"] is None
+    assert marker.read_text() == "keep"
 
 
 def test_invalid_cli_arguments_use_safe_typed_diagnostics(tmp_path: Path) -> None:
