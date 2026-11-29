@@ -16,6 +16,7 @@ from flameox.workers.benchmark_samples_contract import (
     BenchmarkSamplesWorkerRequest,
 )
 from flameox.workers.harness import IsolatedWorkerHarness
+from flameox.workers.input_file import WorkerInputFile
 from flameox.workers.pyperf_contract import PYPERF_WORKER, PyperfWorkerRequest, PyperfWorkerResult
 
 _MAX_AGGREGATE_SERIES = 100_000
@@ -62,7 +63,9 @@ class BenchmarkProvider:
             self.harness.run_typed_sync(
                 PYPERF_WORKER,
                 PyperfWorkerRequest(
-                    artifact_path=str(source.path),
+                    source=WorkerInputFile(
+                        path=str(source.path), sha256=source.sha256, byte_length=source.size_bytes
+                    ),
                     max_rows=(
                         _MAX_AGGREGATE_SERIES
                         if operation in {"compare_benchmarks", "analyze_benchmark_scaling"}
@@ -151,7 +154,9 @@ class BenchmarkProvider:
             self.harness.run_typed_sync(
                 BENCHMARK_SAMPLES_WORKER,
                 BenchmarkSamplesWorkerRequest(
-                    artifact_path=str(source.path),
+                    source=WorkerInputFile(
+                        path=str(source.path), sha256=source.sha256, byte_length=source.size_bytes
+                    ),
                     max_rows=_MAX_AGGREGATE_SERIES if projection != "samples" else max_rows,
                     projection=projection,
                     metric=(

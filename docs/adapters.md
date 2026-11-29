@@ -324,6 +324,7 @@ The PyTorch profiler SDK validates its environment before creating the output di
 entering the workload. Schedule bounds, activities and recording flags use the capture
 provider's request contract.
 
+Benchmark sample and pyperf workers verify the admitted native bytes before returning results.
 The pyperf reader recognizes plain JSON and gzip suites from their bytes, including after
 preservation removes the original filename.
 

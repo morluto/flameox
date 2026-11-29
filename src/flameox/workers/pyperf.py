@@ -14,8 +14,8 @@ import pyperf
 from pydantic import JsonValue
 
 from flameox.benchmark_samples import BenchmarkSampleSum
-from flameox.filesystem import open_binary
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.workers.input_file import open_verified_worker_input
 from flameox.workers.protocol import WorkerApplication, WorkerFailureKind, run_typed_worker
 from flameox.workers.pyperf_contract import PYPERF_WORKER, PyperfWorkerRequest, PyperfWorkerResult
 
@@ -85,13 +85,17 @@ class _Series:
 def _handle(request: PyperfWorkerRequest, _job_root: Path) -> PyperfWorkerResult:
     # Preserved payloads have no filename suffix. Select the native encoding from the bytes.
     with ExitStack() as inputs:
-        raw = inputs.enter_context(open_binary(Path(request.artifact_path)))
+        raw = cast(
+            io.BufferedReader, inputs.enter_context(open_verified_worker_input(request.source))
+        )
         stream = (
             inputs.enter_context(gzip.GzipFile(fileobj=raw, mode="rb"))
             if raw.peek(2)[:2] == b"\x1f\x8b"
             else raw
         )
-        text = inputs.enter_context(io.TextIOWrapper(stream, encoding="utf-8"))
+        text = io.TextIOWrapper(stream, encoding="utf-8")
+        # Preserve the raw stream for the verifier's final drain.
+        inputs.callback(text.detach)
         suite = pyperf.BenchmarkSuite.load(text)
     rows: list[dict[str, Any]] = []
     series_rows: dict[tuple[str, str, int, str | None], _Series] = {}
