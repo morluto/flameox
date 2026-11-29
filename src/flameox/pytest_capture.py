@@ -99,45 +99,39 @@ def pytest_fixture_setup(fixturedef: Any, request: Any) -> Any:
 
     request.addfinalizer(finish_teardown)
     started_ns = time.perf_counter_ns()
+    outcome = "passed"
     try:
-        result = yield
-    except BaseException:
-        _write(
-            {
-                "event": "fixture_phase",
-                "fixture": fixture,
-                "scope": scope,
-                "phase": "setup",
-                "outcome": "failed",
-                "duration_ns": max(0, time.perf_counter_ns() - started_ns),
-                "worker_id": worker_id,
-                "invocation_id": invocation_id,
-                "nodeid": nodeid,
-            }
-        )
+        return (yield)
+    except pytest.skip.Exception:
+        outcome = "skipped"
         raise
-    else:
-        _write(
-            {
-                "event": "fixture_phase",
-                "fixture": fixture,
-                "scope": scope,
-                "phase": "setup",
-                "outcome": "passed",
-                "duration_ns": max(0, time.perf_counter_ns() - started_ns),
-                "worker_id": worker_id,
-                "invocation_id": invocation_id,
-                "nodeid": nodeid,
-            }
-        )
-        return result
+    except pytest.xfail.Exception:
+        outcome = "xfailed"
+        raise
+    except BaseException:
+        outcome = "failed"
+        raise
     finally:
         request.addfinalizer(begin_teardown)
+        _write(
+            {
+                "event": "fixture_phase",
+                "fixture": fixture,
+                "scope": scope,
+                "phase": "setup",
+                "outcome": outcome,
+                "duration_ns": max(0, time.perf_counter_ns() - started_ns),
+                "worker_id": worker_id,
+                "invocation_id": invocation_id,
+                "nodeid": nodeid,
+            }
+        )
 
 
 def pytest_sessionstart(session: object) -> None:
     del session
-    _write({"event": "run_started", "run_started_at_ns": time.time_ns()})
+    if _current_worker_id == "main":
+        _write({"event": "run_started", "run_started_at_ns": time.time_ns()})
 
 
 def pytest_collection_modifyitems(items: list[Any]) -> None:
@@ -193,4 +187,5 @@ def pytest_internalerror(
 
 def pytest_sessionfinish(session: object, exitstatus: int) -> None:
     del session
-    _write({"event": "run_finished", "exitstatus": int(exitstatus)})
+    if _current_worker_id == "main":
+        _write({"event": "run_finished", "exitstatus": int(exitstatus)})
