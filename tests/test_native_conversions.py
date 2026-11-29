@@ -112,18 +112,30 @@ def test_native_export_failure_discards_partial_files_and_retry_reuses_success(
 
 @pytest.mark.process
 @pytest.mark.skipif(os.name != "posix", reason="Uses a local converter executable")
-@pytest.mark.parametrize("stage", ["free-space", "directory", "verify-file", "verify-tree"])
+@pytest.mark.parametrize(
+    ("stage", "converter"),
+    [
+        ("free-space", "perf"),
+        ("directory", "perf"),
+        ("verify-file", "perf"),
+        ("verify-tree", "xcrun"),
+        ("output-root", "perf"),
+        ("output-root", "xcrun"),
+        ("output-directory", "perf"),
+        ("output-directory", "xcrun"),
+    ],
+)
 @settings(max_examples=3, deadline=None)
 @given(
     payload=st.binary(min_size=1, max_size=32), reason=st.sampled_from([errno.EIO, errno.EACCES])
 )
-def test_native_converter_staging_io_failure_preserves_input_and_allows_retry(
-    stage: str, payload: bytes, reason: int
+def test_native_converter_io_failure_preserves_input_and_allows_retry(
+    stage: str, converter: str, payload: bytes, reason: int
 ) -> None:
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as settings:
         root = Path(directory).resolve()
-        uses_tree = stage == "verify-tree"
-        tool = root / ("xcrun" if uses_tree else "perf")
+        uses_tree = converter == "xcrun"
+        tool = root / converter
         source = root / ("native.trace" if uses_tree else "perf.data")
         if uses_tree:
             source.mkdir()
@@ -147,7 +159,8 @@ else:
         fault = OSError(reason, "test native staging storage failure")
         operation = "summarize_trace" if uses_tree else "rank_cpu_hotspots"
         sources = [PathSource(path=str(source), format="xctrace" if uses_tree else "perf-data")]
-        disk_usage, mkdtemp = shutil.disk_usage, tempfile.mkdtemp
+        output_root = runtime.scratch / "conversions"
+        disk_usage, mkdtemp, mkdir = shutil.disk_usage, tempfile.mkdtemp, Path.mkdir
         open_regular = BoundedFileSystem.open_regular
         directory_files = source_files.directory_files
 
@@ -159,9 +172,18 @@ else:
         def make_directory(
             suffix: str | None = None, prefix: str | None = None, dir: str | Path | None = None
         ) -> str:
-            if stage == "directory" and prefix == "native-input-":
+            if (stage == "directory" and prefix == "native-input-") or (
+                stage == "output-directory" and dir == output_root
+            ):
                 raise fault
             return mkdtemp(suffix, prefix, dir)
+
+        def make_root(
+            path: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
+        ) -> None:
+            if stage == "output-root" and path == output_root:
+                raise fault
+            mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
 
         def is_staged(path: Path) -> bool:
             return any(parent.name.startswith("native-input-") for parent in path.parents)
@@ -184,6 +206,7 @@ else:
 
         try:
             with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(Path, "mkdir", make_root)
                 patch.setattr(shutil, "disk_usage", probe)
                 patch.setattr(tempfile, "mkdtemp", make_directory)
                 patch.setattr(BoundedFileSystem, "open_regular", open_file)
@@ -194,7 +217,7 @@ else:
             assert ran.exists() == stage.startswith("verify-")
             assert native.read_bytes() == payload
             assert not list(runtime.scratch.glob("native-input-*"))
-            assert not list((runtime.scratch / "conversions").iterdir())
+            assert not output_root.exists() or not list(output_root.iterdir())
             result = runtime.analyze(operation, sources, {})
             assert result["coverage"]["rows_returned"] > 0
         finally:

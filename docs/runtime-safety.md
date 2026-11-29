@@ -134,7 +134,8 @@ Page size changes can reuse the conversion. If the cached output and
 its private copy cannot fit together, the runtime evicts the output and applies normal scratch
 admission to a fresh conversion. Filesystem failures while preparing or verifying a private
 converter input report `IO_FAILURE`. Allocating or writing a cached perf output reports the
-same code on filesystem failure.
+same code on filesystem failure. Converter output directories remain request-owned until a
+verified export is retained. A directory allocation failure reports `IO_FAILURE` before launch.
 
 Each V8 profile pass verifies the length and digest of the bytes it reads. The pstats and
 Compute Sanitizer workers also verify the admitted input before returning a successful result.

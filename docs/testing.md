@@ -89,6 +89,12 @@ The [converter continuation model](../tests/proofs/conversion_pagination.smt2) c
 that a cursor cannot admit a page with a different projection, including on a warm
 analysis-cache hit. Generated tests cover relocated native inputs and changed decoder dependencies.
 
+The [converter workspace model](../tests/proofs/converter_workspace.smt2) checks the
+typed failure on allocation and the transfer of an allocated directory after verification.
+Generated faults exercise both the shared conversion root and the exporter job directory.
+Released state represents running the registered cleanup. The generated cases check that
+failed allocation leaves native input intact and that retry can publish a valid result.
+
 ## Evidence and limits
 
 Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with
