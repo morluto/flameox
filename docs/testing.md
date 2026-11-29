@@ -133,7 +133,7 @@ The maintained workflows cover these boundaries:
 | Surface | Evidence exercised | Limit of that proof |
 | --- | --- | --- |
 | CLI and MCP | Schemas, inline results, validation, continuation, preservation, rescue, restart, replay | Does not measure agents' tool-selection quality |
-| Setup and update | Client formats and profile overrides, terminal consent, pinned launchers, environment forwarding, bounded failures, atomic writes | Installer shims do not prove live dependency resolution or native clients loading registrations |
+| Setup and update | Client formats and profile overrides, terminal consent, pinned launchers, environment forwarding, bounded failures, competing writers and POSIX directory replacement during publication | Installer shims do not prove live dependency resolution or native clients loading registrations |
 | Native analysis and capture | Forked Node CPU/heap capture, failed exits and saved-input replay, Python profiles, inference and benchmark exports, pytest, coverage, streaming traces | Supplied artifacts do not establish every producer release or complete vendor capture lifecycle |
 | Processes and storage | Cancellation, descendant cleanup, output and scratch bounds, FIFO substitution, corruption, source-kind changes, immutable publication | Sampled resource observations are not strict OS quotas |
 | Comparisons | Native identities, exclusions, oracle outcomes, incompatible and partial coverage | Profiles alone do not establish causality or improvement |
