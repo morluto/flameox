@@ -16,7 +16,10 @@ from flameox.source_files import NativeSource, directory_files
 
 def iter_preview_rows(source: NativeSource) -> Iterator[dict[str, Any]]:
     path, format_name = source.path, source.format
-    if source.directory_file_count is not None:
+    if source.directory_members is not None:
+        for member in source.directory_members:
+            yield {"path": member.relative_path, "size_bytes": member.size_bytes}
+    elif source.directory_file_count is not None:
         try:
             members = directory_files(path, max_files=source.directory_file_count)
         except RuntimeFailure as error:

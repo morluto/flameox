@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 from enum import Enum, auto
-from pathlib import Path
 from typing import Any, NoReturn, cast
 
 import ijson
@@ -16,6 +15,7 @@ from flameox.adapters.json_events import (
 )
 from flameox.canonical import digest_model
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.workers.input_file import WorkerInputFile, open_verified_worker_input
 from flameox.workers.protocol import WorkerApplication, WorkerFailureKind, run_typed_worker
 from flameox.workers.v8_profiles_contract import (
     V8_PROFILE_WORKER,
@@ -31,10 +31,8 @@ _SCRIPT_ID_LIMITATION = (
 
 def _parse_cpu(request: V8ProfileRequest) -> V8ProfileResult:
     nodes: dict[int, dict[str, Any]] = {}
-    _validate_profile_root(
-        Path(request.artifact_path), {"nodes": "start_array", "samples": "start_array"}
-    )
-    with Path(request.artifact_path).open("rb") as stream:
+    _validate_profile_root(request.source, {"nodes": "start_array", "samples": "start_array"})
+    with open_verified_worker_input(request.source) as stream:
         for node in json_items(stream, ("nodes", None)):
             if len(nodes) >= request.max_nodes:
                 _limit("V8 CPU profile node limit exceeded.")
@@ -58,13 +56,15 @@ def _parse_cpu(request: V8ProfileRequest) -> V8ProfileResult:
             }
     if not nodes:
         _malformed("V8 CPU profile nodes array cannot be empty.")
-    sample_count = _count_cpu_samples(Path(request.artifact_path), request.max_samples, nodes=nodes)
+    sample_count = _count_cpu_samples(request.source, request.max_samples, nodes=nodes)
     return _aggregate_cpu(request, nodes, sample_count)
 
 
-def _count_cpu_samples(path: Path, limit: int, *, nodes: dict[int, dict[str, Any]]) -> int:
+def _count_cpu_samples(
+    source: WorkerInputFile, limit: int, *, nodes: dict[int, dict[str, Any]]
+) -> int:
     count = 0
-    with path.open("rb") as stream:
+    with open_verified_worker_input(source) as stream:
         for sample in json_items(stream, ("samples", None)):
             if count >= limit:
                 _limit("V8 CPU profile sample limit exceeded.")
@@ -156,8 +156,8 @@ def _aggregate_cpu(
 
 
 def _parse_heap(request: V8ProfileRequest) -> V8ProfileResult:  # noqa: C901 - streaming validation
-    path = Path(request.artifact_path)
-    _validate_profile_root(path, {"head": "start_map", "samples": "start_array"})
+    source = request.source
+    _validate_profile_root(source, {"head": "start_map", "samples": "start_array"})
     aggregates: dict[_Frame, _FrameValues] = {}
     node_count = 0
     sample_count = 0
@@ -167,7 +167,7 @@ def _parse_heap(request: V8ProfileRequest) -> V8ProfileResult:  # noqa: C901 - s
     frames_by_node: dict[int, _FrameValues] = {}
     node_stack: list[dict[str, Any]] = []
     sample: dict[str, Any] | None = None
-    with path.open("rb") as stream:
+    with open_verified_worker_input(source) as stream:
         for prefix, event, value in parse_json_events(stream):
             child_prefix = node_stack[-1]["prefix"] + ("children", None) if node_stack else None
             if prefix == child_prefix and event not in {"start_map", "end_map", "map_key"}:
@@ -306,12 +306,12 @@ def _parse_heap(request: V8ProfileRequest) -> V8ProfileResult:  # noqa: C901 - s
     )
 
 
-def _validate_profile_root(path: Path, required: dict[str, str]) -> None:
+def _validate_profile_root(source: WorkerInputFile, required: dict[str, str]) -> None:
     # The shared event stream owns duplicate-member checks and the live-name budget.
     missing = set(required)
     pending: str | None = None
     depth = 0
-    with path.open("rb") as stream:
+    with open_verified_worker_input(source) as stream:
         try:
             for event, value in checked_json_events(stream):
                 if depth == 0 and event != "start_map":
@@ -431,7 +431,7 @@ def _bounded_profile_rows(
     frame_rows = {}
     measurements: list[dict[str, Any]] = []
     for frame, values in aggregates.items():
-        row = _frame_row(frame, request.artifact_id, ambiguous=script_counts[frame.location] > 1)
+        row = _frame_row(frame, request.source.sha256, ambiguous=script_counts[frame.location] > 1)
         frame_rows[row["frame_id"]] = row
         measurements.append(
             {
