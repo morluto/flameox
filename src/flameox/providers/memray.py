@@ -90,6 +90,10 @@ class MemrayProvider:
         limitations = ["Caller rankings are bounded to the recorded Python stacks."]
         if not result.has_native_traces:
             limitations.append("The capture does not contain native stack traces.")
+        if result.allocation_operations is None:
+            limitations.append(
+                "Allocation history totals require individual records with known allocator kinds."
+            )
         if coverage.stackless_records:
             limitations.append(
                 "Some selected allocation records have no Python stack for attribution."
