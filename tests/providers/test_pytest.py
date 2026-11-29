@@ -332,14 +332,16 @@ def test_pytest_capture_produces_analyzable_session_evidence(tmp_path: Path) -> 
     assert not (tmp_path / ".flameox").exists()
 
 
-@pytest.mark.process
-@pytest.mark.parametrize("workers", [0, 2])
-def test_pytest_capture_uses_its_plugin_without_importing_workload_flameox(
-    tmp_path: Path, workers: int
-) -> None:
+@pytest.fixture
+def shadow_workload_flameox(tmp_path: Path) -> None:
     shadow = tmp_path / "flameox"
     shadow.mkdir()
     (shadow / "__init__.py").write_text("raise ImportError('workload Flameox is incompatible')\n")
+
+
+@pytest.mark.process
+@pytest.mark.usefixtures("shadow_workload_flameox")
+def test_pytest_capture_uses_its_plugin_without_importing_workload_flameox(tmp_path: Path) -> None:
     test_file = tmp_path / "test_workload.py"
     test_file.write_text(
         "import pytest\n"
@@ -356,8 +358,7 @@ def test_pytest_capture_uses_its_plugin_without_importing_workload_flameox(
         try:
             return await runtime.capture_and_analyze(
                 CaptureTarget(
-                    argv=[sys.executable, "-m", "pytest", "-q", str(test_file)]
-                    + (["-n", str(workers)] if workers else []),
+                    argv=[sys.executable, "-m", "pytest", "-q", str(test_file)],
                     cwd=str(tmp_path),
                     provider_id="pytest",
                 ),
@@ -374,11 +375,12 @@ def test_pytest_capture_uses_its_plugin_without_importing_workload_flameox(
         for row in result["blocks"][1]["rows"]
         if row["row_kind"] == "fixture_invocation" and row["fixture"] == "resource"
     ]
-    assert len(invocations) == max(1, workers)
-    assert all(row["complete"] for row in invocations)
+    (invocation,) = invocations
+    assert invocation["complete"]
 
 
 @pytest.mark.process
+@pytest.mark.usefixtures("shadow_workload_flameox")
 def test_pytest_fixture_capture_attributes_session_work_per_xdist_worker(
     tmp_path: Path,
 ) -> None:
@@ -418,6 +420,8 @@ def test_pytest_fixture_capture_attributes_session_work_per_xdist_worker(
             runtime.close()
 
     result = anyio.run(exercise)
+    assert result["capture"]["outcome"]["status"] == "succeeded"
+    assert result["analysis_failure"] is None
     rows = result["blocks"][1]["rows"]
     assert {
         row["setup_outcome"]
