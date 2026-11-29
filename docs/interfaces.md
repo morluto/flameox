@@ -473,7 +473,8 @@ or preparation it validates the startup limits, including unique fields, and rej
 Provider extras, client environment, disabled state, server limits, unrelated settings, and TOML/JSONC
 comments are retained. Preparation failure leaves all client configurations unchanged; publication
 checks for intervening configuration edits and replaces each file atomically. If selected clients
-need different changes to the same file, select one at a time or use distinct configuration files. Multiple client
+need different changes to the same file, select one at a time or use distinct configuration files. A planned file also cannot serve as a parent directory for
+another selected file. Setup and update reject that conflict before writing. Multiple client
 files are not one transaction: a later write failure can leave earlier clients updated.
 Changed clients must restart or reconnect; running sessions continue on their current release.
 
