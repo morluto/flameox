@@ -124,6 +124,12 @@ class _RootPhase(Enum):
     CLOSED = auto()
 
 
+class _InvocationIssue(Enum):
+    STRUCTURE = "SARIF invocations must be an array of objects."
+    SUCCESS = "SARIF invocation executionSuccessful must be a boolean."
+    EXIT_CODE = "SARIF invocation exitCode must be an integer."
+
+
 @dataclass(slots=True)
 class _Document:
     version: str | None = None
@@ -138,7 +144,7 @@ class _Document:
     analyzer_truncation_count: int = 0
     exit_codes: set[int] = field(default_factory=set)
     unsuccessful_invocations: int = 0
-    invalid_invocation_status: bool = False
+    invocation_issues: set[_InvocationIssue] = field(default_factory=set)
 
 
 @dataclass(slots=True)
@@ -312,8 +318,8 @@ def _consume_document_event(
     if prefix == ("runs", None, "tool", "driver", "version"):
         _set_run_text(document.current_run, "version", event, value)
         return True
-    if prefix[:-1] == ("runs", None, "invocations", None):
-        _observe_invocation_field(document, prefix[-1], event, value)
+    if prefix[:3] == ("runs", None, "invocations"):
+        _observe_invocation(document, prefix[3:], event, value)
         return True
     if prefix == _RESULT_PREFIX and event == "start_map":
         assert document.current_run is not None
@@ -327,17 +333,23 @@ def _consume_document_event(
     return False
 
 
-def _observe_invocation_field(
-    document: _Document, name: str | None, event: str, value: object
+def _observe_invocation(
+    document: _Document, location: JsonLocation, event: str, value: object
 ) -> None:
-    if name == "executionSuccessful":
+    if (location == () and event not in {"start_array", "end_array"}) or (
+        location == (None,) and event not in {"start_map", "end_map", "map_key"}
+    ):
+        document.invocation_issues.add(_InvocationIssue.STRUCTURE)
+    elif location == (None, "executionSuccessful"):
         if event != "boolean":
-            document.invalid_invocation_status = True
+            document.invocation_issues.add(_InvocationIssue.SUCCESS)
         elif value is False:
             document.unsuccessful_invocations += 1
-    elif name == "exitCode" and event == "number" and len(document.exit_codes) < 2:
-        code = _integer(value)
-        if code is not None:
+    elif location == (None, "exitCode"):
+        code = _integer(value) if event == "number" else None
+        if code is None:
+            document.invocation_issues.add(_InvocationIssue.EXIT_CODE)
+        elif len(document.exit_codes) < 2:
             document.exit_codes.add(code)
 
 
@@ -409,14 +421,20 @@ def _normalize_document(
             f"{document.analyzer_truncation_count} SARIF analyzer identity record(s) contained "
             f"fields truncated to {_MAX_ANALYZER_FIELD_LENGTH} characters."
         )
-    exit_status = next(iter(document.exit_codes)) if len(document.exit_codes) == 1 else None
+    valid_codes = not document.invocation_issues.intersection(
+        {_InvocationIssue.STRUCTURE, _InvocationIssue.EXIT_CODE}
+    )
+    exit_status = (
+        next(iter(document.exit_codes)) if valid_codes and len(document.exit_codes) == 1 else None
+    )
     if document.unsuccessful_invocations:
         limitations.append(
             f"{document.unsuccessful_invocations} SARIF invocation(s) reported unsuccessful "
             "execution."
         )
-    if document.invalid_invocation_status:
-        limitations.append("SARIF invocation executionSuccessful must be a boolean.")
+    limitations.extend(
+        issue.value for issue in _InvocationIssue if issue in document.invocation_issues
+    )
     if len(document.exit_codes) > 1:
         limitations.append("SARIF runs reported multiple analyzer exit statuses.")
     return SarifParseResult(
@@ -425,7 +443,7 @@ def _normalize_document(
             parse_error is None
             and document.root is _RootPhase.CLOSED
             and document.unsuccessful_invocations == 0
-            and not document.invalid_invocation_status
+            and not document.invocation_issues
         ),
         candidates=tuple(normalization.candidates),
         analyzers=tuple(document.analyzers),

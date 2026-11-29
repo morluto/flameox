@@ -554,9 +554,10 @@ def test_streaming_locations_keep_literal_keys_and_array_edges_distinct(
 @example(outcomes=[(True, -9)], has_finding=True)
 @example(outcomes=[("true", 0)], has_finding=True)
 @example(outcomes=[(False, 0), (True, 1)], has_finding=True)
+@example(outcomes=[(True, 0), (True, "0")], has_finding=True)
 @settings(max_examples=25, deadline=None)
 def test_sarif_preserves_signed_status_and_failed_invocation_evidence(
-    outcomes: list[tuple[bool | str, int]], has_finding: bool
+    outcomes: list[tuple[bool | str, int | str]], has_finding: bool
 ) -> None:
     finding = {
         "message": {"text": "candidate"},
@@ -583,7 +584,42 @@ def test_sarif_preserves_signed_status_and_failed_invocation_evidence(
             runtime.close()
     codes = {code for _, code in outcomes}
     assert result["blocks"][0]["values"]["exit_status"] == (
-        codes.pop() if len(codes) == 1 else None
+        codes.pop() if len(codes) == 1 and all(type(code) is int for code in codes) else None
     )
     assert len(result["blocks"][1]["rows"]) == (len(runs) if has_finding else 0)
-    assert result["coverage"]["complete"] is all(success is True for success, _ in outcomes)
+    assert result["coverage"]["complete"] is all(
+        success is True and type(code) is int for success, code in outcomes
+    )
+
+
+@pytest.mark.parametrize("invocations", [{"executionSuccessful": False}, [None], [0], [[]]])
+def test_sarif_malformed_invocations_retain_findings_without_claiming_complete_coverage(
+    tmp_path: Path, invocations: object
+) -> None:
+    finding = {
+        "message": {"text": "candidate"},
+        "locations": [{"physicalLocation": {"artifactLocation": {"uri": "app.py"}}}],
+    }
+    run = {"tool": {"driver": {"name": "scanner"}}, "results": [finding]}
+    source = tmp_path / "malformed.sarif"
+    source.write_text(
+        json.dumps(
+            {
+                "version": "2.1.0",
+                "runs": [
+                    run | {"invocations": [{"executionSuccessful": True, "exitCode": 0}]},
+                    run | {"invocations": invocations},
+                ],
+            }
+        )
+    )
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        result = runtime.analyze(
+            "inspect_performance_candidates", [PathSource(path=str(source))], {}
+        )
+    finally:
+        runtime.close()
+    assert len(result["blocks"][1]["rows"]) == 2
+    assert not result["coverage"]["complete"]
+    assert result["blocks"][0]["values"]["exit_status"] is None
