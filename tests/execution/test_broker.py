@@ -370,10 +370,12 @@ async def test_resource_policy_terminates_process_tree_above_memory_limit(
     ("file_sizes", "cause"),
     [([1_000_000], "writable_limit_exceeded"), ([0, 0], "writable_file_limit_exceeded")],
 )
+@pytest.mark.parametrize("keep_alive", [True, False])
 async def test_writable_policy_reports_the_limit_it_observed(
     tmp_path: Path,
     file_sizes: list[int],
     cause: str,
+    keep_alive: bool,
 ) -> None:
     output = tmp_path / "bounded-output"
     output.mkdir()
@@ -383,7 +385,10 @@ async def test_writable_policy_reports_the_limit_it_observed(
         "for i,n in enumerate(sys.argv[2:])]"
     )
 
-    with pytest.raises(DomainError) as error:
+    if keep_alive:
+        code += "; import time; time.sleep(30)"
+
+    with pytest.raises(ProcessExecutionError) as error:
         await SubprocessBroker().run(
             request(
                 tmp_path,
@@ -402,6 +407,7 @@ async def test_writable_policy_reports_the_limit_it_observed(
             )
         )
 
+    assert error.value.process.cleanup_complete
     assert error.value.code is ErrorCode.LIMIT_EXCEEDED
     process = error.value.details["process"]
     assert process["cancellation_cause"] == cause
