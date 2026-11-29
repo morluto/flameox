@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import struct
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -212,21 +213,21 @@ class NvbenchProvider:
                         ) from error
                     _previous_identity, total, seen = series.setdefault(key, (identity, 0, 0))
                     subtotal = BenchmarkSampleSum()
-                    for row in _sidecar_rows(
-                        sidecar,
-                        count=count,
-                        benchmark=benchmark_name,
-                        state=state,
-                        unit=unit,
-                        series=series_name,
-                    ):
+                    for index, value in enumerate(_sidecar_values(sidecar, count)):
                         measurement_count += 1
-                        value = cast(float, row["value_float"])
                         if operation != "analyze_benchmark_scaling" or value > 0:
                             subtotal.add(value)
                             seen += 1
                         if max_rows is None or len(rows) < max_rows:
-                            rows.append(row)
+                            rows.append(
+                                {
+                                    **identity,
+                                    "is_warmup": False,
+                                    "value_int": None,
+                                    "value_float": value,
+                                    "value_index": index,
+                                }
+                            )
                     series[key] = identity, total + subtotal.total(), seen
                     if measurement_count > _MAX_SAMPLES:
                         raise ProviderFailure(
@@ -288,20 +289,12 @@ def _contained_sidecar(root: Path, relative: str) -> Path:
     return resolved
 
 
-def _sidecar_rows(
-    path: Path,
-    *,
-    count: int,
-    benchmark: str,
-    state: Mapping[str, Any],
-    unit: str,
-    series: str,
-) -> Iterator[dict[str, Any]]:
+def _sidecar_values(path: Path, count: int) -> Iterator[float]:
     expected_bytes = count * 4
     if path.stat().st_size != expected_bytes:
         raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar size contradicts its metadata")
     with open_binary(path) as stream:
-        for index in range(count):
+        for _ in range(count):
             raw = stream.read(4)
             if len(raw) != 4:
                 raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar ended early")
@@ -310,24 +303,19 @@ def _sidecar_rows(
                 raise ProviderFailure(
                     "DECODE_FAILURE", "NVBench sidecar contains a non-finite value"
                 )
-            yield {
-                "benchmark": f"{benchmark}.{series}",
-                "unit": unit,
-                "is_warmup": False,
-                "value_int": None,
-                "value_float": value,
-                "value_index": index,
-                "dimensions": _state_dimensions(state),
-            }
+            yield value
 
 
 def _state_dimensions(state: Mapping[str, Any]) -> dict[str, Any]:
-    name = state.get("name")
     dimensions = {
-        "state": name,
         "device": state.get("device"),
         "type_config_index": state.get("type_config_index"),
     }
+    if "axis_values" in state:
+        return {**dimensions, **_native_axes(state["axis_values"])}
+
+    name = state.get("name")
+    dimensions["state"] = name
     parsed_name = False
     if isinstance(name, str):
         components = [component.strip() for component in name.split(",") if component.strip()]
@@ -348,6 +336,48 @@ def _state_dimensions(state: Mapping[str, Any]) -> dict[str, Any]:
                 parsed_name = False
     if parsed_name:
         dimensions.pop("state")
+    return dimensions
+
+
+def _native_axes(axes: object) -> dict[str, Any]:
+    if axes is None:
+        return {}
+    if not isinstance(axes, list):
+        raise ProviderFailure("DECODE_FAILURE", "NVBench axis_values must be an array or null")
+    dimensions: dict[str, Any] = {}
+    axis_types: dict[str, str] = {}
+    for item in axes:
+        axis = _object(item, "NVBench axis")
+        name, kind, value = axis.get("name"), axis.get("type"), axis.get("value")
+        if (
+            not isinstance(name, str)
+            or not name
+            or kind not in ("int64", "float64", "string")
+            or not isinstance(value, str)
+        ):
+            raise ProviderFailure("DECODE_FAILURE", "NVBench axis name, type or value is invalid")
+        if kind == "int64" and not (
+            re.fullmatch(r"-?[0-9]{1,19}", value) and -(2**63) <= int(value) < 2**63
+        ):
+            raise ProviderFailure("DECODE_FAILURE", "NVBench int64 axis value is invalid")
+        if (
+            kind == "float64"
+            and value not in {"inf", "-inf", "nan", "-nan"}
+            and not (
+                re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", value)
+                and math.isfinite(float(value))
+            )
+        ):
+            raise ProviderFailure("DECODE_FAILURE", "NVBench float64 axis value is invalid")
+        # Escape the prefix itself so a user axis can never impersonate an escaped key.
+        if name in ("device", "type_config_index", "axis_types") or name.startswith("axis."):
+            name = f"axis.{name}"
+        if name in axis_types:
+            raise ProviderFailure("DECODE_FAILURE", "NVBench axis_values repeats an axis name")
+        axis_types[name] = kind
+        dimensions[name] = value
+    if axis_types:
+        dimensions["axis_types"] = axis_types
     return dimensions
 
 
