@@ -119,12 +119,18 @@ duration. Session-scoped fixtures therefore appear once per xdist worker, rather
 mistaken for one global invocation. Aggregate work is summed evidence and can overlap across
 workers; Flameox reports the maximum accumulated worker work separately and does not label either
 quantity as wall-clock critical-path duration. Interrupted runs preserve incomplete invocations
-instead of assigning missing finalizers a zero duration.
+instead of assigning missing finalizers a zero duration. An import may contain only setup or
+only teardown for an invocation. Repeated or reversed fixture phases and outcomes that the
+capture plugin cannot emit for that phase produce `DECODE_FAILURE`.
 
 Session completion also retains pytest's nonzero `run_finished.exitstatus`. Repeated phase reports
 remain an ordered attempt history; a failed attempt followed by a passing attempt is reported as
 flaky rather than allowing the later report to erase the failure. Attempts are grouped by
-worker and test identity so replicated xdist executions do not become false retries. Collected
+worker and test identity so replicated xdist executions do not become false retries. Within
+one execution, phases advance through setup, call, and teardown. A repeated or earlier phase
+starts the next observed attempt. `retried` counts these transitions. `phase_outcomes`
+contains the final attempt’s observed phases, and `phase_attempts` retains earlier reports
+when retries occur. Collected
 test counts describe logical test identities; executed counts include worker replicas. Test
 identities longer than the event bound retain a prefix and a digest of the complete identity.
 

@@ -4,10 +4,13 @@ import json
 import sys
 import venv
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import anyio
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from flameox.mcp.request_contracts import capture_example
 from flameox.runtime import AnalysisRuntime
@@ -562,49 +565,126 @@ def test_pytest_interrupted_retry_metrics_match_diagnostic_classification(
     assert row["failing_phase"] == phase
 
 
-@pytest.mark.golden
-def test_pytest_retries_preserve_failed_attempts(tmp_path: Path) -> None:
-    events = tmp_path / "pytest.jsonl"
-    payloads = [
-        {"event": "test_collected", "nodeid": "test_flaky"},
-        {"event": "test_phase", "nodeid": "test_flaky", "phase": "setup", "outcome": "passed"},
-        {"event": "test_phase", "nodeid": "test_flaky", "phase": "call", "outcome": "failed"},
-        {"event": "test_phase", "nodeid": "test_flaky", "phase": "call", "outcome": "passed"},
-        {
-            "event": "test_phase",
-            "nodeid": "test_flaky",
-            "phase": "teardown",
-            "outcome": "passed",
-        },
-        {"event": "run_finished", "exitstatus": 0},
-    ]
-    events.write_text("\n".join(json.dumps(event) for event in payloads) + "\n")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "summarize_failures", [PathSource(path=str(events), format="pytest")], {}
-        )
-    finally:
-        runtime.close()
+def _analyze_pytest_events(operation: str, events: list[dict[str, Any]]) -> dict[str, Any]:
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "events.jsonl"
+        path.write_text("\n".join(map(json.dumps, events)) + "\n")
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            return runtime.analyze(operation, [PathSource(path=str(path), format="pytest")], {})
+        finally:
+            runtime.close()
 
-    metrics = result["blocks"][0]["values"]
-    assert metrics["passed"] == 1
-    assert metrics["flaky"] == 1
-    assert metrics["retried"] == 1
-    assert result["blocks"][1]["rows"] == [
-        {
-            "index": 1,
-            "nodeid": "test_flaky",
-            "classification": "flaky",
-            "failing_phase": "call",
-            "phase_outcomes": {"setup": "passed", "call": "passed", "teardown": "passed"},
-            "phase_attempts": {
-                "setup": ["passed"],
-                "call": ["failed", "passed"],
-                "teardown": ["passed"],
-            },
-        }
+
+@given(
+    previous=st.lists(st.sampled_from(["setup", "call", "teardown"]), min_size=1, max_size=5),
+    terminal=st.sampled_from(["passed", "setup", "call", "teardown", "skipped"]),
+    sparse=st.booleans(),
+)
+@example(previous=["call"], terminal="teardown", sparse=False)
+@example(previous=["call"], terminal="passed", sparse=True)
+def test_pytest_retries_preserve_attempts_and_classify_the_terminal_attempt(
+    previous: list[str], terminal: str, sparse: bool
+) -> None:
+    histories: list[dict[str, str]] = []
+    for failed_phase in previous:
+        if sparse:
+            histories.append({"call": "rerun"})
+            continue
+        attempt = {"setup": "passed", "call": "passed", "teardown": "passed"}
+        attempt[failed_phase] = "rerun"
+        if failed_phase == "setup":
+            del attempt["call"]
+        histories.append(attempt)
+    final = {"setup": "passed", "call": "passed", "teardown": "passed"}
+    if terminal == "skipped":
+        final = {"setup": "skipped", "teardown": "passed"}
+    elif terminal != "passed":
+        final[terminal] = "failed"
+        if terminal == "setup":
+            del final["call"]
+    if sparse and terminal == "passed":
+        del final["setup"]
+    histories.append(final)
+    events = [
+        {"event": "test_phase", "nodeid": "case", "phase": phase, "outcome": outcome}
+        for attempt in histories
+        for phase, outcome in attempt.items()
     ]
+    result = _analyze_pytest_events("summarize_failures", events)
+    metrics = result["blocks"][0]["values"]
+    classification = {
+        "passed": "passed",
+        "skipped": "skipped",
+        "setup": "errored",
+        "teardown": "errored",
+        "call": "failed",
+    }[terminal]
+    assert metrics["retried"] == len(previous)
+    assert metrics["flaky"] == int(terminal == "passed")
+    assert metrics[classification] == 1
+    rows = result["blocks"][1]["rows"]
+    if terminal == "skipped":
+        assert rows == []
+        return
+    (row,) = rows
+    assert row["classification"] == ("flaky" if terminal == "passed" else classification)
+    expected_phase = ("call" if sparse else previous[0]) if terminal == "passed" else terminal
+    assert row["failing_phase"] == expected_phase
+    assert row["phase_outcomes"] == final
+    assert row["phase_attempts"] == {
+        phase: [attempt[phase] for attempt in histories if phase in attempt]
+        for phase in ("setup", "call", "teardown")
+        if any(phase in attempt for attempt in histories)
+    }
+
+
+@given(
+    reports=st.lists(
+        st.tuples(
+            st.sampled_from(["setup", "teardown"]),
+            st.sampled_from(["passed", "failed", "xfailed", "skipped", "observed", "incomplete"]),
+        ),
+        min_size=1,
+        max_size=4,
+    )
+)
+@example(reports=[("teardown", "observed"), ("setup", "passed")])
+@example(reports=[("setup", "observed")])
+def test_fixture_import_accepts_ordered_partial_invocations(reports: list[tuple[str, str]]) -> None:
+    phases = [phase for phase, _ in reports]
+    valid = phases in (["setup"], ["teardown"], ["setup", "teardown"]) and all(
+        outcome
+        in (
+            {"passed", "failed", "skipped", "xfailed"}
+            if phase == "setup"
+            else {"observed", "incomplete"}
+        )
+        for phase, outcome in reports
+    )
+    events = [
+        {
+            "event": "fixture_phase",
+            "fixture": "db",
+            "scope": "function",
+            "worker_id": "gw0",
+            "invocation_id": "gw0:1",
+            "phase": phase,
+            "outcome": outcome,
+            "duration_ns": None if outcome == "incomplete" else 1,
+        }
+        for phase, outcome in reports
+    ]
+    if valid:
+        result = _analyze_pytest_events("inspect_pytest_fixtures", events)
+        invocation = result["blocks"][1]["rows"][1]
+        assert invocation["complete"] == (
+            phases == ["setup", "teardown"] and reports[-1][1] == "observed"
+        )
+    else:
+        with pytest.raises(RuntimeFailure) as failure:
+            _analyze_pytest_events("inspect_pytest_fixtures", events)
+        assert failure.value.code == "DECODE_FAILURE"
 
 
 @pytest.mark.golden
