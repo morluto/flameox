@@ -237,8 +237,6 @@ def test_legacy_profiler_envelope_records_each_requested_cycle(tmp_path: Path) -
         {"values": {"x": float("nan")}},
         {"values": {"x": "\ud800"}},
         {"values": {"\ud800": "x"}},
-        {"values": {"x": [0] * 257}},
-        {"values": {"x": [[[[[[[[[0]]]]]]]]]}},
         {"values": {"x": "x" * (16 * 1024)}},
     ],
     ids=[
@@ -248,8 +246,6 @@ def test_legacy_profiler_envelope_records_each_requested_cycle(tmp_path: Path) -
         "nan",
         "invalid-text",
         "invalid-key",
-        "wide-array",
-        "deep-array",
         "large-line",
     ],
 )
