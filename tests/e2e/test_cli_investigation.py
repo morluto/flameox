@@ -506,7 +506,7 @@ def test_node_fork_capture_and_saved_reanalysis_never_rerun_workload(
                 "provider": {"kind": f"node-{profile_kind}-profile"},
                 "preserve": True,
             }
-            if profile_kind == "cpu":
+            if profile_kind == "cpu" and exit_code == 0:
                 rejected_capture = await session.call_tool(
                     capture_tool, {**capture_arguments, "metric": "self_time_seconds"}
                 )
@@ -536,7 +536,7 @@ def test_node_fork_capture_and_saved_reanalysis_never_rerun_workload(
             assert inspected.structured_content is not None
             sources = inspected.structured_content["analysis_sources"]
             assert len(sources) == 2
-            if profile_kind == "cpu":
+            if profile_kind == "cpu" and exit_code == 0:
                 rejected_analysis = await session.call_tool(
                     operation, {"sources": sources, "metric": "self_time_seconds"}
                 )

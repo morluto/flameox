@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from http.client import HTTPException
+from http.client import HTTPException, HTTPResponse, IncompleteRead
 from urllib.request import Request, urlopen
 
 from packaging.version import InvalidVersion, Version
@@ -36,8 +36,11 @@ def latest_release_version() -> str:
     try:
         with urlopen(request, timeout=10) as response:
             data = response.read(RELEASE_METADATA_MAX_BYTES + 1)
-        if len(data) > RELEASE_METADATA_MAX_BYTES:
-            raise ValueError("release metadata exceeds the size limit")
+            if len(data) > RELEASE_METADATA_MAX_BYTES:
+                raise ValueError("release metadata exceeds the size limit")
+            # A bounded read can reach EOF early without raising IncompleteRead.
+            if isinstance(response, HTTPResponse) and response.length:
+                raise IncompleteRead(data, response.length)
         payload = json.loads(data, object_pairs_hook=unique_json_object)
         value = payload["info"]["version"]
         if payload["info"]["name"] != "flameox" or not isinstance(value, str):
