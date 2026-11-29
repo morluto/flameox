@@ -2646,6 +2646,8 @@ class AnalysisRuntime:
                 if isinstance(error, ProcessExecutionError)
                 else "LIMIT_EXCEEDED"
                 if error.code is ErrorCode.LIMIT_EXCEEDED
+                else "MISSING_OR_CHANGED_INPUT"
+                if error.code is ErrorCode.MISSING_OR_CHANGED_INPUT
                 else "DECODE_FAILURE"
             )
             raise RuntimeFailure(

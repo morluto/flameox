@@ -18,6 +18,7 @@ from flameox.runtime_contracts import (
 )
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
+from flameox.workers.input_file import WorkerInputFile
 from flameox.workers.v8_profiles_contract import V8_PROFILE_WORKER, V8ProfileRequest
 
 
@@ -799,8 +800,11 @@ def test_v8_reader_enforces_node_and_sample_budgets_before_frame_aggregation(
         harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
         request = V8ProfileRequest(
             profile_kind=profile_kind,
-            artifact_path=str(path),
-            artifact_id=hashlib.sha256(path.read_bytes()).hexdigest(),
+            source=WorkerInputFile(
+                path=str(path),
+                sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                byte_length=path.stat().st_size,
+            ),
             max_nodes=len(nodes),
             max_samples=len(samples),
             max_rows=1,
@@ -830,6 +834,63 @@ def test_v8_root_validation_shares_the_checked_member_stream(
         members = ",".join(f'"k{index}":0' for index in range(70_000))
         path.write_text('{"nodes":[],"samples":[],"timeDeltas":[],"x":{' + members + "}}")
     with pytest.raises(DomainError) as failure:
-        _validate_profile_root(path, {"nodes": "start_array", "samples": "start_array"})
+        _validate_profile_root(
+            WorkerInputFile(
+                path=str(path),
+                sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                byte_length=path.stat().st_size,
+            ),
+            {"nodes": "start_array", "samples": "start_array"},
+        )
     expected = ErrorCode.DECODE_FAILURE if duplicate else ErrorCode.LIMIT_EXCEEDED
     assert failure.value.code == expected
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("profile_kind", ["cpu", "heap"])
+@settings(max_examples=6, deadline=None)
+@given(
+    padding=st.integers(min_value=1, max_value=24),
+    mutation=st.sampled_from(["grow", "shrink", "same-size"]),
+)
+def test_v8_workers_reject_a_profile_changed_after_admission(
+    profile_kind: str, padding: int, mutation: str
+) -> None:
+    cpu = profile_kind == "cpu"
+    node = {"id": 1, "callFrame": {"functionName": "root"}, "selfSize": 1, "children": []}
+    content = (
+        {"nodes": [node], "samples": [1]}
+        if cpu
+        else {"head": node, "samples": [{"nodeId": 1, "size": 1}]}
+    )
+    base = json.dumps(content).encode()
+    admitted = base + b" " * padding
+    updated = {
+        "grow": admitted + b" ",
+        "shrink": admitted[:-1],
+        "same-size": admitted[:-1] + b"\t",
+    }[mutation]
+    with TemporaryDirectory() as temp:
+        root = Path(temp)
+        path = root / ("profile.cpuprofile" if cpu else "profile.heapprofile")
+        path.write_bytes(admitted)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        original = runtime.workers.run_typed_sync_session
+
+        def change_input(*args: Any, **kwargs: Any) -> Any:
+            path.write_bytes(updated)
+            return original(*args, **kwargs)
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime.workers, "run_typed_sync_session", change_input)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(
+                        "rank_cpu_hotspots" if cpu else "rank_allocation_hotspots",
+                        [PathSource(path=str(path))],
+                        {},
+                    )
+            assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            assert failure.value.message == "The worker input changed after admission."
+        finally:
+            runtime.close()

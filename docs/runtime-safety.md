@@ -115,6 +115,8 @@ bytes. Continuation pages reuse the same immutable bounded projection, while eve
 binds the projection to the Flameox implementation and any external decoder executable digest, and
 resolves and hashes its sources before and after analysis. Cached perf, xctrace, and Nsight conversions are reused only when the decoder’s timeout, RSS,
 and output ceilings match. Page size changes can reuse the conversion. Eviction changes latency only.
+Each V8 profile pass streams the admitted file and verifies its length and digest before its
+observations can contribute to a successful analysis.
 
 Capture performs compatibility, invocation binding, executable, aggregate scratch, and provenance
 admission before allocating request scratch or executing workload and oracle processes. These
