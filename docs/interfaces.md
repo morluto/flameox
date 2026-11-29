@@ -190,7 +190,8 @@ reports a missing or malformed version, readiness remains unknown unless another
 dependency is known to be missing or incompatible.
 `activation_status` is `ready`, `restart_required`, `unknown`, or `not_applicable`. `next_action` is
 null for ready or host-only requests. Otherwise `reconnect_mcp` explicitly says whether reconnection
-is required or conditional and tells the caller to preserve needed session analyses first. An
+is required or conditional and tells the caller to preserve needed session analyses first. The launcher
+retains the current server’s startup ceilings when changing its provider environment. An
 unknown identity does not establish a required restart. A prepared server environment is verified
 with its version command; preparation does not replace active imports.
 
