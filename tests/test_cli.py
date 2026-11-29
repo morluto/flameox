@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 from click import unstyle
+from hypothesis import given
+from hypothesis import strategies as st
 from typer.testing import CliRunner
 
 from flameox import __version__
@@ -44,6 +46,32 @@ def test_mcp_inspect_exposes_flat_named_tool_discovery() -> None:
     }
 
 
+@given(
+    option=st.sampled_from((("--limits", "max_rows"), ("--arguments", "text_fragment_chars"))),
+    value=st.one_of(st.just(True), st.integers(min_value=1, max_value=100).map(str)),
+)
+def test_cli_rejects_coercible_nonintegers_in_json_options(
+    option: tuple[str, str], value: bool | str
+) -> None:
+    flag, field = option
+    result = CliRunner().invoke(
+        app,
+        [
+            "analyze",
+            "preview_artifact",
+            __file__,
+            "--format",
+            "text",
+            flag,
+            json.dumps({field: value}),
+        ],
+    )
+    assert result.exit_code == 1, result.output
+    failure = json.loads(result.stderr)
+    assert failure["code"] == "INVALID_INPUT"
+    assert failure["field_path"] == [field]
+
+
 def test_analyze_resumes_pagination_from_its_emitted_command(tmp_path: Path) -> None:
     artifact = tmp_path / "rows.json"
     artifact.write_text(json.dumps([{"value": value} for value in range(104)]))
@@ -51,7 +79,7 @@ def test_analyze_resumes_pagination_from_its_emitted_command(tmp_path: Path) -> 
 
     first = runner.invoke(
         app,
-        ["analyze", "preview_artifact", str(artifact), "--limits", '{"max_rows":100}'],
+        ["analyze", "preview_artifact", str(artifact), "--limits", '{"max_rows":100.0}'],
     )
     assert first.exit_code == 0, first.output
     first_payload = json.loads(first.output)

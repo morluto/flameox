@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
 from flameox.runtime_contracts import CAPTURE_PROVIDER_CONTRACTS
 
+if TYPE_CHECKING:
+    from jsonschema import ValidationError as SchemaValidationError
 
-def validation_failure(error: ValidationError) -> dict[str, Any]:
+
+def validation_failure(error: ValidationError | SchemaValidationError) -> dict[str, Any]:
+    if not isinstance(error, ValidationError):
+        return _schema_validation_failure(error)
     issue = error.errors(include_url=False, include_context=True)[0]
     context = issue.get("ctx") or {}
     expected = context.get("expected")
@@ -47,4 +52,34 @@ def validation_failure(error: ValidationError) -> dict[str, Any]:
         "field_path": location,
         "accepted_values": accepted,
         "details": {"error_type": str(issue["type"])},
+    }
+
+
+def _schema_validation_failure(error: SchemaValidationError) -> dict[str, Any]:
+    from jsonschema.exceptions import best_match
+
+    issue = best_match(error.context) if error.context else error
+    if issue is None:
+        issue = error
+    location = [part for part in issue.absolute_path if isinstance(part, (str, int))]
+    constraint = str(issue.validator or "input")
+    expected = issue.validator_value
+    accepted: list[str] | None = None
+    if (
+        constraint == "enum"
+        and isinstance(expected, list)
+        and all(isinstance(item, str) for item in expected)
+    ):
+        accepted = expected
+        message = "Value must be one of the advertised values."
+    elif constraint == "type" and isinstance(expected, str):
+        message = f"Input must match the advertised {expected} type."
+    else:
+        message = f"Input must match the advertised {constraint} constraint."
+    return {
+        "code": "INVALID_INPUT",
+        "message": message,
+        "field_path": location,
+        "accepted_values": accepted,
+        "details": {"error_type": f"schema_{constraint}"},
     }

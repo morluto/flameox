@@ -6,11 +6,14 @@ import json
 import shlex
 import sys
 from pathlib import Path
-from typing import Annotated, Any, Literal, NoReturn, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn, cast
 
 import anyio
 import typer
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
+
+if TYPE_CHECKING:
+    from jsonschema import ValidationError as SchemaValidationError
 
 from flameox import __version__
 from flameox.mcp.server import run_server
@@ -25,6 +28,7 @@ from flameox.providers.environment import (
 )
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
+    CAPTURE_PROVIDER_CONTRACTS,
     OPERATION_BY_CAPTURE_TOOL,
     OPERATION_BY_NAME,
     OPERATIONS,
@@ -85,12 +89,14 @@ def _runtime(limits_json: str = "{}") -> AnalysisRuntime:
 
 def _startup_limits(value: str) -> RequestLimits:
     try:
-        return RequestLimits.model_validate(_json_object(value, option="--limits"))
+        return RequestLimits.model_validate(
+            _json_object(value, option="--limits", model=RequestLimits)
+        )
     except ValidationError as error:
         _cli_failure(error)
 
 
-def _json_object(value: str, *, option: str) -> dict[str, Any]:
+def _json_object(value: str, *, option: str, model: type[BaseModel] | None) -> dict[str, Any]:
     try:
         parsed = json.loads(value)
     except json.JSONDecodeError as error:
@@ -101,6 +107,16 @@ def _json_object(value: str, *, option: str) -> dict[str, Any]:
         ) from error
     if not isinstance(parsed, dict):
         raise typer.BadParameter("value must decode to an object", param_hint=option)
+    if parsed and model is not None:
+        from jsonschema import Draft202012Validator
+
+        schema_error = next(
+            Draft202012Validator(model.model_json_schema()).iter_errors(parsed), None
+        )
+        if schema_error is not None:
+            # Preserve field-specific model diagnostics when both validators reject the input.
+            model.model_validate(parsed)
+            _cli_failure(schema_error)
     return cast(dict[str, Any], parsed)
 
 
@@ -108,8 +124,8 @@ def _write(value: object) -> None:
     typer.echo(json.dumps(value, indent=2, sort_keys=True, default=str))
 
 
-def _cli_failure(error: RuntimeFailure | ValidationError) -> NoReturn:
-    if isinstance(error, ValidationError):
+def _cli_failure(error: RuntimeFailure | ValidationError | SchemaValidationError) -> NoReturn:
+    if not isinstance(error, RuntimeFailure):
         value = validation_failure(error)
     else:
         value = {
@@ -481,11 +497,13 @@ def analyze(
     runtime = _runtime(limits)
     try:
         rescue_destination = _evidence_destination(runtime, preserve, rescue_to)
+        spec = OPERATION_BY_NAME.get(operation)
+        options = _json_object(arguments, option="--arguments", model=spec.model if spec else None)
         selected_sources = _cli_analysis_sources(runtime, sources, evidence_id, format_name)
         result = runtime.analyze(
             operation,
             selected_sources,
-            _json_object(arguments, option="--arguments"),
+            options,
             continuation=continuation,
         )
         if rescue_destination is not None:
@@ -568,23 +586,35 @@ def capture(
 ) -> None:
     """Capture a typed argv target after `--` and immediately analyze its output."""
     try:
+        spec = OPERATION_BY_NAME.get(operation)
+        provider = CAPTURE_PROVIDER_CONTRACTS.get(provider_id)
         experiment = (
-            ExperimentDesign.model_validate(_json_object(experiment_json, option="--experiment"))
+            ExperimentDesign.model_validate(
+                _json_object(experiment_json, option="--experiment", model=ExperimentDesign)
+            )
             if experiment_json is not None
             else None
         )
         target = CaptureTarget(
             argv=argv,
             budget=WorkloadBudget.model_validate(
-                _json_object(workload_budget, option="--workload-budget")
+                _json_object(workload_budget, option="--workload-budget", model=WorkloadBudget)
             ),
             console_output=TypeAdapter(Literal["diagnostics", "full"]).validate_python(
                 console_output
             ),
             cwd=str(cwd.absolute()),
             provider_id=provider_id,
-            capture_arguments=_json_object(capture_arguments, option="--capture-arguments"),
-            analysis_arguments=_json_object(analysis_arguments, option="--analysis-arguments"),
+            capture_arguments=_json_object(
+                capture_arguments,
+                option="--capture-arguments",
+                model=provider.argument_model if provider else None,
+            ),
+            analysis_arguments=_json_object(
+                analysis_arguments,
+                option="--analysis-arguments",
+                model=spec.model if spec else None,
+            ),
         )
     except ValidationError as error:
         _cli_failure(error)
