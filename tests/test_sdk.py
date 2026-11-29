@@ -227,6 +227,53 @@ def test_benchmark_publication_waits_for_a_paused_writer(tmp_path: Path) -> None
     assert names == ["first", "second"]
 
 
+@pytest.mark.optional
+@pytest.mark.requires_torch
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_profiler_handle_expires_on_context_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt: bool
+) -> None:
+    from flameox.sdk import torch_profiler
+
+    observations = tmp_path / "observations.jsonl"
+    monkeypatch.setenv("FLAMEOX_OBSERVATIONS_PATH", str(observations))
+    monkeypatch.setenv("FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT", str(tmp_path))
+    monkeypatch.setenv(
+        "FLAMEOX_TORCH_PROFILER_CONFIG",
+        json.dumps(
+            {
+                "mode": "sdk",
+                "activities": ["cpu"],
+                "schedule": {"wait": 0, "warmup": 0, "active": 1, "repeat": 1, "skip_first": 0},
+                "record_shapes": False,
+                "profile_memory": False,
+                "with_stack": False,
+                "with_flops": False,
+                "with_modules": False,
+            }
+        ),
+    )
+
+    with ExitStack() as workload:
+        if interrupt:
+            workload.enter_context(pytest.raises(ArithmeticError))
+        with torch_profiler() as session:
+            with session.phase("during"):
+                pass
+            late_phase = session.phase("after")
+            session.step()
+            if interrupt:
+                raise ArithmeticError
+
+    before = observations.read_bytes()
+    assert b"during" in before
+    with pytest.raises(RuntimeError, match="session is closed"), late_phase:
+        pass
+    with pytest.raises(RuntimeError, match="session is closed"):
+        session.step()
+    assert observations.read_bytes() == before
+
+
 @pytest.mark.integration
 @pytest.mark.optional
 @pytest.mark.requires_torch
