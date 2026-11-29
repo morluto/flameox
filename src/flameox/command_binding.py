@@ -15,6 +15,7 @@ from flameox.executable_models import (
     ExecutableTrustPolicy,
     ResolvedExecutable,
 )
+from flameox.filesystem import resolve_directory
 from flameox.runtime_errors import DomainError, ErrorCode
 
 
@@ -23,13 +24,11 @@ class ExecutableResolver:
 
     def resolve(self, request: ExecutableResolutionRequest) -> ResolvedExecutable:
         try:
-            cwd = request.cwd.resolve(strict=True)
-        except (OSError, RuntimeError) as error:
+            cwd = resolve_directory(request.cwd)
+        except (OSError, RuntimeError, ValueError) as error:
             raise self._refused(
                 request.token, "Executable working directory cannot be resolved."
             ) from error
-        if not cwd.is_dir():
-            raise self._refused(request.token, "Executable resolution cwd is not a directory.")
 
         matched_path_entry: Path | None = None
         if os.path.dirname(request.token):

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from collections.abc import Iterator
+from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
@@ -19,6 +20,12 @@ from flameox.providers.pytest_fixtures import FixtureInvocation, Setup, observe_
 from flameox.source_files import NativeSource
 
 _MAX_LINE_BYTES = 64 * 1024
+
+
+@dataclass(slots=True)
+class _PendingSubtests:
+    first_index: int
+    failed: bool = False
 
 
 class ReliabilityProvider:
@@ -176,13 +183,14 @@ class ReliabilityProvider:
             event_name = event["event"]
             if event_name == "test_collected":
                 collected.add(event["nodeid"])
-            elif event_name == "test_phase":
+            elif event_name in ("test_phase", "subtest"):
                 identity = (event.get("worker_id"), event["nodeid"])
-                phase, outcome = event["phase"], event["outcome"]
-                if identity in executions:
-                    executions[identity].observe(phase, outcome)
+                if identity not in executions:
+                    executions[identity] = TestAttempts(index)
+                if event_name == "subtest":
+                    executions[identity].unfinished_subtest(event["outcome"])
                 else:
-                    executions[identity] = TestAttempts(index, phase, outcome)
+                    executions[identity].observe(event["phase"], event["outcome"])
             elif event_name == "collection_error":
                 collection_errors.append(
                     {
@@ -322,22 +330,53 @@ class ReliabilityProvider:
         )
 
     def _pytest_events(self, source: NativeSource) -> Iterator[tuple[int, dict[str, Any]]]:
+        pending: dict[tuple[str | None, str], _PendingSubtests] = {}
         for index, event in self._events(source):
             kind = event.get("event")
             if not isinstance(kind, str):
                 raise ProviderFailure("DECODE_FAILURE", "Pytest event name must be text")
-            if kind in ("test_collected", "collection_error", "test_phase"):
-                worker = event.get("worker_id")
-                if not isinstance(event.get("nodeid"), str) or (
+            if kind in ("test_collected", "collection_error", "test_phase", "subtest"):
+                nodeid, worker = event.get("nodeid"), event.get("worker_id")
+                if not isinstance(nodeid, str) or (
                     worker is not None and not isinstance(worker, str)
                 ):
                     raise ProviderFailure("DECODE_FAILURE", "Pytest report identity is invalid")
+                try:
+                    nodeid.encode("utf-8")
+                    if worker is not None:
+                        worker.encode("utf-8")
+                except UnicodeEncodeError as error:
+                    raise ProviderFailure(
+                        "DECODE_FAILURE", "Pytest report identity is invalid"
+                    ) from error
+            if kind == "subtest" and (
+                event.get("phase") != "call"
+                or event.get("outcome") not in ("passed", "failed", "skipped")
+            ):
+                raise ProviderFailure("DECODE_FAILURE", "Pytest subtest report is invalid")
             if kind == "test_phase" and (
                 event.get("phase") not in TestAttempts.phase_order
                 or event.get("outcome") not in ("passed", "failed", "skipped", "rerun")
             ):
                 raise ProviderFailure("DECODE_FAILURE", "Pytest phase or outcome is invalid")
+            if kind == "subtest":
+                identity = (event.get("worker_id"), event["nodeid"])
+                group = pending.setdefault(identity, _PendingSubtests(index))
+                group.failed |= event["outcome"] == "failed"
+                continue
+            if kind == "test_phase":
+                # Pytest labels every subreport "call", including during fixture setup
+                # and teardown. The next parent report identifies its actual phase.
+                enclosing = pending.pop((event.get("worker_id"), event["nodeid"]), None)
+                if enclosing is not None and enclosing.failed and event["outcome"] != "rerun":
+                    event = {**event, "outcome": "failed"}
             yield index, event
+        for (worker, nodeid), group in pending.items():
+            outcome = "failed" if group.failed else "incomplete"
+            yield (
+                group.first_index,
+                {"event": "subtest", "worker_id": worker, "nodeid": nodeid, "outcome": outcome},
+            )
 
     @staticmethod
     def _events(

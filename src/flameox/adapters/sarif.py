@@ -4,16 +4,16 @@ import re
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import Enum, auto
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 from urllib.parse import unquote, urlsplit
 
-from ijson import IncompleteJSONError, JSONError
+from ijson import JSONError
 
-from flameox.adapters.json_events import JsonLocation, parse_json_events
+from flameox.adapters.json_events import DuplicateJsonKeyError, JsonLocation, parse_json_events
 
 DEFAULT_EXCLUDE_PATHS = (
     ".git",
@@ -122,6 +122,10 @@ class _Result:
     field_errors: set[str] = field(default_factory=set)
 
 
+class _SarifStructureError(ValueError):
+    """Report structure failed a check with a fixed diagnostic."""
+
+
 class _Excluded(Enum):
     BY_PATH = auto()
 
@@ -227,9 +231,13 @@ def _stream_document(
                     normalization.add(run, run.current_result)
                     run.current_result = None
         if not document.runs_seen:
-            raise ValueError("SARIF runs array is missing")
-    except (IncompleteJSONError, JSONError, OSError, ValueError) as error:
-        parse_error = str(error) or type(error).__name__
+            raise _SarifStructureError("SARIF runs array is missing")
+    except (DuplicateJsonKeyError, _SarifStructureError) as error:
+        parse_error = str(error)
+    except OSError:
+        parse_error = "the report could not be read"
+    except (JSONError, InvalidOperation, ValueError):
+        parse_error = "the report contains invalid or incomplete SARIF data"
     _finish_run(document, normalization)
     return document, parse_error
 
@@ -249,7 +257,7 @@ def _consume_document_event(
         return True
     if prefix in {("runs",), ("runs", None, "results")}:
         if event not in {"start_array", "end_array"}:
-            raise ValueError("SARIF runs and results must be arrays")
+            raise _SarifStructureError("SARIF runs and results must be arrays")
         if prefix == ("runs",) and event == "start_array":
             document.runs_seen = True
     if prefix in {("runs", None), _RESULT_PREFIX} and event not in {
@@ -257,7 +265,7 @@ def _consume_document_event(
         "end_map",
         "map_key",
     }:
-        raise ValueError("SARIF run and result entries must be objects")
+        raise _SarifStructureError("SARIF run and result entries must be objects")
     if prefix == ("version",):
         document.version = value if event == "string" and isinstance(value, str) else None
         return True
@@ -433,13 +441,22 @@ def _set_run_text(
             run.analyzer_field_truncated = True
 
 
+def _observe_location_entry(result: _Result, event: str) -> None:
+    if event in {"map_key", "end_array"}:
+        return
+    if event == "end_map":
+        result.current_location_index = None
+        return
+    if event == "start_map":
+        result.current_location_index = result.location_count
+    elif result.location_count == 0:
+        result.field_errors.add("the first location is not an object")
+    result.location_count += 1
+
+
 def _consume_result_event(result: _Result, prefix: JsonLocation, event: str, value: object) -> None:
     if prefix == _LOCATION_PREFIX:
-        if event == "start_map":
-            result.current_location_index = result.location_count
-            result.location_count += 1
-        elif event == "end_map":
-            result.current_location_index = None
+        _observe_location_entry(result, event)
         return
     if prefix == _RESULT_PREFIX and event == "end_map":
         return
@@ -606,6 +623,9 @@ def _relative_source_path(
         return None, "the result uses an unsupported URI base"
     if re.search(r"%(?![0-9a-fA-F]{2})", uri):
         return None, "the result URI contains a malformed percent escape"
+    # urlsplit silently strips ASCII tab and newline characters and leading spaces.
+    if uri.startswith(" ") or re.search(r"[\x00-\x1f\x7f]", uri):
+        return None, "the result URI contains an unescaped control or leading space"
     try:
         parsed = urlsplit(uri)
     except ValueError:

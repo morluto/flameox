@@ -1063,9 +1063,7 @@ def test_speedscope_equivalent_time_units_produce_identical_rank_weights(
         profile.write_text(document.replace('"MICRO"', microseconds))
         digest, size = sha256_file(profile)
         source = NativeSource(profile, digest, size, "py-spy", None, "input")
-        result = CpuProfileProvider().analyze(
-            "rank_cpu_hotspots", source, {}, max_rows=2
-        )
+        result = CpuProfileProvider().analyze("rank_cpu_hotspots", source, {}, max_rows=2)
     assert result is not None
     expected = float(Fraction(nanoseconds, 10**9))
     assert [(row["function"], row["self_weight"]) for row in result.blocks[1]["rows"]] == [
