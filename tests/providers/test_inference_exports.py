@@ -101,6 +101,58 @@ def test_vllm_summary_and_comparison_are_prompt_free(tmp_path: Path) -> None:
     ]
 
 
+@settings(max_examples=12, deadline=None)
+@given(
+    family=st.sampled_from(
+        (
+            ("ttft", "time_to_first_token"),
+            ("tpot", "time_per_output_token"),
+            ("itl", "inter_token_latency"),
+            ("e2el", "end_to_end_latency"),
+        )
+    ),
+    rank=st.integers(0, 100),
+    latency=st.integers(1, 1_000),
+    conflict=st.booleans(),
+)
+@example(family=("ttft", "time_to_first_token"), rank=95, latency=3, conflict=False)
+@example(family=("itl", "inter_token_latency"), rank=95, latency=3, conflict=True)
+def test_vllm_percentile_rank_identifies_one_aggregate(
+    family: tuple[str, str], rank: int, latency: int, conflict: bool
+) -> None:
+    field, metric_name = family
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = []
+        for index in range(2):
+            payload = _vllm_payload()
+            metrics = payload["metrics"]
+            assert isinstance(metrics, dict)
+            other = "itl" if field == "ttft" else "ttft"
+            metrics[f"percentiles_{other}_ms"] = [[rank, latency + 10]]
+            entries: list[list[int | float]] = [[rank, latency]]
+            metrics[f"percentiles_{field}_ms"] = entries
+            if index == 1:
+                entries.append([float(rank), latency + int(conflict)])
+            path = root / f"{index}.json"
+            path.write_text(json.dumps(payload))
+            sources.append(PathSource(path=str(path), format="vllm-benchmark"))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            metric = {"metric": f"vllm.{metric_name}.p{rank}_ms"}
+            if conflict:
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("compare_inference", sources, metric)
+                assert failure.value.code == "DECODE_FAILURE"
+            else:
+                result = runtime.analyze("compare_inference", sources, metric)
+                row = result["blocks"][1]["rows"][0]
+                assert row["baseline_samples"] == row["candidate_samples"] == 1
+                assert row["baseline_mean"] == row["candidate_mean"] == latency
+        finally:
+            runtime.close()
+
+
 @settings(max_examples=24, deadline=None)
 @given(st.integers(1, 2**62), st.integers(1, 2**62))
 @example(2**53 + 1, 2**53 + 2)
