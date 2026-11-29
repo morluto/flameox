@@ -113,6 +113,9 @@ def test_live_capture_keeps_capacity_reserved_until_unwind(
         )
         try:
             await asyncio.wait_for(started.wait(), 2)
+            with pytest.raises(RuntimeFailure) as busy:
+                runtime.close()
+            assert busy.value.code == "SESSION_BUSY"
             with pytest.raises(RuntimeFailure) as failure:
                 await runtime.capture_and_analyze(target, "preview_artifact", limits=limits)
             assert failure.value.code == "LIMIT_EXCEEDED"
