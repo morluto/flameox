@@ -609,3 +609,65 @@ def test_rescue_retry_requires_the_original_publication_episode(tmp_path: Path) 
         )
     finally:
         runtime.close()
+
+
+@pytest.mark.parametrize("format_name", ["pytest", "observations"])
+@given(
+    labels=st.lists(st.text(alphabet="abcδ", min_size=1, max_size=8), min_size=2, max_size=6),
+    page_size=st.integers(1, 3),
+)
+@settings(max_examples=10, deadline=None)
+def test_preserved_event_stream_preview_keeps_native_records_across_pages(
+    format_name: str,
+    labels: list[str],
+    page_size: int,
+) -> None:
+    from tempfile import TemporaryDirectory
+
+    records: list[dict[str, object]]
+    if format_name == "pytest":
+        records = [{"event": "test_collected", "nodeid": label} for label in labels]
+    else:
+        records = [
+            {"name": label, "phase": None, "monotonic_ns": index, "values": {"label": label}}
+            for index, label in enumerate(labels)
+        ]
+
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "events.jsonl"
+        path.write_text(
+            "\n\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8"
+        )
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        store = Path(directory) / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            analysis = runtime.analyze(
+                "summarize_failures", [PathSource(path=str(path), format=format_name)], {}
+            )
+            evidence_id = runtime.preserve_evidence(analysis["analysis_id"])["evidence_id"]
+        finally:
+            runtime.close()
+
+        path.unlink()
+        reopened = AnalysisRuntime(evidence_directory=store)
+        try:
+            source = EvidenceSource(kind="evidence", evidence_id=evidence_id)
+            rows = []
+            token = None
+            for _ in records:
+                page = reopened.analyze(
+                    "preview_artifact",
+                    [source],
+                    {},
+                    limits=RequestLimits(max_rows=page_size),
+                    continuation=token,
+                )
+                rows.extend(page["blocks"][1]["rows"])
+                token = page["continuation"]
+                if token is None:
+                    break
+            assert token is None
+            assert rows == [{**record, "input_sha256": digest} for record in records]
+        finally:
+            reopened.close()
