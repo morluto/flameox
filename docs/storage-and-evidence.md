@@ -138,6 +138,11 @@ is provably dead.
 
 ## Queries and inspection
 
+Before first publication, queries leave a missing root or an incomplete set of valid empty layout
+directories untouched. A file or symlink in place of a required directory, unexpected content in
+the artifact or evidence namespaces, or published bundles without repository metadata indicate
+repository corruption. Concurrent publishers may already have work in their staging directories.
+
 `query_evidence` sorts the manifest inventory deterministically and computes an
 inventory digest before filtering. A continuation is bound to that inventory;
 mutation makes it stale rather than silently changing the page. Filters cover
