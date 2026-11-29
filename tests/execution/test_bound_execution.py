@@ -5,8 +5,11 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from flameox.command_binding import ExecutableResolver
 from flameox.executable_models import (
@@ -20,18 +23,33 @@ pytestmark = [pytest.mark.integration, pytest.mark.process, pytest.mark.serial]
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "token",
+    [
+        "tool",
+        pytest.param(
+            r"tool\sample",
+            marks=pytest.mark.skipif(os.name != "posix", reason="POSIX filename with backslash"),
+        ),
+    ],
+)
 async def test_broker_executes_the_bound_executable_without_repeating_path_search(
     tmp_path: Path,
+    token: str,
 ) -> None:
-    executable = tmp_path / "bin" / ("tool.exe" if os.name == "nt" else "tool")
+    executable = tmp_path / "bin" / (f"{token}.exe" if os.name == "nt" else token)
     executable.parent.mkdir()
     try:
         executable.symlink_to(sys.executable)
     except OSError:
         pytest.skip("creating an executable symlink is unavailable on this host")
+    if os.name == "posix":
+        shadow = tmp_path / token
+        shadow.write_text("#!/bin/sh\necho cwd executable\n")
+        shadow.chmod(0o755)
     binding = ExecutableResolver().resolve(
         ExecutableResolutionRequest(
-            token="tool",
+            token=token,
             cwd=tmp_path,
             environment={"PATH": "bin"},
             policy=ExecutableTrustPolicy.TRUSTED_HOST_TOOL,
@@ -40,7 +58,7 @@ async def test_broker_executes_the_bound_executable_without_repeating_path_searc
 
     outcome = await SubprocessBroker().run(
         ExecutionRequest(
-            argv=("tool", "-c", "print('bound executable')"),
+            argv=(token, "-c", "print('bound executable')"),
             executable_binding=binding,
             cwd=tmp_path,
             environment_allowlist=(),
@@ -51,6 +69,36 @@ async def test_broker_executes_the_bound_executable_without_repeating_path_searc
 
     assert outcome.stdout == b"bound executable\n"
     assert outcome.executable_binding == binding
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX executable and filesystem timestamps")
+@settings(max_examples=12, deadline=None)
+@example(modified_ns=-1_000_000_000)
+@given(modified_ns=st.integers(min_value=-(10**18), max_value=10**18))
+def test_executable_binding_preserves_signed_filesystem_times(modified_ns: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        executable = root / "tool"
+        executable.write_text("#!/bin/sh\necho bound\n")
+        executable.chmod(0o755)
+        os.utime(executable, ns=(0, modified_ns))
+        observed = executable.stat().st_mtime_ns
+        binding = ExecutableResolver().require_host_tool(str(executable), cwd=root)
+        request = ExecutionRequest(
+            argv=(str(executable),),
+            executable_binding=binding,
+            cwd=root,
+            allowed_working_roots=(root,),
+        )
+        broker = SubprocessBroker()
+        outcome = broker.run_sync(request)
+        assert outcome.stdout == b"bound\n"
+        assert outcome.executable_binding.identity.modified_ns == observed
+
+        os.utime(executable, ns=(0, observed + 5_000_000_000))
+        with pytest.raises(DomainError) as caught:
+            broker.run_sync(request)
+        assert caught.value.code is ErrorCode.MISSING_OR_CHANGED_INPUT
 
 
 @pytest.mark.anyio
