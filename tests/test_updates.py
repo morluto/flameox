@@ -414,21 +414,6 @@ def test_update_verifies_the_edited_registration_before_preparation(
     assert plan.setup.path.read_text() == installed[0].content
 
 
-@pytest.mark.parametrize("edited", ["invalid JSON", "{}", "wrong pin"])
-def test_update_verifies_the_edited_registration_before_preparation(
-    tmp_path: Path, edited: str
-) -> None:
-    from dataclasses import replace
-
-    installed = plan_client_setup([SetupClient.CURSOR], [], home=tmp_path)
-    apply_client_setup(installed)
-    (plan,) = plan_client_update([SetupClient.CURSOR], "1.2.3", home=tmp_path)
-    content = plan.setup.content.replace("==1.2.3", "==1.2.4") if edited == "wrong pin" else edited
-    with pytest.raises(SetupFailure):
-        prepare_updated_releases([replace(plan, setup=replace(plan.setup, content=content))], 1)
-    assert plan.setup.path.read_text() == installed[0].content
-
-
 @pytest.mark.parametrize("source", ["client", "inherited"])
 @pytest.mark.parametrize("client", [SetupClient.CURSOR, SetupClient.OPENCODE])
 def test_update_rejects_unforwardable_index_credentials_without_disclosing_values(
