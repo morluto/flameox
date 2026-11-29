@@ -14,7 +14,7 @@ from uuid import uuid4
 import anyio
 import psutil
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from pydantic import Field, TypeAdapter
 
@@ -113,6 +113,82 @@ def test_harness_requires_one_result_for_a_worker_request(
             harness.run_typed_sync(worker_definition(), 1)
         assert failure.value.code is ErrorCode.DECODE_FAILURE
     assert not list((tmp_path / "artifact-workers").iterdir())
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("stage", ["directory", "request", "reply-stage", "reply-commit"])
+@settings(max_examples=3, deadline=None)
+@given(value=st.integers(1, 100), rejected=st.booleans())
+@example(value=5, rejected=True)
+def test_worker_protocol_reports_request_and_reply_publication_failures(
+    stage: str, value: int, rejected: bool
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        job_parent = root / "artifact-workers"
+        job_parent.mkdir()
+        occupied = job_parent / "occupied"
+        pending, handled = root / "pending", root / "handled"
+        (root / "lifecycle_worker.py").write_text(
+            f"""from pathlib import Path
+import sys
+from pydantic import TypeAdapter
+from flameox.workers.protocol import (
+    WorkerApplication, WorkerDefinition, WorkerFailureKind, WorkerOperationId, run_typed_worker,
+)
+
+def handle(value, job):
+    Path({str(handled)!r}).touch()
+    pending = Path({str(pending)!r})
+    if pending.exists():
+        pending.unlink()
+        response = Path(sys.argv[sys.argv.index("--response") + 1])
+        blocked = response.with_suffix(".tmp") if {stage == "reply-stage"!r} else response
+        blocked.mkdir()
+        if {rejected!r}:
+            raise ValueError("fixture decoder failure")
+    return value + 1
+
+definition = WorkerDefinition(
+    WorkerOperationId.PSTATS_PARSE, "lifecycle_worker", TypeAdapter(int), TypeAdapter(int),
+    "lifecycle", "test",
+)
+raise SystemExit(run_typed_worker(WorkerApplication(
+    definition, handle, WorkerFailureKind.INPUT_MALFORMED, "Fixture decode failure", (ValueError,),
+)))
+"""
+        )
+        harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
+        prepare = harness._prepare_request
+
+        def block_request(
+            definition: WorkerDefinition[int, int], request: int, job_root: Path
+        ) -> tuple[Path, Path, str]:
+            (job_root / "request.json").mkdir()
+            return prepare(definition, request, job_root)
+
+        with pytest.MonkeyPatch.context() as fault:
+            if stage == "directory":
+                occupied.mkdir()
+                (occupied / "marker").touch()
+                fault.setattr(harness, "_job_root", lambda _name: occupied)
+            elif stage == "request":
+                fault.setattr(harness, "_prepare_request", block_request)
+            else:
+                pending.touch()
+
+            with pytest.raises(DomainError) as failure:
+                harness.run_typed_sync(worker_definition(), value)
+            assert failure.value.code is ErrorCode.IO_FAILURE
+            assert handled.exists() == stage.startswith("reply-")
+            assert not pending.exists()
+
+        remaining = [occupied] if stage == "directory" else []
+        assert list(job_parent.iterdir()) == remaining
+        if stage == "directory":
+            assert (occupied / "marker").is_file()
+        assert harness.run_typed_sync(worker_definition(), value) == value + 1
+        assert list(job_parent.iterdir()) == remaining
 
 
 @pytest.mark.parametrize("length", [1, 16_384])

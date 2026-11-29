@@ -25,6 +25,7 @@ class WorkerExitCode(IntEnum):
     SUCCESS = 0
     FAILURE = 1
     REJECTED_REQUEST = 2
+    RESPONSE_IO_FAILURE = 3
 
 
 class WorkerOperationId(StrEnum):
@@ -65,6 +66,12 @@ _FAILURE_ERROR_CODES = {
     WorkerFailureKind.PROVIDER_INCOMPATIBLE: ErrorCode.UNSUPPORTED_FORMAT,
     WorkerFailureKind.WORKER_INTERNAL_ERROR: ErrorCode.INTERNAL_FAILURE,
     WorkerFailureKind.OUTPUT_INVALID: ErrorCode.DECODE_FAILURE,
+}
+# Dedicated input-format and output-schema verdicts are selected at those boundaries.
+_DEFAULT_FAILURE_KINDS = {
+    code: kind
+    for kind, code in _FAILURE_ERROR_CODES.items()
+    if kind not in {WorkerFailureKind.INPUT_FORMAT_UNSUPPORTED, WorkerFailureKind.OUTPUT_INVALID}
 }
 
 
@@ -173,7 +180,10 @@ def run_typed_worker[RequestT, ResponseT](
     if envelope.implementation != application.definition.implementation:
         return WorkerExitCode.REJECTED_REQUEST
     outgoing = _execute_request(application, envelope, arguments.request.parent)
-    _write_typed_response(arguments.response, outgoing)
+    try:
+        _write_typed_response(arguments.response, outgoing)
+    except OSError:
+        return WorkerExitCode.RESPONSE_IO_FAILURE
     return WorkerExitCode.FAILURE if isinstance(outgoing, WorkerFailed) else WorkerExitCode.SUCCESS
 
 
@@ -199,7 +209,9 @@ def _execute_request[RequestT, ResponseT](
     try:
         response = application.handler(request, root)
     except DomainError as exc:
-        return failed(_failure_kind(exc.code), exc.message)
+        return failed(
+            _DEFAULT_FAILURE_KINDS.get(exc.code, WorkerFailureKind.INPUT_MALFORMED), exc.message
+        )
     except decoder_errors as exc:
         return failed(
             application.invalid_failure, f"{application.invalid_message}: {type(exc).__name__}"
@@ -217,26 +229,6 @@ def _execute_request[RequestT, ResponseT](
         )
     except ValueError:
         return failed(WorkerFailureKind.OUTPUT_INVALID, "Result does not match the worker response")
-
-
-def _failure_kind(code: ErrorCode) -> WorkerFailureKind:
-    if code is ErrorCode.UNAVAILABLE_CAPABILITY:
-        return WorkerFailureKind.PROVIDER_UNAVAILABLE
-    if code in {
-        ErrorCode.LIMIT_EXCEEDED,
-    }:
-        return WorkerFailureKind.ROW_OR_OUTPUT_LIMIT
-    if code is ErrorCode.INVALID_INPUT:
-        return WorkerFailureKind.INVALID_REQUEST
-    if code is ErrorCode.MISSING_OR_CHANGED_INPUT:
-        return WorkerFailureKind.INPUT_UNAVAILABLE
-    if code is ErrorCode.IO_FAILURE:
-        return WorkerFailureKind.IO_FAILURE
-    if code is ErrorCode.UNSUPPORTED_FORMAT:
-        return WorkerFailureKind.PROVIDER_INCOMPATIBLE
-    if code is ErrorCode.INTERNAL_FAILURE:
-        return WorkerFailureKind.WORKER_INTERNAL_ERROR
-    return WorkerFailureKind.INPUT_MALFORMED
 
 
 def _bounded_message(value: str) -> str:

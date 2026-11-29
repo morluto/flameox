@@ -88,11 +88,17 @@ class IsolatedWorkerHarness:
     ) -> Iterator[tuple[ResponseT, Path]]:
         """Run one closed typed protocol and retain staged outputs during consumption."""
         job_root = self._job_root(definition.name)
-        job_root.mkdir(parents=True, exist_ok=False)
-        try:
-            request_path, response_path, request_id = self._prepare_request(
-                definition, request, job_root
-            )
+        with ExitStack() as cleanup:
+            try:
+                job_root.mkdir(parents=True, exist_ok=False)
+                cleanup.callback(shutil.rmtree, job_root, ignore_errors=True)
+                request_path, response_path, request_id = self._prepare_request(
+                    definition, request, job_root
+                )
+            except OSError as error:
+                raise DomainError(
+                    ErrorCode.IO_FAILURE, f"Could not prepare the {definition.name} worker request."
+                ) from error
             outcome = self.broker.run_sync(
                 self._execution_request(
                     definition.module,
@@ -114,8 +120,6 @@ class IsolatedWorkerHarness:
                 request_id=request_id,
             )
             yield response, job_root
-        finally:
-            shutil.rmtree(job_root, ignore_errors=True)
 
     def run_typed_sync(
         self,
@@ -252,6 +256,10 @@ class IsolatedWorkerHarness:
         definition: WorkerDefinition[RequestT, ResponseT],
         request_id: str,
     ) -> ResponseT:
+        if exit_code == WorkerExitCode.RESPONSE_IO_FAILURE:
+            raise DomainError(
+                ErrorCode.IO_FAILURE, f"Could not publish the {definition.name} worker response."
+            )
         if (
             exit_code not in {WorkerExitCode.SUCCESS, WorkerExitCode.FAILURE}
             or not response_path.is_file()
