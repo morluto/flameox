@@ -611,6 +611,70 @@ def test_aiperf_workload_identity_requires_the_full_request_population(last_toke
 
 @pytest.mark.optional
 @pytest.mark.process
+@settings(max_examples=3, deadline=None)
+@given(last_tokens=st.integers(2, 10_000), ttft=st.integers(0, 2**55), gap=st.integers(0, 3))
+@example(last_tokens=2, ttft=2**53 + 1, gap=0)
+@example(last_tokens=2, ttft=2**52, gap=1)
+@example(last_tokens=2, ttft=0, gap=1)
+def test_aiperf_summary_uses_exact_values_from_the_projected_population(
+    last_tokens: int, ttft: int, gap: int
+) -> None:
+    pytest.importorskip("aiperf")
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        export = root / "profile_export.jsonl"
+        record: dict[str, Any] = {
+            "metadata": {
+                "session_num": 1,
+                "request_start_ns": 1,
+                "request_end_ns": 2,
+                "worker_id": "0",
+                "record_processor_id": "0",
+                "benchmark_phase": "profiling",
+            },
+            "metrics": {
+                "input_sequence_length": {"value": 1, "unit": "tokens"},
+                "output_sequence_length": {"value": 1, "unit": "tokens"},
+                "time_to_first_token": {"value": ttft, "unit": "ns"},
+            },
+        }
+        native = json.dumps(record) + "\n"
+        record["metrics"]["input_sequence_length"]["value"] = last_tokens
+        record["metrics"]["time_to_first_token"]["value"] += gap
+        suffix = json.dumps(record) + "\n"
+        population = MAX_ROWS + 2
+        export.write_text(native * (population - 1) + suffix)
+        source = PathSource(path=str(export), format="aiperf")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            clipped = runtime.analyze(
+                "summarize_inference", [source], {}, limits=RequestLimits(max_rows=1)
+            )
+            metrics = clipped["blocks"][0]["values"]
+            projected = metrics["request_count"]
+            assert 0 < projected < population
+            assert metrics["comparison_identity"] == {}
+            assert "workload" in metrics["comparison_identity_unavailable"]
+            assert metrics["request_metrics_scope"] == "projected_requests"
+            assert Fraction(metrics["median_ttft_ns"]) == ttft
+            assert metrics["input_tokens"] == projected
+            export.write_text(native + suffix)
+            page = runtime.analyze(
+                "summarize_inference", [source], {}, limits=RequestLimits(max_rows=1)
+            )
+            metrics = page["blocks"][0]["values"]
+            assert page["continuation"] is not None
+            assert metrics["request_metrics_scope"] == "all_requests"
+            assert Fraction(metrics["median_ttft_ns"]) == Fraction(2 * ttft + gap, 2)
+            assert metrics["input_tokens"] == 1 + last_tokens
+            assert "workload" in metrics["comparison_identity"]
+            assert "workload" not in metrics["comparison_identity_unavailable"]
+        finally:
+            runtime.close()
+
+
+@pytest.mark.optional
+@pytest.mark.process
 @pytest.mark.parametrize("cancelled", [False, True])
 @pytest.mark.parametrize("mixed", [False, True])
 def test_aiperf_retains_empty_metric_failures_without_inventing_counts(

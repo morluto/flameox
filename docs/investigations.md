@@ -144,7 +144,9 @@ Missing identity axes produce `partial`, not a
 claim of compatibility. Prompts, generations, endpoints, and raw model or dataset names remain
 excluded from normalized evidence. Failed or cancelled AIPerf records may omit token metrics;
 unknown token totals remain null, and incomplete token populations do not establish a workload
-identity. Successful records still require their token metrics. The workload identity includes each request’s relative schedule and token counts, including repeated requests.
+identity. Successful records still require their token metrics. AIPerf computes median time to first token from integer nanoseconds.
+An even population can have a half-nanosecond median. The result uses exact decimal text when
+binary64 would round away that half. The workload identity includes each request’s relative schedule and token counts, including repeated requests.
 It is independent of JSONL arrival order. AIPerf's `request_metrics_scope` identifies whether
 counts, totals and latency statistics describe all native requests or only a projected prefix.
 A truncated native projection leaves the workload identity unavailable. A smaller response page
