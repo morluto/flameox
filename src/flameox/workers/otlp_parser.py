@@ -84,6 +84,16 @@ def _prepare_json_message(document: object, descriptor: Any) -> None:
             and re.fullmatch(r"[0-9a-fA-F]+", value)
         ):
             document[key] = base64.b64encode(bytes.fromhex(value)).decode("ascii")
+        elif field.type == field.TYPE_BYTES and isinstance(value, str):
+            # ProtoJSON accepts both alphabets with optional padding. Its Python
+            # decoder also discards punctuation, which can turn a parent into a root.
+            data_length = len(value.rstrip("="))
+            if (
+                not re.fullmatch(r"[A-Za-z0-9+/_-]*={0,2}", value)
+                or data_length % 4 == 1
+                or (data_length != len(value) and len(value) % 4 != 0)
+            ):
+                raise ValueError("Invalid base64 in OTLP bytes field")
 
 
 @dataclass

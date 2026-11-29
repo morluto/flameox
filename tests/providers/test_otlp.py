@@ -514,6 +514,7 @@ def test_otlp_projections_rank_the_full_native_population(
 @settings(max_examples=5, deadline=None)
 @example(extension="futureMetadata", value=37)
 def test_otlp_json_extensions_preserve_known_trace_evidence(extension: str, value: object) -> None:
+    import base64
     import json
     from tempfile import TemporaryDirectory
 
@@ -524,10 +525,17 @@ def test_otlp_json_extensions_preserve_known_trace_evidence(extension: str, valu
         resource = document["resourceSpans"][0]
         scope = resource["scopeSpans"][0]
         span = scope["spans"][1]
+        raw_id = b"\xff" * 8
+        span["parentSpanId"] = raw_id.hex()
+        attribute = {"bytesValue": base64.b64encode(raw_id).decode()}
+        span["attributes"] = [{"key": "payload", "value": attribute}]
+        trace.write_text(json.dumps(document))
         runtime = AnalysisRuntime()
         sources = [PathSource(path=str(trace), format="otlp")]
         try:
             original = runtime.analyze("summarize_trace", sources, {})
+            span["parentSpanId"] = base64.urlsafe_b64encode(raw_id).decode().rstrip("=")
+            attribute["bytesValue"] = span["parentSpanId"]
             for message in (document, resource, scope, scope["scope"], span, span["events"][0]):
                 message[extension] = {"kind": "unknown-to-this-reader", "payload": value}
             trace.write_text(json.dumps(document))
@@ -546,6 +554,12 @@ def test_otlp_json_extensions_preserve_known_trace_evidence(extension: str, valu
         {"arbitrary": {"spans": []}},
         {"resourceSpans": [{"scopeSpans": [{"spans": [{"kind": "UNRECOGNIZED_KIND"}]}]}]},
         {"resourceSpans": "invalid", "future": 1},
+        {"resourceSpans": [{"scopeSpans": [{"spans": [{"parentSpanId": "!!!!"}]}]}]},
+        {
+            "resourceSpans": [
+                {"resource": {"attributes": [{"key": "x", "value": {"bytesValue": "Y!Q=="}}]}}
+            ]
+        },
     ],
 )
 def test_otlp_json_rejects_unrecognized_envelopes_and_invalid_known_fields(
