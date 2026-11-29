@@ -274,14 +274,15 @@ class BenchmarkProvider:
                     and count > 0
                 ):
                     key = canonical_identity_bytes(identity)
-                    _identity, total, prior_count = values.get(key, (identity, 0.0, 0))
+                    _identity, total, prior_count = values.get(key, (identity, 0, 0))
                     try:
-                        aggregate_total = total + float(value)
+                        aggregate_total = total + value
+                        finite = math.isfinite(aggregate_total)
                     except OverflowError as error:
                         raise ProviderFailure(
                             "LIMIT_EXCEEDED", "Benchmark comparison exceeds finite numeric range."
                         ) from error
-                    if not math.isfinite(aggregate_total):
+                    if not finite:
                         raise ProviderFailure(
                             "LIMIT_EXCEEDED", "Benchmark comparison exceeds finite numeric range."
                         )

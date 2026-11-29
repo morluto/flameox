@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from decimal import Decimal, InvalidOperation
 from statistics import fmean
 from typing import Any
 
@@ -13,7 +14,7 @@ from flameox.providers.contracts import ProviderAnalysis
 
 def _positive_measurement_mean(
     raw_input: Any, row: Mapping[str, Any]
-) -> tuple[float, float, int] | None:
+) -> tuple[Decimal, float, int] | None:
     sample_mean = row.get("positive_sample_mean")
     sample_sum = row.get("positive_sample_sum", row.get("sample_sum"))
     sample_count = row.get("positive_sample_count", row.get("sample_count"))
@@ -36,19 +37,27 @@ def _positive_measurement_mean(
     ):
         return None
     try:
-        input_value = float(raw_input)
+        input_value = Decimal(str(raw_input))
+        projected_input = float(input_value)
         numeric_value = float(value)
-    except (ValueError, OverflowError):
+    except (InvalidOperation, ValueError, OverflowError):
         return None
     measurement_mean = numeric_value if sample_mean is not None else numeric_value / count
     if (
-        not math.isfinite(input_value)
+        not math.isfinite(projected_input)
         or not math.isfinite(measurement_mean)
-        or input_value <= 0
+        or projected_input <= 0
         or measurement_mean <= 0
     ):
         return None
     return input_value, measurement_mean, count
+
+
+def _project_axis(value: Decimal) -> int | float | str:
+    if value == value.to_integral_value():
+        return int(value)
+    projected = float(value)
+    return projected if Decimal(str(projected)) == value else str(value)
 
 
 def scaling_projection(
@@ -63,7 +72,7 @@ def scaling_projection(
 
     input_dimension = str(arguments["input_dimension"])
     requested_metric = arguments.get("metric")
-    series: dict[bytes, dict[float, tuple[float, int]]] = defaultdict(
+    series: dict[bytes, dict[Decimal, tuple[float, int]]] = defaultdict(
         lambda: defaultdict(lambda: (0.0, 0))
     )
     identities: dict[bytes, dict[str, Any]] = {}
@@ -112,8 +121,8 @@ def scaling_projection(
                     "exponent": None,
                     "coefficient": None,
                     "r_squared": None,
-                    "input_min": points[0][0] if points else None,
-                    "input_max": points[-1][0] if points else None,
+                    "input_min": _project_axis(points[0][0]) if points else None,
+                    "input_max": _project_axis(points[-1][0]) if points else None,
                     "reason": "fewer than two distinct positive input values",
                 }
             )
@@ -134,8 +143,8 @@ def scaling_projection(
                     "exponent": None,
                     "coefficient": None,
                     "r_squared": None,
-                    "input_min": points[0][0],
-                    "input_max": points[-1][0],
+                    "input_min": _project_axis(points[0][0]),
+                    "input_max": _project_axis(points[-1][0]),
                     "reason": "insufficient log-space input separation",
                 }
             )
@@ -174,8 +183,8 @@ def scaling_projection(
                     "exponent": None,
                     "coefficient": None,
                     "r_squared": None,
-                    "input_min": points[0][0],
-                    "input_max": points[-1][0],
+                    "input_min": _project_axis(points[0][0]),
+                    "input_max": _project_axis(points[-1][0]),
                     "reason": "power-law coefficients exceed finite numeric range",
                 }
             )
@@ -189,8 +198,8 @@ def scaling_projection(
                 "exponent": exponent,
                 "coefficient": coefficient,
                 "r_squared": r_squared,
-                "input_min": points[0][0],
-                "input_max": points[-1][0],
+                "input_min": _project_axis(points[0][0]),
+                "input_max": _project_axis(points[-1][0]),
                 "reason": None,
             }
         )
@@ -205,7 +214,7 @@ def scaling_projection(
             f"{omitted_measurements} measurement(s) lacked positive numeric "
             f"{input_dimension!r} and value pairs."
         )
-    if estimated == 0:
+    if all(len(points_by_axis) < 2 for points_by_axis in series.values()):
         limitations.append(
             f"No benchmark series had two distinct positive numeric {input_dimension!r} values."
         )
