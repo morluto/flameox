@@ -291,11 +291,17 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
             ]
             assert previewed_values == [1, 2]
 
+            rejected_kind = "unlisted-kind-sentinel"
             invalid_calls: tuple[tuple[str, dict[str, Any], list[str | int] | None], ...] = (
                 ("preview_artifact", {}, None),
                 ("inspect_evidence", {"evidence_id": "bad-id"}, ["evidence_id"]),
                 ("inspect_evidence", {"evidence_id": "0" * 64, "uri": "removed"}, ["uri"]),
                 ("preview_artifact", {"sources": []}, None),
+                (
+                    "preview_artifact",
+                    {"sources": [{"kind": rejected_kind, "path": str(artifact)}]},
+                    ["sources", 0, "kind"],
+                ),
                 (
                     "preview_artifact",
                     {"sources": [{"path": str(artifact)}], "offset": 2**53},
@@ -412,9 +418,9 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
                             "argv": [sys.executable, "-c", command, str(marker), "0"],
                             "cwd": str(tmp_path),
                         },
-                        "provider": {"kind": "not-a-provider"},
+                        "provider": {"kind": rejected_kind},
                     },
-                    None,
+                    ["provider", "kind"],
                 ),
                 (
                     "capture_and_preview_artifact",
@@ -523,6 +529,17 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
                     assert action["kind"] == "adjust_request"
                     assert action["field_path"] == expected_field_path
                     assert action["message"] == result.structured_content["message"]
+                if expected_field_path and expected_field_path[-1] == "kind":
+                    assert rejected_kind not in result.model_dump_json()
+                    properties = by_name[tool_name].input_schema["properties"]
+                    union = (
+                        properties["sources"]["items"]
+                        if expected_field_path[0] == "sources"
+                        else properties["provider"]
+                    )
+                    assert set(result.structured_content["accepted_values"]) == set(
+                        union["discriminator"]["mapping"]
+                    )
                 if tool_name == "rank_cpu_hotspots" and arguments["sources"][0].get("format"):
                     assert "pstats" in result.structured_content["accepted_values"]
             assert not marker.exists(), (

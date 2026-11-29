@@ -54,6 +54,12 @@ def latest_release_version() -> str:
 
 def prepare_updated_releases(plans: list[ClientUpdatePlan], timeout_seconds: int) -> None:
     """Verify every selected environment before publishing any client pin."""
-    verify_releases(
-        ((plan.requirement, plan.environment) for plan in plans), timeout_seconds=timeout_seconds
-    )
+    environments = []
+    for plan in plans:
+        requirement, environment = plan.setup.release_environment
+        if str(requirement) != plan.requirement or environment != plan.environment:
+            raise SetupFailure(
+                f"Edited launcher differs from the update planned for {plan.setup.path}"
+            )
+        environments.append((str(requirement), environment))
+    verify_releases(environments, timeout_seconds=timeout_seconds)

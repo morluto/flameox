@@ -158,6 +158,8 @@ jobs:
             python -c \
             'import duckdb; assert duckdb.sql("select current_timestamp").fetchone()[0].tzinfo'
 
+          FLAMEOX_TEST_NPM_ARCHIVE="$PWD/$npm_archive" node --test npm/test/package.test.cjs
+
           package_json=$(tar -xOf "$npm_archive" package/package.json)
           if [[ "$(jq -r '.name' <<< "$package_json")" != "flameox" ]] ||
              [[ "$(jq -r '.version' <<< "$package_json")" != "$RELEASE_VERSION" ]]; then
