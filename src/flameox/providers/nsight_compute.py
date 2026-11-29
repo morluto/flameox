@@ -85,30 +85,15 @@ class NsightComputeProvider:
         self.harness = harness
 
     @staticmethod
-    def bind_reader(executable: Path | None = None) -> NsightComputeReader:
-        if executable is None and (ambient := shutil.which("ncu")):
-            executable = Path(ambient)
-        try:
-            interface = find_report_interface(executable)
-            if interface is None:
-                raise FileNotFoundError
-            interface = interface.absolute()
-            canonical = interface.resolve(strict=True)
-            with (
-                BoundedFileSystem((canonical.parent,)).open_regular(canonical) as descriptor,
-                os.fdopen(descriptor, "rb", closefd=False) as stream,
-            ):
-                size = os.fstat(descriptor).st_size
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        except (DomainError, OSError, RuntimeError, ValueError) as error:
-            raise ProviderFailure(
-                "UNAVAILABLE_CAPABILITY",
-                "The official Nsight Compute ncu_report.py interface is missing or unreadable.",
-                details={"provider_id": "nsight-compute"},
-                remediation=(
-                    "Install Nsight Compute with its extras/python interface outside Flameox.",
-                ),
-            ) from error
+    def _reader_from_interface(interface: Path) -> NsightComputeReader:
+        interface = interface.absolute()
+        canonical = interface.resolve(strict=True)
+        with (
+            BoundedFileSystem((canonical.parent,)).open_regular(canonical) as descriptor,
+            os.fdopen(descriptor, "rb", closefd=False) as stream,
+        ):
+            size = os.fstat(descriptor).st_size
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
         return NsightComputeReader(
             interface,
             digest,
@@ -118,6 +103,48 @@ class NsightComputeProvider:
                 projection="flameox.nsight-compute.reader/v1",
             ),
         )
+
+    @staticmethod
+    def bind_reader(executable: Path | None = None) -> NsightComputeReader:
+        if executable is None and (ambient := shutil.which("ncu")):
+            executable = Path(ambient)
+        try:
+            interface = find_report_interface(executable)
+            if interface is None:
+                raise FileNotFoundError
+            return NsightComputeProvider._reader_from_interface(interface)
+        except (DomainError, OSError, RuntimeError, ValueError) as error:
+            raise ProviderFailure(
+                "UNAVAILABLE_CAPABILITY",
+                "The official Nsight Compute ncu_report.py interface is missing or unreadable.",
+                details={"provider_id": "nsight-compute"},
+                remediation=(
+                    "Install Nsight Compute with its extras/python interface outside Flameox.",
+                ),
+            ) from error
+
+    @staticmethod
+    def revalidate_reader(reader: NsightComputeReader) -> NsightComputeReader:
+        """Reject a previously admitted reader when its interface bytes have changed."""
+        try:
+            current = NsightComputeProvider._reader_from_interface(reader.interface_path)
+        except (DomainError, OSError, RuntimeError, ValueError) as error:
+            raise ProviderFailure(
+                "MISSING_OR_CHANGED_INPUT",
+                "The admitted Nsight Compute reader is missing or unreadable.",
+                details={"provider_id": "nsight-compute"},
+            ) from error
+        if (
+            current.identity != reader.identity
+            or current.interface_sha256 != reader.interface_sha256
+            or current.interface_size != reader.interface_size
+        ):
+            raise ProviderFailure(
+                "MISSING_OR_CHANGED_INPUT",
+                "The admitted Nsight Compute reader changed after admission.",
+                details={"provider_id": "nsight-compute"},
+            )
+        return current
 
     @staticmethod
     def worker_scratch_budget(max_output_bytes: int) -> tuple[int, int]:

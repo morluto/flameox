@@ -636,6 +636,8 @@ class AnalysisRuntime:
                     ),
                     None,
                 )
+            if capture_reader is not None:
+                capture_reader = self._revalidate_nsight_reader(capture_reader)
             nsight_reader = capture_reader or self._bind_nsight_reader()
             implementation["nsight-compute"] = nsight_reader.identity
         identity: dict[str, Any] = {
@@ -894,6 +896,14 @@ class AnalysisRuntime:
     def _bind_nsight_reader(self, executable: Path | None = None) -> NsightComputeReader:
         try:
             return self.nsight_compute.bind_reader(executable)
+        except ProviderFailure as error:
+            raise RuntimeFailure(
+                error.code, error.message, details=error.details, remediation=error.remediation
+            ) from error
+
+    def _revalidate_nsight_reader(self, reader: NsightComputeReader) -> NsightComputeReader:
+        try:
+            return self.nsight_compute.revalidate_reader(reader)
         except ProviderFailure as error:
             raise RuntimeFailure(
                 error.code, error.message, details=error.details, remediation=error.remediation
