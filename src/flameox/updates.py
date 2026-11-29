@@ -6,7 +6,7 @@ import json
 from http.client import HTTPException, HTTPResponse, IncompleteRead
 from urllib.request import Request, urlopen
 
-from packaging.version import InvalidVersion, Version
+from packaging.version import Version
 
 from flameox import __version__
 from flameox.canonical import unique_json_object
@@ -21,8 +21,8 @@ RELEASE_METADATA_MAX_BYTES = 1024 * 1024
 def release_version(value: str) -> str:
     try:
         version = Version(value)
-    except InvalidVersion as error:
-        raise SetupFailure(f"Invalid Flameox release version: {value!r}") from error
+    except ValueError as error:
+        raise SetupFailure("Invalid Flameox release version.") from error
     if version.local is not None:
         raise SetupFailure("Updates require a published release version, without a local suffix.")
     return str(version)
