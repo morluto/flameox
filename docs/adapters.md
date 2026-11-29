@@ -291,6 +291,9 @@ inspection and reports an incomplete schedule as a workload failure. Selecting o
 `cuda_if_available` records CPU activity when CUDA is unavailable.
 The PyTorch SDK session is active inside the `torch_profiler()` context. After exit,
 `step()` and entering a session phase raise `RuntimeError`, including after a workload exception.
+The PyTorch profiler SDK validates its environment before creating the output directory or
+entering the workload. Schedule bounds, activities and recording flags use the capture
+provider's request contract.
 
 Pyperf command capture preserves multiline typed argv through a metadata-safe launcher because
 pyperf rejects newline characters in its display metadata. The launcher executes the original argv
