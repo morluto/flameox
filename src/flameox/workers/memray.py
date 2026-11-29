@@ -449,7 +449,12 @@ def _handle(request: MemrayWorkerRequest, job_root: Path) -> MemrayWorkerResult:
         ("frames", frame_rows),
         ("frame_measurements", frame_measurements),
     ):
-        output = _write_table(job_root, name, rows)
+        try:
+            output = _write_table(job_root, name, rows)
+        except OSError as error:
+            raise DomainError(
+                ErrorCode.IO_FAILURE, f"Could not write or verify the Memray {name} table."
+            ) from error
         output_bytes += output.byte_length
         if output_bytes > request.limits.max_output_bytes:
             raise DomainError(
