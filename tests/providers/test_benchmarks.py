@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 import sys
+from fractions import Fraction
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import anyio
 import pyperf
 import pytest
-from hypothesis import given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
@@ -480,6 +482,55 @@ def test_benchmark_scaling_estimates_power_law_from_declared_numeric_dimension(
 
 
 @pytest.mark.process
+@settings(max_examples=5, deadline=None)
+@given(st.integers(2**53, 2**60), st.integers(1, 8))
+@example(2**53 + 1, 1)
+def test_native_benchmark_mean_and_ratio_preserve_integer_samples(base: int, delta: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        paths = [root / "base.json", root / "candidate.json"]
+        for path, value in zip(paths, (base, base + delta), strict=True):
+            _write_benchmark_samples(path, [value, value])
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "compare_benchmarks",
+                [PathSource(path=str(path), format="samples") for path in paths],
+                {},
+            )
+        finally:
+            runtime.close()
+    row = result["blocks"][1]["rows"][0]
+    assert int(row["baseline_mean"]) == base and int(row["candidate_mean"]) == base + delta
+    assert row["ratio"] == float(Fraction(base + delta, base))
+
+
+@pytest.mark.process
+def test_scaling_distinguishes_wide_input_coordinates_that_have_the_same_log(
+    tmp_path: Path,
+) -> None:
+    paths = [tmp_path / f"{index}.json" for index in range(2)]
+    for index, path in enumerate(paths):
+        _write_benchmark_samples(
+            path, [10 + index], series_fields={"dimensions": {"N": str(2**53 + index)}}
+        )
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        result = runtime.analyze(
+            "analyze_benchmark_scaling",
+            [PathSource(path=str(path), format="samples") for path in paths],
+            {"input_dimension": "N"},
+        )
+    finally:
+        runtime.close()
+    row = result["blocks"][1]["rows"][0]
+    assert row["point_count"] == 2
+    assert (int(row["input_min"]), int(row["input_max"])) == (2**53, 2**53 + 1)
+    assert row["status"] == "inconclusive" and "separation" in row["reason"]
+    assert all("No benchmark series had two distinct" not in item for item in result["limitations"])
+
+
+@pytest.mark.process
 def test_benchmark_aggregates_report_inconclusive_or_limit_for_exact_large_integers(
     tmp_path: Path,
 ) -> None:
@@ -846,6 +897,9 @@ def test_pooled_comparison_emits_only_series_measured_in_every_input(
         for row in rows
     ] == expected[:row_limit]
     for row in rows:
+        name = row["benchmark"]
+        left = cohorts[baseline][name]
+        right = cohorts[row["candidate_index"]][name]
         assert row["ratio"] == (
-            row["candidate_mean"] / row["baseline_mean"] if row["baseline_mean"] else None
+            float(Fraction(sum(right) * len(left), sum(left) * len(right))) if sum(left) else None
         )
