@@ -99,6 +99,10 @@ Benchmark sample rows preserve each observation’s native numeric type. An inte
 `value_int` and a floating-point ratio appears in `value_float`. Integer values outside the JSON
 safe-integer range use exact decimal strings in the public result.
 
+Each JSON object in a Flameox benchmark sample document must have unique member names.
+Import returns `DECODE_FAILURE` for duplicates. The PyTorch SDK preserves the existing file when
+it encounters a duplicate while appending a series.
+
 ## Comparison compatibility
 
 Benchmark and kernel comparisons join only complete semantic identities. Units, dimensions,
