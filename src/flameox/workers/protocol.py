@@ -124,7 +124,7 @@ class WorkerApplication[RequestT, ResponseT]:
     handler: Callable[[RequestT, Path], ResponseT]
     invalid_failure: WorkerFailureKind
     invalid_message: str
-    caught: tuple[type[BaseException], ...]
+    caught: tuple[type[Exception], ...]
 
 
 def worker_failure_error_code(kind: WorkerFailureKind) -> ErrorCode:
@@ -179,11 +179,12 @@ def _execute_request[RequestT, ResponseT](
             WorkerFailureKind.INVALID_REQUEST, "Payload does not match the worker request"
         )
 
+    decoder_errors = (ValidationError, *application.caught)
     try:
         response = application.handler(request, root)
     except DomainError as exc:
         return failed(_failure_kind(exc.code), exc.message)
-    except (ValidationError, *application.caught) as exc:
+    except decoder_errors as exc:
         return failed(
             application.invalid_failure, f"{application.invalid_message}: {type(exc).__name__}"
         )
