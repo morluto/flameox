@@ -27,6 +27,7 @@ from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.workers.protocol import (
     TYPED_WORKER_RESPONSE,
     WorkerDefinition,
+    WorkerExitCode,
     WorkerFailed,
     WorkerOutputFile,
     WorkerRequestEnvelope,
@@ -237,7 +238,10 @@ class IsolatedWorkerHarness:
         definition: WorkerDefinition[RequestT, ResponseT],
         request_id: str,
     ) -> ResponseT:
-        if exit_code not in {0, 1} or not response_path.is_file():
+        if (
+            exit_code not in {WorkerExitCode.SUCCESS, WorkerExitCode.FAILURE}
+            or not response_path.is_file()
+        ):
             raise DomainError(
                 ErrorCode.DECODE_FAILURE,
                 f"{definition.name} worker transport failed before a trustworthy response.",
@@ -268,7 +272,7 @@ class IsolatedWorkerHarness:
                 f"{definition.name} worker response is bound to another request.",
             )
         if isinstance(envelope, WorkerSucceeded):
-            if exit_code != 0:
+            if exit_code != WorkerExitCode.SUCCESS:
                 raise DomainError(
                     ErrorCode.DECODE_FAILURE,
                     f"{definition.name} worker success envelope has a failure exit status.",
@@ -280,7 +284,7 @@ class IsolatedWorkerHarness:
                     ErrorCode.DECODE_FAILURE,
                     f"{definition.name} worker success payload violates its exact schema.",
                 ) from exc
-        if not isinstance(envelope, WorkerFailed) or exit_code != 1:
+        if not isinstance(envelope, WorkerFailed) or exit_code != WorkerExitCode.FAILURE:
             raise DomainError(
                 ErrorCode.DECODE_FAILURE,
                 f"{definition.name} worker failure envelope has an invalid exit status.",
