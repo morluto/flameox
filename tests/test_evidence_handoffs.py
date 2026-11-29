@@ -40,12 +40,15 @@ def test_directory_preview_projects_the_admitted_inventory(restore: bool, payloa
         member.write_bytes(payload)
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         read_rows = runtime._read_rows
+        projected: list[dict[str, Any]] = []
 
         def preview_during_revision(*args: Any, **kwargs: Any) -> Any:
             member.write_bytes(payload + b"x")
             extra.touch()
             try:
-                return read_rows(*args, **kwargs)
+                rows, observed, complete = read_rows(*args, **kwargs)
+                projected.extend(rows)
+                return rows, observed, complete
             finally:
                 if restore:
                     member.write_bytes(payload)
@@ -60,14 +63,11 @@ def test_directory_preview_projects_the_admitted_inventory(restore: bool, payloa
                     with pytest.raises(RuntimeFailure) as failure:
                         runtime.analyze("preview_artifact", sources, {}, limits=limits)
                     assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
-                    return
-                result = runtime.analyze("preview_artifact", sources, {}, limits=limits)
-            assert result["blocks"][1]["rows"] == [
-                {
-                    "path": member.name,
-                    "size_bytes": len(payload),
-                    "input_sha256": result["inputs"][0]["sha256"],
-                }
+                else:
+                    result = runtime.analyze("preview_artifact", sources, {}, limits=limits)
+                    assert projected[0]["input_sha256"] == result["inputs"][0]["sha256"]
+            assert [(row["path"], row["size_bytes"]) for row in projected] == [
+                (member.name, len(payload))
             ]
         finally:
             runtime.close()
