@@ -20,18 +20,33 @@ pytestmark = [pytest.mark.integration, pytest.mark.process, pytest.mark.serial]
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "token",
+    [
+        "tool",
+        pytest.param(
+            r"tool\sample",
+            marks=pytest.mark.skipif(os.name != "posix", reason="POSIX filename with backslash"),
+        ),
+    ],
+)
 async def test_broker_executes_the_bound_executable_without_repeating_path_search(
     tmp_path: Path,
+    token: str,
 ) -> None:
-    executable = tmp_path / "bin" / ("tool.exe" if os.name == "nt" else "tool")
+    executable = tmp_path / "bin" / (f"{token}.exe" if os.name == "nt" else token)
     executable.parent.mkdir()
     try:
         executable.symlink_to(sys.executable)
     except OSError:
         pytest.skip("creating an executable symlink is unavailable on this host")
+    if os.name == "posix":
+        shadow = tmp_path / token
+        shadow.write_text("#!/bin/sh\necho cwd executable\n")
+        shadow.chmod(0o755)
     binding = ExecutableResolver().resolve(
         ExecutableResolutionRequest(
-            token="tool",
+            token=token,
             cwd=tmp_path,
             environment={"PATH": "bin"},
             policy=ExecutableTrustPolicy.TRUSTED_HOST_TOOL,
@@ -40,7 +55,7 @@ async def test_broker_executes_the_bound_executable_without_repeating_path_searc
 
     outcome = await SubprocessBroker().run(
         ExecutionRequest(
-            argv=("tool", "-c", "print('bound executable')"),
+            argv=(token, "-c", "print('bound executable')"),
             executable_binding=binding,
             cwd=tmp_path,
             environment_allowlist=(),
