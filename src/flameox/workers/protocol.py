@@ -179,7 +179,7 @@ def _execute_request[RequestT, ResponseT](
             WorkerFailureKind.INVALID_REQUEST, "Payload does not match the worker request"
         )
 
-    decoder_errors = (ValidationError, *application.caught)
+    decoder_errors: tuple[type[Exception], ...] = (ValidationError, *application.caught)
     try:
         response = application.handler(request, root)
     except DomainError as exc:
