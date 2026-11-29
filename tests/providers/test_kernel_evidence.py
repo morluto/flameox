@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from typing import Any
 
@@ -10,7 +10,8 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import PathSource, RequestLimits, RuntimeFailure
+from flameox.runtime_contracts import EvidenceSource, PathSource, RequestLimits, RuntimeFailure
+from flameox.source_files import NativeMember
 
 
 def _kernel_document(value: float, *, status: str = "pass") -> dict[str, object]:
@@ -205,6 +206,40 @@ def test_kernel_integer_verdict_and_delta_follow_native_values(
     assert int(row["baseline_value"]) == threshold
     assert int(row["candidate_value"]) == threshold + offset
     assert row["delta"] == offset
+
+
+@settings(max_examples=18, deadline=None)
+@given(
+    integer=st.integers(2**53, 2**80),
+    whole_float=st.integers(-16, 16),
+    reversed_pair=st.booleans(),
+)
+@example(integer=2**53 + 1, whole_float=0, reversed_pair=False)
+@example(integer=2**53 + 1, whole_float=0, reversed_pair=True)
+def test_kernel_mixed_integral_delta_preserves_native_difference(
+    integer: int, whole_float: int, reversed_pair: bool
+) -> None:
+    values: tuple[int | float, int | float] = (float(whole_float), integer)
+    if reversed_pair:
+        values = (integer, float(whole_float))
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = []
+        for index, value in enumerate(values):
+            path = root / f"{index}.json"
+            path.write_text(json.dumps(_kernel_document(value)))
+            sources.append(PathSource(path=str(path), format="kernel-validation"))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            comparison = runtime.analyze("compare_kernel_validation", sources, {})
+        finally:
+            runtime.close()
+
+    delta = comparison["blocks"][1]["rows"][0]["delta"]
+    difference = integer - whole_float
+    assert (int(delta) if isinstance(delta, str) else delta) == (
+        -difference if reversed_pair else difference
+    )
 
 
 @pytest.mark.parametrize("offset", [0, 1])
@@ -842,8 +877,9 @@ def test_native_triton_cache_preserves_integer_selection_order(
 
 
 @pytest.mark.parametrize("max_rows", [1, 10])
+@pytest.mark.parametrize("best_index", [0, 1])
 def test_triton_cache_bundle_keeps_distinct_native_paths_and_global_counts(
-    tmp_path: Path, max_rows: int
+    tmp_path: Path, max_rows: int, best_index: int
 ) -> None:
     bundle = tmp_path / "cache"
     bundle.mkdir()
@@ -852,7 +888,13 @@ def test_triton_cache_bundle_keeps_distinct_native_paths_and_global_counts(
         member.mkdir()
         (member / "scatter.autotune.json").write_text(
             json.dumps(
-                {"key": [128], "configs_timings": [[{"kwargs": {"BLOCK": 128}}, [1, 0.5, 2]]]}
+                {
+                    "key": [128],
+                    "configs_timings": [
+                        [{"kwargs": {"BLOCK": 128, "WIDTH": 2}}, [1 if best_index == 0 else 2]],
+                        [{"kwargs": {"WIDTH": 2, "BLOCK": 128}}, [1 if best_index == 1 else 2]],
+                    ],
+                }
             )
         )
     (bundle / "compiled.cubin").write_bytes(b"not an analysis record")
@@ -866,14 +908,102 @@ def test_triton_cache_bundle_keeps_distinct_native_paths_and_global_counts(
         )
     finally:
         runtime.close()
-    assert result["blocks"][0]["values"] == {"cache_count": 2, "candidate_count": 2}
-    rows = result["blocks"][1]["rows"]
-    assert rows[0]["cache_path"] == "first/scatter.autotune.json"
-    assert rows[0]["derived_best"] is True
-    assert result["coverage"]["rows_observed"] == 2
-    assert result["coverage"]["complete"] == (max_rows >= 2)
-    if max_rows >= 2:
-        assert rows[1]["cache_path"] == "second/scatter.autotune.json"
+    assert result["blocks"][0]["values"] == {"cache_count": 2, "candidate_count": 4}
+    assert result["coverage"]["rows_observed"] == 4
+    assert result["coverage"]["complete"] == (max_rows >= 4)
+    assert [
+        (row["cache_path"], row["candidate_index"], row["derived_best"])
+        for row in result["blocks"][1]["rows"]
+    ] == [
+        (f"{name}/scatter.autotune.json", index, index == best_index)
+        for name in ("first", "second")
+        for index in (0, 1)
+    ][:max_rows]
+
+
+def test_triton_cache_bundle_rejects_oversized_member_before_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = tmp_path / "cache"
+    bundle.mkdir()
+    (bundle / "huge.autotune.json").write_bytes(b"{" + (b"x" * (64 * 1024)) + b"}")
+    reads: list[str] = []
+    original = NativeMember.read_verified
+
+    def wrapped(self: NativeMember, root: Path) -> bytes:
+        reads.append(self.relative_path)
+        return original(self, root)
+
+    monkeypatch.setattr(NativeMember, "read_verified", wrapped)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.raises(RuntimeFailure, match="Triton cache exceeds 64 KiB") as failure:
+            runtime.analyze(
+                "inspect_triton_autotune",
+                [PathSource(path=str(bundle), format="triton-cache")],
+                {},
+            )
+        assert failure.value.code == "LIMIT_EXCEEDED"
+    finally:
+        runtime.close()
+    assert reads == []
+
+
+@settings(max_examples=6, deadline=None)
+@given(suffix=st.text(alphabet="abcdef", min_size=1, max_size=6))
+def test_triton_directory_continuations_bind_the_member_order(suffix: str) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        bundle = root / "bundle"
+        bundle.mkdir()
+        names = [f"Z{suffix}.autotune.json", f"a{suffix}.autotune.json"]
+        for name in names:
+            (bundle / name).write_text(
+                json.dumps({"key": [name], "configs_timings": [[{"kwargs": {}}, [1, 0.5, 2]]]})
+            )
+
+        operation = "inspect_triton_autotune"
+        limits = RequestLimits(max_rows=1)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        identity = runtime._projection_runtime_identity
+
+        def legacy_identity(*args: Any) -> dict[str, str]:
+            result = identity(*args)
+            result.pop("directory_order", None)
+            return result
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime, "_projection_runtime_identity", legacy_identity)
+                patch.setattr("flameox.source_files.PurePosixPath", PureWindowsPath)
+                previous = runtime.analyze(
+                    operation,
+                    [PathSource(path=str(bundle), format="triton-cache")],
+                    {},
+                    limits=limits,
+                )
+            assert previous["blocks"][1]["rows"][0]["cache_path"] == names[1]
+            assert previous["continuation"] is not None
+            evidence = runtime.preserve_evidence(previous["analysis_id"])["evidence_id"]
+        finally:
+            runtime.close()
+
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        sources = [EvidenceSource(kind="evidence", evidence_id=evidence)]
+        try:
+            with pytest.raises(RuntimeFailure, match="Continuation does not match") as failure:
+                runtime.analyze(
+                    operation, sources, {}, limits=limits, continuation=previous["continuation"]
+                )
+            assert failure.value.code == "INVALID_INPUT"
+            first = runtime.analyze(operation, sources, {}, limits=limits)
+            second = runtime.analyze(
+                operation, sources, {}, limits=limits, continuation=first["continuation"]
+            )
+            assert [page["blocks"][1]["rows"][0]["cache_path"] for page in (first, second)] == names
+            assert second["continuation"] is None
+        finally:
+            runtime.close()
 
 
 def test_triton_compilation_without_autotuning_is_not_complete_negative_evidence(
@@ -925,3 +1055,65 @@ def test_kernel_comparator_agrees_with_numeric_order_for_every_verdict(tmp_path:
             assert metrics["consistency_failure_count"] == int(not agrees)
     finally:
         runtime.close()
+
+
+@pytest.mark.parametrize(
+    "format_name", ["kernel-validation", "triton", "triton-cache", "cache-dir"]
+)
+@settings(max_examples=7, deadline=None)
+@given(digit=st.integers(1, 8))
+def test_kernel_and_triton_readers_use_admitted_bytes(format_name: str, digit: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        bundle = root / "cache"
+        bundle.mkdir()
+        artifact = bundle / "native.autotune.json"
+
+        def encode(value: int) -> bytes:
+            if format_name == "kernel-validation":
+                document = _kernel_document(value / 10_000)
+            elif format_name == "triton":
+                document = _triton_event()
+                document["duration_ms"] = 30 + value
+            else:
+                document = {"key": [1], "configs_timings": [[{"kwargs": {}}, [value, 1, 2]]]}
+            return (json.dumps(document) + "\n").encode()
+
+        original, revised = encode(digit), encode(digit + 1)
+        assert len(original) == len(revised) and original != revised
+        artifact.write_bytes(original)
+        operation = (
+            "inspect_kernel_validation"
+            if format_name == "kernel-validation"
+            else "inspect_triton_autotune"
+        )
+        sources = [
+            PathSource(
+                path=str(bundle if format_name == "cache-dir" else artifact),
+                format="triton-cache" if format_name == "cache-dir" else format_name,
+            )
+        ]
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        analyze = runtime.kernel_evidence.analyze
+
+        def substitute(*args: Any, **kwargs: Any) -> Any:
+            artifact.write_bytes(revised)
+            try:
+                return analyze(*args, **kwargs)
+            finally:
+                artifact.write_bytes(original)
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime.kernel_evidence, "analyze", substitute)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, sources, {})
+                assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            projected = []
+            for payload in (original, revised):
+                artifact.write_bytes(payload)
+                projected.append(runtime.analyze(operation, sources, {})["blocks"][1]["rows"])
+                assert artifact.read_bytes() == payload
+            assert projected[0] != projected[1]
+        finally:
+            runtime.close()

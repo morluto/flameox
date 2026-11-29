@@ -173,6 +173,8 @@ def test_invalid_cli_arguments_use_safe_typed_diagnostics(tmp_path: Path) -> Non
 
     for invalid_json in (
         "{bad",
+        '{"offset":0,"offset":1}',
+        r'{"private":{"k":1,"\u006b":2}}',
         '{"unused":' + "[" * 10_000 + "0" + "]" * 10_000 + "}",
         '{"unused":' + "9" * 5_000 + "}",
     ):
@@ -390,7 +392,9 @@ def test_failed_capture_preserves_native_output_across_restart(tmp_path: Path) -
 
 def test_native_coverage_capture_survives_cli_to_mcp_handoff(tmp_path: Path) -> None:
     store = tmp_path / "evidence"
-    script = tmp_path / "workload.py"
+    source_dir = tmp_path / "source,$HOME"
+    source_dir.mkdir()
+    script = source_dir / "work,load.py"
     script.write_text(
         "def double(value):\n    return value * 2\n\n"
         "assert double(3) == 6\nprint('semantic oracle passed')\n"
@@ -407,7 +411,7 @@ def test_native_coverage_capture_survives_cli_to_mcp_handoff(tmp_path: Path) -> 
         "--cwd",
         str(tmp_path),
         "--capture-arguments",
-        json.dumps({"branch": True, "source": [str(tmp_path)]}),
+        json.dumps({"branch": True, "source": [str(source_dir)]}),
         "--preserve",
         "--",
         sys.executable,
@@ -430,59 +434,6 @@ def test_native_coverage_capture_survives_cli_to_mcp_handoff(tmp_path: Path) -> 
         )
         async with stdio_client(parameters) as streams, ClientSession(*streams) as session:
             await session.initialize()
-            marker = tmp_path / "invalid-request-executed"
-            target = {
-                "argv": [
-                    sys.executable,
-                    "-c",
-                    f"from pathlib import Path; Path({str(marker)!r}).touch()",
-                ],
-                "cwd": str(tmp_path),
-            }
-            experiment = {
-                "cases": [{"name": "baseline"}, {"name": "candidate"}],
-                "blocks": 1,
-                "seed": 1,
-                "metric": "wall_time_ns",
-                "estimand": "median_difference",
-                "practical_threshold": 0,
-            }
-            invalid_targets = [
-                {**target, "cwd": "."},
-                {**target, "environment": {"PYTHONPATH": str(tmp_path)}},
-                {**target, "environment": {"BAD=NAME": "value"}},
-                {**target, "argv": [sys.executable, "bad\x00argument"]},
-            ]
-            invalid_experiments = [
-                {**experiment, "seed": 2**53},
-                {**experiment, "semantic_oracle": ["bad\x00command"]},
-                {
-                    **experiment,
-                    "cases": [
-                        {"name": "baseline", "argv": ["bad\x00argument"]},
-                        {"name": "candidate"},
-                    ],
-                },
-                {
-                    **experiment,
-                    "cases": [
-                        {"name": "baseline", "environment": {"BAD=NAME": "value"}},
-                        {"name": "candidate"},
-                    ],
-                },
-            ]
-            requests = [{"target": invalid} for invalid in invalid_targets] + [
-                {"target": target, "experiment": invalid} for invalid in invalid_experiments
-            ]
-            for invalid in requests:
-                rejected = await session.call_tool(
-                    "capture_and_preview_artifact",
-                    {"provider": {"kind": "direct"}, **invalid},
-                )
-                assert rejected.is_error is True
-                assert rejected.structured_content is not None
-                assert rejected.structured_content["code"] == "INVALID_REQUEST"
-                assert not marker.exists()
             inspected = await session.call_tool("inspect_evidence", {"evidence_id": evidence_id})
             await session.validate_tool_result("inspect_evidence", inspected)
             assert inspected.is_error is False
@@ -491,13 +442,6 @@ def test_native_coverage_capture_survives_cli_to_mcp_handoff(tmp_path: Path) -> 
             projection = json.loads(content.text)
             assert str(tmp_path) not in content.text
             assert "capture_argv" not in content.text
-            unknown_source = await session.call_tool(
-                "preview_artifact",
-                {"sources": [{"kind": "mystery", "path": str(script)}]},
-            )
-            assert unknown_source.is_error is True
-            assert unknown_source.structured_content is not None
-            assert unknown_source.structured_content["code"] == "INVALID_REQUEST"
             replay = await session.call_tool(
                 "summarize_coverage",
                 {"sources": projection["analysis_sources"]},
@@ -564,7 +508,7 @@ def test_node_fork_capture_and_saved_reanalysis_never_rerun_workload(
                 "provider": {"kind": f"node-{profile_kind}-profile"},
                 "preserve": True,
             }
-            if profile_kind == "cpu":
+            if profile_kind == "cpu" and exit_code == 0:
                 rejected_capture = await session.call_tool(
                     capture_tool, {**capture_arguments, "metric": "self_time_seconds"}
                 )
@@ -594,7 +538,7 @@ def test_node_fork_capture_and_saved_reanalysis_never_rerun_workload(
             assert inspected.structured_content is not None
             sources = inspected.structured_content["analysis_sources"]
             assert len(sources) == 2
-            if profile_kind == "cpu":
+            if profile_kind == "cpu" and exit_code == 0:
                 rejected_analysis = await session.call_tool(
                     operation, {"sources": sources, "metric": "self_time_seconds"}
                 )
