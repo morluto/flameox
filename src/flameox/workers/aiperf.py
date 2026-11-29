@@ -167,7 +167,7 @@ def _handle(request: AIPerfWorkerRequest, job_root: Path) -> AIPerfWorkerResult:
     try:
         with (
             open_verified_worker_input(
-                request.source, verify_on_error=(ValueError,)
+                request.source, verify_on_error=(ValueError, DomainError)
             ) as input_stream,
             temporary.open("xb") as output_stream,
         ):
