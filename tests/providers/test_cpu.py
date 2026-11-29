@@ -985,7 +985,7 @@ def test_sampled_stack_weights_and_edges_conserve_attribution(
             Fraction(
                 weight
                 if unit == "none"
-                else float(weight) * (0.001 if unit == "milliseconds" else 1.0)
+                else float(Fraction(weight) / (1_000 if unit == "milliseconds" else 1))
             ),
         )
         for stack, weight in samples
@@ -1025,3 +1025,46 @@ def test_sampled_stack_weights_and_edges_conserve_attribution(
         )
         for edge in expected_edges
     }
+
+
+@given(ticks=st.integers(1, 10**313), fractional=st.booleans())
+@settings(max_examples=16, deadline=None)
+@example(ticks=1, fractional=False)
+@example(ticks=10**312, fractional=False)
+@example(ticks=10**313, fractional=True)
+def test_speedscope_equivalent_time_units_produce_identical_rank_weights(
+    ticks: int, fractional: bool
+) -> None:
+    from fractions import Fraction
+    from tempfile import TemporaryDirectory
+
+    from flameox.providers.cpu import CpuProfileProvider
+
+    nanoseconds = ticks if fractional else ticks * 1_000
+    microseconds = f"{ticks}e-3" if fractional else str(ticks)
+    document = json.dumps(
+        {
+            "shared": {"frames": [{"name": "a"}, {"name": "z"}]},
+            "profiles": [
+                {"type": "sampled", "samples": [[0]], "unit": "microseconds", "weights": ["MICRO"]},
+                {
+                    "type": "sampled",
+                    "samples": [[1]],
+                    "unit": "nanoseconds",
+                    "weights": [nanoseconds],
+                },
+            ],
+        }
+    )
+    with TemporaryDirectory() as directory:
+        profile = Path(directory) / "profile.json"
+        profile.write_text(document.replace('"MICRO"', microseconds))
+        result = CpuProfileProvider().analyze(
+            "rank_cpu_hotspots", profile, "py-spy", {}, max_rows=2
+        )
+    assert result is not None
+    expected = float(Fraction(nanoseconds, 10**9))
+    assert [(row["function"], row["self_weight"]) for row in result.blocks[1]["rows"]] == [
+        ("a", expected),
+        ("z", expected),
+    ]

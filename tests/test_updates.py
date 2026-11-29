@@ -311,36 +311,67 @@ def test_release_check_rejects_invalid_pypi_metadata(
         latest_release_version()
 
 
+_RELEASE_RESPONSE_BODY = b'{"info":{"name":"flameox","version":"1.2.3"}}'
+
+
 @pytest.mark.parametrize(
-    "wire",
-    [b"", b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n{"info":'],
-    ids=["closed-before-headers", "closed-during-chunk"],
+    ("wire", "complete"),
+    [
+        pytest.param(b"", False, id="closed-before-headers"),
+        pytest.param(
+            b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n{"info":',
+            False,
+            id="closed-during-chunk",
+        ),
+        pytest.param(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + _RELEASE_RESPONSE_BODY,
+            False,
+            id="valid-json-before-declared-end",
+        ),
+        pytest.param(
+            f"HTTP/1.1 200 OK\r\nContent-Length: {len(_RELEASE_RESPONSE_BODY)}\r\n\r\n".encode()
+            + _RELEASE_RESPONSE_BODY,
+            True,
+            id="complete-response",
+        ),
+    ],
 )
-def test_update_reports_interrupted_release_lookup_before_changing_configuration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wire: bytes
+def test_update_requires_complete_http_metadata_before_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wire: bytes, complete: bool
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("no_proxy", "127.0.0.1")
     (config,) = apply_client_setup(plan_client_setup([SetupClient.CURSOR], []))
     original = config.path.read_bytes()
+    monkeypatch.setattr(
+        "flameox.cli.prepare_updated_releases",
+        lambda *_args: pytest.fail("the check reached release preparation"),
+    )
 
-    class InterruptedResponse(BaseHTTPRequestHandler):
+    class UpdateResponse(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             self.wfile.write(wire)
 
-    with HTTPServer(("127.0.0.1", 0), InterruptedResponse) as server, ThreadPoolExecutor() as pool:
+    with HTTPServer(("127.0.0.1", 0), UpdateResponse) as server, ThreadPoolExecutor() as pool:
         server.timeout = 3
         monkeypatch.setattr(
             "flameox.updates.LATEST_RELEASE_URL", f"http://127.0.0.1:{server.server_port}/"
         )
         request = pool.submit(server.handle_request)
-        result = CliRunner().invoke(app, ["update", "--client", "cursor"])
+        command = ["update", "--client", "cursor"]
+        if complete:
+            command += ["--check", "--json"]
+        result = CliRunner().invoke(app, command)
         request.result(timeout=3)
 
-    assert result.exit_code == 2, result.exception
-    message = unstyle(result.output)
-    assert "Could not check the latest Flameox release" in message
-    assert "--version" in message
+    if complete:
+        assert result.exit_code == 0, result.exception
+        assert json.loads(result.stdout)["target_version"] == "1.2.3"
+    else:
+        assert result.exit_code == 2, result.exception
+        message = unstyle(result.output)
+        assert "Could not check the latest Flameox release" in message
+        assert "--version" in message
     assert config.path.read_bytes() == original
 
 
