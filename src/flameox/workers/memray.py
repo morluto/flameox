@@ -90,31 +90,30 @@ class _AggregationState:
     def add(
         self,
         metric: str,
-        raw_frame: tuple[str, str, int],
+        frame: tuple[str, str, int],
         *,
         contribution_bytes: int,
         allocations: int,
         is_leaf: bool,
     ) -> None:
-        frame_id = self.frame_cache.get(raw_frame)
+        frame_id = self.frame_cache.get(frame)
         if frame_id is None:
-            normalized = _normalize_filename(raw_frame[1])
             frame_id = digest_model(
                 {
                     "language": "Python",
-                    "function": raw_frame[0],
-                    "file": normalized,
-                    "line": raw_frame[2],
+                    "function": frame[0],
+                    "file": frame[1],
+                    "line": frame[2],
                 }
             )
             self.frame_batch[frame_id] = {
                 "frame_id": frame_id,
-                "function": raw_frame[0],
-                "file": normalized,
-                "line": raw_frame[2],
+                "function": frame[0],
+                "file": frame[1],
+                "line": frame[2],
             }
             if len(self.frame_cache) < self.limits.max_frames:
-                self.frame_cache[raw_frame] = frame_id
+                self.frame_cache[frame] = frame_id
         self.aggregate_batch.append(
             {
                 "metric": metric,
@@ -292,14 +291,18 @@ def _aggregate(
         if not stack:
             stackless_records += 1
             stackless_bytes += size
+        credited: set[tuple[str, str, int]] = set()
         for index, (function, filename, line) in enumerate(stack):
             if index >= state.limits.max_stack_depth:
                 dropped_stack_frames += 1
                 continue
-            raw_frame = (str(function), str(filename), int(line))
+            frame = (str(function), _normalize_filename(str(filename)), int(line))
+            if frame in credited:
+                continue
+            credited.add(frame)
             state.add(
                 metric,
-                raw_frame,
+                frame,
                 contribution_bytes=size,
                 allocations=allocations,
                 is_leaf=index == 0,

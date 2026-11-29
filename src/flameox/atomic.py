@@ -14,15 +14,14 @@ __all__ = [
 ]
 
 
-def fsync_directory(path: Path) -> None:
+def fsync_directory(path: Path, *, missing_ok: bool = True) -> None:
     """Best-effort fsync of a directory entry for crash durability.
 
     On POSIX this opens the directory read-only and fsyncs it. On platforms
     without ``O_DIRECTORY`` (e.g. Windows) directory fsync is not available
     and the call is a no-op; the file contents themselves are still fsynced
-    by the caller. Only ``FileNotFoundError`` (the directory was removed
-    concurrently) is swallowed; other OS errors propagate so that real
-    failures (permission denied, I/O error) are not silently masked.
+    by the caller. Pass missing_ok=False when a missing directory invalidates
+    publication. Permission and I/O errors propagate in both modes.
     """
     flags = os.O_RDONLY
     if hasattr(os, "O_DIRECTORY"):
@@ -32,7 +31,9 @@ def fsync_directory(path: Path) -> None:
     try:
         descriptor = os.open(path, flags)
     except FileNotFoundError:
-        return
+        if missing_ok:
+            return
+        raise
     try:
         os.fsync(descriptor)
     finally:

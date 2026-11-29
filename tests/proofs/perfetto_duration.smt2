@@ -1,0 +1,36 @@
+; A positive SQLite duration has three 21-bit parts. The slice ID bounds
+; the group size by 2**32, so every raw part sum is at most 2**32 * (B-1).
+(set-logic QF_LIA)
+(define-fun base () Int 2097152)
+(define-fun max-part-sum () Int 9007194959773696)
+(define-fun sql-limit () Int 9223372036854775807)
+(declare-const lo Int)
+(declare-const mid Int)
+(declare-const hi Int)
+(assert (and (<= 0 lo max-part-sum) (<= 0 mid max-part-sum) (<= 0 hi max-part-sum)))
+(define-fun carried-mid () Int (+ mid (div lo base)))
+(define-fun carried-hi () Int (+ hi (div carried-mid base)))
+(define-fun value ((l Int) (m Int) (h Int)) Int (+ l (* m 2097152) (* h 4398046511104)))
+(push)
+(assert (or (> carried-mid sql-limit) (> carried-hi sql-limit)
+    (distinct (value lo mid hi) (value (mod lo base) (mod carried-mid base) carried-hi))))
+(check-sat)
+(pop)
+
+; With low and middle normalized, lexicographic comparison equals comparison
+; of reconstructed integers even when the high part contains an extra carry.
+(declare-const left-low Int)
+(declare-const left-mid Int)
+(declare-const left-high Int)
+(declare-const right-low Int)
+(declare-const right-mid Int)
+(declare-const right-high Int)
+(assert (and (<= 0 left-low) (< left-low base) (<= 0 right-low) (< right-low base)
+             (<= 0 left-mid) (< left-mid base) (<= 0 right-mid) (< right-mid base)))
+(assert (distinct
+  (> (value left-low left-mid left-high) (value right-low right-mid right-high))
+  (or (> left-high right-high)
+      (and (= left-high right-high)
+           (or (> left-mid right-mid)
+               (and (= left-mid right-mid) (> left-low right-low)))))))
+(check-sat)
