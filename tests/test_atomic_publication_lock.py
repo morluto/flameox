@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -88,6 +89,7 @@ def test_windows_publication_lock_propagates_other_open_errors(tmp_path: Path) -
     assert failure.value.errno == 5
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory locks do not create a lock file")
 def test_posix_publication_lock_does_not_create_a_lock_file(tmp_path: Path) -> None:
     with lock_publication_directory(tmp_path):
         assert not publication_lock_path(tmp_path).exists()

@@ -133,7 +133,11 @@ else:
             assert json.loads(retry.stdout) == {"action": "updated"}
         else:
             assert outcome == {"action": "updated"}
-        assert list(first_path.parent.iterdir()) == [first_path]
+        remaining = {path.name for path in first_path.parent.iterdir()} - {first_path.name}
+        if os.name == "nt":
+            assert remaining == {".flameox-publication.lock"}
+        else:
+            assert remaining == set()
 
 
 @pytest.mark.parametrize("client", [SetupClient.CURSOR, SetupClient.CODEX])
