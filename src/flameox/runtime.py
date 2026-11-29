@@ -2926,8 +2926,9 @@ class AnalysisRuntime:
             try:
                 staged = snapshots.enter_context(self._native_snapshot(cached.output, "converted"))
             except RuntimeFailure as error:
-                if error.code != "MISSING_OR_CHANGED_INPUT":
+                if error.code not in {"MISSING_OR_CHANGED_INPUT", "LIMIT_EXCEEDED"}:
                     raise
+                # A pinned cache entry and its copy can need more room than a fresh conversion.
                 self._remove_scratch_artifact(self.scratch_artifacts.pop(key).path)
                 return None
             self.scratch_artifacts.move_to_end(key)

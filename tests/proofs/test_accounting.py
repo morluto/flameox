@@ -28,6 +28,7 @@ import pytest
         ("worker_input_rejection", ["sat", "unsat", "unsat", "sat", "unsat"]),
         ("native_decoder_invocation", ["sat", "sat", "unsat", "unsat", "unsat", "sat"]),
         ("conversion_pagination", ["sat", "sat", "unsat", "unsat", "sat"]),
+        ("conversion_cache_admission", ["sat", "unsat", "unsat"]),
     ],
 )
 def test_model_verdicts_match(problem: str, verdicts: list[str]) -> None:

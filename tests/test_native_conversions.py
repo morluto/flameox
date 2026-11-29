@@ -373,6 +373,47 @@ def test_warm_conversion_rebuilds_a_changed_output(
 
 @pytest.mark.process
 @pytest.mark.skipif(os.name != "posix", reason="Uses a local converter executable")
+@pytest.mark.parametrize("headroom", [-1, 0, 1], ids=["evicted", "exact", "room"])
+@settings(max_examples=4, deadline=None)
+@given(samples=st.integers(100, 180))
+def test_warm_conversion_falls_back_when_snapshot_admission_evicts_it(
+    headroom: int, samples: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        source = root / "perf.data"
+        source.write_bytes(b"native profile")
+        calls = root / "calls"
+        output = " 1 leaf+0x0\n" * samples
+        perf = root / "perf"
+        perf.write_text(
+            f"#!{sys.executable}\n"
+            "from pathlib import Path\n"
+            "import sys\n"
+            f"with Path({str(calls)!r}).open('a') as stream: stream.write('run\\n')\n"
+            f"sys.stdout.write({output!r})\n"
+        )
+        perf.chmod(0o755)
+        patch.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])
+        patch.setattr("flameox.runtime.MAX_SESSION_SCRATCH_BYTES", 2 * len(output) + headroom)
+        limits = RequestLimits(max_rows=1, max_output_bytes=len(output))
+        inputs = [PathSource(path=str(source), format="perf-data")]
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            first = runtime.analyze("rank_cpu_hotspots", inputs, {}, limits=limits)
+            second = runtime.analyze(
+                "rank_cpu_hotspots", inputs, {}, limits=limits.model_copy(update={"max_rows": 2})
+            )
+            assert second["blocks"] == first["blocks"]
+            assert second["blocks"][0]["values"]["sample_count"] == samples
+            assert calls.read_text().splitlines() == ["run"] * (2 if headroom < 0 else 1)
+            assert not list(runtime.scratch.glob("native-input-*"))
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Uses a local converter executable")
 @pytest.mark.parametrize("different_kind", [False, True], ids=["working-directory", "input-kind"])
 @settings(max_examples=4, deadline=None)
 @given(tag=st.text(alphabet="abcdef", min_size=1, max_size=6))
