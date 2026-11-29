@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import subprocess
@@ -13,8 +14,11 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from flameox.execution import ExecutionRequest
 from flameox.providers.aiperf import AIPerfProvider
 from flameox.providers.contracts import ProviderFailure
+from flameox.runtime import AnalysisRuntime
+from flameox.runtime_contracts import PathSource, RuntimeFailure
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.source_files import NativeSource, sha256_file
 from flameox.workers.aiperf_contract import AIPERF_WORKER, AIPerfWorkerRequest, AIPerfWorkerResult
@@ -270,6 +274,82 @@ def test_aiperf_worker_checks_projected_utf8_bytes_before_publication(
             assert exit_code == WorkerExitCode.SUCCESS
             assert isinstance(response, WorkerSucceeded)
             assert (candidate / projection_name).read_bytes() == projected
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@pytest.mark.parametrize("stage", ["open", "publish", "cleanup"])
+@settings(max_examples=3, deadline=None)
+@given(reason=st.sampled_from((errno.EACCES, errno.ENOSPC, errno.EIO)))
+@example(reason=errno.ENOSPC)
+def test_aiperf_projection_io_preserves_the_primary_failure(stage: str, reason: int) -> None:
+    pytest.importorskip("aiperf")
+    raw = json.dumps(_native_record()).encode() + b"\n "
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        source = root / "profile_export.jsonl"
+        source.write_bytes(raw)
+        marker = root / "projection-fault"
+        fault = f"""import os
+from pathlib import Path
+from flameox.workers.aiperf import main
+
+stage = {stage!r}
+original_open, original_replace, original_unlink = Path.open, os.replace, Path.unlink
+
+def fail():
+    Path({str(marker)!r}).touch()
+    raise OSError({reason!r}, "controlled projection failure")
+
+def open_path(path, *args, **kwargs):
+    if path.name == "projection.tmp":
+        fail()
+    return original_open(path, *args, **kwargs)
+
+def replace_path(source, target):
+    if Path(target).name == "projection.jsonl":
+        fail()
+    return original_replace(source, target)
+
+def unlink_path(path, *, missing_ok=False):
+    if path.name == "projection.tmp":
+        fail()
+    return original_unlink(path, missing_ok=missing_ok)
+
+if stage == "open":
+    Path.open = open_path
+elif stage == "publish":
+    os.replace = replace_path
+else:
+    Path.unlink = unlink_path
+raise SystemExit(main())
+"""
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        make_request = runtime.workers._execution_request
+        revision = raw[:-1] + b"\t" if stage == "cleanup" else raw
+
+        def inject(module: str, *args: Any, **kwargs: Any) -> ExecutionRequest:
+            request = make_request(module, *args, **kwargs)
+            assert module == AIPERF_WORKER.module
+            source.write_bytes(revision)
+            return request.model_copy(
+                update={"argv": (request.argv[0], "-c", fault, *request.argv[3:])}
+            )
+
+        try:
+            patch.setattr(runtime.workers, "_execution_request", inject)
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze(
+                    "summarize_inference", [PathSource(path=str(source), format="aiperf")], {}
+                )
+            assert marker.exists()
+            assert failure.value.code == (
+                "MISSING_OR_CHANGED_INPUT" if stage == "cleanup" else "IO_FAILURE"
+            )
+            assert source.read_bytes() == revision
+            assert not list((runtime.scratch / "artifact-workers").iterdir())
+        finally:
+            runtime.close()
 
 
 @pytest.mark.optional

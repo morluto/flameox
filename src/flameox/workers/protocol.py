@@ -46,6 +46,7 @@ class WorkerFailureKind(StrEnum):
     INPUT_UNAVAILABLE = "input_unavailable"
     INPUT_FORMAT_UNSUPPORTED = "input_format_unsupported"
     INPUT_MALFORMED = "input_malformed"
+    IO_FAILURE = "io_failure"
     ROW_OR_OUTPUT_LIMIT = "row_or_output_limit"
     PROVIDER_UNAVAILABLE = "provider_unavailable"
     PROVIDER_INCOMPATIBLE = "provider_incompatible"
@@ -58,6 +59,7 @@ _FAILURE_ERROR_CODES = {
     WorkerFailureKind.INPUT_UNAVAILABLE: ErrorCode.MISSING_OR_CHANGED_INPUT,
     WorkerFailureKind.INPUT_FORMAT_UNSUPPORTED: ErrorCode.UNSUPPORTED_FORMAT,
     WorkerFailureKind.INPUT_MALFORMED: ErrorCode.DECODE_FAILURE,
+    WorkerFailureKind.IO_FAILURE: ErrorCode.IO_FAILURE,
     WorkerFailureKind.ROW_OR_OUTPUT_LIMIT: ErrorCode.LIMIT_EXCEEDED,
     WorkerFailureKind.PROVIDER_UNAVAILABLE: ErrorCode.UNAVAILABLE_CAPABILITY,
     WorkerFailureKind.PROVIDER_INCOMPATIBLE: ErrorCode.UNSUPPORTED_FORMAT,
@@ -228,6 +230,8 @@ def _failure_kind(code: ErrorCode) -> WorkerFailureKind:
         return WorkerFailureKind.INVALID_REQUEST
     if code is ErrorCode.MISSING_OR_CHANGED_INPUT:
         return WorkerFailureKind.INPUT_UNAVAILABLE
+    if code is ErrorCode.IO_FAILURE:
+        return WorkerFailureKind.IO_FAILURE
     if code is ErrorCode.UNSUPPORTED_FORMAT:
         return WorkerFailureKind.PROVIDER_INCOMPATIBLE
     if code is ErrorCode.INTERNAL_FAILURE:

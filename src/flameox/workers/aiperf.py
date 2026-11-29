@@ -6,6 +6,7 @@ import json
 import math
 import os
 import sys
+from contextlib import suppress
 from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, cast
@@ -200,8 +201,14 @@ def _handle(request: AIPerfWorkerRequest, job_root: Path) -> AIPerfWorkerResult:
                 line_index += 1
             truncated = row_count == request.max_rows and _has_unprojected_records(input_stream)
         os.replace(temporary, output)
+    except OSError as error:
+        raise DomainError(
+            ErrorCode.IO_FAILURE, "Could not publish the AIPerf projection."
+        ) from error
     finally:
-        temporary.unlink(missing_ok=True)
+        # The harness owns final job cleanup. Keep the operation's original failure.
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
     result = AIPerfWorkerResult(
         output=WorkerOutputFile(
             role="request_projection",
@@ -224,7 +231,7 @@ def main() -> int:
             handler=_handle,
             invalid_failure=WorkerFailureKind.INPUT_MALFORMED,
             invalid_message="The AIPerf export violates its native record schema",
-            caught=(OSError, ValueError),
+            caught=(ValueError,),
         )
     )
 
