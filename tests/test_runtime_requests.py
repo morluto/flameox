@@ -11,10 +11,13 @@ from typing import Any
 import anyio
 import psutil
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from flameox.command_binding import ExecutableResolver
 from flameox.executable_models import ResolvedExecutable
 from flameox.execution import ExecutionRequest
+from flameox.providers.environment import SetupFailure
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import CaptureTarget, PathSource, RuntimeFailure
 
@@ -46,6 +49,9 @@ async def test_closing_runtime_cannot_start_new_requests(
     with pytest.raises(RuntimeFailure) as callback:
         await runtime.run_in_request(marker.touch)
     assert callback.value.code == "SESSION_CLOSED"
+    with pytest.raises(RuntimeFailure) as preparation:
+        await runtime.dependencies.prepare(["xctrace"])
+    assert preparation.value.code == "SESSION_CLOSED"
     with pytest.raises(RuntimeFailure) as capture:
         await runtime.capture_and_analyze(
             CaptureTarget(
@@ -70,6 +76,59 @@ async def test_closing_runtime_cannot_start_new_requests(
         assert failure.value.code == "SESSION_CLOSED"
     runtime.close()
     assert not runtime.scratch.exists()
+
+
+@pytest.mark.anyio
+@given(outcomes=st.lists(st.sampled_from(["cancel", "finish", "fail"]), min_size=1, max_size=5))
+@example(outcomes=["cancel", "fail", "finish"])
+@settings(max_examples=12, deadline=None)
+async def test_preparations_hold_scratch_until_the_last_request_settles(
+    outcomes: list[str],
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        binding = ExecutableResolver().require_host_tool(sys.executable)
+        entered = [anyio.Event() for _ in outcomes]
+        release = [anyio.Event() for _ in outcomes]
+        starts = iter(range(len(outcomes)))
+
+        async def probe(_timeout: int) -> tuple[ResolvedExecutable, list[str]]:
+            index = next(starts)
+            entered[index].set()
+            await release[index].wait()
+            if outcomes[index] == "fail":
+                raise SetupFailure("version probe failed")
+            return binding, []
+
+        patch.setattr(runtime.dependencies, "_prepare_py_spy", probe)
+        tasks = []
+        try:
+            for ready in entered:
+                tasks.append(asyncio.create_task(runtime.dependencies.prepare(["py-spy"])))
+                with anyio.fail_after(5):
+                    await ready.wait()
+            for task, gate, outcome in zip(tasks, release, outcomes, strict=True):
+                with pytest.raises(RuntimeFailure) as busy:
+                    runtime.close()
+                assert busy.value.code == "SESSION_BUSY"
+                assert await runtime.run_in_request(runtime.scratch.is_dir)
+                if outcome == "cancel":
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                else:
+                    gate.set()
+                    if outcome == "fail":
+                        with pytest.raises(SetupFailure, match="version probe failed"):
+                            await task
+                    else:
+                        await task
+        finally:
+            for gate in release:
+                gate.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            runtime.close()
+        assert not runtime.scratch.exists()
 
 
 @pytest.mark.integration
