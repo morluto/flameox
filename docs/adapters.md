@@ -128,7 +128,8 @@ population, truncation flags, and nullable millisecond timings. A missing measur
 truncated timing vector leaves its mean unavailable and coverage incomplete.
 Native timing values retain producer order, including positive-infinity sentinels;
 they are not averaged as repeated samples. The best configuration is derived
-using Triton's lexicographic comparison. Native caches do not prove cache hits,
+using Triton's lexicographic comparison. The selected native candidate index distinguishes
+rows with the same configuration digest. Native caches do not prove cache hits,
 device identity, semantic correctness, or representative performance improvement.
 
 The `inspect_triton_autotune` capture request uses Triton 3.7 in the declared workload interpreter.
@@ -217,6 +218,9 @@ empty arrays, so full argument shapes and scalar positions require the native tr
 With `unavailable`, Perfetto exposes no shape values. This includes both absent arguments
 and arrays made up entirely of empty arrays.
 
+Perfetto call graphs rank edges by the exact sum of child-slice nanoseconds before paging.
+Totals above JSON's safe-integer range use decimal strings.
+
 Perfetto slice rows preserve native `correlation_id` and `external_id` independently as text.
 Kineto can export a CUDA correlation ID and the ID of a linked CPU activity on the same slice.
 An absent ID or disagreement between spellings of the same ID yields null for that field.
@@ -253,7 +257,8 @@ ambiguous. These label-only inputs lack native type information for matching typ
 
 Numeric aggregation requires compatible semantic units. Providers normalize convertible units to
 one declared output unit before pooling and reject incompatible dimensions; for example, seconds
-and nanoseconds may become seconds, while bytes and elapsed time cannot share a CPU-hotspot total.
+and nanoseconds may become seconds, while bytes and elapsed time cannot share a CPU-hotspot total. Sampled time profiles require native weights for each stack.
+Count-only profiles may omit weights and then contribute one count per stack.
 Speedscope sample counts written with integral decimal or exponent notation retain their integer precision during aggregation.
 Fractional sampled weights are accumulated without intermediate rounding. Reordering samples
 therefore preserves frame and caller-edge totals.

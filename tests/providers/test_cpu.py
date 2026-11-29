@@ -373,6 +373,67 @@ def test_speedscope_rejects_incompatible_or_unsupported_units(
     assert failure.value.code == "UNSUPPORTED_FORMAT"
 
 
+@pytest.mark.parametrize("operation", ["rank_cpu_hotspots", "inspect_cpu_callers"])
+@given(
+    unit=st.sampled_from(["none", "seconds", "milliseconds", "microseconds", "nanoseconds"]),
+    count=st.integers(1, 7),
+    supply_weights=st.booleans(),
+    explicit_null=st.booleans(),
+)
+@example(unit="seconds", count=2, supply_weights=False, explicit_null=False)
+@example(unit="nanoseconds", count=2, supply_weights=False, explicit_null=True)
+@settings(max_examples=12, deadline=None)
+def test_speedscope_only_defaults_weights_for_sample_counts(
+    operation: str, unit: str, count: int, supply_weights: bool, explicit_null: bool
+) -> None:
+    from tempfile import TemporaryDirectory
+
+    profile: dict[str, object] = {"type": "sampled", "unit": unit, "samples": [[0, 1]] * count}
+    if supply_weights:
+        profile["weights"] = [2] * count
+    elif explicit_null:
+        profile["weights"] = None
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "speedscope.json"
+        artifact.write_text(
+            json.dumps(
+                {
+                    "shared": {
+                        "frames": [{"name": "caller", "line": True}, {"name": "callee", "line": 24}]
+                    },
+                    "profiles": [profile],
+                }
+            )
+        )
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            sources = [PathSource(path=str(artifact), format="py-spy")]
+            if not supply_weights and unit != "none":
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, sources, {})
+                assert failure.value.code == "DECODE_FAILURE"
+                return
+            result = runtime.analyze(operation, sources, {})
+        finally:
+            runtime.close()
+    scale = {"milliseconds": 1e-3, "microseconds": 1e-6, "nanoseconds": 1e-9}.get(unit, 1)
+    rows = result["blocks"][1]["rows"]
+    candidate = (
+        rows[0]
+        if operation == "inspect_cpu_callers"
+        else next(row for row in rows if row["function"] == "callee")
+    )
+    field = "weight" if operation == "inspect_cpu_callers" else "self_weight"
+    assert candidate[field] == pytest.approx(count * (2 if supply_weights else 1) * scale)
+    if operation == "inspect_cpu_callers":
+        assert candidate["caller_line"] is None
+        assert candidate["callee_line"] == 24
+    else:
+        assert candidate["line"] == 24
+        assert any(row["function"] == "caller" and row["line"] is None for row in rows)
+
+
 def test_speedscope_rejects_a_weight_that_cannot_be_represented(tmp_path: Path) -> None:
     profile = tmp_path / "overflow.speedscope.json"
     profile.write_text(

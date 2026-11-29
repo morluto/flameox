@@ -74,6 +74,10 @@ class CpuProfileProvider:
             if weights is not None and len(weights) != len(samples):
                 raise ProviderFailure("DECODE_FAILURE", "Speedscope weights do not match samples")
             weight_unit, weight_scale = _speedscope_weight_unit(profile.get("unit", "none"))
+            if weights is None and weight_scale is not None and samples:
+                raise ProviderFailure(
+                    "DECODE_FAILURE", "Time-weighted Speedscope samples require explicit weights"
+                )
             weight_units.add(weight_unit)
             if len(weight_units) > 1:
                 raise ProviderFailure(
@@ -262,8 +266,8 @@ def _frame(value: object, index: int) -> dict[str, Any]:
         "frame_index": index,
         "function": name,
         "file": frame.get("file") if isinstance(frame.get("file"), str) else None,
-        "line": frame.get("line") if isinstance(frame.get("line"), int) else None,
-        "column": frame.get("col") if isinstance(frame.get("col"), int) else None,
+        "line": frame.get("line") if type(frame.get("line")) is int else None,
+        "column": frame.get("col") if type(frame.get("col")) is int else None,
     }
 
 
