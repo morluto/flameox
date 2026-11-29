@@ -482,7 +482,7 @@ def test_warm_conversion_rebuilds_a_changed_output(
 @pytest.mark.parametrize("headroom", [-1, 0, 1], ids=["evicted", "exact", "room"])
 @settings(max_examples=4, deadline=None)
 @given(samples=st.integers(100, 180))
-def test_warm_conversion_falls_back_when_snapshot_admission_evicts_it(
+def test_warm_conversion_reuses_output_when_a_private_copy_cannot_fit(
     headroom: int, samples: int
 ) -> None:
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
@@ -512,10 +512,62 @@ def test_warm_conversion_falls_back_when_snapshot_admission_evicts_it(
             )
             assert second["blocks"] == first["blocks"]
             assert second["blocks"][0]["values"]["sample_count"] == samples
-            assert calls.read_text().splitlines() == ["run"] * (2 if headroom < 0 else 1)
+            assert calls.read_text().splitlines() == ["run"]
             assert not list(runtime.scratch.glob("native-input-*"))
         finally:
             runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Uses a local converter executable")
+def test_fresh_nsight_export_fits_when_a_second_copy_would_exceed_the_file_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    file_ceiling = 24
+    export_files = 16
+    monkeypatch.setattr("flameox.runtime.MAX_SESSION_SCRATCH_FILES", file_ceiling)
+    calls = tmp_path / "calls"
+    fixture = tmp_path / "sample.parquet"
+    pq.write_table(pa.table({"name": ["work"], "duration": [42]}), fixture)
+    executable = tmp_path / "nsys"
+    executable.write_text(
+        "\n".join(
+            [
+                f"#!{sys.executable}",
+                "import shutil, sys",
+                "from pathlib import Path",
+                f"with Path({str(calls)!r}).open('a') as stream: stream.write('run\\n')",
+                (
+                    "output = Path(sys.argv[sys.argv.index('--output') + 1])"
+                    ".with_suffix('.parquetdir')"
+                ),
+                "output.mkdir()",
+                f"shutil.copyfile({str(fixture)!r}, output / 'CUDA_GPU_KERN_SUM.parquet')",
+                f"for index in range(1, {export_files}):",
+                "    source = output / 'CUDA_GPU_KERN_SUM.parquet'",
+                "    (output / f'part-{index}.parquet').write_bytes(source.read_bytes())",
+            ]
+        )
+        + "\n"
+    )
+    executable.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    native = tmp_path / "native"
+    native.write_bytes(b"native artifact")
+    source = PathSource(path=str(native), format="nsys-rep")
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        first = runtime.analyze("summarize_trace", [source], {}, limits=RequestLimits(max_rows=1))
+        second = runtime.analyze("summarize_trace", [source], {}, limits=RequestLimits(max_rows=2))
+        assert first["blocks"][1]["rows"][0]["name"] == "work"
+        assert second["blocks"][1]["rows"][0]["name"] == "work"
+        assert calls.read_text().splitlines() == ["run"]
+        assert not list(runtime.scratch.glob("native-input-*"))
+        regular = [path for path in runtime.scratch.rglob("*") if path.is_file()]
+        assert len(regular) <= file_ceiling
+        assert len(list((runtime.scratch / "conversions").rglob("*.parquet"))) == export_files
+    finally:
+        runtime.close()
 
 
 @pytest.mark.process

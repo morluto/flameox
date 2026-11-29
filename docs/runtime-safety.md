@@ -159,9 +159,11 @@ bytes. Continuation pages reuse the same immutable bounded projection, while eve
 binds the projection to the Flameox implementation and any external decoder executable digest, and
 resolves and hashes its sources before and after analysis. Cached perf, xctrace, and Nsight
 conversions are reused only when the decoder’s timeout, RSS, and output ceilings match.
-Page size changes can reuse the conversion. If the cached output and
-its private copy cannot fit together, the runtime evicts the output and applies normal scratch
-admission to a fresh conversion. Filesystem failures while preparing or verifying a private
+Page size changes can reuse the conversion. Fresh converter output is
+admitted and read in place, then retained as the cached output, so a multi-file export that
+fills more than half of the session file ceiling still fits. If the cached output and its
+private copy cannot fit together, the runtime reads the cached output in place and verifies it
+was not modified. Filesystem failures while preparing or verifying a private
 converter input report `IO_FAILURE`.
 Each V8 profile pass verifies the length and digest of the bytes it reads. The pstats and
 Compute Sanitizer workers also verify the admitted input before returning a successful result.

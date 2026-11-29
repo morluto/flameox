@@ -2902,6 +2902,32 @@ class AnalysisRuntime:
         source = sources[0]
         return self.cpu_profiles.analyze(operation, source, arguments, max_rows=max_rows)
 
+    def _ensure_native_source_unchanged(
+        self, source: NativeSource, path: Path | None = None
+    ) -> None:
+        staged = source.path if path is None else path
+        admitted_members = source.directory_members
+        input_files = 1 if admitted_members is None else len(admitted_members)
+        try:
+            digest, size, members = hash_path_members(
+                staged, max_bytes=source.size_bytes, max_files=input_files
+            )
+        except (DirectoryReadFailure, OSError) as error:
+            raise RuntimeFailure(
+                "IO_FAILURE", "Could not verify the private native input."
+            ) from error
+        except RuntimeFailure as error:
+            raise RuntimeFailure(
+                "DECODE_FAILURE", "Reader modified its private native input."
+            ) from error
+        unchanged = (
+            members is None and digest == source.sha256
+            if admitted_members is None
+            else members is not None and set(members) == set(admitted_members)
+        )
+        if not unchanged or size != source.size_bytes:
+            raise RuntimeFailure("DECODE_FAILURE", "Reader modified its private native input.")
+
     @contextmanager
     def _native_snapshot(
         self, source: NativeSource, input_name: str, *, output_bytes: int = 0
@@ -2932,25 +2958,7 @@ class AnalysisRuntime:
                     "IO_FAILURE", "Could not stage the admitted native input."
                 ) from error
             yield staged
-            try:
-                digest, size, members = hash_path_members(
-                    staged, max_bytes=source.size_bytes, max_files=input_files
-                )
-            except (DirectoryReadFailure, OSError) as error:
-                raise RuntimeFailure(
-                    "IO_FAILURE", "Could not verify the private native input."
-                ) from error
-            except RuntimeFailure as error:
-                raise RuntimeFailure(
-                    "DECODE_FAILURE", "Reader modified its private native input."
-                ) from error
-            unchanged = (
-                members is None and digest == source.sha256
-                if admitted_members is None
-                else members is not None and set(members) == set(admitted_members)
-            )
-            if not unchanged or size != source.size_bytes:
-                raise RuntimeFailure("DECODE_FAILURE", "Reader modified its private native input.")
+            self._ensure_native_source_unchanged(source, staged)
 
     def _conversion_resource_policy(self, root: Path, limits: RequestLimits) -> ResourcePolicy:
         file_budget = MAX_SESSION_SCRATCH_FILES - self._scratch_commitment().file_count
@@ -2976,11 +2984,21 @@ class AnalysisRuntime:
             try:
                 staged = snapshots.enter_context(self._native_snapshot(cached.output, "converted"))
             except RuntimeFailure as error:
-                if error.code not in {"MISSING_OR_CHANGED_INPUT", "LIMIT_EXCEEDED"}:
+                if error.code == "MISSING_OR_CHANGED_INPUT":
+                    self._remove_scratch_artifact(self.scratch_artifacts.pop(key).path)
+                    return None
+                if error.code != "LIMIT_EXCEEDED":
                     raise
-                # A pinned cache entry and its copy can need more room than a fresh conversion.
-                self._remove_scratch_artifact(self.scratch_artifacts.pop(key).path)
-                return None
+                # A pinned cache entry and its copy can exceed the file ceiling.
+                # Read the owned output in place rather than evicting a still-valid export.
+                result = project(cached.output.path)
+                try:
+                    self._ensure_native_source_unchanged(cached.output)
+                except RuntimeFailure:
+                    self._remove_scratch_artifact(self.scratch_artifacts.pop(key).path)
+                    raise
+                self.scratch_artifacts.move_to_end(key)
+                return result
             self.scratch_artifacts.move_to_end(key)
             return project(staged)
 
@@ -3137,8 +3155,10 @@ class AnalysisRuntime:
                 "converted",
                 directory_members=members,
             )
-            with self._native_snapshot(converted, "converted") as snapshot:
-                result = project(snapshot)
+            # Fresh output is already session-owned; a second full copy can exceed
+            # the file ceiling when a multi-file export fills more than half of it.
+            result = project(output)
+            self._ensure_native_source_unchanged(converted)
             self._retain_conversion(key, conversion_root, converted)
             return result
         except BaseException:
