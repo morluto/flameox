@@ -135,3 +135,38 @@ def test_worker_accepts_request_up_to_byte_bound(
         assert code == 0
         result = TYPED_WORKER_RESPONSE.validate_json(response.read_bytes())
         assert isinstance(result, WorkerSucceeded) and result.payload == 1
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("contents", [b"original", b"modified", b"longer-than-original"])
+def test_worker_success_requires_the_staged_input_to_remain_identical(
+    tmp_path: Path,
+    contents: bytes,
+) -> None:
+    from flameox.runtime_errors import DomainError, ErrorCode
+    from flameox.source_files import NativeSource, sha256_file
+    from flameox.workers.protocol import WORKER_NATIVE_INPUT
+
+    path = tmp_path / "caller-data"
+    path.write_bytes(b"original")
+    digest, size = sha256_file(path)
+    source = NativeSource(path, digest, size, "coverage", None, "input")
+    (tmp_path / "lifecycle_worker.py").write_text(
+        "import json, pathlib, sys\n"
+        "request = pathlib.Path(sys.argv[2])\n"
+        f"staged = request.parent / {WORKER_NATIVE_INPUT!r}\n"
+        "staged.chmod(0o600)\n"
+        f"staged.write_bytes({contents!r})\n"
+        "response = json.loads(request.read_text())\n"
+        "response['kind'] = 'success'\n"
+        "pathlib.Path(sys.argv[4]).write_text(json.dumps(response))\n"
+    )
+    harness = IsolatedWorkerHarness(WorkerRuntimeConfig(tmp_path, tmp_path, tmp_path))
+    if contents == b"original":
+        assert harness.run_typed_sync(worker_definition(), 1, native_input=source) == 1
+    else:
+        with pytest.raises(DomainError) as failure:
+            harness.run_typed_sync(worker_definition(), 1, native_input=source)
+        assert failure.value.code is ErrorCode.DECODE_FAILURE
+    assert path.read_bytes() == b"original"
+    assert not list((tmp_path / "artifact-workers").iterdir())
