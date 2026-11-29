@@ -235,6 +235,11 @@ In-process collectors, including coverage.py, PyTorch, and
 Memray, must be installed in the declared workload interpreter; capture probes
 that interpreter before execution and never substitutes Flameox's interpreter.
 
+With the PyTorch profiler SDK, call `session.step()` after each scheduled workload step.
+Closing the context early can flush a partial native trace. Flameox retains that trace for
+inspection and reports an incomplete schedule as a workload failure. Selecting only
+`cuda_if_available` records CPU activity when CUDA is unavailable.
+
 Pyperf command capture preserves multiline typed argv through a metadata-safe launcher because
 pyperf rejects newline characters in its display metadata. The launcher executes the original argv
 without shell parsing, but its startup is included in each command measurement; exact Flameox
