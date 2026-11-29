@@ -128,7 +128,6 @@ from flameox.source_files import (
     NativeMember,
     NativeSource,
     copy_verified_file,
-    hash_path,
     hash_path_members,
     sha256_file,
     verify_source_identity,

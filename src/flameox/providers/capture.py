@@ -30,7 +30,7 @@ from flameox.runtime_contracts import (
     TorchProfilerCaptureArguments,
     XctraceCaptureArguments,
 )
-from flameox.source_files import NativeSource, directory_files, hash_path, hash_path_members
+from flameox.source_files import NativeSource, directory_files, hash_path_members
 
 
 @dataclass(frozen=True, slots=True)
@@ -550,7 +550,9 @@ def resolve_capture_artifacts(
                     format_name,
                     provider_id,
                     f"{role}/{member.name}" if profiles else role,
-                    directory_file_count=None if directory_members is None else len(directory_members),
+                    directory_file_count=(
+                        None if directory_members is None else len(directory_members)
+                    ),
                     directory_members=directory_members,
                 )
             )
