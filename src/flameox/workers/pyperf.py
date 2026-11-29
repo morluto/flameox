@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import gzip
 import io
-import sys
+import math
 import zlib
 from contextlib import ExitStack
+from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, cast
@@ -12,19 +13,73 @@ from typing import Any, cast
 import pyperf
 from pydantic import JsonValue
 
+from flameox.benchmark_samples import BenchmarkSampleSum
 from flameox.filesystem import open_binary
+from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.workers.protocol import WorkerApplication, WorkerFailureKind, run_typed_worker
 from flameox.workers.pyperf_contract import PYPERF_WORKER, PyperfWorkerRequest, PyperfWorkerResult
 
 
-def _normalized_value(value: float, unit: str) -> tuple[int | None, float | None, str]:
+def _normalized_value(value: int | float, unit: str) -> tuple[int | float, str]:
+    if isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):
+        raise ValueError("pyperf measurements must be finite numbers")
     if unit == "second":
-        return round(value * 1_000_000_000), None, "ns"
-    if unit == "byte":
-        return round(value), None, "bytes"
-    if unit == "integer":
-        return round(value), None, "count"
-    return None, float(value), unit
+        nanoseconds = value * 1_000_000_000
+        if isinstance(nanoseconds, float) and not math.isfinite(nanoseconds):
+            raise DomainError(
+                ErrorCode.LIMIT_EXCEEDED, "pyperf duration exceeds the finite nanosecond range"
+            )
+        return round(nanoseconds), "ns"
+    if unit in {"byte", "integer"}:
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        return value, "bytes" if unit == "byte" else "count"
+    return value, unit
+
+
+def _sample_row(
+    name: str, unit: str, value: int | float, run: int, index: int, loops: int, *, warmup: bool
+) -> dict[str, Any]:
+    return {
+        "benchmark": name,
+        "unit": unit,
+        "value_int": value if isinstance(value, int) else None,
+        "value_float": value if isinstance(value, float) else None,
+        "worker_run_index": run,
+        "value_index": index,
+        "loop_count": loops,
+        "is_warmup": warmup,
+    }
+
+
+@dataclass(slots=True)
+class _Series:
+    total: BenchmarkSampleSum = field(default_factory=BenchmarkSampleSum)
+    count: int = 0
+    positive_count: int = 0
+    input_dimension: str | None = None
+
+    def add(self, value: int | float) -> None:
+        self.total.add(value)
+        self.count += 1
+        self.positive_count += int(value > 0)
+
+    def row(self, name: str, unit: str, loops: int, axis: str | None) -> dict[str, Any]:
+        total = self.total.total()
+        row: dict[str, Any] = {
+            "benchmark": name,
+            "unit": unit,
+            "loop_count": loops,
+            "is_warmup": False,
+            "sample_sum": total.numerator,
+            "sample_count": self.count,
+            "positive_sample_count": self.positive_count,
+        }
+        if total.denominator != 1:
+            row["sample_sum_denominator"] = total.denominator
+        if self.input_dimension is not None and axis is not None:
+            row["dimensions"] = {self.input_dimension: axis}
+        return row
 
 
 def _handle(request: PyperfWorkerRequest, _job_root: Path) -> PyperfWorkerResult:
@@ -39,7 +94,7 @@ def _handle(request: PyperfWorkerRequest, _job_root: Path) -> PyperfWorkerResult
         text = inputs.enter_context(io.TextIOWrapper(stream, encoding="utf-8"))
         suite = pyperf.BenchmarkSuite.load(text)
     rows: list[dict[str, Any]] = []
-    series_rows: dict[tuple[str, str, int, str | None], dict[str, Any]] = {}
+    series_rows: dict[tuple[str, str, int, str | None], _Series] = {}
     series_truncated = False
     measurement_count = 0
     warmup_count = 0
@@ -50,18 +105,17 @@ def _handle(request: PyperfWorkerRequest, _job_root: Path) -> PyperfWorkerResult
             for value_index, (loops, value) in enumerate(run.warmups):
                 warmup_count += 1
                 if request.projection == "samples" and len(rows) < request.max_rows:
-                    value_int, value_float, normalized_unit = _normalized_value(value, unit)
+                    normalized_value, normalized_unit = _normalized_value(value, unit)
                     rows.append(
-                        {
-                            "benchmark": benchmark_name,
-                            "unit": normalized_unit,
-                            "value_int": value_int,
-                            "value_float": value_float,
-                            "worker_run_index": run_index,
-                            "value_index": value_index,
-                            "loop_count": loops,
-                            "is_warmup": True,
-                        }
+                        _sample_row(
+                            benchmark_name,
+                            normalized_unit,
+                            normalized_value,
+                            run_index,
+                            value_index,
+                            loops,
+                            warmup=True,
+                        )
                     )
             loops = run.get_loops()
             axis = None
@@ -71,9 +125,7 @@ def _handle(request: PyperfWorkerRequest, _job_root: Path) -> PyperfWorkerResult
                     axis = str(coordinate)
             for value_index, value in enumerate(run.values):
                 measurement_count += 1
-                value_int, value_float, normalized_unit = _normalized_value(value, unit)
-                normalized_value = value_int if value_int is not None else value_float
-                assert normalized_value is not None
+                normalized_value, normalized_unit = _normalized_value(value, unit)
                 if request.projection == "series":
                     if request.metric in {None, benchmark_name}:
                         key = (benchmark_name, normalized_unit, loops, axis)
@@ -82,48 +134,26 @@ def _handle(request: PyperfWorkerRequest, _job_root: Path) -> PyperfWorkerResult
                             if len(series_rows) >= request.max_rows:
                                 series_truncated = True
                                 continue
-                            aggregate = {
-                                "benchmark": benchmark_name,
-                                "unit": normalized_unit,
-                                "value_int": None,
-                                "value_float": None,
-                                "loop_count": loops,
-                                "is_warmup": False,
-                                "sample_sum": 0,
-                                "sample_sum_overflow": False,
-                                "sample_count": 0,
-                                "positive_sample_sum": 0,
-                                "positive_sample_count": 0,
-                            }
-                            if request.input_dimension is not None and axis is not None:
-                                aggregate["dimensions"] = {request.input_dimension: axis}
-                            series_rows[key] = aggregate
-                        aggregate["sample_sum"] += normalized_value
-                        total = aggregate["sample_sum"]
-                        aggregate["sample_sum_overflow"] = (
-                            not -sys.float_info.max <= total <= sys.float_info.max
-                        )
-                        aggregate["sample_count"] += 1
-                        if normalized_value > 0:
-                            aggregate["positive_sample_sum"] += normalized_value
-                            aggregate["positive_sample_count"] += 1
+                            aggregate = series_rows[key] = _Series(
+                                input_dimension=request.input_dimension
+                            )
+                        aggregate.add(normalized_value)
                     continue
                 if len(rows) < request.max_rows:
                     rows.append(
-                        {
-                            "benchmark": benchmark_name,
-                            "unit": normalized_unit,
-                            "value_int": value_int,
-                            "value_float": value_float,
-                            "worker_run_index": run_index,
-                            "value_index": value_index,
-                            "loop_count": loops,
-                            "is_warmup": False,
-                        }
+                        _sample_row(
+                            benchmark_name,
+                            normalized_unit,
+                            normalized_value,
+                            run_index,
+                            value_index,
+                            loops,
+                            warmup=False,
+                        )
                     )
     observed = measurement_count + warmup_count
     if request.projection == "series":
-        rows = list(series_rows.values())
+        rows = [series.row(*key) for key, series in series_rows.items()]
         truncated = series_truncated
     else:
         truncated = observed > len(rows)
