@@ -20,7 +20,7 @@ from tomlkit.exceptions import TOMLKitError
 from tomlkit.items import InlineTable
 
 from flameox import __version__
-from flameox.atomic import atomic_write_text
+from flameox.atomic import PublicationBusy, atomic_write_text, lock_publication_directory
 from flameox.canonical import unique_json_object
 from flameox.client_json import update_mcp_entry
 from flameox.command_binding import ExecutableResolver
@@ -717,6 +717,27 @@ def _verify_client_original(plan: ClientSetupPlan) -> None:
         )
 
 
+def _publish_client_configuration(plan: ClientSetupPlan) -> None:
+    destination = plan.location.destination
+    try:
+        with lock_publication_directory(destination.parent):
+            atomic_write_text(
+                destination,
+                plan.content,
+                replace_existing=plan.original is not None,
+                before_publish=partial(_verify_client_original, plan),
+            )
+    except PublicationBusy as error:
+        raise SetupFailure(
+            f"Another Flameox command is publishing in the configuration directory for "
+            f"{plan.path}. Retry after it finishes."
+        ) from error
+    except FileExistsError as error:
+        raise SetupFailure(
+            f"{plan.client.display_name} configuration changed during setup: {plan.path}"
+        ) from error
+
+
 def apply_client_setup(plans: list[ClientSetupPlan]) -> list[ClientSetupResult]:
     writes = client_configuration_writes(plans)
     # Detect edits made during preparation before publishing the first client.
@@ -724,22 +745,7 @@ def apply_client_setup(plans: list[ClientSetupPlan]) -> list[ClientSetupResult]:
         _verify_client_original(plan)
     for index, plan in enumerate(writes):
         try:
-            verify = partial(_verify_client_original, plan)
-            if plan.original is None:
-                try:
-                    atomic_write_text(
-                        plan.location.destination,
-                        plan.content,
-                        replace_existing=False,
-                        before_publish=verify,
-                    )
-                except FileExistsError as error:
-                    raise SetupFailure(
-                        f"{plan.client.display_name} configuration changed during setup: "
-                        f"{plan.path}"
-                    ) from error
-            else:
-                atomic_write_text(plan.location.destination, plan.content, before_publish=verify)
+            _publish_client_configuration(plan)
         except SetupFailure as error:
             if index:
                 raise SetupFailure(

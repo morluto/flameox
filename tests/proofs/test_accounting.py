@@ -25,6 +25,7 @@ import pytest
         ("worker_output_budget", ["unsat"] * 5),
         ("client_config_creation", ["sat", "unsat", "unsat", "unsat", "sat"]),
         ("client_config_selection", ["sat", "unsat", "unsat"]),
+        ("cooperating_publication", ["sat", "unsat", "sat"]),
     ],
 )
 def test_model_verdicts_match(problem: str, verdicts: list[str]) -> None:

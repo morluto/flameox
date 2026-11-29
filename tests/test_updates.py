@@ -548,10 +548,14 @@ def test_update_reports_partial_publication_if_later_file_write_fails(
         "flameox.cli.latest_release_version", lambda: pytest.fail("explicit release contacted PyPI")
     )
 
-    def fail_codex(path: Path, content: str, *, before_publish: Callable[[], None]) -> None:
+    def fail_codex(
+        path: Path, content: str, *, replace_existing: bool, before_publish: Callable[[], None]
+    ) -> None:
         if path == plans[-1].path:
             raise OSError("disk write failed")
-        atomic_write_text(path, content, before_publish=before_publish)
+        atomic_write_text(
+            path, content, replace_existing=replace_existing, before_publish=before_publish
+        )
 
     monkeypatch.setattr("flameox.setup.atomic_write_text", fail_codex)
     result = CliRunner().invoke(app, ["update", "--version", "9.8.7"])

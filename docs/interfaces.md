@@ -443,7 +443,10 @@ a list of extra names. Release discovery, collector receipts, and tool catalogs 
 JSON object members. The catalog must contain at least one tool, and every entry must have a
 nonempty name. Setup checks the original configuration bytes again after staging the replacement.
 A plan for an absent file publishes only while that path remains absent, preserving a configuration
-created by another writer. Setup and update share the broker execution boundary, including
+created by another writer. Setup and update serialize cooperating commands in each client
+directory on the same host. A concurrent command reports the busy directory and can retry with a
+fresh plan. Release preparation and dry runs take place before acquiring the publication lock.
+Setup and update share the broker execution boundary, including
 output limits and descendant cleanup. System and
 vendor providers receive external installation guidance. Setup does not create a persistent global
 tool, durable operation, project state, or MCP setup endpoint. Other CLI commands use the same

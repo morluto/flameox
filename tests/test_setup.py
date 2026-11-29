@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -23,6 +24,110 @@ from flameox.setup import (
     plan_client_setup,
     read_client_installations,
 )
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("shared_directory", [False, True], ids=["independent", "contended"])
+@settings(max_examples=3, deadline=None)
+@given(second_operation=st.sampled_from(["setup", "update"]))
+def test_configuration_publication_serializes_cooperating_processes(
+    shared_directory: bool, second_operation: str
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        first_home = root / "first"
+        second_home = first_home if shared_directory else root / "second"
+        for home in {first_home, second_home}:
+            apply_client_setup(plan_client_setup([SetupClient.CURSOR], [], home=home))
+        first_path = SetupClient.CURSOR.config_path(first_home)
+        original = first_path.read_bytes()
+        ready = root / "ready"
+        release = root / "release"
+        publisher = """
+import json, os, sys, time
+from pathlib import Path
+from flameox.providers.environment import SetupFailure
+from flameox.setup import (
+    SetupClient, apply_client_setup, plan_client_setup, read_client_installations,
+)
+
+operation, home, ready, release = sys.argv[1:]
+home, ready, release = map(Path, (home, ready, release))
+client = SetupClient.CURSOR
+if operation == 'paused':
+    commit = os.replace
+    target = client.config_path(home)
+
+    def hold_first(source, destination, *args, **kwargs):
+        if Path(destination) == target:
+            ready.touch()
+            deadline = time.monotonic() + 15
+            while not release.exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('publication fixture was never released')
+                time.sleep(.01)
+        return commit(source, destination, *args, **kwargs)
+
+    os.replace = hold_first
+if operation == 'update':
+    (installation,) = read_client_installations([client], home=home)
+    plans = [installation.plan_update('1.2.3').setup]
+else:
+    provider = 'memray' if operation == 'paused' else 'py-spy'
+    plans = plan_client_setup([client], [provider], home=home)
+try:
+    (result,) = apply_client_setup(plans)
+except SetupFailure as error:
+    print(json.dumps({'failure': str(error)}))
+else:
+    print(json.dumps({'action': result.action}))
+"""
+
+        def command(operation: str, home: Path) -> list[str]:
+            return [sys.executable, "-c", publisher, operation, str(home), str(ready), str(release)]
+
+        with subprocess.Popen(
+            command("paused", first_home), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        ) as first:
+            try:
+                deadline = time.monotonic() + 8
+                while not ready.exists() and first.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert ready.exists(), "the first process did not reach its publication boundary"
+                second = subprocess.run(
+                    command(second_operation, second_home),
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    check=True,
+                )
+                outcome = json.loads(second.stdout)
+                bytes_before_release = first_path.read_bytes()
+            finally:
+                release.touch()
+                try:
+                    stdout, stderr = first.communicate(timeout=8)
+                except subprocess.TimeoutExpired:
+                    first.kill()
+                    first.communicate()
+                    raise
+
+        assert first.returncode == 0, stderr
+        assert json.loads(stdout) == {"action": "updated"}
+        assert bytes_before_release == original
+        if shared_directory:
+            assert "Another Flameox command" in outcome["failure"]
+            retry = subprocess.run(
+                command(second_operation, second_home),
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=True,
+            )
+            assert json.loads(retry.stdout) == {"action": "updated"}
+        else:
+            assert outcome == {"action": "updated"}
+        assert list(first_path.parent.iterdir()) == [first_path]
 
 
 @pytest.mark.parametrize("client", [SetupClient.CURSOR, SetupClient.CODEX])
