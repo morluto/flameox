@@ -82,17 +82,36 @@ def test_nsight_systems_projects_native_uint64_identifiers_losslessly(
     assert preserved["evidence_id"]
 
 
-def test_nsight_systems_cuda_api_only_is_negative_accelerator_evidence(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "device_table",
+    [
+        None,
+        "CUPTI_ACTIVITY_KIND_GRAPH_TRACE",
+        "CUPTI_ACTIVITY_KIND_MEM_DECOMPRESS",
+        "CUPTI_ACTIVITY_KIND_GRAPH_HOST_NODE_AND_HOST_LAUNCH",
+    ],
+)
+def test_nsight_graph_activity_is_separate_from_host_callbacks(
+    tmp_path: Path, device_table: str | None
+) -> None:
     parquetdir = tmp_path / "report.parquetdir"
     parquetdir.mkdir()
     for table in (
         "CUDA_API_TRACE",
+        "CUDA_GRAPH_EVENTS",
+        "CUPTI_ACTIVITY_KIND_GRAPH_TRACE_METADATA",
+        "CUDA_HOST_CALLBACK",
         "CUPTI_ACTIVITY_KIND_RUNTIME",
         "CUPTI_ACTIVITY_KIND_DRIVER",
     ):
         pq.write_table(
             pa.table({"name": ["cudaGetDeviceCount"]}),
             parquetdir / f"{table}.parquet",
+        )
+    if device_table:
+        pq.write_table(
+            pa.table({"deviceId": [0], "start": [3], "end": [8]}),
+            parquetdir / f"{device_table}.parquet",
         )
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
@@ -105,12 +124,14 @@ def test_nsight_systems_cuda_api_only_is_negative_accelerator_evidence(tmp_path:
         runtime.close()
 
     assert result["blocks"][0]["values"] == {
-        "table_count": 0,
-        "row_count": 0,
-        "accelerator_activity_observed": False,
+        "table_count": int(device_table is not None),
+        "row_count": int(device_table is not None),
+        "accelerator_activity_observed": device_table is not None,
     }
-    assert result["blocks"][1]["rows"] == []
-    assert "no_accelerator_activity_observed" in result["limitations"]
+    assert [row["table"] for row in result["blocks"][1]["rows"]] == (
+        [device_table] if device_table else []
+    )
+    assert ("no_accelerator_activity_observed" in result["limitations"]) == (device_table is None)
 
 
 def test_nsight_native_cuda_tables_separate_host_operations_from_device_activity(
