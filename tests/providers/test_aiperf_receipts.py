@@ -2,21 +2,33 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.providers.aiperf import AIPerfProvider
 from flameox.providers.contracts import ProviderFailure
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.source_files import NativeSource, sha256_file
-from flameox.workers.aiperf_contract import AIPERF_WORKER, AIPerfWorkerRequest
+from flameox.workers.aiperf_contract import AIPERF_WORKER, AIPerfWorkerRequest, AIPerfWorkerResult
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
 from flameox.workers.input_file import WorkerInputFile
+from flameox.workers.protocol import (
+    TYPED_WORKER_RESPONSE,
+    TypedWorkerResponse,
+    WorkerExitCode,
+    WorkerFailed,
+    WorkerFailureKind,
+    WorkerRequestEnvelope,
+    WorkerSucceeded,
+)
 
 
 @pytest.mark.process
@@ -120,13 +132,8 @@ raise SystemExit(run_typed_worker(WorkerApplication(
     assert not list((tmp_path / "artifact-workers").iterdir())
 
 
-@pytest.mark.optional
-@pytest.mark.process
-@settings(max_examples=4, deadline=None)
-@given(padding=st.integers(min_value=262_144, max_value=393_216))
-def test_aiperf_verifies_the_native_tail_without_normalizing_it(padding: int) -> None:
-    pytest.importorskip("aiperf")
-    native = {
+def _native_record() -> dict[str, Any]:
+    return {
         "metadata": {
             "session_num": 1,
             "request_start_ns": 1,
@@ -140,7 +147,17 @@ def test_aiperf_verifies_the_native_tail_without_normalizing_it(padding: int) ->
             "output_sequence_length": {"value": 1, "unit": "tokens"},
         },
     }
-    admitted = json.dumps(native).encode() + b"\na record beyond the row cap\n" + b" " * padding
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@settings(max_examples=4, deadline=None)
+@given(padding=st.integers(min_value=262_144, max_value=393_216))
+def test_aiperf_verifies_the_native_tail_without_normalizing_it(padding: int) -> None:
+    pytest.importorskip("aiperf")
+    admitted = (
+        json.dumps(_native_record()).encode() + b"\na record beyond the row cap\n" + b" " * padding
+    )
     with TemporaryDirectory() as directory:
         root = Path(directory)
         path = root / "profile_export.jsonl"
@@ -154,6 +171,7 @@ def test_aiperf_verifies_the_native_tail_without_normalizing_it(padding: int) ->
             ),
             max_rows=1,
             max_line_bytes=1024,
+            max_projection_bytes=1024,
         )
         result = harness.run_typed_sync(AIPERF_WORKER, request)
         assert result.truncated and result.row_count == 1
@@ -163,3 +181,92 @@ def test_aiperf_verifies_the_native_tail_without_normalizing_it(padding: int) ->
             harness.run_typed_sync(AIPERF_WORKER, request)
         assert failure.value.code == ErrorCode.MISSING_OR_CHANGED_INPUT
         assert not list((root / "artifact-workers").iterdir())
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@settings(max_examples=4, deadline=None)
+@given(
+    request_id=st.text(alphabet="aé中", min_size=1, max_size=32),
+    row_count=st.integers(1, 3),
+    margin=st.integers(-1, 1),
+)
+@example(request_id="é中", row_count=2, margin=-1)
+@example(request_id="é中", row_count=2, margin=0)
+def test_aiperf_worker_checks_projected_utf8_bytes_before_publication(
+    request_id: str, row_count: int, margin: int
+) -> None:
+    pytest.importorskip("aiperf")
+    native = _native_record()
+    native["metadata"]["x_request_id"] = request_id
+    raw = (json.dumps(native).encode() + b"\n") * row_count
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        artifact = root / "profile_export.jsonl"
+        artifact.write_bytes(raw)
+        source = WorkerInputFile(
+            path=str(artifact), sha256=hashlib.sha256(raw).hexdigest(), byte_length=len(raw)
+        )
+
+        def project(job: Path, maximum_bytes: int) -> tuple[int, TypedWorkerResponse]:
+            job.mkdir()
+            input_path, output_path = job / "request.json", job / "response.json"
+            request = AIPerfWorkerRequest(
+                source=source,
+                max_rows=row_count,
+                max_line_bytes=4096,
+                max_projection_bytes=maximum_bytes,
+            )
+            input_path.write_text(
+                WorkerRequestEnvelope(
+                    request_id="a" * 32,
+                    operation=AIPERF_WORKER.operation,
+                    implementation=AIPERF_WORKER.implementation,
+                    payload=request.model_dump(mode="json"),
+                ).model_dump_json()
+            )
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    AIPERF_WORKER.module,
+                    "--request",
+                    str(input_path),
+                    "--response",
+                    str(output_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            assert output_path.is_file(), result.stderr
+            return result.returncode, TYPED_WORKER_RESPONSE.validate_json(output_path.read_bytes())
+
+        baseline = root / "baseline"
+        exit_code, response = project(baseline, 4096)
+        assert exit_code == WorkerExitCode.SUCCESS
+        assert isinstance(response, WorkerSucceeded)
+        receipt = AIPerfWorkerResult.model_validate(response.payload)
+        assert receipt.row_count == row_count
+        projection_name = receipt.output.relative_path
+        projected = (baseline / projection_name).read_bytes()
+        assert len(projected) == receipt.output.byte_length
+        assert [json.loads(line)["provider_request_id"] for line in projected.splitlines()] == [
+            request_id
+        ] * row_count
+
+        candidate = root / "candidate"
+        exit_code, response = project(candidate, len(projected) + margin)
+        if margin < 0:
+            assert exit_code == WorkerExitCode.FAILURE
+            assert isinstance(response, WorkerFailed)
+            assert response.failure.kind is WorkerFailureKind.ROW_OR_OUTPUT_LIMIT
+            assert sorted(path.name for path in candidate.iterdir()) == [
+                "request.json",
+                "response.json",
+            ]
+        else:
+            assert exit_code == WorkerExitCode.SUCCESS
+            assert isinstance(response, WorkerSucceeded)
+            assert (candidate / projection_name).read_bytes() == projected

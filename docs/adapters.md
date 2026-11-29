@@ -75,7 +75,8 @@ An em dash means callers provide an explicit artifact path; it does not mean
 the format is unsupported. The offline inference readers omit prompts,
 generations, error text, endpoints, tools, payloads, and prefix-hash values. The AIPerf worker
 verifies the complete native byte stream before returning a projection, even when the row limit
-leaves part of the export unparsed.
+leaves part of the export unparsed. The worker checks each encoded row against the projection's
+byte budget before writing it.
 
 Pstats ranks integer call counts at native precision. On recursive cProfile edges, total calls
 include every invocation and primitive calls exclude recursive re-entry. The standard-library

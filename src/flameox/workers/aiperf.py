@@ -183,9 +183,14 @@ def _handle(request: AIPerfWorkerRequest, job_root: Path) -> AIPerfWorkerResult:
                 json.loads(raw, object_pairs_hook=unique_json_object)
                 record = MetricRecordInfo.model_validate_json(raw)
                 encoded = _projection(record, line_index).model_dump_json().encode() + b"\n"
+                next_byte_count = byte_count + len(encoded)
+                if next_byte_count > request.max_projection_bytes:
+                    raise DomainError(
+                        ErrorCode.LIMIT_EXCEEDED, "AIPerf projection exceeds its byte budget."
+                    )
                 output_stream.write(encoded)
                 digest.update(encoded)
-                byte_count += len(encoded)
+                byte_count = next_byte_count
                 row_count += 1
                 line_index += 1
         os.replace(temporary, output)
