@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -14,6 +15,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any
@@ -38,7 +40,11 @@ from flameox.evidence_models import (
 from flameox.evidence_query import EvidenceQueryFilters, creation_bounds_reversed
 from flameox.filesystem import BoundedFileSystem
 from flameox.pagination import decode_page_token, encode_page_token, page_offset
-from flameox.runtime_contracts import LOWERCASE_SHA256_PATTERN, RuntimeFailure
+from flameox.runtime_contracts import (
+    LOWERCASE_SHA256_PATTERN,
+    MAX_SAFE_JSON_INTEGER,
+    RuntimeFailure,
+)
 from flameox.runtime_errors import DomainError
 from flameox.source_files import (
     NativeSource,
@@ -56,6 +62,17 @@ class RepositoryError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+def _manifest_integer(token: str) -> int | float:
+    number = int(token)
+    if abs(number) <= MAX_SAFE_JSON_INTEGER:
+        return number
+    # RFC 8785 sometimes emits a wide binary64 measurement without an exponent.
+    value = float(token)
+    if math.isfinite(value) and Decimal(canonical_bytes(value).decode("ascii")) == number:
+        return value
+    return number
 
 
 def artifact_selector(evidence_id: str, collection: str, index: int) -> str:
@@ -392,8 +409,17 @@ class EvidenceRepository:
         if self._inspect_state() is _RepositoryState.UNINITIALIZED:
             raise RepositoryError("MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist.")
         path = self._evidence_path(evidence_id)
-        if not path.is_dir():
-            raise RepositoryError("MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist.")
+        for component in (path.parent, path):
+            try:
+                mode = component.lstat().st_mode
+            except FileNotFoundError as error:
+                raise RepositoryError(
+                    "MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist."
+                ) from error
+            if not stat.S_ISDIR(mode):
+                raise RepositoryError(
+                    "REPOSITORY_CORRUPTION", "Evidence inventory path must be a directory."
+                )
         return path
 
     def _read_manifest(self, evidence_id: str) -> EvidenceManifest:
@@ -776,7 +802,11 @@ class EvidenceRepository:
                 BoundedFileSystem((self.root,)).open_regular(path) as descriptor,
                 os.fdopen(descriptor, "rb", closefd=False) as stream,
             ):
-                value = json.load(stream, object_pairs_hook=unique_json_object)
+                value = json.load(
+                    stream,
+                    object_pairs_hook=unique_json_object,
+                    parse_int=_manifest_integer if model is EvidenceManifest else int,
+                )
             header = VersionHeader.model_validate(value)
             if header.format_version != REPOSITORY_FORMAT:
                 raise RepositoryError(

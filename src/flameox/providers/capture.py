@@ -336,18 +336,6 @@ def _rocprof(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoc
     arguments = cast(RocprofCaptureArguments, _arguments(request, RocprofCaptureArguments))
     output_root = request.directory / "rocprof"
     output = output_root / "rocprofv3_results.pftrace"
-    options = [
-        flag
-        for enabled, flag in (
-            (arguments.hip_trace, "--hip-trace"),
-            (arguments.kernel_trace, "--kernel-trace"),
-            (arguments.memory_copy_trace, "--memory-copy-trace"),
-            (arguments.memory_allocation_trace, "--memory-allocation-trace"),
-            (arguments.scratch_memory_trace, "--scratch-memory-trace"),
-            (arguments.marker_trace, "--marker-trace"),
-        )
-        if enabled
-    ]
     argv = (
         "rocprofv3",
         "--output-format",
@@ -356,7 +344,7 @@ def _rocprof(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoc
         "rocprofv3",
         "-d",
         str(output_root),
-        *options,
+        *("--" + domain.replace("_", "-") for domain in arguments.enabled_domains),
         "--",
         *request.target_argv,
     )
