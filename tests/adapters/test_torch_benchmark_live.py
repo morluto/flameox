@@ -48,6 +48,24 @@ def test_invalid_benchmark_never_invokes_the_workload(
     assert not output.exists()
 
 
+def test_torch_benchmark_preserves_ambiguous_existing_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "samples.json"
+    monkeypatch.setenv("FLAMEOX_BENCHMARK_OUTPUT", str(output))
+    monkeypatch.setenv(
+        "FLAMEOX_TORCH_BENCHMARK_CONFIG", '{"min_run_time_seconds":0.002,"max_samples":1}'
+    )
+    torch_benchmark("first", lambda: None)
+    ambiguous = output.read_bytes().replace(b'"samples":', b'"samples": [202], "samples":')
+    output.write_bytes(ambiguous)
+
+    with pytest.raises(RuntimeError, match="not a valid benchmark document"):
+        torch_benchmark("second", lambda: None)
+
+    assert output.read_bytes() == ambiguous
+
+
 def test_torch_benchmark_records_distinct_host_and_cuda_event_series(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

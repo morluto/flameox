@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping
-from typing import Annotated, Any, Literal
+from pathlib import Path
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import (
     Field,
@@ -13,6 +15,7 @@ from pydantic import (
     model_validator,
 )
 
+from flameox.canonical import unique_json_object
 from flameox.models import ContractModel
 
 MetricName = Annotated[
@@ -112,6 +115,16 @@ class BenchmarkSamplesV1(ContractModel):
     producer: Annotated[str, StringConstraints(min_length=1, max_length=200)]
     producer_version: Annotated[str, StringConstraints(max_length=200)] | None = None
     benchmarks: Annotated[tuple[BenchmarkSeries, ...], Field(min_length=1, max_length=1_000)]
+
+    @classmethod
+    def read_file(cls, path: Path) -> Self:
+        """Reject ambiguous native evidence before import or append."""
+        with path.open(encoding="utf-8") as stream:
+            try:
+                document = json.load(stream, object_pairs_hook=unique_json_object)
+            except RecursionError as error:
+                raise ValueError("benchmark sample document exceeds JSON nesting limits") from error
+        return cls.model_validate(document)
 
     @model_validator(mode="after")
     def metric_names_do_not_mix_timing_semantics(self) -> BenchmarkSamplesV1:

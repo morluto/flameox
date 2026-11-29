@@ -239,9 +239,7 @@ def _append_torch_benchmark_document(
     with _WRITE_LOCK:
         if output.exists():
             try:
-                existing = BenchmarkSamplesV1.model_validate_json(
-                    output.read_text(encoding="utf-8")
-                )
+                existing = BenchmarkSamplesV1.read_file(output)
             except (OSError, UnicodeDecodeError, ValueError) as exc:
                 raise RuntimeError(
                     "Flameox benchmark output is not a valid benchmark document"
