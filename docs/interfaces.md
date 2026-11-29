@@ -414,7 +414,9 @@ Relative override paths are relative to the setup/update working directory. Thes
 the selected user configuration; they do not establish whether project or administrator policy
 overrides that registration in a running client.
 OpenCode JSON/JSONC files retain their comments and unrelated settings while setup creates or
-updates the `mcp.flameox` entry. OpenCode JSONC accepts JSON5 whitespace, including U+FEFF between
+updates the active registration. Setup and update recognize both `mcp.flameox` (V1) and
+`mcp.servers.flameox` (V2). Fresh profiles use the V1-compatible form. A profile with both
+registrations requires choosing one before setup or update. OpenCode JSONC accepts JSON5 whitespace, including U+FEFF between
 tokens. Ambiguous duplicate JSON or JSONC keys and configuration nesting beyond
 parser limits are rejected before provider preparation or writes. Setup and update also validate
 the saved Flameox environment during planning, including dry runs. Escaped Unicode characters in environment names
