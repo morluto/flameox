@@ -46,6 +46,15 @@ and performance jobs run on schedules and manual dispatch. Style, type, dependen
 and npm checks are defined there; contributor commands are in
 [CONTRIBUTING.md](../CONTRIBUTING.md#development).
 
+## Properties and state models
+
+The [historical regression index](regression-properties.md) maps fixes to generated properties,
+finite state checks, native examples and retired workflows. These tests run with the ordinary
+pytest suite. Hypothesis prints a minimized counterexample when it finds a failure. To replay a
+seeded run use `pytest --hypothesis-seed=<seed>` with the same test selection.
+With Z3 on `PATH`, `uv run pytest -o addopts='' tests/proofs` checks the integer arithmetic
+proofs. The full optional suite includes that check.
+
 ## Evidence and limits
 
 The maintained workflows cover these boundaries:

@@ -58,6 +58,10 @@ durable SHA-256 identity derived from the canonical manifest body.
 
 - `runtime_contracts.py` owns public models and the operation/capture-provider registries.
 - `runtime.py` owns bounded analysis, capture orchestration, scratch, and the session cache.
+- `experiments.py` owns block ordering, paired differences and uncertainty estimates.
+  `capture_outcome.py` classifies process, artifact and oracle outcomes for capture and evidence
+  validation. `providers/pytest_session.py` reduces pytest lifecycle events for both projections.
+- `opencode_config.py` owns token-preserving edits to OpenCode JSONC registrations.
 - `providers/capture.py` owns provider-specific command construction and expected native outputs;
   `providers/availability.py` owns installation and workload requirements.
 - `repository.py` owns lazy repository creation, validation, publication,
@@ -68,7 +72,9 @@ durable SHA-256 identity derived from the canonical manifest body.
 - `adapters/json_events.py` distinguishes literal object keys from array locations for native
   streaming parsers.
 - `execution.py` and `command_binding.py` own executable binding, subprocess
-  limits, cancellation, output bounds, and descendant cleanup.
+  limits, cancellation, and descendant cleanup. `console_output.py` owns stream retention,
+  shared output budgets and per-stream diagnostic accounting. `scratch_usage.py` samples
+  regular files for session and workload storage limits.
 - `mcp/server.py` and `cli.py` are thin projections over the same runtime.
 - Provider adapters accept resolved explicit inputs and return typed evidence;
   they do not discover source trees or publish evidence.
