@@ -100,7 +100,9 @@ class EvidenceSource(StrictModel):
     )
     artifact_selector: str | None = Field(
         default=None,
-        description="Opaque artifact selector returned by inspect_evidence; pass unchanged.",
+        description=(
+            "Opaque selector from inspect_evidence. Omit to use the sole recorded analysis input."
+        ),
         pattern=LOWERCASE_SHA256_PATTERN,
     )
 
