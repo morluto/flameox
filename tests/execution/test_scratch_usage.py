@@ -2,6 +2,11 @@ from __future__ import annotations
 
 import errno
 import os
+import stat
+import subprocess
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -15,10 +20,11 @@ from flameox.scratch_usage import TreeScanFailure, bounded_tree_size
 
 @pytest.mark.skipif(os.name != "posix", reason="Exercises POSIX directory replacement")
 @pytest.mark.parametrize("swap_root", [False, True], ids=["queued-child", "opened-root"])
+@pytest.mark.parametrize("replacement_is_link", [False, True], ids=["directory", "symlink"])
 @settings(max_examples=5, deadline=None)
 @given(stable_bytes=st.integers(1, 32), external_bytes=st.integers(128, 1024))
-def test_writable_sample_ignores_symlinks_installed_after_enumeration(
-    swap_root: bool, stable_bytes: int, external_bytes: int
+def test_writable_sample_stays_bound_to_admitted_directories(
+    swap_root: bool, replacement_is_link: bool, stable_bytes: int, external_bytes: int
 ) -> None:
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
         base = Path(directory).resolve()
@@ -50,6 +56,8 @@ def test_writable_sample_ignores_symlinks_installed_after_enumeration(
                 return self
 
             def __next__(self) -> os.DirEntry[str]:
+                if swap_root:
+                    self._swap()
                 try:
                     return next(self.entries)
                 except StopIteration:
@@ -67,13 +75,103 @@ def test_writable_sample_ignores_symlinks_installed_after_enumeration(
                     else Path(self.path) == root
                 ):
                     replacement.rename(base / "previous")
-                    replacement.symlink_to(outside, target_is_directory=True)
+                    if replacement_is_link:
+                        replacement.symlink_to(outside, target_is_directory=True)
+                    else:
+                        outside.rename(replacement)
                     replaced = True
 
         patch.setattr(os, "scandir", Scan)
         measured = bounded_tree_size(root, max_files=4)
         assert replaced
         assert measured == stable_bytes
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Exercises the POSIX descriptor ceiling")
+@settings(max_examples=4, deadline=None)
+@given(depth=st.integers(72, 108), size=st.integers(0, 32))
+def test_writable_scan_handles_deep_directories_under_descriptor_limit(
+    depth: int, size: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        nested = root
+        for _ in range(depth):
+            (nested / "sibling").mkdir()
+            nested /= "d"
+            nested.mkdir()
+        (nested / "leaf").write_bytes(b"x" * size)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+import resource
+import sys
+from pathlib import Path
+from flameox.scratch_usage import bounded_tree_size
+
+_, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard))
+print(bounded_tree_size(Path(sys.argv[1]), max_files=1))
+""",
+                str(root),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert result.stdout.strip() == str(size)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Exercises POSIX search and read permissions")
+@pytest.mark.parametrize("through_symlink", [False, True], ids=["unknown-type", "symlink"])
+@settings(max_examples=4, deadline=None)
+@given(size=st.integers(1, 32))
+def test_only_permission_errors_in_admitted_directories_affect_the_sample(
+    through_symlink: bool, size: int
+) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("A privileged user can read and search restricted directories")
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        base = Path(directory).resolve()
+        root = base / "root"
+        root.mkdir()
+        (root / "retained.bin").write_bytes(b"a" * size)
+        restricted = base / "outside" if through_symlink else root / "child"
+        restricted.mkdir()
+        (restricted / "child.bin").write_bytes(b"x")
+        if through_symlink:
+            (root / "child").symlink_to(restricted, target_is_directory=True)
+        identity = restricted.stat()
+        scandir = os.scandir
+
+        class EntryWithoutType:
+            def __init__(self, entry: os.DirEntry[str]) -> None:
+                self.entry = entry
+                self.name = entry.name
+
+            def is_dir(self) -> bool:
+                return stat.S_ISDIR(self.entry.stat().st_mode)
+
+            def is_symlink(self) -> bool:
+                return stat.S_ISLNK(self.entry.stat(follow_symlinks=False).st_mode)
+
+        @contextmanager
+        def scan(path: Any) -> Iterator[Iterator[os.DirEntry[str] | EntryWithoutType]]:
+            with scandir(path) as entries:
+                if isinstance(path, int) and os.path.samestat(os.fstat(path), identity):
+                    yield (EntryWithoutType(entry) for entry in entries)
+                else:
+                    yield entries
+
+        patch.setattr(os, "scandir", scan)
+        restricted.chmod(0o111 if through_symlink else 0o444)
+        try:
+            expected = size if through_symlink else TreeScanFailure.UNAVAILABLE
+            assert bounded_tree_size(root, max_files=4) == expected
+        finally:
+            restricted.chmod(0o700)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Exercises directory descriptors")

@@ -63,11 +63,11 @@ periods and reader-settlement bounds remain finite; they are not workload budget
 Writable-root growth checks account for the pre-launch baseline and perform a final persistent-output
 check after process exit. The broker and session sample regular file sizes without charging
 static symlink targets. On POSIX, each stat is bound to the opened directory, including
-when a queued name is replaced or a directory is renamed during sampling. Staging growth
-excludes writable subtrees. Read failures make the broker
-measurement unavailable. A scan that encounters an extra regular file reports the configured
-file-count ceiling. A byte-limit termination retains the triggering growth sample. Read failures
-prevent admission when session scratch usage cannot be established.
+when a queued name is replaced or a directory is renamed during sampling. The scan keeps
+its descriptor use independent of tree depth. Staging growth excludes writable subtrees.
+Read failures make the broker measurement unavailable. A scan that encounters an extra regular
+file reports the configured file-count ceiling. A byte-limit termination retains the triggering
+growth sample. Read failures prevent admission when session scratch usage cannot be established.
 Enforcement is sampled, not an atomic filesystem snapshot or strict disk
 quota. When a process exits before its RSS can be read, the broker keeps the other readings
 from that sample. A permission failure during enumeration or measurement marks `peak_rss_bytes`

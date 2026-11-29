@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 from collections.abc import Generator, Iterator
 from contextlib import closing
+from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
-from typing import cast
 
 
 def _raise_walk_error(error: OSError) -> None:
@@ -36,30 +37,94 @@ def regular_file_sizes(
                 yield path, metadata.st_size
 
 
+_DIRECTORY_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW if os.name == "posix" else 0
+
+
+@dataclass(frozen=True, slots=True)
+class _QueuedDirectory:
+    path: Path
+    identity: os.stat_result
+    parent: _QueuedDirectory | None
+
+
+def _open_child(directory: _QueuedDirectory, parent_fd: int) -> int | None:
+    try:
+        descriptor = os.open(directory.path.name, _DIRECTORY_OPEN_FLAGS, dir_fd=parent_fd)
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return None  # The queued name vanished or became a non-directory or symlink.
+        raise
+    matches = False
+    try:
+        matches = os.path.samestat(os.fstat(descriptor), directory.identity)
+        return descriptor if matches else None
+    finally:
+        if not matches:
+            os.close(descriptor)
+
+
+def _reopen_directory(directory: _QueuedDirectory, root_fd: int) -> int | None:
+    lineage: list[_QueuedDirectory] = []
+    while directory.parent is not None:
+        lineage.append(directory)
+        directory = directory.parent
+
+    descriptor = os.dup(root_fd)
+    keep_open = False
+    try:
+        for child in reversed(lineage):
+            next_fd = _open_child(child, descriptor)
+            if next_fd is None:
+                return None
+            os.close(descriptor)
+            descriptor = next_fd
+        keep_open = True
+        return descriptor
+    finally:
+        if not keep_open:
+            os.close(descriptor)
+
+
 def _descriptor_file_sizes(root: Path, exclude: tuple[Path, ...]) -> Iterator[tuple[Path, int]]:
     try:
-        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        root_fd = os.open(root, _DIRECTORY_OPEN_FLAGS)
     except FileNotFoundError:
         return
+    descriptor: int | None = None
     try:
-        # fwalk yields from a descriptor-owning generator. Close it even when
-        # the consumer stops at the first file beyond its scan limit.
-        walk = cast(
-            Generator[tuple[str, list[str], list[str], int], None, None],
-            os.fwalk(".", dir_fd=root_fd, onerror=_raise_walk_error, follow_symlinks=False),
-        )
-        with closing(walk) as tree:
-            for name, subdirs, files, descriptor in tree:
-                directory = root / name
-                subdirs[:] = [name for name in subdirs if directory / name not in exclude]
-                for entry in files:
+        pending = [_QueuedDirectory(root, os.fstat(root_fd), None)]
+        previous: _QueuedDirectory | None = None
+        while pending:
+            directory = pending.pop()
+            # Reuse the open parent on descent. When returning to a queued
+            # sibling, reopen its ancestry from the retained root instead of
+            # holding a descriptor open for each level.
+            if descriptor is not None and directory.parent is previous:
+                next_fd = _open_child(directory, descriptor)
+                os.close(descriptor)
+                descriptor = next_fd
+            else:
+                if descriptor is not None:
+                    os.close(descriptor)
+                    descriptor = None
+                descriptor = _reopen_directory(directory, root_fd)
+            previous = directory
+            if descriptor is None:
+                continue
+            with os.scandir(descriptor) as entries:
+                for entry in entries:
+                    path = directory.path / entry.name
                     try:
-                        metadata = os.stat(entry, dir_fd=descriptor, follow_symlinks=False)
+                        metadata = os.stat(entry.name, dir_fd=descriptor, follow_symlinks=False)
                     except FileNotFoundError:
                         continue
                     if stat.S_ISREG(metadata.st_mode):
-                        yield directory / entry, metadata.st_size
+                        yield path, metadata.st_size
+                    elif stat.S_ISDIR(metadata.st_mode) and path not in exclude:
+                        pending.append(_QueuedDirectory(path, metadata, directory))
     finally:
+        if descriptor is not None:
+            os.close(descriptor)
         os.close(root_fd)
 
 
