@@ -43,6 +43,7 @@ import pytest
         ("publication_directory", ["sat", "unsat", "unsat", "sat", "unsat"]),
         ("perfetto_process_group", ["sat", "unsat", "unsat"]),
         ("benchmark_fork_lock", ["sat", "unsat", "unsat"]),
+        ("torch_duration", ["unsat"] * 3),
     ],
 )
 def test_model_verdicts_match(problem: str, verdicts: list[str]) -> None:
