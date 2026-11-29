@@ -103,6 +103,10 @@ that were outside the requested analysis.
 Published capture executions carry terminal verdicts. Capture and oracle verdicts must agree
 with their process outcomes, required artifacts and retained failure reasons.
 
+Format 4 requires one reference to `data/analysis.json` with media type
+`application/vnd.flameox.evidence+json;version=4`. Declared data paths are unique, and each
+native artifact reference carries the same format version as its manifest.
+
 The stored envelope adds `format_version` and `evidence_id`. The canonical manifest remains the
 local repository and CLI contract. The MCP `inspect_evidence` tool exposes a separate redacted
 projection inline so durable provenance is not confused with agent-visible metadata.
