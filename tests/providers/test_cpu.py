@@ -568,15 +568,11 @@ def test_perf_conversion_reports_signalled_decoder_termination(
 
 
 @pytest.mark.process
-@pytest.mark.parametrize(
-    ("subprocesses", "expected_enabled"),
-    [(True, True), ("false", False)],
-)
+@pytest.mark.parametrize("subprocesses", [True, False])
 def test_py_spy_capture_executes_managed_tool_when_request_path_is_empty(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    subprocesses: bool | str,
-    expected_enabled: bool,
+    subprocesses: bool,
 ) -> None:
     workload_python = sys.executable
     managed_bin = tmp_path / "managed" / "bin"
@@ -620,12 +616,10 @@ def test_py_spy_capture_executes_managed_tool_when_request_path_is_empty(
     result, manifest = anyio.run(exercise)
     execution = result["capture"]["executions"][0]
     assert execution["capture_argv"][0] == str(managed_pyspy)
-    assert ("--subprocesses" in execution["capture_argv"]) is expected_enabled
+    assert ("--subprocesses" in execution["capture_argv"]) is subprocesses
     assert execution["status"] == "succeeded"
     assert result["provider"]["id"] == "py-spy-speedscope"
-    expected_scope = (
-        "newly created Python subprocesses" if expected_enabled else "target process only"
-    )
+    expected_scope = "newly created Python subprocesses" if subprocesses else "target process only"
     assert any(expected_scope in item for item in result["limitations"])
     assert manifest["body"]["capture_request"]["target"]["capture_arguments"] == {
         "subprocesses": subprocesses

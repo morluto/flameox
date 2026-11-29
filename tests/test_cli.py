@@ -51,7 +51,7 @@ def test_analyze_resumes_pagination_from_its_emitted_command(tmp_path: Path) -> 
 
     first = runner.invoke(
         app,
-        ["analyze", "preview_artifact", str(artifact), "--limits", '{"max_rows":100}'],
+        ["analyze", "preview_artifact", str(artifact), "--limits", '{"max_rows":100.0}'],
     )
     assert first.exit_code == 0, first.output
     first_payload = json.loads(first.output)

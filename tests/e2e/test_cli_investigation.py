@@ -85,30 +85,45 @@ def test_invalid_cli_arguments_use_safe_typed_diagnostics(tmp_path: Path) -> Non
         '{"cases":[{"name":"base"},{"name":"candidate"}],"blocks":1,"seed":1,'
         '"metric":"wall_time_ns","estimand":"mean_difference","practical_threshold":1e999}'
     )
-    invalid_capture = subprocess.run(
-        [
-            executable,
-            "capture",
-            "--provider",
-            "direct",
-            "--cwd",
-            str(tmp_path),
-            "--experiment",
-            experiment,
-            "--",
-            sys.executable,
-            "-c",
-            f"from pathlib import Path; Path({str(marker)!r}).touch()",
-        ],
-        env=environment,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert invalid_capture.returncode == 1
-    assert json.loads(invalid_capture.stderr)["field_path"] == ["practical_threshold"]
-    assert not marker.exists()
+    for provider, options, field in (
+        ("direct", ["--experiment", experiment], "practical_threshold"),
+        ("direct", ["--analysis-arguments", '{"text_fragment_chars":"2"}'], "text_fragment_chars"),
+        ("direct", ["--limits", '{"max_rows":true}'], "max_rows"),
+        ("direct", ["--workload-budget", '{"timeout_seconds":true}'], "timeout_seconds"),
+        (
+            "py-spy",
+            ["--operation", "rank_cpu_hotspots", "--capture-arguments", '{"native":1}'],
+            "native",
+        ),
+        (
+            "py-spy",
+            ["--operation", "rank_cpu_hotspots", "--capture-arguments", '{"subprocesses":"false"}'],
+            "subprocesses",
+        ),
+    ):
+        invalid_capture = subprocess.run(
+            [
+                executable,
+                "capture",
+                "--provider",
+                provider,
+                "--cwd",
+                str(tmp_path),
+                *options,
+                "--",
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(marker)!r}).touch()",
+            ],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert invalid_capture.returncode == 1
+        assert json.loads(invalid_capture.stderr)["field_path"] == [field]
+        assert not marker.exists()
 
     for invalid_json in (
         "{bad",
