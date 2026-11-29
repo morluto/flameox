@@ -322,6 +322,10 @@ def test_cleanup_retains_staging_with_unverifiable_process_identity(
         ("role", "different-role"),
         ("format", "text"),
         ("operation", "different-operation"),
+        ("artifact_version", "3"),
+        ("analysis_path", "retained.json"),
+        ("analysis_media_type", "text/plain"),
+        ("duplicate_data_path", None),
         ("analysis_failure", {"code": "DECODE_FAILURE", "message": "invalid", "details": {}}),
         ("evidence_kind", "capture"),
         ("evidence_kind", "unknown"),
@@ -353,6 +357,16 @@ def test_inventory_rejects_rehashed_manifests_with_inconsistent_fields(
                 body[field] = replacement
             elif field == "analysis_failure":
                 body["analysis_request"]["failure"] = replacement
+            elif field == "artifact_version":
+                body["artifacts"][0]["format_version"] = replacement
+            elif field == "analysis_path":
+                data_file = body["data_files"][0]
+                (bundle / data_file["path"]).rename(bundle / str(replacement))
+                data_file["path"] = replacement
+            elif field == "analysis_media_type":
+                body["data_files"][0]["media_type"] = replacement
+            elif field == "duplicate_data_path":
+                body["data_files"].append(body["data_files"][0])
             elif field == "input_order":
                 body["inputs"].reverse()
             elif field == "drop_input":

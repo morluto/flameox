@@ -23,6 +23,9 @@ from pydantic import BaseModel
 
 from flameox.canonical import canonical_bytes, unique_json_object
 from flameox.evidence_models import (
+    ANALYSIS_DATA_PATH,
+    EVIDENCE_MEDIA_TYPE,
+    REPOSITORY_FORMAT,
     AnalysisRequest,
     ArtifactMetadata,
     CaptureExecution,
@@ -43,9 +46,6 @@ from flameox.source_files import (
     directory_files,
     sha256_file,
 )
-
-REPOSITORY_FORMAT = "4"
-EVIDENCE_MEDIA_TYPE = "application/vnd.flameox.evidence+json;version=4"
 
 
 class RepositoryError(RuntimeError):
@@ -191,7 +191,7 @@ class EvidenceRepository:
             stage = self._new_stage("evidence")
             try:
                 (stage / "data").mkdir()
-                self._write_file(stage / "data" / "analysis.json", analysis_bytes)
+                self._write_file(stage / ANALYSIS_DATA_PATH, analysis_bytes)
                 _fsync_directory(stage / "data")
                 self._write_file(stage / "manifest.json", canonical_bytes(manifest))
                 self._validate_evidence(stage, expected=manifest)
@@ -248,7 +248,7 @@ class EvidenceRepository:
         body["source_layout"] = layout.model_dump(mode="json")
         body["data_files"] = [
             {
-                "path": "data/analysis.json",
+                "path": ANALYSIS_DATA_PATH,
                 "sha256": hashlib.sha256(analysis_bytes).hexdigest(),
                 "size_bytes": len(analysis_bytes),
                 "media_type": EVIDENCE_MEDIA_TYPE,
