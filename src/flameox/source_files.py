@@ -150,3 +150,17 @@ def hash_path(
         members.append((item.relative_to(path).as_posix(), digest))
         size += item_size
     return bundle_digest(members), size, len(files)
+
+
+def verify_source_identity(source: NativeSource) -> None:
+    """Recheck an admitted input within its original byte and member bounds."""
+    changed = f"Input changed during analysis: {source.path}"
+    member_limit = source.directory_file_count if source.directory_file_count is not None else 1
+    try:
+        current = hash_path(source.path, max_bytes=source.size_bytes, max_files=member_limit)
+    except RuntimeFailure as error:
+        raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed) from error
+    except OSError as error:
+        raise RuntimeFailure("IO_FAILURE", "Could not verify the admitted input.") from error
+    if current != (source.sha256, source.size_bytes, source.directory_file_count):
+        raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed)

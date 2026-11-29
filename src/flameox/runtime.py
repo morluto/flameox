@@ -124,6 +124,7 @@ from flameox.source_files import (
     copy_verified_file,
     hash_path,
     sha256_file,
+    verify_source_identity,
 )
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
 
@@ -701,19 +702,7 @@ class AnalysisRuntime:
             }
             limitations = provider_analysis.limitations
         for source in resolved:
-            current_identity = hash_path(
-                source.path,
-                max_bytes=selected_limits.max_input_bytes,
-                max_files=selected_limits.max_input_files,
-            )
-            if current_identity != (
-                source.sha256,
-                source.size_bytes,
-                source.directory_file_count,
-            ):
-                raise RuntimeFailure(
-                    "MISSING_OR_CHANGED_INPUT", f"Input changed during analysis: {source.path}"
-                )
+            verify_source_identity(source)
         result: dict[str, Any] = {
             "analysis_id": analysis_id,
             "operation": operation,
@@ -2439,7 +2428,7 @@ class AnalysisRuntime:
             source_rows = (
                 iter_text_fragments(source.path, text_fragment_chars)
                 if text_fragment_chars is not None
-                else iter_preview_rows(source.path, source.format)
+                else iter_preview_rows(source)
             )
             for row in source_rows:
                 if observed >= offset and len(rows) < limit:

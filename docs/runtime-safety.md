@@ -29,6 +29,8 @@ context. Cancellation propagates to the broker, which terminates the process
 group and settles bounded output readers before unwinding. In-progress work cannot be polled or
 resumed after restart. Analysis continuations require available inputs with matching identities
 and analysis arguments; they do not resume execution.
+Post-analysis identity checks use each source’s admitted byte and member counts. Directory
+preview uses the same member bound when enumerating rows.
 
 The broker settles output readers and closes subprocess transports while the event loop remains
 active. It does not collect an unbounded remainder during recovery: that could exceed diagnostic
