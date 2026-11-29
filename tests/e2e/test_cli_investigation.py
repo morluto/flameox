@@ -19,13 +19,17 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import stdio_client
 from mcp_types import TextContent
 
+from flameox.repository import EvidenceRepository
+
 pytestmark = [pytest.mark.e2e, pytest.mark.process]
 
 
-def run_cli(store: Path, *argv: str, exit_code: int = 0) -> dict[str, Any]:
+def run_cli(
+    store: Path, *argv: str, exit_code: int = 0, environment: dict[str, str] | None = None
+) -> dict[str, Any]:
     result = subprocess.run(
         [str(Path(sys.executable).with_name("flameox")), *argv],
-        env={**os.environ, "FLAMEOX_DATA_DIR": str(store)},
+        env={**os.environ, "FLAMEOX_DATA_DIR": str(store), **(environment or {})},
         capture_output=True,
         text=True,
         timeout=30,
@@ -34,6 +38,48 @@ def run_cli(store: Path, *argv: str, exit_code: int = 0) -> dict[str, Any]:
     assert result.returncode == exit_code, result.stdout + result.stderr
     payload: dict[str, Any] = json.loads(result.stdout)
     return payload
+
+
+@pytest.mark.parametrize("rescue", [False, True], ids=["original-path", "rescued-evidence"])
+def test_analyze_resumes_in_a_fresh_cli_from_the_emitted_handoff(
+    tmp_path: Path, rescue: bool
+) -> None:
+    store = tmp_path / "configured"
+    store.mkdir()
+    marker = store / "unrelated"
+    marker.write_text("keep")
+    artifact = tmp_path / "rows.json"
+    artifact.write_text(json.dumps([{"value": value} for value in range(104)]))
+    destination = tmp_path / "rescue"
+    first = run_cli(
+        store,
+        "analyze",
+        "preview_artifact",
+        str(artifact),
+        "--limits",
+        '{"max_rows":100.0}',
+        *(["--rescue-to", str(destination)] if rescue else []),
+    )
+
+    assert "analysis_id" not in first
+    assert [row["value"] for row in first["blocks"][1]["rows"]] == list(range(100))
+    handoff = first["next_page"]
+    assert handoff["command"] == "flameox"
+    if rescue:
+        assert first["rescued"]["rescue_destination"] == str(destination)
+        assert handoff["environment"] == {"FLAMEOX_DATA_DIR": str(destination)}
+        evidence_id = first["rescued"]["evidence_id"]
+        assert evidence_id in handoff["argv"]
+        artifact.unlink()
+        manifest = run_cli(
+            store, "evidence", "show", evidence_id, environment=handoff["environment"]
+        )
+        assert manifest["body"]["operation"] == "preview_artifact"
+
+    second = run_cli(store, *handoff["argv"], environment=handoff.get("environment"))
+    assert [row["value"] for row in second["blocks"][1]["rows"]] == list(range(100, 104))
+    assert second["continuation"] is None
+    assert marker.read_text() == "keep"
 
 
 def test_invalid_cli_arguments_use_safe_typed_diagnostics(tmp_path: Path) -> None:
@@ -85,30 +131,45 @@ def test_invalid_cli_arguments_use_safe_typed_diagnostics(tmp_path: Path) -> Non
         '{"cases":[{"name":"base"},{"name":"candidate"}],"blocks":1,"seed":1,'
         '"metric":"wall_time_ns","estimand":"mean_difference","practical_threshold":1e999}'
     )
-    invalid_capture = subprocess.run(
-        [
-            executable,
-            "capture",
-            "--provider",
-            "direct",
-            "--cwd",
-            str(tmp_path),
-            "--experiment",
-            experiment,
-            "--",
-            sys.executable,
-            "-c",
-            f"from pathlib import Path; Path({str(marker)!r}).touch()",
-        ],
-        env=environment,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert invalid_capture.returncode == 1
-    assert json.loads(invalid_capture.stderr)["field_path"] == ["practical_threshold"]
-    assert not marker.exists()
+    for provider, options, field in (
+        ("direct", ["--experiment", experiment], "practical_threshold"),
+        ("direct", ["--analysis-arguments", '{"text_fragment_chars":"2"}'], "text_fragment_chars"),
+        ("direct", ["--limits", '{"max_rows":true}'], "max_rows"),
+        ("direct", ["--workload-budget", '{"timeout_seconds":true}'], "timeout_seconds"),
+        (
+            "py-spy",
+            ["--operation", "rank_cpu_hotspots", "--capture-arguments", '{"native":1}'],
+            "native",
+        ),
+        (
+            "py-spy",
+            ["--operation", "rank_cpu_hotspots", "--capture-arguments", '{"subprocesses":"false"}'],
+            "subprocesses",
+        ),
+    ):
+        invalid_capture = subprocess.run(
+            [
+                executable,
+                "capture",
+                "--provider",
+                provider,
+                "--cwd",
+                str(tmp_path),
+                *options,
+                "--",
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(marker)!r}).touch()",
+            ],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert invalid_capture.returncode == 1
+        assert json.loads(invalid_capture.stderr)["field_path"] == [field]
+        assert not marker.exists()
 
     for invalid_json in (
         "{bad",
@@ -532,7 +593,10 @@ def test_node_fork_capture_and_saved_reanalysis_never_rerun_workload(
 
 @pytest.mark.optional
 @pytest.mark.requires_torch
-def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(tmp_path: Path) -> None:
+@pytest.mark.parametrize("finish_schedule", [True, False], ids=["completed", "early_exit"])
+def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(
+    tmp_path: Path, finish_schedule: bool
+) -> None:
     binary = (
         os.environ.get("FLAMEOX_TRACE_PROCESSOR")
         or shutil.which("trace_processor_shell")
@@ -544,6 +608,7 @@ def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(tmp_p
     marker = tmp_path / "workload-runs"
     workload = tmp_path / "torch_workload.py"
     workload.write_text(
+        "import os\nos.environ['CUDA_VISIBLE_DEVICES'] = '-1'\n"
         "import torch\n"
         "from pathlib import Path\n"
         "from flameox.sdk import torch_profiler\n"
@@ -571,7 +636,8 @@ def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(tmp_p
                     "target": {"argv": [sys.executable, str(workload)], "cwd": str(tmp_path)},
                     "provider": {
                         "kind": "torch-profiler",
-                        "activities": ["cpu"],
+                        "activities": ["cuda_if_available"] if finish_schedule else ["cpu"],
+                        "active": 1 if finish_schedule else 2,
                         "record_shapes": True,
                     },
                     "preserve": True,
@@ -581,12 +647,22 @@ def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(tmp_p
             assert not captured.is_error
             assert captured.structured_content is not None
             payload = captured.structured_content
-            assert payload["status"] == "complete"
+            assert payload["status"] == ("complete" if finish_schedule else "partial")
+            assert payload["capture"]["workload_status"] == (
+                "succeeded" if finish_schedule else "failed"
+            )
             assert any(row["name"] == "aten::mm" for row in payload["blocks"][1]["rows"])
             inspected = await session.call_tool(
                 "inspect_evidence", {"evidence_id": payload["preserved"]["evidence_id"]}
             )
             assert inspected.structured_content is not None
+            source = inspected.structured_content["analysis_sources"][0]
+            native = EvidenceRepository(store, "reader").select_source(
+                source["evidence_id"], selector=source["artifact_selector"]
+            )
+            trace = json.loads(native.members[0][1].path.read_bytes())
+            mm = next(event for event in trace["traceEvents"] if event["name"] == "aten::mm")
+            assert mm["args"]["Input Dims"] == [[64, 64], [64, 64]]
             for tool in (
                 "summarize_trace",
                 "inspect_trace_call_graph",
@@ -603,6 +679,13 @@ def test_torch_cpu_capture_replays_all_trace_projections_without_rerunning(tmp_p
                 assert replayed.structured_content["blocks"][1]["rows"]
                 if tool == "summarize_pytorch_trace":
                     assert replayed.structured_content["blocks"] == payload["blocks"]
+                    multiply = next(
+                        row
+                        for row in replayed.structured_content["blocks"][1]["rows"]
+                        if row["name"] == "aten::mm"
+                    )
+                    assert multiply["input_shapes"] is None
+                    assert multiply["input_shapes_status"] == "indexed_only"
                 assert marker.read_text() == "run\n"
 
     anyio.run(exercise)

@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import anyio
@@ -14,7 +16,60 @@ from flameox.command_binding import ExecutableResolver
 from flameox.executable_models import ResolvedExecutable
 from flameox.execution import ExecutionRequest
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import CaptureTarget
+from flameox.runtime_contracts import CaptureTarget, PathSource, RuntimeFailure
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+async def test_closing_runtime_cannot_start_new_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup_fails: bool
+) -> None:
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    artifact = tmp_path / "sample.txt"
+    artifact.write_text("one\ntwo\n")
+    source = PathSource(path=str(artifact))
+    analysis = runtime.analyze("preview_artifact", [source], {})
+    destination = str(tmp_path / "rescue")
+    rescued = runtime.rescue_evidence(analysis["analysis_id"], destination)
+    if cleanup_fails:
+
+        def interrupt(_: TemporaryDirectory[str]) -> None:
+            raise OSError("interrupted cleanup")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(TemporaryDirectory, "cleanup", interrupt)
+            with pytest.raises(OSError, match="interrupted cleanup"):
+                runtime.close()
+    else:
+        runtime.close()
+    marker = tmp_path / "called"
+    with pytest.raises(RuntimeFailure) as callback:
+        await runtime.run_in_request(marker.touch)
+    assert callback.value.code == "SESSION_CLOSED"
+    with pytest.raises(RuntimeFailure) as capture:
+        await runtime.capture_and_analyze(
+            CaptureTarget(
+                argv=[sys.executable, "-c", "from pathlib import Path; Path('called').touch()"],
+                cwd=str(tmp_path),
+                provider_id="direct",
+            ),
+            "preview_artifact",
+        )
+    assert capture.value.code == "SESSION_CLOSED"
+    assert not marker.exists()
+    operations: tuple[Callable[[], object], ...] = (
+        lambda: runtime.analyze("preview_artifact", [source], {}),
+        lambda: runtime.rescue_evidence(analysis["analysis_id"], destination),
+        lambda: runtime.next_analysis_request(analysis),
+        lambda: runtime.read_evidence(rescued["evidence_id"]),
+        runtime.query_evidence,
+    )
+    for operation in operations:
+        with pytest.raises(RuntimeFailure) as failure:
+            operation()
+        assert failure.value.code == "SESSION_CLOSED"
+    runtime.close()
+    assert not runtime.scratch.exists()
 
 
 @pytest.mark.integration
@@ -56,6 +111,9 @@ async def test_provider_publication_waits_for_active_admission(
         active = asyncio.create_task(runtime.run_in_request(admission))
         tasks.append(active)
         assert await anyio.to_thread.run_sync(started.wait, 3)
+        with pytest.raises(RuntimeFailure) as busy:
+            runtime.close()
+        assert busy.value.code == "SESSION_BUSY"
         publication = asyncio.create_task(runtime.dependencies.prepare(["py-spy"]))
         tasks.append(publication)
         await replacement_ready.wait()
@@ -99,18 +157,15 @@ async def test_request_cancellation_joins_worker_before_releasing_state(
         max_output_bytes=1024,
     )
 
-    def operation() -> None:
+    def operation(*_args: Any, **_kwargs: Any) -> None:
         try:
             runtime.broker.run_sync(execution)
         finally:
             settled.set()
-
-    def analyze(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        operation()
         raise AssertionError("Expected cancellation before analysis completed")
 
     if request_kind == "capture_finalization":
-        monkeypatch.setattr(runtime, "analyze", analyze)
+        monkeypatch.setattr(runtime, "_provider_analysis", operation)
 
     async def request() -> None:
         with anyio.CancelScope() as scope:

@@ -32,6 +32,10 @@ from flameox.runtime_contracts import (
 )
 from flameox.source_files import bundle_digest
 
+REPOSITORY_FORMAT = "4"
+ANALYSIS_DATA_PATH = "data/analysis.json"
+EVIDENCE_MEDIA_TYPE = f"application/vnd.flameox.evidence+json;version={REPOSITORY_FORMAT}"
+
 type Digest = Annotated[str, Field(pattern=LOWERCASE_SHA256_PATTERN)]
 type Nonempty = Annotated[str, Field(min_length=1)]
 type Count = Annotated[int, Field(ge=0)]
@@ -89,6 +93,12 @@ class Coverage(EvidenceModel):
     rows_returned: Count
     rows_observed: Count
     complete: bool
+
+    @model_validator(mode="after")
+    def returned_rows_were_observed(self) -> Coverage:
+        if self.rows_returned > self.rows_observed:
+            raise ValueError("Returned rows exceed observed rows")
+        return self
 
 
 class DataReference(EvidenceModel):
@@ -268,6 +278,24 @@ class CaptureRequest(EvidenceModel):
             raise ValueError("capture must record each scheduled case and block exactly once")
         return self
 
+    @model_validator(mode="after")
+    def execution_commands_match_design(self) -> CaptureRequest:
+        workloads = (
+            {case.name: case.argv or self.target.argv for case in self.experiment.cases}
+            if self.experiment is not None
+            else {"single": self.target.argv}
+        )
+        oracle = self.experiment.semantic_oracle if self.experiment is not None else None
+        for execution in self.executions:
+            if execution.argv != workloads.get(execution.case):
+                raise ValueError("Recorded workload command differs from its declared case")
+            if execution.semantic_oracle is not None:
+                if execution.semantic_oracle.argv != oracle:
+                    raise ValueError("Recorded oracle command differs from the experiment design")
+            elif execution.status == "succeeded" and oracle is not None:
+                raise ValueError("A successful execution requires its declared oracle result")
+        return self
+
 
 class AnalysisInput(EvidenceModel):
     sha256: Digest
@@ -332,7 +360,7 @@ class SourceLayout(EvidenceModel):
 
 
 class ManifestBody(EvidenceModel):
-    evidence_kind: Nonempty
+    evidence_kind: Literal["analysis", "capture"]
     operation: Nonempty
     provider: ProviderIdentity
     inputs: list[InputIdentity]
@@ -345,14 +373,18 @@ class ManifestBody(EvidenceModel):
     data_files: Annotated[list[DataReference], Field(min_length=1)]
     source_layout: SourceLayout
 
+    @field_validator("data_files")
+    @classmethod
+    def analysis_data_is_declared_once(cls, files: list[DataReference]) -> list[DataReference]:
+        media_types = {item.path: item.media_type for item in files}
+        if len(files) != len(media_types):
+            raise ValueError("Evidence data paths must be unique")
+        if media_types.get(ANALYSIS_DATA_PATH) != EVIDENCE_MEDIA_TYPE:
+            raise ValueError("Evidence must declare its analysis data and media type")
+        return files
+
     @model_validator(mode="after")
     def membership(self) -> ManifestBody:
-        if not self.inputs and (
-            self.evidence_kind != "capture"
-            or self.capture_request is None
-            or self.analysis_request.failure is None
-        ):
-            raise ValueError("Only failed capture analysis may have no native inputs")
         if len({item.role for item in self.artifacts}) != len(self.artifacts):
             raise ValueError("Evidence artifact roles must be unique")
         layout = self.source_layout
@@ -389,8 +421,46 @@ class ManifestBody(EvidenceModel):
                 raise ValueError("Invalid analysis source identity")
         return self
 
+    @model_validator(mode="after")
+    def inventory(self) -> ManifestBody:
+        request = self.analysis_request
+        if self.operation != request.operation:
+            raise ValueError("Inventory operation differs from the analysis request")
+        if (self.evidence_kind == "capture") != (self.capture_request is not None):
+            raise ValueError("Evidence kind differs from the recorded request")
+
+        layout = self.source_layout
+        if request.failure is None:
+            if not request.inputs:
+                raise ValueError("Successful analysis requires native inputs")
+            sources = [layout.sources[index] for index in layout.analysis_sources]
+            roles = [item.role for item in request.inputs]
+        else:
+            if self.capture_request is None:
+                raise ValueError("Only capture evidence may record a failed analysis")
+            # Failed analysis inventories every retained capture source, including consoles.
+            sources = layout.sources
+            roles = [source.role for source in sources]
+        if len(self.inputs) != len(sources):
+            raise ValueError("Inventory input count differs from its source layout")
+        for item, source, role in zip(self.inputs, sources, roles, strict=True):
+            if (item.sha256, item.size_bytes, item.format, item.role) != (
+                source.sha256,
+                source.size_bytes,
+                source.format,
+                role,
+            ):
+                raise ValueError("Inventory input differs from its recorded source")
+        return self
+
 
 class EvidenceManifest(EvidenceModel):
     format_version: str
     evidence_id: Digest
     body: ManifestBody
+
+    @model_validator(mode="after")
+    def artifact_versions_match_manifest(self) -> EvidenceManifest:
+        if any(artifact.format_version != self.format_version for artifact in self.body.artifacts):
+            raise ValueError("Artifact references must match the evidence format")
+        return self

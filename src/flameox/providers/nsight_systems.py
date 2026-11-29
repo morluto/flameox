@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import json
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 
-from flameox.filesystem import open_binary
+from flameox.adapters.parquet import open_parquet, parquet_rows
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 
 _OPERATION_TABLE_PREFIXES = (
@@ -33,13 +33,14 @@ _ACCELERATOR_TABLE_PREFIXES = (
     "CUPTI_ACTIVITY_KIND_MEMCPY",
     "CUPTI_ACTIVITY_KIND_MEMSET",
 )
-_LIFECYCLE_TABLE_PREFIXES = (
-    "PROCESS",
-    "THREAD",
-    "SESSION",
-    "TARGET",
-    "CONTEXT_SWITCH",
-)
+_LIFECYCLE_FAMILIES = ("PROCESS", "THREAD", "SESSION", "CONTEXT_SWITCH")
+_LIFECYCLE_TABLE_PREFIXES = tuple(f"{family}_" for family in _LIFECYCLE_FAMILIES)
+_LIFECYCLE_TABLES = {
+    *_LIFECYCLE_FAMILIES,
+    "TARGET_INFO_SESSION_START_TIME",
+    "SCHED_EVENTS",
+    "GPU_CONTEXT_SWITCH_EVENTS",
+}
 
 
 class NsightSystemsParquetProvider:
@@ -72,30 +73,28 @@ class NsightSystemsParquetProvider:
             ]
         elif operation == "summarize_trace_lifecycle":
             files = [
-                file for file in files if file.stem.upper().startswith(_LIFECYCLE_TABLE_PREFIXES)
+                file
+                for file in files
+                if (name := file.stem.upper()) in _LIFECYCLE_TABLES
+                or name.startswith(_LIFECYCLE_TABLE_PREFIXES)
             ]
         rows: list[dict[str, Any]] = []
         observed = 0
         tables: list[str] = []
         try:
             for file in files:
-                with open_binary(file) as stream:
-                    parquet = pq.ParquetFile(stream)
+                with open_parquet(file) as parquet:
                     tables.append(file.stem)
                     observed += parquet.metadata.num_rows
                     if len(rows) >= max_rows:
                         continue
-                    for batch in parquet.iter_batches(batch_size=min(256, max_rows - len(rows))):
-                        for value in batch.to_pylist():
-                            normalized = json.loads(json.dumps(value, default=str))
-                            normalized = (
-                                {"value": normalized} if "table" in normalized else normalized
-                            )
-                            rows.append({"table": file.stem, **normalized})
-                            if len(rows) >= max_rows:
-                                break
-                        if len(rows) >= max_rows:
-                            break
+                    remaining = max_rows - len(rows)
+                    for value in islice(
+                        parquet_rows(parquet, batch_size=min(256, remaining)), remaining
+                    ):
+                        normalized = json.loads(json.dumps(value, default=str))
+                        normalized = {"value": normalized} if "table" in normalized else normalized
+                        rows.append({"table": file.stem, **normalized})
         except (OSError, pa.ArrowException) as error:
             raise ProviderFailure(
                 "DECODE_FAILURE", "Nsight Systems Parquet table is invalid"

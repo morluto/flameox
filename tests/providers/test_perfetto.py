@@ -4,8 +4,11 @@ import json
 import os
 import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import PathSource, RequestLimits
@@ -123,6 +126,7 @@ def test_chrome_trace_projects_native_perfetto_evidence(tmp_path: Path) -> None:
         "event_loop",
     ]
     assert summary_rows[2]["input_shapes"] == "[2, 3]"
+    assert summary_rows[2]["input_shapes_status"] == "text"
     assert summary_rows[2]["filename"] == "model.py"
     assert summary_rows[2]["line"] == 42
     assert call_graph["blocks"][1]["rows"] == [
@@ -153,3 +157,85 @@ def test_chrome_trace_projects_native_perfetto_evidence(tmp_path: Path) -> None:
     }
     assert limited["blocks"][0]["values"]["edge_count"] == 1_005
     assert not (tmp_path / ".flameox").exists()
+
+
+@pytest.mark.process
+@pytest.mark.optional
+@settings(max_examples=5, deadline=None)
+@given(others=st.integers(0, 8), matches=st.integers(0, 8), origin=st.integers(5, 50))
+@example(others=1_005, matches=1_008, origin=9)
+def test_projection_counts_and_window_membership_precede_pagination(
+    others: int, matches: int, origin: int
+) -> None:
+    pytest.importorskip("perfetto")
+    if _trace_processor() is None:
+        pytest.skip("A native Trace Processor executable is required")
+    with TemporaryDirectory() as directory:
+        trace = Path(directory) / "trace.json"
+
+        def event(name: str, ts: int, dur: int) -> dict[str, object]:
+            return {"name": name, "ts": ts, "dur": dur, "pid": 1, "tid": 1, "ph": "X"}
+
+        trace.write_text(
+            json.dumps(
+                {
+                    "traceEvents": [
+                        event("ends-at-start", origin - 2, 2) | {"args": {"Input Dims": [[], []]}},
+                        event("left-instant", origin, 0),
+                        event("right-instant", origin + 1, 0),
+                        *[event("ATEN::other", origin + 2 + i * 2, 1) for i in range(others)],
+                        *[
+                            event(f"shape-{i}", origin + 2 + (others + i) * 2, 1)
+                            | {"args": {"Input Dims": [[], [i, origin], *([[]] * (i % 3))]}}
+                            for i in range(matches)
+                        ],
+                    ]
+                }
+            )
+        )
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        sources = [PathSource(path=str(trace), format="chrome-trace")]
+        try:
+            summary = runtime.analyze(
+                "summarize_trace", sources, {}, limits=RequestLimits(max_rows=3)
+            )
+            torch = runtime.analyze(
+                "summarize_pytorch_trace", sources, {}, limits=RequestLimits(max_rows=3)
+            )
+            window = runtime.analyze(
+                "inspect_trace_window",
+                sources,
+                {
+                    "start_ns": origin * 1_000,
+                    "end_ns": (origin + 1) * 1_000,
+                },
+            )
+        finally:
+            runtime.close()
+    empty_arrays = summary["blocks"][1]["rows"][0]
+    assert (empty_arrays["input_shapes"], empty_arrays["input_shapes_status"]) == (
+        None,
+        "unavailable",
+    )
+    positive = 1 + others + matches
+    assert (
+        summary["blocks"][0]["values"]["slice_count"]
+        == summary["coverage"]["rows_observed"]
+        == positive
+    )
+    assert torch["blocks"][0]["values"] == {
+        "source_slice_count": positive,
+        "pytorch_event_count": matches,
+    }
+    assert torch["coverage"] == {
+        "rows_observed": matches,
+        "rows_returned": min(3, matches),
+        "complete": matches <= 3,
+    }
+    assert [r["name"] for r in torch["blocks"][1]["rows"]] == [
+        f"shape-{i}" for i in range(min(matches, 3))
+    ]
+    for row in torch["blocks"][1]["rows"]:
+        assert row["input_shapes"] is None
+        assert row["input_shapes_status"] == "indexed_only"
+    assert [r["name"] for r in window["blocks"][1]["rows"]] == ["left-instant"]
