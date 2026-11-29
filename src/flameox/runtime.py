@@ -2575,24 +2575,21 @@ class AnalysisRuntime:
                 return cpu_profile
             if kernel_evidence := self.kernel_evidence.analyze(
                 operation,
-                [source.path for source in sources],
-                [source.format for source in sources],
+                sources,
                 arguments,
                 max_rows=max_rows,
             ):
                 return kernel_evidence
             if nvbench := self.nvbench.analyze(
                 operation,
-                [source.path for source in sources],
-                [source.format for source in sources],
+                sources,
                 arguments,
                 max_rows=max_rows,
             ):
                 return nvbench
             if benchmark := self.benchmarks.analyze(
                 operation,
-                [source.path for source in sources],
-                [source.format for source in sources],
+                sources,
                 arguments,
                 max_rows=max_rows,
                 timeout_seconds=limits.timeout_seconds,
@@ -2675,8 +2672,7 @@ class AnalysisRuntime:
                 return self.aiperf.compare(analyses, arguments, max_rows=max_rows)
             if inference_export := self.inference_exports.analyze(
                 operation,
-                [source.path for source in sources],
-                [source.format for source in sources],
+                sources,
                 arguments,
                 max_rows=max_rows,
             ):

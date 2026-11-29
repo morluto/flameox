@@ -3,7 +3,6 @@ from __future__ import annotations
 import sys
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
-from pathlib import Path
 from typing import Any, Literal
 
 from flameox.benchmark_samples import benchmark_series_identity
@@ -11,6 +10,7 @@ from flameox.canonical import canonical_identity_bytes
 from flameox.providers.benchmark_comparison import AggregateSeries, compare_series
 from flameox.providers.benchmark_scaling import scaling_projection
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
+from flameox.source_files import NativeSource
 from flameox.workers.benchmark_samples_contract import (
     BENCHMARK_SAMPLES_WORKER,
     BenchmarkSamplesWorkerRequest,
@@ -37,8 +37,7 @@ class BenchmarkProvider:
     def analyze(
         self,
         operation: str,
-        paths: Sequence[Path],
-        formats: Sequence[str],
+        sources: Sequence[NativeSource],
         arguments: Mapping[str, Any],
         *,
         max_rows: int,
@@ -47,18 +46,18 @@ class BenchmarkProvider:
         maximum_output_bytes: int,
     ) -> ProviderAnalysis | None:
         projection = _PROJECTIONS.get(operation)
-        if not paths or projection is None:
+        if not sources or projection is None:
             return None
 
         worker_rows = max_rows if projection == "samples" else _MAX_AGGREGATE_SERIES
         parsed: Sequence[BenchmarkSamplesWorkerResult | PyperfWorkerResult]
         producers: list[str] | None = None
-        if all(format_name == "samples" for format_name in formats):
+        if all(source.format == "samples" for source in sources):
             sample_results = [
                 self.harness.run_typed_sync(
                     BENCHMARK_SAMPLES_WORKER,
                     BenchmarkSamplesWorkerRequest(
-                        artifact_path=str(path),
+                        artifact_path=str(source.path),
                         max_rows=worker_rows,
                         projection=projection,
                         metric=arguments.get("metric") if projection != "samples" else None,
@@ -67,7 +66,7 @@ class BenchmarkProvider:
                     maximum_rss_bytes=maximum_rss_bytes,
                     maximum_writable_growth_bytes=maximum_output_bytes,
                 )
-                for path in paths
+                for source in sources
             ]
             provider_id = "benchmark-samples"
             provider_version = "flameox.benchmark-samples.v1"
@@ -79,12 +78,12 @@ class BenchmarkProvider:
                     }
                 )
             parsed = sample_results
-        elif all(format_name == "pyperf" for format_name in formats):
+        elif all(source.format == "pyperf" for source in sources):
             pyperf_results = [
                 self.harness.run_typed_sync(
                     PYPERF_WORKER,
                     PyperfWorkerRequest(
-                        artifact_path=str(path),
+                        artifact_path=str(source.path),
                         max_rows=worker_rows,
                         projection="samples" if projection == "samples" else "series",
                         metric=arguments.get("metric"),
@@ -93,7 +92,7 @@ class BenchmarkProvider:
                     maximum_rss_bytes=maximum_rss_bytes,
                     maximum_writable_growth_bytes=maximum_output_bytes,
                 )
-                for path in paths
+                for source in sources
             ]
             provider_id = "pyperf"
             provider_version = pyperf_results[0].reader_version
