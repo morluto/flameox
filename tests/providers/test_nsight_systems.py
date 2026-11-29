@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -9,6 +11,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from flameox.pagination import analysis_continuation
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     PathSource,
@@ -272,6 +275,61 @@ def test_nsight_parquetdir_pages_follow_native_filenames(tmp_path: Path, page_si
 
     assert names == [Path(name).stem for name in tables]
     assert not (tmp_path / ".flameox").exists()
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("native_report", [False, True], ids=["parquetdir", "converted-report"])
+def test_nsight_rejects_pages_from_the_host_ordered_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native_report: bool
+) -> None:
+    export = tmp_path / "tables"
+    export.mkdir()
+    pq.write_table(pa.table({"id": [1, 2]}), export / "CUDA_GPU_KERNEL.parquet")
+    source = PathSource(path=str(export), format="nsys-parquet")
+    if native_report:
+        report = tmp_path / "input.nsys-rep"
+        report.write_bytes(b"native report fixture")
+        exporter = tmp_path / "nsys"
+        exporter.write_text(
+            f"#!{sys.executable}\n"
+            "import shutil, sys\nfrom pathlib import Path\n"
+            "dest = Path(sys.argv[sys.argv.index('--output') + 1]).with_suffix('.parquetdir')\n"
+            f"shutil.copytree({str(export)!r}, dest)\n"
+        )
+        exporter.chmod(0o755)
+        monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+        source = PathSource(path=str(report), format="nsys-rep")
+
+    limits = RequestLimits(max_rows=1)
+    operation = "inspect_gpu_launches"
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        first = runtime.analyze(operation, [source], {}, limits=limits)
+        preserved = runtime.preserve_evidence(first["analysis_id"])
+        manifest = runtime.read_evidence(preserved["evidence_id"])
+        legacy = dict(manifest["body"]["analysis_request"])
+        legacy.pop("offset")
+        # The old reader identified Flameox and the native exporter, when present.
+        legacy["projection_implementation"] = {
+            name: version
+            for name, version in legacy["projection_implementation"].items()
+            if name in {"flameox", "nsys"}
+        }
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze(
+                operation,
+                [source],
+                {},
+                limits=limits,
+                continuation=analysis_continuation(legacy, 1),
+            )
+        assert failure.value.code == "INVALID_INPUT"
+        second = runtime.analyze(
+            operation, [source], {}, limits=limits, continuation=first["continuation"]
+        )
+        assert second["blocks"][1]["rows"][0]["id"] == 2
+    finally:
+        runtime.close()
 
 
 @pytest.mark.parametrize(
