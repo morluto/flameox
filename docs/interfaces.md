@@ -218,6 +218,9 @@ released at exit. Scratch can be released immediately after preserved evidence i
 A changed input cannot reuse a continuation. Preview `offset` counts logical rows: text lines, JSONL
 records, CSV data records, Parquet records, and projected JSON entries. Parquet map values appear as ordered arrays of
 key/value pairs, preserving repeated keys and null values.
+Parquet times of day and timestamps stored at nanosecond precision retain all nine fractional
+digits in generic previews and Nsight table rows. A timezone-aware timestamp includes its offset.
+Nanosecond durations use signed decimal strings counting nanoseconds. Null durations remain null.
 
 For oversized text lines, `preview_artifact` accepts the top-level
 `text_fragment_chars` field (1–4,096 decoded characters per fragment). It requires text sources,
