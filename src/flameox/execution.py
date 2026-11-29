@@ -82,7 +82,6 @@ class ProcessContainment(StrEnum):
     BROKER = "broker"
     PROCESS = "process"
     PROCESS_GROUP = "process_group"
-    SYSTEMD_SCOPE = "systemd_scope"
 
 
 class ProcessDiscoverySource(StrEnum):
@@ -137,7 +136,6 @@ class ExecutionRequest(ContractModel):
         exclude=True,
         description="Internal owner root containing output_directory.",
     )
-    systemd_scope_unit: str | None = None
     resource_policy: ResourcePolicy | None = None
 
     @field_validator("argv")
@@ -181,15 +179,6 @@ class ExecutionRequest(ContractModel):
         if not (output_directory == output_root or output_directory.is_relative_to(output_root)):
             raise ValueError("output_directory must be beneath output_root")
         return self
-
-    @field_validator("systemd_scope_unit")
-    @classmethod
-    def validate_scope_unit(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        if not value.endswith(".scope") or "/" in value or "\\" in value or "\x00" in value:
-            raise ValueError("systemd scope unit must be a simple .scope unit name")
-        return value
 
 
 class _ExecutionConsole:
@@ -330,7 +319,6 @@ class SubprocessBroker:
         request: ExecutionRequest,
         *,
         on_started: Callable[[int], Awaitable[None]] | None = None,
-        on_cleanup: Callable[[bool], Awaitable[None]] | None = None,
     ) -> ExecutionOutcome:
         """Run through the async broker while preserving synchronous adapter APIs."""
 
@@ -340,10 +328,10 @@ class SubprocessBroker:
             # Ordinary synchronous callers have no owning AnyIO request scope.
             pass
         else:
-            return self._run_from_anyio_worker(request, on_started, on_cleanup)
+            return self._run_from_anyio_worker(request, on_started)
 
         async def execute() -> ExecutionOutcome:
-            return await self.run(request, on_started=on_started, on_cleanup=on_cleanup)
+            return await self.run(request, on_started=on_started)
 
         try:
             asyncio.get_running_loop()
@@ -372,11 +360,10 @@ class SubprocessBroker:
         self,
         request: ExecutionRequest,
         on_started: Callable[[int], Awaitable[None]] | None,
-        on_cleanup: Callable[[bool], Awaitable[None]] | None,
     ) -> ExecutionOutcome:
         async def execute() -> ExecutionOutcome | ProcessCancelledError:
             try:
-                return await self.run(request, on_started=on_started, on_cleanup=on_cleanup)
+                return await self.run(request, on_started=on_started)
             except ProcessCancelledError as error:
                 # AnyIO translates asyncio cancellation into a concurrent-futures
                 # exception across this boundary. Return the settled receipt so its
@@ -397,7 +384,6 @@ class SubprocessBroker:
         request: ExecutionRequest,
         *,
         on_started: Callable[[int], Awaitable[None]] | None = None,
-        on_cleanup: Callable[[bool], Awaitable[None]] | None = None,
     ) -> ExecutionOutcome:
         cwd = self._resolve_cwd(request.cwd, request.allowed_working_roots)
         environment = self._build_environment(request)
@@ -461,9 +447,6 @@ class SubprocessBroker:
             console = await finish_console(retention)
             if not isinstance(exc, (asyncio.CancelledError, OSError)):
                 raise
-            if on_cleanup is not None:
-                with anyio.CancelScope(shield=True):
-                    await on_cleanup(True)
             if isinstance(exc, asyncio.CancelledError):
                 cause = ProcessCancellationCause.CALLER_CANCELLED
             elif acquisition_timeout.expired():
@@ -580,7 +563,7 @@ class SubprocessBroker:
             with anyio.CancelScope(shield=True):
                 try:
                     cleanup_complete = await self._terminate_with_observation(
-                        process, request, process_observations, on_cleanup, tracked_descendants
+                        process, request, process_observations, tracked_descendants
                     )
                 finally:
                     stop_observation.set()
@@ -689,13 +672,9 @@ class SubprocessBroker:
             resolved_executable=executable,
             executable_binding=binding,
             containment=(
-                ProcessContainment.SYSTEMD_SCOPE
-                if request.systemd_scope_unit is not None
-                else (
-                    ProcessContainment.PROCESS_GROUP
-                    if os.name == "posix"
-                    else ProcessContainment.PROCESS
-                )
+                ProcessContainment.PROCESS_GROUP
+                if os.name == "posix"
+                else ProcessContainment.PROCESS
             ),
             process_observations=tuple(process_observations),
             console=console,
@@ -706,7 +685,6 @@ class SubprocessBroker:
         process: asyncio.subprocess.Process,
         request: ExecutionRequest,
         observations: list[ProcessObservation],
-        on_cleanup: Callable[[bool], Awaitable[None]] | None,
         tracked_descendants: dict[int, float | None],
     ) -> bool:
         observations.extend(
@@ -731,8 +709,6 @@ class SubprocessBroker:
                 str(cleanup_complete),
             )
         )
-        if on_cleanup is not None:
-            await asyncio.shield(on_cleanup(cleanup_complete))
         return cleanup_complete
 
     def _snapshot_processes(
@@ -1156,12 +1132,6 @@ class SubprocessBroker:
                 with suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGKILL)
             return await self._finish_descendant_cleanup(descendants)
-        scope_stopped = True
-        if request.systemd_scope_unit is not None:
-            scope_stopped = await self._stop_systemd_scope(
-                request.systemd_scope_unit,
-                timeout_seconds=request.graceful_shutdown_seconds,
-            )
         try:
             if os.name == "posix":
                 os.killpg(process.pid, signal.SIGTERM)
@@ -1169,11 +1139,11 @@ class SubprocessBroker:
                 process.terminate()
         except ProcessLookupError:
             await self._wait_root_exit(process)
-            return scope_stopped and await self._finish_descendant_cleanup(descendants)
+            return await self._finish_descendant_cleanup(descendants)
         try:
             async with asyncio.timeout(request.graceful_shutdown_seconds):
                 await self._wait_root_exit(process)
-                return scope_stopped and await self._finish_descendant_cleanup(descendants)
+                return await self._finish_descendant_cleanup(descendants)
         except TimeoutError:
             pass
         try:
@@ -1184,7 +1154,7 @@ class SubprocessBroker:
         except ProcessLookupError:
             pass
         await self._wait_root_exit(process)
-        return scope_stopped and await self._finish_descendant_cleanup(descendants)
+        return await self._finish_descendant_cleanup(descendants)
 
     @staticmethod
     async def _wait_root_exit(process: asyncio.subprocess.Process) -> None:
@@ -1266,36 +1236,6 @@ class SubprocessBroker:
         except psutil.AccessDenied:
             return False
 
-    async def _stop_systemd_scope(
-        self,
-        unit: str,
-        *,
-        timeout_seconds: float,
-    ) -> bool:
-        systemctl_binding = ExecutableResolver().resolve_host_tool("systemctl")
-        if systemctl_binding is None:
-            return False
-        systemctl = systemctl_binding.invocation_path
-        process: asyncio.subprocess.Process | None = None
-        try:
-            process = await asyncio.create_subprocess_exec(
-                str(Path(systemctl).resolve()),
-                "--user",
-                "stop",
-                unit,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-                start_new_session=os.name == "posix",
-            )
-            async with asyncio.timeout(max(timeout_seconds, 1)):
-                return await process.wait() == 0
-        except (OSError, TimeoutError):
-            if process is not None and process.returncode is None:
-                process.kill()
-                await process.wait()
-            return False
-
     async def _settle_readers(
         self,
         *tasks: asyncio.Task[bytes],
@@ -1359,10 +1299,6 @@ class SubprocessBroker:
             for name in request.environment_allowlist
             if name in os.environ and not is_dangerous_environment_name(name)
         }
-        if request.systemd_scope_unit is not None:
-            for name in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"):
-                if name in os.environ:
-                    environment[name] = os.environ[name]
         for name, value in request.environment_overrides.items():
             if is_dangerous_environment_name(name) and not is_safe_control_override(name, value):
                 raise DomainError(
