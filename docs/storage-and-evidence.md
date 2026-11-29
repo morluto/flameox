@@ -92,7 +92,11 @@ tokens are excluded from preserved data.
 Content identity does not establish schema validity. Readers parse the complete manifest shape,
 including nested capture targets, executions, analysis inputs, offsets, and failure records, before
 querying or projecting it. A self-consistent manifest with a correctly recomputed evidence ID but an
-invalid nested request is repository corruption.
+invalid nested request is repository corruption. Each JSON object in repository metadata must have
+unique member names. Inventory operation and kind must agree with the recorded requests, and
+returned row counts cannot exceed observed counts. Successful analyses inventory their ordered
+analysis inputs. Failed capture analyses inventory every retained source, including console files
+that were outside the requested analysis.
 
 Published capture executions carry terminal verdicts. Capture and oracle verdicts must agree
 with their process outcomes, required artifacts and retained failure reasons.
