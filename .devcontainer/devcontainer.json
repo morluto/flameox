@@ -1,12 +1,12 @@
 {
   "name": "flameox",
-  "image": "mcr.microsoft.com/devcontainers/python:3.12",
+  "build": {"dockerfile": "Dockerfile"},
   "features": {
     "ghcr.io/devcontainers/features/node:1": {
-      "version": "20"
+      "version": "24.15.0"
     }
   },
-  "postCreateCommand": "uv sync --extra dev --extra python --extra execution --extra memory --extra trace --extra cpu && cd npm && npm install",
+  "postCreateCommand": "uv sync --locked --extra dev --extra memory --extra trace --extra cpu && npm ci --prefix npm",
   "customizations": {
     "vscode": {
       "extensions": [

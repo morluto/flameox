@@ -18,6 +18,7 @@ from flameox.runtime_contracts import (
 )
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
+from flameox.workers.input_file import WorkerInputFile
 from flameox.workers.v8_profiles_contract import V8_PROFILE_WORKER, V8ProfileRequest
 
 
@@ -179,53 +180,6 @@ def test_v8_profiles_accept_empty_sample_arrays(tmp_path: Path, profile_kind: st
 
 
 @pytest.mark.process
-def test_cpu_profile_uses_explicit_isolated_worker_without_repository(tmp_path: Path) -> None:
-    profile = tmp_path / "cpu.cpuprofile"
-    profile.write_text(
-        json.dumps(
-            {
-                "nodes": [
-                    {
-                        "id": 1,
-                        "callFrame": {
-                            "functionName": "main",
-                            "url": (tmp_path / "index.js").as_uri(),
-                            "scriptId": "1",
-                            "lineNumber": 1,
-                            "columnNumber": 0,
-                        },
-                        "hitCount": 2,
-                        "children": [],
-                    }
-                ],
-                "samples": [1, 1],
-                "startTime": 0,
-                "endTime": 100,
-            }
-        )
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "rank_cpu_hotspots",
-            [PathSource(path=str(profile), format="cpuprofile")],
-            {},
-        )
-    finally:
-        runtime.close()
-
-    assert result["provider"]["id"] == "v8-cpu-profile"
-    assert result["blocks"][0]["values"]["sample_count"] == 2
-    row = result["blocks"][1]["rows"][0]
-    assert row["function"] == "main"
-    assert row["file"] == (tmp_path / "index.js").as_uri()
-    assert (row["line"], row["column"]) == (1, 0)
-    assert row["symbolization"] == "complete"
-    assert row["self_value"] == 2
-    assert not (tmp_path / ".flameox").exists()
-
-
-@pytest.mark.process
 @pytest.mark.parametrize("profile_kind", ["cpu", "heap"])
 @given(
     coordinates=st.dictionaries(
@@ -252,23 +206,26 @@ def test_cpu_profile_uses_explicit_isolated_worker_without_repository(tmp_path: 
 def test_v8_hotspots_preserve_native_coordinates_and_reject_invalid_positions(
     profile_kind: str, coordinates: dict[str, object]
 ) -> None:
-    frame = {"functionName": "work", "url": "app.js", **coordinates}
-    if profile_kind == "cpu":
-        payload = {
-            "nodes": [{"id": 1, "callFrame": frame, "children": []}],
-            "samples": [1],
-        }
-        operation, format_name = "rank_cpu_hotspots", "cpuprofile"
-    else:
-        payload = {
-            "head": {"id": 1, "callFrame": frame, "selfSize": 64, "children": []},
-            "samples": [{"size": 64, "nodeId": 1}],
-        }
-        operation, format_name = "rank_allocation_hotspots", "heapprofile"
     with TemporaryDirectory() as directory:
-        profile = Path(directory) / f"profile.{format_name}"
+        root = Path(directory)
+        file_url = (root / "index.js").as_uri()
+        frame = {"functionName": "work", "url": file_url, **coordinates}
+        if profile_kind == "cpu":
+            payload = {
+                "nodes": [{"id": 1, "callFrame": frame, "children": []}],
+                "samples": [1, 1],
+            }
+            operation, format_name = "rank_cpu_hotspots", "cpuprofile"
+        else:
+            payload = {
+                "head": {"id": 1, "callFrame": frame, "selfSize": 64, "children": []},
+                "samples": [{"size": 64, "nodeId": 1}],
+            }
+            operation, format_name = "rank_allocation_hotspots", "heapprofile"
+        profile = root / f"profile.{format_name}"
         profile.write_text(json.dumps(payload))
-        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
         try:
             source = PathSource(path=str(profile), format=format_name)
             if any(type(value) is not int or value < -1 for value in coordinates.values()):
@@ -279,13 +236,18 @@ def test_v8_hotspots_preserve_native_coordinates_and_reject_invalid_positions(
             result = runtime.analyze(operation, [source], {})
         finally:
             runtime.close()
+        assert not store.exists()
     row = result["blocks"][1]["rows"][0]
     assert (row["line"], row["column"]) == (
         coordinates.get("lineNumber", -1),
         coordinates.get("columnNumber", -1),
     )
     assert row["function"] == "work"
-    assert row["file"] == "app.js"
+    assert row["file"] == file_url
+    assert row["symbolization"] == "complete"
+    if profile_kind == "cpu":
+        assert result["provider"]["id"] == "v8-cpu-profile"
+        assert result["blocks"][0]["values"]["sample_count"] == row["self_value"] == 2
 
 
 @pytest.mark.process
@@ -799,8 +761,11 @@ def test_v8_reader_enforces_node_and_sample_budgets_before_frame_aggregation(
         harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
         request = V8ProfileRequest(
             profile_kind=profile_kind,
-            artifact_path=str(path),
-            artifact_id=hashlib.sha256(path.read_bytes()).hexdigest(),
+            source=WorkerInputFile(
+                path=str(path),
+                sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                byte_length=path.stat().st_size,
+            ),
             max_nodes=len(nodes),
             max_samples=len(samples),
             max_rows=1,
@@ -830,6 +795,123 @@ def test_v8_root_validation_shares_the_checked_member_stream(
         members = ",".join(f'"k{index}":0' for index in range(70_000))
         path.write_text('{"nodes":[],"samples":[],"timeDeltas":[],"x":{' + members + "}}")
     with pytest.raises(DomainError) as failure:
-        _validate_profile_root(path, {"nodes": "start_array", "samples": "start_array"})
+        _validate_profile_root(
+            WorkerInputFile(
+                path=str(path),
+                sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                byte_length=path.stat().st_size,
+            ),
+            {"nodes": "start_array", "samples": "start_array"},
+        )
     expected = ErrorCode.DECODE_FAILURE if duplicate else ErrorCode.LIMIT_EXCEEDED
     assert failure.value.code == expected
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("profile_kind", ["cpu", "heap"])
+@settings(max_examples=6, deadline=None)
+@given(
+    padding=st.integers(min_value=1, max_value=24),
+    mutation=st.sampled_from(["grow", "shrink", "same-size"]),
+)
+def test_v8_workers_reject_a_profile_changed_after_admission(
+    profile_kind: str, padding: int, mutation: str
+) -> None:
+    cpu = profile_kind == "cpu"
+    node = {"id": 1, "callFrame": {"functionName": "root"}, "selfSize": 1, "children": []}
+    content = (
+        {"nodes": [node], "samples": [1]}
+        if cpu
+        else {"head": node, "samples": [{"nodeId": 1, "size": 1}]}
+    )
+    base = json.dumps(content).encode()
+    admitted = base + b" " * padding
+    updated = {
+        "grow": admitted + b" ",
+        "shrink": admitted[:-1],
+        "same-size": admitted[:-1] + b"\t",
+    }[mutation]
+    with TemporaryDirectory() as temp:
+        root = Path(temp)
+        path = root / ("profile.cpuprofile" if cpu else "profile.heapprofile")
+        path.write_bytes(admitted)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        original = runtime.workers.run_typed_sync_session
+
+        def change_input(*args: Any, **kwargs: Any) -> Any:
+            path.write_bytes(updated)
+            return original(*args, **kwargs)
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime.workers, "run_typed_sync_session", change_input)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(
+                        "rank_cpu_hotspots" if cpu else "rank_allocation_hotspots",
+                        [PathSource(path=str(path))],
+                        {},
+                    )
+            assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            assert failure.value.message == "The worker input changed after admission."
+        finally:
+            runtime.close()
+
+
+@pytest.mark.parametrize("profile_kind", ["cpu", "heap"])
+def test_v8_parser_rejects_a_same_length_revision_between_passes(
+    profile_kind: Literal["cpu", "heap"], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+
+    from flameox.workers.input_file import open_verified_worker_input
+    from flameox.workers.v8_profiles import _parse_cpu, _parse_heap
+
+    def profile(name: str) -> bytes:
+        node = {
+            "id": 1,
+            "callFrame": {"functionName": name},
+            "selfSize": 1,
+            "children": [],
+        }
+        if profile_kind == "cpu":
+            return json.dumps({"nodes": [node], "samples": [1]}).encode()
+        return json.dumps({"head": node, "samples": [{"nodeId": 1, "size": 1}]}).encode()
+
+    admitted = profile("root")
+    revised = profile("leaf")
+    assert len(admitted) == len(revised) and admitted != revised
+    path = tmp_path / ("profile.cpuprofile" if profile_kind == "cpu" else "profile.heapprofile")
+    path.write_bytes(admitted)
+    request = V8ProfileRequest(
+        profile_kind=profile_kind,
+        source=WorkerInputFile(
+            path=str(path),
+            sha256=hashlib.sha256(admitted).hexdigest(),
+            byte_length=len(admitted),
+        ),
+        max_nodes=8,
+        max_samples=8,
+        max_rows=8,
+    )
+    original = open_verified_worker_input
+    opens = 0
+
+    @contextmanager
+    def rewrite_after_first_pass(source: WorkerInputFile) -> Any:
+        nonlocal opens
+        opens += 1
+        with original(source) as stream:
+            yield stream
+        if opens == 1:
+            path.write_bytes(revised)
+
+    monkeypatch.setattr(
+        "flameox.workers.v8_profiles.open_verified_worker_input",
+        rewrite_after_first_pass,
+    )
+    parse = _parse_cpu if profile_kind == "cpu" else _parse_heap
+    with pytest.raises(DomainError) as failure:
+        parse(request)
+    assert failure.value.code == ErrorCode.MISSING_OR_CHANGED_INPUT
+    assert failure.value.message == "The worker input changed after admission."
+    assert opens >= 2
