@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
 from typing import cast
 
@@ -178,18 +179,15 @@ def _record(
     )
 
 
-def _extract(
-    artifact_path: Path,
-    *,
-    max_records: int,
-    max_frames: int,
-) -> dict[str, object]:
+def _handle(
+    request: ComputeSanitizerWorkerRequest, _job_root: Path
+) -> ComputeSanitizerWorkerResult:
     records: list[dict[str, object]] = []
     limitations: list[str] = []
     root_seen = False
-    truncated = False
+    classifications: Counter[str] = Counter()
     frames_truncated = False
-    for event, element in iterparse(artifact_path, events=("start", "end")):
+    for event, element in iterparse(request.artifact_path, events=("start", "end")):
         if event == "start" and not root_seen:
             root_seen = True
             if element.tag != "ComputeSanitizerOutput":
@@ -197,16 +195,21 @@ def _extract(
         if event != "end":
             continue
         if element.tag == "record":
-            if len(records) >= max_records:
-                truncated = True
+            if len(records) >= request.max_records:
+                what = element.find("what")
+                classification = _classification(
+                    _text(element, "kind"), _text(what, "text"), _text(what, "error")
+                )
             else:
                 record, record_limitations, stack_truncated = _record(
                     element,
-                    max_frames=max_frames,
+                    max_frames=request.max_frames,
                 )
                 frames_truncated |= stack_truncated
                 records.append(record)
+                classification = str(record["classification"])
                 limitations.extend(record_limitations)
+            classifications[classification] += 1
             element.clear()
         elif element.tag not in {
             "ComputeSanitizerOutput",
@@ -241,40 +244,13 @@ def _extract(
             limitations.append(f"Unknown Compute Sanitizer XML element: {element.tag}.")
     if not root_seen:
         raise ValueError("XML document is empty")
-    if truncated:
-        limitations.append(f"Sanitizer records were truncated to {max_records} entries.")
-    classifications: dict[str, int] = {}
-    for record in records:
-        name = str(record["classification"])
-        classifications[name] = classifications.get(name, 0) + 1
-    return {
-        "ok": True,
-        "records": records,
-        "classifications": classifications,
-        "limitations": list(dict.fromkeys(limitations)),
-        "truncated": truncated,
-        "frames_truncated": frames_truncated,
-    }
-
-
-def _handle(
-    request: ComputeSanitizerWorkerRequest,
-    _job_root: Path,
-) -> ComputeSanitizerWorkerResult:
-    result = _extract(
-        Path(request.artifact_path),
-        max_records=request.max_records,
-        max_frames=request.max_frames,
-    )
+    if classifications.total() > len(records):
+        limitations.append(f"Sanitizer records were truncated to {request.max_records}.")
     return ComputeSanitizerWorkerResult(
-        records=cast(
-            tuple[dict[str, JsonValue], ...],
-            tuple(cast(list[dict[str, object]], result["records"])),
-        ),
-        classifications=cast(dict[str, int], result["classifications"]),
-        limitations=tuple(cast(list[str], result["limitations"])),
-        truncated=cast(bool, result["truncated"]),
-        frames_truncated=cast(bool, result["frames_truncated"]),
+        records=tuple(cast(dict[str, JsonValue], row) for row in records),
+        classifications=dict(classifications),
+        limitations=tuple(dict.fromkeys(limitations)),
+        frames_truncated=frames_truncated,
     )
 
 
