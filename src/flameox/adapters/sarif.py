@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sys
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -113,6 +114,10 @@ class _Result:
     field_errors: set[str] = field(default_factory=set)
 
 
+class _Excluded(Enum):
+    BY_PATH = auto()
+
+
 class _RootPhase(Enum):
     UNSEEN = auto()
     OPEN = auto()
@@ -132,6 +137,8 @@ class _Document:
     analyzers_omitted_count: int = 0
     analyzer_truncation_count: int = 0
     exit_codes: set[int] = field(default_factory=set)
+    unsuccessful_invocations: int = 0
+    invalid_invocation_status: bool = False
 
 
 @dataclass(slots=True)
@@ -149,7 +156,7 @@ class _Normalization:
     invalid_reasons: dict[str, int] = field(default_factory=dict)
 
     def add(self, raw: _Result, analyzer: _Run | None) -> None:
-        candidate, reason, excluded = _normalize_result(
+        candidate = _normalize_result(
             raw,
             analyzer=analyzer,
             source_root=self.source_root,
@@ -157,11 +164,11 @@ class _Normalization:
             exclude_paths=self.exclude_paths,
             default_exclude_paths=self.default_exclude_paths,
         )
-        if candidate is None:
-            if excluded:
-                self.excluded_count += 1
-            else:
-                self._invalid(reason or "invalid candidate")
+        if candidate is _Excluded.BY_PATH:
+            self.excluded_count += 1
+            return
+        if isinstance(candidate, str):
+            self._invalid(candidate)
             return
         if len(self.candidates) >= self.maximum_candidates:
             self.omitted_count += 1
@@ -305,15 +312,8 @@ def _consume_document_event(
     if prefix == ("runs", None, "tool", "driver", "version"):
         _set_run_text(document.current_run, "version", event, value)
         return True
-    if prefix == ("runs", None, "invocations", None, "exitCode"):
-        exit_code = _integer(value) if event == "number" else None
-        if (
-            exit_code is not None
-            and exit_code >= 0
-            and document.current_run is not None
-            and len(document.exit_codes) < 2
-        ):
-            document.exit_codes.add(exit_code)
+    if prefix[:-1] == ("runs", None, "invocations", None):
+        _observe_invocation_field(document, prefix[-1], event, value)
         return True
     if prefix == _RESULT_PREFIX and event == "start_map":
         assert document.current_run is not None
@@ -325,6 +325,20 @@ def _consume_document_event(
         document.current_run.result_count += 1
         return True
     return False
+
+
+def _observe_invocation_field(
+    document: _Document, name: str | None, event: str, value: object
+) -> None:
+    if name == "executionSuccessful":
+        if event != "boolean":
+            document.invalid_invocation_status = True
+        elif value is False:
+            document.unsuccessful_invocations += 1
+    elif name == "exitCode" and event == "number" and len(document.exit_codes) < 2:
+        code = _integer(value)
+        if code is not None:
+            document.exit_codes.add(code)
 
 
 def _finish_run(document: _Document, normalization: _Normalization) -> None:
@@ -396,11 +410,23 @@ def _normalize_document(
             f"fields truncated to {_MAX_ANALYZER_FIELD_LENGTH} characters."
         )
     exit_status = next(iter(document.exit_codes)) if len(document.exit_codes) == 1 else None
+    if document.unsuccessful_invocations:
+        limitations.append(
+            f"{document.unsuccessful_invocations} SARIF invocation(s) reported unsuccessful "
+            "execution."
+        )
+    if document.invalid_invocation_status:
+        limitations.append("SARIF invocation executionSuccessful must be a boolean.")
     if len(document.exit_codes) > 1:
         limitations.append("SARIF runs reported multiple analyzer exit statuses.")
     return SarifParseResult(
         supported=True,
-        complete=parse_error is None and document.root is _RootPhase.CLOSED,
+        complete=(
+            parse_error is None
+            and document.root is _RootPhase.CLOSED
+            and document.unsuccessful_invocations == 0
+            and not document.invalid_invocation_status
+        ),
         candidates=tuple(normalization.candidates),
         analyzers=tuple(document.analyzers),
         exit_status=exit_status,
@@ -554,38 +580,43 @@ def _normalize_result(
     include_paths: tuple[str, ...],
     exclude_paths: tuple[str, ...],
     default_exclude_paths: tuple[str, ...],
-) -> tuple[SarifCandidate | None, str | None, bool]:
+) -> SarifCandidate | str | _Excluded:
     if analyzer is None or analyzer.name is None:
-        return None, "the run has no SARIF tool driver identity", False
+        return "the run has no SARIF tool driver identity"
     if raw.field_errors:
-        return None, "; ".join(sorted(raw.field_errors)), False
+        return "; ".join(sorted(raw.field_errors))
     message = raw.message_text or raw.message_markdown
     if message is None:
-        return None, "the result has no bounded message", False
+        return "the result has no bounded message"
     relative_path, path_error = _relative_source_path(raw.uri, raw.uri_base_id, source_root)
     if relative_path is None:
-        return None, path_error, False
+        return path_error
     if _is_excluded(relative_path, include_paths, exclude_paths, default_exclude_paths):
-        return None, None, True
-    if raw.end_line is not None and raw.start_line is not None and raw.end_line < raw.start_line:
-        return None, "end line precedes start line", False
-    return (
-        SarifCandidate(
-            run_index=raw.run_index,
-            result_index=raw.result_index,
-            rule_id=raw.rule_id,
-            level=raw.level,
-            message=message,
-            relative_path=relative_path,
-            start_line=raw.start_line,
-            start_column=raw.start_column,
-            end_line=raw.end_line,
-            end_column=raw.end_column,
-            provider_fingerprint=raw.guid or raw.fingerprint_value,
-            provider_confidence=raw.confidence,
-        ),
-        None,
-        False,
+        return _Excluded.BY_PATH
+    if raw.start_line is None:
+        if any(value is not None for value in (raw.end_line, raw.start_column, raw.end_column)):
+            return "line and column coordinates require a start line"
+    elif raw.end_line is not None and raw.end_line < raw.start_line:
+        return "end line precedes start line"
+    elif (
+        raw.end_line in {None, raw.start_line}
+        and raw.end_column is not None
+        and raw.end_column < (raw.start_column or 1)
+    ):
+        return "end column precedes start column on the same line"
+    return SarifCandidate(
+        run_index=raw.run_index,
+        result_index=raw.result_index,
+        rule_id=raw.rule_id,
+        level=raw.level,
+        message=message,
+        relative_path=relative_path,
+        start_line=raw.start_line,
+        start_column=raw.start_column,
+        end_line=raw.end_line,
+        end_column=raw.end_column,
+        provider_fingerprint=raw.guid or raw.fingerprint_value,
+        provider_confidence=raw.confidence,
     )
 
 
@@ -598,15 +629,20 @@ def _relative_source_path(
         return None, "the result has no physical artifact URI"
     if uri_base_id not in {None, "SRCROOT"}:
         return None, "the result uses an unsupported URI base"
+    if re.search(r"%(?![0-9a-fA-F]{2})", uri):
+        return None, "the result URI contains a malformed percent escape"
     try:
         parsed = urlsplit(uri)
     except ValueError:
         return None, "the result has a malformed artifact URI"
     if parsed.scheme not in {"", "file"} or parsed.netloc not in {"", "localhost"}:
         return None, "the result URI is not a local source path"
-    if parsed.query or parsed.fragment:
+    if "?" in uri or "#" in uri:
         return None, "the result URI contains a query or fragment"
-    raw_path = unquote(parsed.path if parsed.scheme == "file" else uri)
+    try:
+        raw_path = unquote(parsed.path if parsed.scheme == "file" else uri, errors="strict")
+    except UnicodeDecodeError:
+        return None, "the result URI is not valid UTF-8"
     if not raw_path or "\x00" in raw_path or "\\" in raw_path:
         return None, "the result URI is not a normalized source path"
     lexical = PurePosixPath(raw_path)

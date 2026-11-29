@@ -1,17 +1,20 @@
 from __future__ import annotations
 
+import hashlib
 import sys
 from pathlib import Path
 
 import anyio
 import pytest
 
+from flameox.canonical import canonical_bytes
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     CaptureTarget,
     ExperimentCase,
     ExperimentDesign,
     RequestLimits,
+    RuntimeFailure,
     WorkloadBudget,
 )
 
@@ -152,3 +155,67 @@ def test_capture_failure_preserves_stream_prefix_and_marks_sink_incomplete(
         assert files["capture-0001/stdout"].read_bytes() == prefix
     finally:
         reopened.close()
+
+
+@pytest.mark.process
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "corruption", ["workload_size", "oracle_size", "excerpt_limit", "excerpt_text"]
+)
+async def test_persisted_console_receipts_match_native_bytes(
+    tmp_path: Path, corruption: str
+) -> None:
+    store = tmp_path / "store"
+    runtime = AnalysisRuntime(evidence_directory=store)
+    # Both valid Unicode and replacement characters originate in these native bytes.
+    command = [
+        sys.executable,
+        "-c",
+        "import os; os.write(1, bytes.fromhex('c3a9 f09f92')); os.write(2, b'err')",
+    ]
+    try:
+        result = await runtime.capture_and_analyze(
+            CaptureTarget(
+                argv=command,
+                cwd=str(tmp_path),
+                provider_id="direct",
+                console_output="diagnostics" if corruption.startswith("excerpt") else "full",
+            ),
+            "preview_artifact",
+            experiment=_experiment(command),
+            preserve=True,
+        )
+        saved = result["preserved"]["evidence_id"]
+        manifest = runtime.read_evidence(saved)
+        execution = manifest["body"]["capture_request"]["executions"][-1]
+        oracle = execution["semantic_oracle"]
+        if corruption == "workload_size":
+            execution["output_streams"]["stdout_bytes"] += 1
+        elif corruption == "oracle_size":
+            oracle["output_streams"]["stderr_bytes"] += 1
+        else:
+            diagnostics = oracle["console_diagnostics"]
+            assert diagnostics["stdout"] == "é�"
+            assert diagnostics["stdout_retained_bytes"] == 5
+            if corruption == "excerpt_text":
+                diagnostics["stdout"] = "é"
+            else:
+                diagnostics.update(
+                    stdout="�" * 4096, stdout_observed_bytes=4097, stdout_retained_bytes=4097
+                )
+
+        changed_id = hashlib.sha256(canonical_bytes(manifest["body"])).hexdigest()
+        manifest["evidence_id"] = changed_id
+        inventory = store / "evidence" / "sha256"
+        changed = inventory / changed_id[:2] / changed_id
+        changed.parent.mkdir(exist_ok=True)
+        (inventory / saved[:2] / saved).rename(changed)
+        (changed / "manifest.json").write_bytes(canonical_bytes(manifest))
+
+        with pytest.raises(RuntimeFailure) as query:
+            runtime.query_evidence()
+        with pytest.raises(RuntimeFailure) as inspect:
+            runtime.read_evidence_agent_projection(changed_id)
+        assert query.value.code == inspect.value.code == "REPOSITORY_CORRUPTION"
+    finally:
+        runtime.close()

@@ -56,6 +56,37 @@ def _write_benchmark_samples(
 
 
 @pytest.mark.process
+@settings(max_examples=6, deadline=None)
+@given(
+    member=st.sampled_from(["samples", "elements"]),
+    value=st.integers(min_value=0, max_value=2**63 - 1),
+)
+@example(member="samples", value=303)
+@example(member="elements", value=20)
+def test_ambiguous_benchmark_measurements_fail_import(member: str, value: int) -> None:
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "ambiguous.samples.json"
+        _write_benchmark_samples(path, [303], series_fields={"dimensions": {"elements": "10"}})
+        # Even another valid observation or dimension with an equivalent escaped key is ambiguous.
+        duplicate = (
+            rf'"s\u0061mples": [{value}], '
+            if member == "samples"
+            else rf'"\u0065lements": "{value}", '
+        )
+        key = f'"{member}":'
+        path.write_text(path.read_text().replace(key, duplicate + key))
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze(
+                    "summarize_benchmarks", [PathSource(path=str(path), format="samples")], {}
+                )
+            assert failure.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
 @pytest.mark.parametrize(
     ("axis", "baseline_value", "candidate_value"),
     [

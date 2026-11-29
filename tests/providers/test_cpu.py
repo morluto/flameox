@@ -5,6 +5,7 @@ import json
 import marshal
 import os
 import profile as python_profile
+import pstats
 import signal
 import sys
 from pathlib import Path
@@ -72,7 +73,7 @@ def test_pstats_caller_projection_filters_direction_without_losing_edge_metrics(
     try:
         result = runtime.analyze(
             "inspect_cpu_callers",
-            [PathSource(path=str(profile), format="pstats", producer="cProfile")],
+            [PathSource(path=str(profile), format="pstats", producer=profiler_kind)],
             {"function": "leaf", "direction": "callers"},
         )
     finally:
@@ -199,28 +200,45 @@ def test_pstats_ranks_exact_counts(base: int, metric: str) -> None:
 def test_pstats_distinguishes_recursive_edge_counts(depth: int) -> None:
     from tempfile import TemporaryDirectory
 
-    def recur(n: int) -> None:
+    def a_counted_recur(n: int) -> None:
         if n:
-            recur(n - 1)
+            a_counted_recur(n - 1)
+
+    def z_timed_recur(n: int) -> None:
+        if n:
+            z_timed_recur(n - 1)
 
     with TemporaryDirectory() as directory:
         root = Path(directory)
-        path = root / "profile.pstats"
-        profiler = cProfile.Profile()
-        profiler.runcall(recur, depth)
-        profiler.dump_stats(path)
-        source = PathSource(path=str(path), format="pstats")
+        counted, timed, merged = (root / name for name in ("counted", "timed", "merged"))
+        native = python_profile.Profile()
+        native.runcall(a_counted_recur, depth)
+        native.dump_stats(counted)
+        instrumented = cProfile.Profile(timer=lambda: 0.0)
+        instrumented.runcall(z_timed_recur, depth)
+        instrumented.dump_stats(timed)
+        pstats.Stats(str(counted)).add(str(timed)).dump_stats(merged)
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
-            edges = runtime.analyze("inspect_cpu_callers", [source], {"function": "recur"})
-            edge = next(
-                r
-                for r in edges["blocks"][1]["rows"]
-                if r["caller_function"] == r["callee_function"] == "recur"
+            edges = runtime.analyze(
+                "inspect_cpu_callers",
+                [PathSource(path=str(merged), format="pstats")],
+                {"function": "_recur"},
             )
-            assert (edge["total_calls"], edge["primitive_calls"]) == (depth, 1)
         finally:
             runtime.close()
+    recursive = [
+        (
+            row["callee_function"],
+            row["total_calls"],
+            row["primitive_calls"],
+            row["cumulative_time_seconds"],
+        )
+        for row in edges["blocks"][1]["rows"]
+        if row["caller_function"] == row["callee_function"]
+    ]
+    assert recursive == [("z_timed_recur", depth, 1, 0.0), ("a_counted_recur", depth, None, None)]
+    assert any("count-only" in message.lower() for message in edges["limitations"])
 
 
 @pytest.mark.parametrize(
@@ -534,10 +552,14 @@ def test_wrapped_capture_revalidates_workload_after_admission(
 
 @pytest.mark.process
 @settings(max_examples=8, deadline=None)
-@example(["a;b", "a:b", "[unknown]"])
+@example(["hot", "hot", "[unknown]", "fn (inlined)", "fn+0x1"])
 @given(
     st.lists(
-        st.sampled_from(["a;b", "a:b", "ns::fn(int, int)", "[unknown]"]), min_size=1, max_size=12
+        st.sampled_from(
+            ["a;b", "a:b", "ns::fn(void (*)(int, int))", "fn+0x1", "fn (inlined)", "[unknown]"]
+        ),
+        min_size=1,
+        max_size=12,
     )
 )
 def test_perf_data_counts_native_leaf_symbols_without_aliasing(symbols: list[str]) -> None:
@@ -547,16 +569,29 @@ def test_perf_data_counts_native_leaf_symbols_without_aliasing(symbols: list[str
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
         root = Path(directory)
         native = root / "perf.data"
-        native.write_text(
-            "".join(
-                f"app 1 [000] 1.000: cycles:\n   7f01 {leaf}+0x10 (/app)\n   7f02 caller (/app)\n\n"
-                for leaf in symbols
-            )
-        )
+        dsos = ["/app", "/lib (deleted)", "/build (v2)/mod(ule"]
+        frames = []
+        for index, symbol in enumerate(symbols):
+            text = symbol if symbol == "[unknown]" else f"{symbol}+0x{index:x}"
+            frames.append((text, dsos[index % len(dsos)], index % 4 == 3 and symbol != "[unknown]"))
+        native.write_text(json.dumps(frames))
         decoder = root / "perf"
         decoder.write_text(
-            f"#!{sys.executable}\nfrom pathlib import Path\nimport sys\n"
-            "sys.stdout.buffer.write(Path(sys.argv[-1]).read_bytes())\n"
+            f"#!{sys.executable}\nfrom pathlib import Path\nimport json, sys\n"
+            "fields = (sys.argv[sys.argv.index('--fields') + 1].split(',')\n"
+            "          if '--fields' in sys.argv else ['ip', 'sym', 'symoff', 'dso'])\n"
+            "samples = json.loads(Path(sys.argv[-1]).read_text())\n"
+            "caller = 'caller+0x0' + (' (/app)' if 'dso' in fields else '')\n"
+            "for i, (symbol, dso, inlined) in enumerate(samples):\n"
+            "    suffix = ' (inlined)' if inlined else f' ({dso})' if 'dso' in fields else ''\n"
+            "    header = 'app cycles:' if '--fields' not in sys.argv else ''\n"
+            "    if i % 4 in (1, 2):\n"
+            "        print(f'{header} {0x7f01:16x} {symbol}{suffix}')\n"
+            "    else:\n"
+            "        print(header)\n"
+            "        print(f'\\t{0x7f01:16x} {symbol}{suffix}')\n"
+            "        print(f'\\t{0x7f02:16x} {caller}')\n"
+            "        print()\n"
         )
         decoder.chmod(0o755)
         patch.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])
@@ -718,88 +753,75 @@ def test_speedscope_preserves_exact_counts_and_rejects_overflowed_totals(
         runtime.close()
 
 
-def test_rejected_input_mutation_cannot_poison_later_analysis_cache(tmp_path: Path) -> None:
-    from types import FrameType
-
-    from flameox.providers.cpu import CpuProfileProvider
-
-    artifact = tmp_path / "native.speedscope.json"
-    native: dict[str, Any] = {
-        "shared": {"frames": [{"name": "work"}]},
-        "profiles": [{"type": "sampled", "unit": "none", "samples": [[0]], "weights": [1]}],
-    }
-    original = json.dumps(native)
-    artifact.write_text(original)
-    native["profiles"][0]["weights"] = [9]
-    mutated = json.dumps(native)
-
-    def mutate_before_decode(frame: FrameType, event: str, _arg: object) -> None:
-        if event == "call" and frame.f_code is CpuProfileProvider._speedscope.__code__:
-            artifact.write_text(mutated)
-
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    previous = sys.getprofile()
-    try:
-        sys.setprofile(mutate_before_decode)
-        try:
-            with pytest.raises(RuntimeFailure) as failure:
-                runtime.analyze(
-                    "rank_cpu_hotspots", [PathSource(path=str(artifact), format="py-spy")], {}
-                )
-        finally:
-            sys.setprofile(previous)
-        assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
-        artifact.write_text(original)
-        result = runtime.analyze(
-            "rank_cpu_hotspots", [PathSource(path=str(artifact), format="py-spy")], {}
-        )
-        assert result["blocks"][1]["rows"][0]["self_weight"] == 1
-    finally:
-        sys.setprofile(previous)
-        runtime.close()
-
-
-@pytest.mark.parametrize("operation", ["rank_cpu_hotspots", "inspect_cpu_callers"])
-def test_profile_removed_after_admission_has_a_typed_runtime_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+@pytest.mark.parametrize(
+    ("operation", "weight_field"),
+    [("rank_cpu_hotspots", "self_weight"), ("inspect_cpu_callers", "weight")],
+)
+@pytest.mark.parametrize(
+    ("change", "error_code"),
+    [("remove", "DECODE_FAILURE"), ("replace", "MISSING_OR_CHANGED_INPUT")],
+)
+@given(weight=st.integers(1, 2**32))
+@settings(max_examples=8, deadline=None)
+def test_cpu_analysis_rejects_input_changes_and_retries_from_the_admitted_bytes(
+    operation: str, weight_field: str, change: str, error_code: str, weight: int
 ) -> None:
     from collections.abc import Mapping
+    from tempfile import TemporaryDirectory
 
     from flameox.providers.contracts import ProviderAnalysis
 
-    artifact = tmp_path / "profile.json"
-    artifact.write_text(
-        json.dumps(
+    def profile(sample_weight: int) -> str:
+        return json.dumps(
             {
-                "shared": {"frames": [{"name": "work"}]},
-                "profiles": [{"type": "sampled", "unit": "none", "samples": [[0]], "weights": [1]}],
+                "shared": {"frames": [{"name": "root"}, {"name": "leaf"}]},
+                "profiles": [
+                    {
+                        "type": "sampled",
+                        "unit": "none",
+                        "samples": [[0, 1]],
+                        "weights": [sample_weight],
+                    }
+                ],
             }
         )
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    original = runtime.cpu_profiles.analyze
 
-    def removed(
-        operation: str,
-        path: Path,
-        format_name: str,
-        arguments: Mapping[str, Any],
-        *,
-        max_rows: int,
-    ) -> ProviderAnalysis | None:
-        path.unlink()
-        return original(operation, path, format_name, arguments, max_rows=max_rows)
-
-    try:
+    with TemporaryDirectory() as directory:
+        artifact = Path(directory) / "profile.json"
         sources = [PathSource(path=str(artifact), format="py-spy")]
-        assert runtime.analyze(operation, sources, {})["coverage"]["complete"] is True
-        artifact.write_text(artifact.read_text() + "\n")
-        monkeypatch.setattr(runtime.cpu_profiles, "analyze", removed)
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(operation, sources, {})
-        assert failure.value.code == "DECODE_FAILURE"
-    finally:
-        runtime.close()
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        decode = runtime.cpu_profiles.analyze
+
+        def change_then_decode(
+            operation: str,
+            path: Path,
+            format_name: str,
+            arguments: Mapping[str, Any],
+            *,
+            max_rows: int,
+        ) -> ProviderAnalysis | None:
+            if change == "remove":
+                path.unlink()
+            else:
+                path.write_text(profile(weight + 1))
+            return decode(operation, path, format_name, arguments, max_rows=max_rows)
+
+        try:
+            artifact.write_text(profile(weight + 2))
+            assert runtime.analyze(operation, sources, {})["coverage"]["complete"]
+            admitted = profile(weight)
+            artifact.write_text(admitted)
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime.cpu_profiles, "analyze", change_then_decode)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, sources, {})
+            assert failure.value.code == error_code
+
+            artifact.write_text(admitted)
+            retry = runtime.analyze(operation, sources, {})
+            assert retry["blocks"][1]["rows"][0][weight_field] == weight
+        finally:
+            runtime.close()
 
 
 @given(

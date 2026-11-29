@@ -64,7 +64,7 @@ def _sample_totals(values: Sequence[int | float], *, positive_only: bool) -> dic
 def _handle(
     request: BenchmarkSamplesWorkerRequest, _job_root: Path
 ) -> BenchmarkSamplesWorkerResult:
-    payload = BenchmarkSamplesV1.model_validate_json(Path(request.artifact_path).read_bytes())
+    payload = BenchmarkSamplesV1.read_file(Path(request.artifact_path))
     rows: list[dict[str, Any]] = []
     measurement_count = 0
     warmup_count = 0
