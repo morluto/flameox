@@ -301,5 +301,8 @@ OTLP nonfinite double attributes remain distinguishable from strings as tagged
 `{"type":"double","value":"NaN"}` (with `"Infinity"` or `"-Infinity"` for infinite values). Nested
 attributes use the same projection; native integer attributes retain exact values.
 
-SARIF candidate coordinates index the native result within each run. Compute Sanitizer marks
+SARIF candidate coordinates index the native result within each run. Signed invocation exit
+codes are preserved when all reported codes agree. An explicitly unsuccessful invocation or
+invalid `executionSuccessful` flag marks candidate coverage incomplete. Findings already
+present in the export remain available. Compute Sanitizer marks
 coverage incomplete when host-stack frames are omitted, separately from omitted record counts.
