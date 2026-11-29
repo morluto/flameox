@@ -2990,7 +2990,16 @@ class AnalysisRuntime:
                 if error.code != "LIMIT_EXCEEDED":
                     raise
                 # A pinned cache entry and its copy can exceed the file ceiling.
-                # Read the owned output in place rather than evicting a still-valid export.
+                # Confirm the owned output is still intact before reading it in place.
+                # Use the member-aware check: converted traces record directory_members
+                # without directory_file_count, which verify_source_identity treats as 1.
+                try:
+                    self._ensure_native_source_unchanged(cached.output)
+                except RuntimeFailure as verify_error:
+                    if verify_error.code == "IO_FAILURE":
+                        raise
+                    self._remove_scratch_artifact(self.scratch_artifacts.pop(key).path)
+                    return None
                 result = project(cached.output.path)
                 try:
                     self._ensure_native_source_unchanged(cached.output)

@@ -621,6 +621,57 @@ def test_conversion_reuse_distinguishes_its_input_context(different_kind: bool, 
 
 @pytest.mark.process
 @pytest.mark.skipif(os.name != "posix", reason="Uses a local converter executable")
+def test_in_place_conversion_reuse_rebuilds_a_damaged_cached_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    file_ceiling = 24
+    export_files = 16
+    monkeypatch.setattr("flameox.runtime.MAX_SESSION_SCRATCH_FILES", file_ceiling)
+    calls = tmp_path / "calls"
+    fixture = tmp_path / "sample.parquet"
+    pq.write_table(pa.table({"name": ["work"], "duration": [42]}), fixture)
+    executable = tmp_path / "nsys"
+    executable.write_text(
+        "\n".join(
+            [
+                f"#!{sys.executable}",
+                "import shutil, sys",
+                "from pathlib import Path",
+                f"with Path({str(calls)!r}).open('a') as stream: stream.write('run\\n')",
+                "output = Path("
+                "sys.argv[sys.argv.index('--output') + 1]"
+                ").with_suffix('.parquetdir')",
+                "output.mkdir()",
+                f"shutil.copyfile({str(fixture)!r}, output / 'CUDA_GPU_KERN_SUM.parquet')",
+                f"for index in range(1, {export_files}):",
+                "    source = output / 'CUDA_GPU_KERN_SUM.parquet'",
+                "    (output / f'part-{index}.parquet').write_bytes(source.read_bytes())",
+            ]
+        )
+        + "\n"
+    )
+    executable.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    native = tmp_path / "native"
+    native.write_bytes(b"native artifact")
+    source = PathSource(path=str(native), format="nsys-rep")
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        first = runtime.analyze("summarize_trace", [source], {}, limits=RequestLimits(max_rows=1))
+        damaged = next(path for path in (runtime.scratch / "conversions").rglob("part-1.parquet"))
+        damaged.write_bytes(damaged.read_bytes()[:20])
+        second = runtime.analyze("summarize_trace", [source], {}, limits=RequestLimits(max_rows=2))
+        assert first["blocks"][1]["rows"][0]["name"] == "work"
+        assert second["blocks"][1]["rows"][0]["name"] == "work"
+        assert calls.read_text().splitlines() == ["run", "run"]
+        assert not damaged.exists()
+        assert len(list((runtime.scratch / "conversions").rglob("*.parquet"))) == export_files
+    finally:
+        runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Uses a local converter executable")
 @pytest.mark.parametrize("change", ["installation", "symlink", "child-path", "after-admission"])
 @settings(max_examples=4, deadline=None)
 @given(tag=st.text(alphabet="abcdef", min_size=1, max_size=6))
