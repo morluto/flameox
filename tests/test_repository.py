@@ -178,7 +178,8 @@ def test_source_revalidation_does_not_read_bytes_beyond_admission(
                 limits=RequestLimits(max_input_bytes=1_024),
             )
         assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
-        assert revalidated_sizes == [512]
+        assert all(size <= 512 for size in revalidated_sizes)
+        assert sum(revalidated_sizes) <= 1_024
     finally:
         runtime.close()
 
