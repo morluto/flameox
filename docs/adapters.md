@@ -186,7 +186,9 @@ budget. The native OTLP decoder and both summaries still run within worker resou
 Trace windows include instants at the start and exclude instants at the end. Positive-duration
 spans and slices match when their intervals overlap. Perfetto counts matching rows before paging.
 For PyTorch, `source_slice_count` counts all positive-duration slices and `pytorch_event_count`
-counts the subset matching the PyTorch selection.
+counts the subset matching the PyTorch selection. `Bytes` and `Allocation Bytes` are alternative
+spellings of a slice allocation. Matching values contribute one signed byte count. Conflicting
+values leave `allocation_bytes` null and the slice remains in the PyTorch selection.
 Trace and PyTorch slice rows report `input_shapes_status`. With `text`, `input_shapes`
 contains the exported string. With `indexed_only`, Perfetto exposes dimensions but drops
 empty arrays, so full argument shapes and scalar positions require the native trace.
