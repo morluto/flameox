@@ -7,6 +7,8 @@ from pathlib import Path
 import anyio
 import pyperf
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
@@ -784,3 +786,66 @@ def test_unpreserved_capture_analysis_failure_can_be_preserved_later(tmp_path: P
             runtime.close()
 
     anyio.run(exercise)
+
+
+@given(
+    cohorts=st.lists(
+        st.dictionaries(
+            st.sampled_from(("read", "write", "sort")), st.lists(st.integers(0, 100), max_size=8)
+        ),
+        min_size=2,
+        max_size=5,
+    ),
+    selected=st.integers(0, 4),
+    row_limit=st.integers(1, 8),
+)
+def test_pooled_comparison_emits_only_series_measured_in_every_input(
+    cohorts: list[dict[str, list[int]]], selected: int, row_limit: int
+) -> None:
+    from fractions import Fraction
+
+    from flameox.providers.benchmark_comparison import AggregateSeries, compare_series
+
+    baseline = selected % len(cohorts)
+    series: list[AggregateSeries] = [
+        {
+            name.encode(): ({"benchmark": name}, sum(values), len(values))
+            for name, values in group.items()
+        }
+        for group in cohorts
+    ]
+    report = compare_series(
+        series,
+        {"baseline_index": baseline},
+        max_rows=row_limit,
+        provider_id="benchmark",
+        provider_version="1",
+    )
+    expected = []
+    names = sorted({name for group in cohorts for name, values in group.items() if values})
+    common = [name for name in names if all(group.get(name) for group in cohorts)]
+    for name in common:
+        means = [Fraction(sum(group[name]), len(group[name])) for group in cohorts]
+        for index, mean in enumerate(means):
+            if index != baseline:
+                expected.append((name, baseline, index, float(means[baseline]), float(mean)))
+    metrics = report.blocks[0]["values"]
+    assert metrics["compatible_metric_count"] == len(common)
+    assert metrics["unmatched_identity_count"] == len(names) - len(common)
+    assert report.rows_observed == len(expected)
+    assert report.complete == (len(expected) <= row_limit)
+    rows = report.blocks[1]["rows"]
+    assert [
+        (
+            row["benchmark"],
+            row["baseline_index"],
+            row["candidate_index"],
+            row["baseline_mean"],
+            row["candidate_mean"],
+        )
+        for row in rows
+    ] == expected[:row_limit]
+    for row in rows:
+        assert row["ratio"] == (
+            row["candidate_mean"] / row["baseline_mean"] if row["baseline_mean"] else None
+        )

@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
@@ -605,3 +607,52 @@ def test_v8_heap_rejects_supplied_invalid_coordinates(tmp_path: Path, coordinate
         assert failure.value.code == "DECODE_FAILURE"
     finally:
         runtime.close()
+
+
+@given(data=st.data(), node_count=st.integers(1, 10))
+@settings(max_examples=15, deadline=None)
+@pytest.mark.process
+def test_native_v8_tree_attributes_each_sample_to_its_call_path(
+    data: st.DataObject, node_count: int
+) -> None:
+    from collections import Counter
+    from tempfile import TemporaryDirectory
+
+    parents = [data.draw(st.integers(0, child - 1)) for child in range(1, node_count)]
+    names = data.draw(
+        st.lists(st.sampled_from(("a", "b", "c")), min_size=node_count, max_size=node_count)
+    )
+    samples = data.draw(st.lists(st.integers(0, node_count - 1), max_size=16))
+    order = data.draw(st.permutations(tuple(range(node_count))))
+    self_counts = Counter(names[leaf] for leaf in samples)
+    inclusive: Counter[str] = Counter()
+    for leaf in samples:
+        while True:
+            inclusive[names[leaf]] += 1
+            if leaf == 0:
+                break
+            leaf = parents[leaf - 1]
+    nodes = [
+        {
+            "id": i + 1,
+            "children": [j + 1 for j in range(1, node_count) if parents[j - 1] == i],
+            "callFrame": {"functionName": names[i], "url": "work.js"},
+            "hitCount": 123,
+        }
+        for i in order
+    ]
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "native.cpuprofile"
+        path.write_text(json.dumps({"samples": [i + 1 for i in samples], "nodes": nodes}))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze("rank_cpu_hotspots", [PathSource(path=str(path))], {})
+        finally:
+            runtime.close()
+    assert result["blocks"][0]["values"]["sample_count"] == len(samples)
+    assert len(result["blocks"][1]["rows"]) == len(set(names))
+    assert {
+        row["function"]: (row["self_value"], row["inclusive_value"])
+        for row in result["blocks"][1]["rows"]
+    } == {name: (self_counts[name], inclusive[name]) for name in names}

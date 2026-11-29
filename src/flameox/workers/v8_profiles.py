@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from enum import Enum, auto
 from pathlib import Path
 from typing import Any, NoReturn, cast
 
@@ -64,6 +65,11 @@ def _count_cpu_samples(path: Path, limit: int, *, nodes: dict[int, dict[str, Any
     return count
 
 
+class _Visit(Enum):
+    ENTER = auto()
+    AGGREGATE_CHILDREN = auto()
+
+
 def _aggregate_cpu(
     request: V8ProfileRequest,
     nodes: dict[int, dict[str, Any]],
@@ -87,10 +93,10 @@ def _aggregate_cpu(
     visited: set[int] = set()
     subtree_totals: dict[int, int] = {}
     for root in roots:
-        stack: list[tuple[int, bool]] = [(root, False)]
+        stack = [(root, _Visit.ENTER)]
         while stack:
-            node_id, closing = stack.pop()
-            if closing:
+            node_id, phase = stack.pop()
+            if phase is _Visit.AGGREGATE_CHILDREN:
                 node = nodes[node_id]
                 identity = _frame_identity(node["call_frame"], request, identities)
                 subtree = node["self_samples"] + sum(
@@ -109,9 +115,9 @@ def _aggregate_cpu(
                 _malformed("V8 CPU profile tree contains a repeated node.")
             visited.add(node_id)
             node = nodes[node_id]
-            stack.append((node_id, True))
+            stack.append((node_id, _Visit.AGGREGATE_CHILDREN))
             for child_id in reversed(node["children"]):
-                stack.append((child_id, False))
+                stack.append((child_id, _Visit.ENTER))
 
     if len(visited) != len(nodes):
         _malformed("V8 CPU profile contains disconnected or unreachable nodes.")
@@ -300,16 +306,15 @@ def _parse_heap(request: V8ProfileRequest) -> V8ProfileResult:  # noqa: C901 - s
 
 
 def _validate_profile_root(path: Path, required: dict[str, str]) -> None:
-    keys: set[str] = set()
-    depth = 0
+    missing = set(required)
     pending: str | None = None
     objects: list[set[str] | None] = []
     with path.open("rb") as stream:
         for event, value in ijson.basic_parse(stream):
-            if depth == 0 and event != "start_map":
+            if not objects and event != "start_map":
                 _malformed("V8 profile root must be an object.")
             if pending is not None:
-                if pending in required and event != required[pending]:
+                if event != required[pending]:
                     _malformed(f"V8 profile field {pending!r} has an invalid container type.")
                 pending = None
             if event == "map_key":
@@ -319,17 +324,14 @@ def _validate_profile_root(path: Path, required: dict[str, str]) -> None:
                 if key in current_keys:
                     _malformed("V8 profile contains duplicate object fields.")
                 current_keys.add(key)
-            if depth == 1 and event == "map_key":
-                key = str(value)
-                keys.add(key)
-                pending = key
+                if len(objects) == 1 and key in required:
+                    missing.discard(key)
+                    pending = key
             if event in {"start_map", "start_array"}:
                 objects.append(set() if event == "start_map" else None)
-                depth += 1
             elif event in {"end_map", "end_array"}:
                 objects.pop()
-                depth -= 1
-    if not required.keys() <= keys:
+    if missing:
         _malformed(f"V8 profile must contain {', '.join(required)}.")
 
 

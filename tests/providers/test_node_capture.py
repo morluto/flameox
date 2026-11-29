@@ -1,31 +1,63 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import anyio
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from flameox.providers.capture import resolve_capture_artifacts
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import CaptureTarget, RuntimeFailure, WorkloadBudget
+from flameox.source_files import NativeSource
 
 
-@pytest.mark.parametrize("limit", ["bytes", "files"])
-def test_node_profile_collection_bounds_cover_all_files(tmp_path: Path, limit: str) -> None:
-    for index in range(2):
-        (tmp_path / f"CPU.{index}.cpuprofile").write_bytes(b"12345")
-    with pytest.raises(RuntimeFailure) as failure:
-        resolve_capture_artifacts(
-            tmp_path,
-            format_name="cpuprofile",
-            role="cpu-profile",
-            provider_id="node-cpu-profile",
-            max_bytes=9 if limit == "bytes" else 10,
-            max_files=1 if limit == "files" else 2,
-        )
-    assert failure.value.code == "LIMIT_EXCEEDED"
+@given(
+    contents=st.lists(st.binary(max_size=64), min_size=1, max_size=8),
+    format_name=st.sampled_from(("cpuprofile", "heapprofile")),
+)
+def test_node_profile_collection_bounds_cover_all_files(
+    contents: list[bytes], format_name: str
+) -> None:
+    provider = "node-cpu-profile" if format_name == "cpuprofile" else "node-heap-profile"
+    role = "cpu-profile" if format_name == "cpuprofile" else "heap-profile"
+    total = sum(map(len, contents))
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        expected = {}
+        for index, data in enumerate(contents):
+            name = f"profile-{index}.{format_name}"
+            (root / name).write_bytes(data)
+            expected[f"{role}/{name}"] = (hashlib.sha256(data).hexdigest(), len(data))
+
+        def collect(byte_limit: int, file_limit: int) -> list[NativeSource]:
+            return resolve_capture_artifacts(
+                root,
+                format_name=format_name,
+                role=role,
+                provider_id=provider,
+                max_bytes=byte_limit,
+                max_files=file_limit,
+            )
+
+        for byte_limit, file_limit in [
+            (total, len(contents)),
+            (total, len(contents) - 1),
+            (max(0, total - 1), len(contents)),
+        ]:
+            if total > byte_limit or len(contents) > file_limit:
+                with pytest.raises(RuntimeFailure) as failure:
+                    collect(byte_limit, file_limit)
+                assert failure.value.code == "LIMIT_EXCEEDED"
+            else:
+                sources = collect(byte_limit, file_limit)
+                assert len(sources) == len(expected)
+                assert {item.role: (item.sha256, item.size_bytes) for item in sources} == expected
 
 
 @pytest.mark.process

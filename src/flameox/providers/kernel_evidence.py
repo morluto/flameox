@@ -4,7 +4,7 @@ import json
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from statistics import fmean
+from statistics import mean
 from typing import Any, cast
 
 from flameox.canonical import canonical_identity_bytes, content_id
@@ -584,11 +584,7 @@ def _triton_row(event: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(timings, list) or not timings or len(timings) > 32:
             raise ProviderFailure("DECODE_FAILURE", "Triton candidate timings are invalid")
         finite_timings = [_finite(value, "Triton timing") for value in timings]
-        try:
-            mean_ms = fmean(finite_timings)
-        except OverflowError:
-            scale = max(abs(value) for value in finite_timings)
-            mean_ms = fmean(value / scale for value in finite_timings) * scale
+        mean_ms = float(mean(finite_timings))
         normalized_candidates.append(
             {
                 "config_id": content_id(canonical_identity_bytes(config)),

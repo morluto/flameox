@@ -604,3 +604,38 @@ def test_triton_compilation_without_autotuning_is_not_complete_negative_evidence
             )
     finally:
         runtime.close()
+
+
+def test_kernel_comparator_agrees_with_numeric_order_for_every_verdict(tmp_path: Path) -> None:
+    import math
+    import operator
+    from itertools import product
+
+    path = tmp_path / "kernel.json"
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        for value, comparator, declared in product(
+            (-1.0, 0.0, 1.0, math.inf), ("<=", ">="), ("pass", "fail")
+        ):
+            document: Any = _kernel_document(value, status=declared)
+            metric = document["cases"][0]["outputs"][0]["metrics"][0]
+            if math.isinf(value):
+                metric.update(
+                    name="psnr",
+                    value={"kind": "positive_infinity", "reason": "zero_mse_exact_agreement"},
+                )
+            metric.update(comparator=comparator, threshold=0)
+            path.write_text(json.dumps(document))
+            result = runtime.analyze(
+                "inspect_kernel_validation",
+                [PathSource(path=str(path), format="kernel-validation")],
+                {},
+            )
+            metrics = result["blocks"][0]["values"]
+            comparison = {"<=": operator.le, ">=": operator.ge}[comparator]
+            agrees = comparison(value, 0) == (declared == "pass")
+            assert metrics["producer_status"] == declared
+            assert metrics["status"] == (declared if agrees else "inconclusive")
+            assert metrics["consistency_failure_count"] == int(not agrees)
+    finally:
+        runtime.close()

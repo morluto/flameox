@@ -34,5 +34,5 @@ PSTATS_WORKER = WorkerDefinition(
     request=TypeAdapter(PstatsWorkerRequest),
     response=TypeAdapter(PstatsWorkerResult),
     name="pstats",
-    implementation="flameox.workers.pstats/v1",
+    implementation="flameox.workers.pstats/v2",
 )

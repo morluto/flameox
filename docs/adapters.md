@@ -71,6 +71,8 @@ An em dash means callers provide an explicit artifact path; it does not mean
 the format is unsupported. The offline inference readers omit prompts,
 generations, error text, endpoints, tools, payloads, and prefix-hash values.
 
+Pstats ranks integer call counts at native precision. On recursive cProfile edges, total calls
+include every invocation and primitive calls exclude recursive re-entry.
 CPU hotspot metric selection applies only to pstats. Node, py-spy, and perf
 captures reject an explicit metric before running the workload; omit it to use
 the native fixed weight. Saved artifacts can be reanalyzed with corrected

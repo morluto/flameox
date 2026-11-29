@@ -4,9 +4,16 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from flameox.sdk import observe, phase
 
 
 @pytest.mark.e2e
@@ -94,3 +101,27 @@ def test_capture_analyzes_real_sdk_observations(tmp_path: Path) -> None:
         assert rejected.returncode == 1
         assert rejected.stdout == ""
         assert json.loads(rejected.stderr)["code"] == "DECODE_FAILURE"
+
+
+@given(st.lists(st.sampled_from(("load", "build", "emit")), max_size=8), st.booleans())
+def test_nested_observations_restore_the_enclosing_phase(names: list[str], fail: bool) -> None:
+    with TemporaryDirectory() as directory:
+        destination = Path(directory) / "events.jsonl"
+        with patch.dict(os.environ, {"FLAMEOX_OBSERVATIONS_PATH": str(destination)}):
+            with ExitStack() as workload:
+                if fail:
+                    workload.enter_context(pytest.raises(ArithmeticError))
+                with ExitStack() as phases:
+                    for name in names:
+                        phases.enter_context(phase(name))
+                    observe("inside")
+                    if fail:
+                        raise ArithmeticError
+            observe("outside")
+        events = [json.loads(line) for line in destination.read_bytes().splitlines()]
+    assert [(event["name"], event["phase"]) for event in events] == [
+        *(("flameox.phase.start", name) for name in names),
+        ("inside", names[-1] if names else None),
+        *(("flameox.phase.end", name) for name in reversed(names)),
+        ("outside", None),
+    ]

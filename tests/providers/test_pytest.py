@@ -695,3 +695,40 @@ def test_advertised_pytest_capture_example_runs_the_named_fixture_workflow(tmp_p
             runtime.close()
 
     anyio.run(exercise)
+
+
+def test_pytest_completion_model_reaches_a_fixed_point() -> None:
+    from collections import deque
+
+    from flameox.providers.pytest_session import Running, SessionState, completion_metrics, observe
+
+    # Compare the reducer to facts about event histories. Explore every edge from
+    # each reachable pair, stopping only when an additional step adds no new pair.
+    events: list[dict[str, Any]] = [
+        {"event": kind} for kind in ("test_phase", "interrupted", "internal_error", "run_finished")
+    ] + [{"event": "run_finished", "exitstatus": value} for value in (False, 0, 1, 5)]
+    type Facts = tuple[bool, bool, int | None]
+    start: tuple[SessionState, Facts] = (Running.ACTIVE, (False, False, None))
+    queue = deque([start])
+    seen = {start}
+    while queue:
+        state, (had_finish, had_interrupt, last_valid_code) = queue.popleft()
+        for event in events:
+            finished = had_finish or event["event"] == "run_finished"
+            interrupted = had_interrupt or event["event"] in ("interrupted", "internal_error")
+            reported = event.get("exitstatus")
+            code = reported if type(reported) is int else last_valid_code
+            expected = "incomplete"
+            if interrupted:
+                expected = "interrupted"
+            elif finished:
+                expected = "failed" if code else "complete"
+            after = observe(state, event)
+            assert completion_metrics(after) == {
+                "completion": expected,
+                **({"exit_status": code} if code else {}),
+            }
+            node = (after, (finished, interrupted, code))
+            if node not in seen:
+                queue.append(node)
+                seen.add(node)

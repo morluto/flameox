@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import EvidenceSource, PathSource, RequestLimits, RuntimeFailure
@@ -368,3 +370,70 @@ def test_sarif_decimal_coordinates_respect_integer_conversion_bounds(
             assert result["blocks"][0]["values"]["invalid_count"] == 1
     finally:
         runtime.close()
+
+
+@pytest.mark.parametrize("driver_first", [False, True])
+@pytest.mark.parametrize("row_limit", [1, 3])
+def test_sarif_partitions_results_independently_of_field_order(
+    tmp_path: Path, driver_first: bool, row_limit: int
+) -> None:
+    from itertools import permutations
+
+    from flameox.adapters.sarif import parse_sarif
+
+    artifact = tmp_path / "report.sarif"
+    driver = {"driver": {"name": "scanner"}}
+    for uris in permutations(("first.py", "http://[", "ignored", "second.py")):
+        results = [
+            {
+                "message": {"text": uri},
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
+            }
+            for uri in uris
+        ]
+        run = (
+            {"tool": driver, "results": results}
+            if driver_first
+            else {"results": results, "tool": driver}
+        )
+        artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
+        parsed = parse_sarif(
+            artifact,
+            source_root=tmp_path,
+            include_paths=(),
+            exclude_paths=("ignored",),
+            default_exclude_paths=(),
+            maximum_candidates=row_limit,
+        )
+        assert parsed.complete
+        allowed = [uri for uri in uris if uri.endswith(".py")]
+        assert [candidate.relative_path for candidate in parsed.candidates] == allowed[:row_limit]
+        coverage = parsed.coverage
+        assert coverage.invalid_count == coverage.excluded_count == 1
+        assert coverage.normalized_count + coverage.omitted_count == len(allowed)
+        assert coverage.result_count == len(uris)
+
+
+@given(
+    keys=st.lists(
+        st.sampled_from(("", "item", "nodes.item", "children", "nodes", "0")),
+        min_size=1,
+        max_size=6,
+    ),
+    items=st.lists(st.integers(-(2**96), 2**96), max_size=8),
+)
+def test_streaming_locations_keep_literal_keys_and_array_edges_distinct(
+    keys: list[str], items: list[int]
+) -> None:
+    from io import BytesIO
+
+    from flameox.adapters.json_events import JsonLocation, json_items
+
+    location: JsonLocation = ()
+    document: object = items
+    for key in keys:
+        document = {key: [document], key + ".item": [False, "other"]}
+        location = (key, None, *location)
+    encoded = json.dumps(document).encode()
+    assert list(json_items(BytesIO(encoded), (*location, None))) == items
+    assert list(json_items(BytesIO(encoded), (keys[-1] + ".item", None))) == [False, "other"]

@@ -3,6 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
@@ -268,3 +270,41 @@ def test_otlp_nonfinite_attributes_preserve_native_types(
         assert replay["blocks"] == summary["blocks"]
     finally:
         runtime.close()
+
+
+@pytest.mark.process
+@given(
+    origin=st.integers(1, 2**63 - 1000),
+    start=st.integers(75, 325),
+    width=st.integers(1, 110),
+    use_json=st.booleans(),
+)
+@settings(max_examples=20, deadline=None)
+def test_native_otlp_window_returns_exactly_overlapping_spans(
+    origin: int, start: int, width: int, use_json: bool
+) -> None:
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "trace"
+        _write_otlp_trace(artifact, timestamp_offset=origin, json_encoding=use_json)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "inspect_trace_window",
+                [PathSource(path=str(artifact), format="otlp")],
+                {"start_ns": str(origin + start), "end_ns": str(origin + start + width)},
+            )
+        finally:
+            runtime.close()
+    expected = [
+        origin + tick
+        for tick in (100, 200, 300)
+        if max(start, tick) < min(start + width, tick + 10)
+    ]
+    rows = result["blocks"][1]["rows"]
+    assert (
+        sorted(int(row["start_time_unix_nano"]) for row in rows if row["table"] == "spans")
+        == expected
+    )
