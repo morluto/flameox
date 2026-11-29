@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
+import subprocess
 import tomllib
 from importlib.metadata import requires
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from packaging.requirements import Requirement
 
 from flameox import __version__
@@ -24,6 +30,53 @@ def test_npm_bootstrap_matches_python_release_version() -> None:
     assert package_lock["version"] == __version__
     assert package_lock["packages"][""]["version"] == __version__
     assert locked_python["version"] == __version__
+
+
+@pytest.mark.process
+@pytest.mark.skipif(
+    shutil.which("bash") is None or shutil.which("sha256sum") is None,
+    reason="Release checksum validation requires Bash and sha256sum",
+)
+@settings(max_examples=12, deadline=None)
+@given(
+    name=st.from_regex(r"[a-z][a-z0-9_]{0,15}", fullmatch=True),
+    wheel=st.binary(max_size=128),
+    source=st.binary(max_size=128),
+    npm=st.binary(max_size=128),
+)
+def test_release_checksums_match_flat_downloaded_assets(
+    name: str, wheel: bytes, source: bytes, npm: bytes
+) -> None:
+    script = Path(__file__).parents[1] / "tools/write_release_checksums.sh"
+    assets = {
+        f"python/{name}-1.2.3-py3-none-any.whl": wheel,
+        f"python/{name}-1.2.3.tar.gz": source,
+        f"npm/{name}-1.2.3.tgz": npm,
+    }
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        dist = root / "release with spaces"
+        download = root / "download"
+        download.mkdir()
+        for relative, contents in assets.items():
+            artifact = dist / relative
+            artifact.parent.mkdir(parents=True, exist_ok=True)
+            artifact.write_bytes(contents)
+            (download / artifact.name).write_bytes(contents)
+        subprocess.run(["bash", script, dist], check=True, capture_output=True, timeout=10)
+        checksums = dist / "SHA256SUMS"
+        expected = {
+            f"{hashlib.sha256(contents).hexdigest()}  {Path(relative).name}"
+            for relative, contents in assets.items()
+        }
+        lines = checksums.read_text().splitlines()
+        assert len(lines) == len(expected)
+        assert set(lines) == expected
+        shutil.copyfile(checksums, download / "SHA256SUMS")
+        verify = ["sha256sum", "--check", "--strict", "SHA256SUMS"]
+        subprocess.run(verify, cwd=download, check=True, capture_output=True, timeout=10)
+        (download / f"{name}-1.2.3.tgz").write_bytes(npm + b"changed")
+        assert subprocess.run(verify, cwd=download, capture_output=True, timeout=10).returncode != 0
 
 
 def test_mcp_registry_metadata_launches_the_python_distribution() -> None:

@@ -115,10 +115,7 @@ jobs:
           uv build --out-dir dist/python
           uvx --from twine==7.0.0 twine check dist/python/*
           npm pack ./npm --pack-destination "$PWD/dist/npm" --json > dist/npm-pack.json
-          {
-            (cd dist/python && sha256sum -- *)
-            (cd dist/npm && sha256sum -- *.tgz)
-          } > dist/SHA256SUMS
+          bash tools/write_release_checksums.sh dist
 
       - name: Verify built wheel and npm archive
         env:
@@ -129,10 +126,6 @@ jobs:
           npm_archive="dist/npm/flameox-${RELEASE_VERSION}.tgz"
           test -f "$wheel"
           test -f "$npm_archive"
-
-          download=$(mktemp -d)
-          cp dist/python/* "$npm_archive" dist/SHA256SUMS "$download/"
-          (cd "$download" && sha256sum --check --strict SHA256SUMS)
 
           actual_version=$(
             uvx \
