@@ -327,15 +327,29 @@ def _parse_client_configuration(
     return document
 
 
+def _environment_text(value: str) -> str:
+    # JSON5 can return an escaped supplementary character as two UTF-16 code units.
+    return value.encode("utf-16-le", errors="surrogatepass").decode("utf-16-le")
+
+
 def _client_environment(client: SetupClient, path: Path, entry: Any) -> dict[str, str]:
     environment_key = "environment" if client is SetupClient.OPENCODE else "env"
     environment = entry.get(environment_key, {})
-    if not isinstance(environment, MutableMapping) or not all(
-        isinstance(key, str) and isinstance(value, str) and is_valid_environment_entry(key, value)
-        for key, value in environment.items()
-    ):
-        raise SetupFailure(f"Invalid Flameox environment in {path}; repair it before preparation.")
-    return dict(environment)
+    message = f"Invalid Flameox environment in {path}; repair it before preparation."
+    if not isinstance(environment, MutableMapping):
+        raise SetupFailure(message)
+    normalized: dict[str, str] = {}
+    for key, value in environment.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise SetupFailure(message)
+        try:
+            key, value = _environment_text(key), _environment_text(value)
+        except UnicodeError:
+            raise SetupFailure(message) from None
+        if key in normalized or not is_valid_environment_entry(key, value):
+            raise SetupFailure(message)
+        normalized[key] = value
+    return normalized
 
 
 def _json_plan(

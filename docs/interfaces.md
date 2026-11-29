@@ -415,7 +415,9 @@ OpenCode JSON/JSONC files retain their comments and unrelated settings while set
 updates the `mcp.flameox` entry. OpenCode JSONC accepts JSON5 whitespace, including U+FEFF between
 tokens. Ambiguous duplicate JSON or JSONC keys and configuration nesting beyond
 parser limits are rejected before provider preparation or writes. Setup and update also validate
-the saved Flameox environment during planning, including dry runs. Names must be nonempty strings
+the saved Flameox environment during planning, including dry runs. Escaped Unicode characters in environment names
+and values have the same meaning as their literal spellings. Unpaired surrogates and duplicate
+names are rejected. Names must be nonempty strings
 without `=` or NUL and values must be strings without NUL. This validation reports the configuration
 path and omits the environment values.
 `--timeout-seconds` accepts 1 through 3,600 and defaults to 1,800. Resolver,
