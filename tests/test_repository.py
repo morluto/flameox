@@ -166,16 +166,34 @@ def test_unpreserved_operations_create_no_durable_state(tmp_path: Path) -> None:
     assert not list(tmp_path.rglob("*.duckdb"))
 
 
-def test_preservation_rejects_input_mutation(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "mutation", ["file_contents", "directory_contents", "directory_member_symlink"]
+)
+def test_preservation_rejects_input_mutation(tmp_path: Path, mutation: str) -> None:
     artifact = tmp_path / "samples.json"
+    source = artifact
+    if mutation.startswith("directory"):
+        source = tmp_path / "bundle"
+        source.mkdir()
+        artifact = source / "samples.json"
     artifact.write_text("[]")
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
-        result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-        artifact.write_text('[{"changed":true}]')
+        result = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+        if mutation == "directory_member_symlink":
+            target = tmp_path / "replacement.json"
+            target.write_bytes(artifact.read_bytes())
+            artifact.unlink()
+            try:
+                artifact.symlink_to(target)
+            except (OSError, NotImplementedError):
+                pytest.skip("The filesystem does not allow symlinks")
+        else:
+            artifact.write_text('[{"changed":true}]')
         with pytest.raises(RuntimeFailure) as failure:
             runtime.preserve_evidence(result["analysis_id"])
         assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+        assert not runtime.repository.root.exists()
     finally:
         runtime.close()
 
@@ -779,18 +797,37 @@ def test_query_rejects_noninteger_limits_before_opening_a_repository(limit: Any)
             "created_before",
         ]
     ),
-    st.one_of(st.integers(), st.booleans(), st.lists(st.text(), max_size=2)),
+    st.one_of(
+        st.integers(),
+        st.booleans(),
+        st.lists(st.text(), max_size=2),
+        st.characters(min_codepoint=0xD800, max_codepoint=0xDFFF),
+    ),
+    st.booleans(),
 )
+@example("provider_id", "\udcff", False)
+@example("provider_id", "\udcff", True)
 @settings(max_examples=20, deadline=None)
-def test_query_rejects_mistyped_filters_before_inventory_lookup(field: str, value: Any) -> None:
+def test_query_rejects_mistyped_filters_before_inventory_lookup(
+    field: str, value: Any, populated: bool
+) -> None:
     with TemporaryDirectory() as directory:
         store = Path(directory) / "store"
         runtime = AnalysisRuntime(evidence_directory=store)
         try:
+            if populated:
+                artifact = Path(directory) / "observed.txt"
+                artifact.write_text("observed")
+                result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
+                runtime.preserve_evidence(result["analysis_id"])
             with pytest.raises(RuntimeFailure) as failure:
                 runtime.query_evidence(**{field: value})
             assert failure.value.code == "INVALID_INPUT"
-            assert not store.exists()
+            if field == "input_sha256":
+                with pytest.raises(RuntimeFailure) as read_failure:
+                    runtime.read_evidence(value)
+                assert read_failure.value.code == "INVALID_INPUT"
+            assert store.exists() is populated
         finally:
             runtime.close()
 
