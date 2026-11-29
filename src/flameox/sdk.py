@@ -271,16 +271,25 @@ class TorchProfilerSession:
     """Narrow scheduled-profiler handle exposed to an approved workload."""
 
     def __init__(self, profile: Any, torch: Any) -> None:
-        self._profile = profile
+        self._profile: Any | None = profile
         self._torch = torch
+
+    def _close(self) -> None:
+        self._profile = None
+
+    def _active_profile(self) -> Any:
+        if self._profile is None:
+            raise RuntimeError("torch profiler session is closed")
+        return self._profile
 
     def step(self) -> None:
         """Advance one declared workload step in the configured schedule."""
-        self._profile.step()
+        self._active_profile().step()
 
     @contextmanager
     def phase(self, name: str) -> Iterator[None]:
         """Emit both a semantic phase and a trace-visible record-function range."""
+        self._active_profile()
         with ExitStack() as stack:
             stack.enter_context(phase(name))
             stack.enter_context(self._torch.profiler.record_function(f"flameox.phase:{name}"))
@@ -358,7 +367,11 @@ def torch_profiler() -> Iterator[TorchProfilerSession]:
         with_modules=config["with_modules"],
     )
     with profile:
-        yield TorchProfilerSession(profile, torch)
+        session = TorchProfilerSession(profile, torch)
+        try:
+            yield session
+        finally:
+            session._close()
     if cycle != cycle_count:
         raise RuntimeError(
             f"torch.profiler emitted {cycle} of {cycle_count} requested trace cycles"
