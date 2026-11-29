@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Callable
-from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Literal
 
 import anyio
+
+from flameox.request_work import run_joined_thread
 
 _SINK_PREVIEW_BYTES = 64 * 1024
 type StreamName = Literal["stdout", "stderr"]
@@ -162,25 +162,9 @@ class AsyncOutputSink:
             self._bytes[stream] += written
             remaining = remaining[written:]
 
-    @staticmethod
-    async def _run_owned_io[T](operation: Callable[[], T]) -> T:
-        # A raw asyncio cancellation must join the thread, not merely abandon
-        # its future. The child task's AnyIO thread wait is joined by the group.
-        result: Future[T] = Future()
-
-        async def execute() -> None:
-            try:
-                result.set_result(await anyio.to_thread.run_sync(operation))
-            except BaseException as error:
-                result.set_exception(error)
-
-        async with anyio.create_task_group() as group:
-            group.start_soon(execute)
-        return result.result()
-
     async def write_async(self, stream: StreamName, content: bytes) -> None:
         try:
-            await self._run_owned_io(lambda: self.write(stream, content))
+            await run_joined_thread(lambda: self.write(stream, content))
         except OSError as exc:
             self._io_error = True
             raise OutputSinkFailure from exc
@@ -214,7 +198,7 @@ class AsyncOutputSink:
 
     async def close(self) -> OutputSink:
         with anyio.CancelScope(shield=True):
-            result = await self._run_owned_io(self._close)
+            result = await run_joined_thread(self._close)
         return result
 
 

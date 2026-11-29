@@ -11,7 +11,6 @@ import sys
 import tempfile
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
-from concurrent.futures import Future
 from contextlib import asynccontextmanager, closing, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, fields, replace
@@ -100,6 +99,7 @@ from flameox.repository import (
     RepositoryError,
     evidence_source,
 )
+from flameox.request_work import run_joined_thread
 from flameox.runtime_contracts import (
     MAX_INPUTS,
     MAX_ROWS,
@@ -288,22 +288,9 @@ class AnalysisRuntime:
 
     async def run_in_request[T](self, operation: Callable[[], T]) -> T:
         """Join blocking state work before releasing its ownership to another request."""
-        result: Future[T] = Future()
-
-        async def execute() -> None:
-            try:
-                async with self._request_lock:
-                    self._require_active_session()
-                    result.set_result(await anyio.to_thread.run_sync(operation))
-            except BaseException as error:
-                # Preserve domain exceptions without adding an ExceptionGroup envelope.
-                result.set_exception(error)
-
-        # The child owns the thread wait. Cancelling the caller cancels this group
-        # and joins that wait, rather than abandoning shared state on Task.cancel().
-        async with anyio.create_task_group() as group:
-            group.start_soon(execute)
-        return result.result()
+        async with self._request_lock:
+            self._require_active_session()
+            return await run_joined_thread(operation)
 
     @contextmanager
     def _prepare_in_session(self) -> Iterator[None]:

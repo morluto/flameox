@@ -78,6 +78,12 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The [collector publication model](../tests/proofs/collector_publication.smt2) checks
+that an in-flight verification owns session scratch and a cancelled preparation
+cannot commit a binding. The generated request test pauses the real executable
+verification, cancels via the caller task or scope, and checks shutdown and the
+preserved prior binding.
+
 The [group settlement model](../tests/proofs/process_group_settlement.smt2) checks
 that a graceful root exit or a pending signal alone cannot yield complete cleanup.
 The broker test reparents a group member between polls and generates root exit statuses.
