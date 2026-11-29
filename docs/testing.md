@@ -117,3 +117,9 @@ whose nodes aggregate to a single frame. They use lowered worker budgets.
 Other proof gaps include resource-baseline races and unavailable metrics. Vendor hardware,
 permissions, and other platforms require matching host workflows. A skipped provider test is
 not provider verification.
+
+The INT96 integer model proves that a signed low-64-bit nanosecond reading and the native
+timestamp have the same whole second exactly when the native timestamp fits in 64 signed bits.
+Parquet reader properties exercise these two decodes on native files. A writer that
+already encoded the wrong instant consistently at both resolutions cannot be diagnosed by
+this check. The original artifact remains available for inspection.

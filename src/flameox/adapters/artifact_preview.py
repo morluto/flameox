@@ -19,10 +19,10 @@ def iter_preview_rows(source: NativeSource) -> Iterator[dict[str, Any]]:
         for member in source.directory_members:
             yield {"path": member.relative_path, "size_bytes": member.size_bytes}
     elif format_name == "parquet":
-        from flameox.adapters.parquet import open_parquet, parquet_rows
+        from flameox.adapters.parquet import open_parquet
 
-        with open_parquet(path) as parquet:
-            yield from parquet_rows(parquet, batch_size=256)
+        with open_parquet(path, batch_size=256) as parquet:
+            yield from parquet.rows
     elif format_name == "csv":
         with open_text(path, newline="", encoding="utf-8") as stream:
             reader = csv.reader(stream, strict=True)

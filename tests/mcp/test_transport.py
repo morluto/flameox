@@ -285,6 +285,7 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
             assert previewed_values == [1, 2]
 
             rejected_kind = "unlisted-kind-sentinel"
+            benchmark_name_path: list[str | int] = ["provider", "name"]
             invalid_calls: tuple[tuple[str, dict[str, Any], list[str | int] | None], ...] = (
                 ("preview_artifact", {}, None),
                 ("inspect_evidence", {"evidence_id": "bad-id"}, ["evidence_id"]),
@@ -388,14 +389,28 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
                     {"sources": [{"path": str(artifact)}]},
                     None,
                 ),
-                (
-                    "capture_and_summarize_benchmarks",
-                    {
-                        "target": {"argv": [sys.executable, "-c", "pass"], "cwd": str(tmp_path)},
-                        "provider": {"kind": "pyperf", "name": "bad\x00name"},
-                    },
-                    ["provider", "name"],
-                ),
+                *[
+                    (
+                        "capture_and_summarize_benchmarks",
+                        {
+                            "target": {
+                                "argv": [sys.executable, "-c", command, str(marker), "0"],
+                                "cwd": str(tmp_path),
+                            },
+                            "provider": {"kind": "pyperf", "name": name},
+                        },
+                        benchmark_name_path,
+                    )
+                    for name in (
+                        "bad\x00name",
+                        "two\nlines",
+                        "end\r",
+                        " leading",
+                        "only space ",
+                        "\u2003",
+                        "\x1cname",
+                    )
+                ],
                 (
                     "capture_and_rank_cpu_hotspots",
                     {

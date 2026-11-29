@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 from urllib.parse import quote
 
 import pytest
@@ -273,9 +274,14 @@ def test_sarif_malformed_collections_never_claim_complete_empty_evidence(
         runtime.close()
 
 
+@pytest.mark.parametrize("change", ["unchanged", "renamed", "excluded"])
 def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
     tmp_path: Path,
+    change: str,
 ) -> None:
+    (tmp_path / "src").mkdir()
+    alias = tmp_path / "generated"
+    alias.symlink_to(tmp_path / "src", target_is_directory=True)
     artifact = tmp_path / "native.sarif"
     artifact.write_text(
         json.dumps(
@@ -295,7 +301,7 @@ def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
                                     }
                                 ],
                             }
-                            for name in ("first.py", "second.py")
+                            for name in ("generated/first.py", "src/second.py", "src/third.py")
                         ],
                     }
                 ],
@@ -307,7 +313,7 @@ def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
         first = runtime.analyze(
             "inspect_performance_candidates",
             [PathSource(path=str(artifact))],
-            {},
+            {"include_paths": ["src/*"]},
             limits=RequestLimits(max_rows=1),
         )
         runtime.preserve_evidence(first["analysis_id"])
@@ -316,17 +322,34 @@ def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
         assert handoff["options"]["source_root"] == str(tmp_path.resolve())
     finally:
         runtime.close()
+    artifact.unlink()
+    if change != "unchanged":
+        target = tmp_path / ("src/renamed" if change == "renamed" else "excluded")
+        target.mkdir()
+        alias.unlink()
+        alias.symlink_to(target, target_is_directory=True)
     reopened = AnalysisRuntime(evidence_directory=tmp_path / "store")
     try:
-        second = reopened.analyze(
-            handoff["operation"],
-            [EvidenceSource.model_validate(item) for item in handoff["sources"]],
-            handoff["options"],
-            limits=RequestLimits.model_validate(handoff["limits"]),
-            continuation=handoff["continuation"],
-        )
-        assert second["blocks"][1]["rows"][0]["relative_path"] == "second.py"
-        assert second["coverage"]["complete"] is True
+
+        def resume(token: str) -> dict[str, Any]:
+            return reopened.analyze(
+                handoff["operation"],
+                [EvidenceSource.model_validate(item) for item in handoff["sources"]],
+                handoff["options"],
+                limits=RequestLimits.model_validate(handoff["limits"]),
+                continuation=token,
+            )
+
+        if change == "unchanged":
+            second = resume(handoff["continuation"])
+            assert second["blocks"][1]["rows"][0]["relative_path"] == "src/second.py"
+            third = resume(second["continuation"])
+            assert third["blocks"][1]["rows"][0]["relative_path"] == "src/third.py"
+            assert third["coverage"]["complete"] is True
+        else:
+            with pytest.raises(RuntimeFailure) as error:
+                resume(handoff["continuation"])
+            assert error.value.code == "INVALID_INPUT"
     finally:
         reopened.close()
 

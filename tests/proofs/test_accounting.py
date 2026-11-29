@@ -19,6 +19,7 @@ import pytest
         ("scratch_files", ["unsat"] * 1),
         ("native_input", ["unsat"] * 4),
         ("trace_window", ["unsat"] * 2),
+        ("int96_range", ["unsat"] * 1),
         ("allocation_aliases", ["unsat"] * 2),
         ("sanitizer_population", ["unsat"] * 2),
         ("native_decoder_invocation", ["sat", "sat", "unsat", "unsat", "unsat", "sat"]),
