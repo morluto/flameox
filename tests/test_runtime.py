@@ -856,47 +856,66 @@ def test_unreadable_directory_members_prevent_analysis_and_preservation(tmp_path
         runtime.close()
 
 
-@pytest.mark.process
-def test_live_scratch_file_churn_does_not_interrupt_other_analysis(tmp_path: Path) -> None:
-    import subprocess
-    import time
+@pytest.mark.parametrize("disappears", [False, True], ids=["unreadable", "disappears"])
+@settings(max_examples=5, deadline=None)
+@given(data=st.binary(max_size=64))
+def test_analysis_admission_distinguishes_missing_and_unreadable_scratch_files(
+    disappears: bool, data: bytes
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        artifact = root / "input.txt"
+        artifact.write_text("stable input")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            active = runtime.scratch.resolve() / "capture-active"
+            active.mkdir()
+            temporary = active / "temporary"
+            temporary.write_bytes(data)
+            identity = active.stat()
+            original_stat = os.stat
+            observed = False
 
-    artifact = tmp_path / "input.txt"
-    artifact.write_text("stable input")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    active = runtime.scratch / "capture-active"
-    active.mkdir()
-    ready = tmp_path / "ready"
-    workload = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            "from pathlib import Path\n"
-            f"p = Path({str(active / 'temporary')!r})\n"
-            f"Path({str(ready)!r}).touch()\n"
-            "while True:\n    p.write_bytes(b'x')\n    p.unlink()\n",
-        ]
-    )
-    try:
-        deadline = time.monotonic() + 5
-        while not ready.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert ready.exists()
-        for _ in range(300):
-            result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-            assert result["coverage"]["complete"] is True
-        assert workload.poll() is None
-    finally:
-        workload.terminate()
-        workload.wait(timeout=5)
-        runtime.close()
+            def read_metadata(
+                path: Any, *, dir_fd: int | None = None, follow_symlinks: bool = True
+            ) -> os.stat_result:
+                nonlocal observed
+                if not follow_symlinks and not isinstance(path, int):
+                    name = Path(os.fsdecode(path))
+                    targets_temporary = (
+                        name == temporary
+                        if dir_fd is None
+                        else name == Path(temporary.name)
+                        and os.path.samestat(os.fstat(dir_fd), identity)
+                    )
+                    if targets_temporary and not observed:
+                        observed = True
+                        if not disappears:
+                            raise PermissionError("test file metadata unavailable")
+                        temporary.unlink()
+                return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+            sources = [PathSource(path=str(artifact))]
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(os, "stat", read_metadata)
+                if disappears:
+                    result = runtime.analyze("preview_artifact", sources, {})
+                    assert result["coverage"]["complete"] is True
+                    assert not temporary.exists()
+                else:
+                    with pytest.raises(RuntimeFailure) as error:
+                        runtime.analyze("preview_artifact", sources, {})
+                    assert error.value.code == "LIMIT_EXCEEDED"
+            assert observed
+            assert runtime.analyze("preview_artifact", sources, {})["coverage"]["complete"] is True
+        finally:
+            runtime.close()
 
 
 @pytest.mark.parametrize("symlink", [False, True])
 def test_projection_cache_and_continuations_bind_nsight_reader_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, symlink: bool
 ) -> None:
-
     from flameox.providers.contracts import ProviderAnalysis
 
     reader = tmp_path / "ncu_report.py"

@@ -74,8 +74,11 @@ Artifact analysis and typed capture are separate contracts:
 An em dash means callers provide an explicit artifact path; it does not mean
 the format is unsupported. The offline inference readers omit prompts,
 generations, error text, endpoints, tools, payloads, and prefix-hash values. The AIPerf worker
-verifies the complete native byte stream before returning a projection, even when the row limit
-leaves part of the export unparsed.
+verifies the complete native byte stream before returning a projection. After filling the row
+budget, it scans remaining bytes for nonblank input in fixed-size chunks. The native line size
+bound applies while looking for rows to project. The worker checks each encoded row against
+the projection's byte budget before writing it.
+AIPerf projection storage failures report `IO_FAILURE`.
 
 Pstats ranks integer call counts at native precision. On recursive cProfile edges, total calls
 include every invocation and primitive calls exclude recursive re-entry. The standard-library
@@ -342,7 +345,8 @@ Nsight Systems prefers `parquetdir` export. Flameox does not read or create a
 Nsight SQLite export. Memray aggregation streams bounded records or uses
 session-local in-memory DuckDB; it does not create a temporary SQLite database.
 Its worker returns only frame identities and frame measurements consumed by the
-provider. Scalar metrics travel in the typed worker result; native captures stay
+provider. Filesystem errors while writing or verifying these tables report `IO_FAILURE`.
+Scalar metrics travel in the typed worker result; native captures stay
 authoritative. Timeout and RSS enforcement remain at the worker harness boundary.
 
 ## Provider setup boundary
