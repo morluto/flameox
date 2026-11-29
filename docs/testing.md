@@ -69,6 +69,12 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The [native decoder model](../tests/proofs/native_decoder_invocation.smt2) finds two
+counterexamples to byte-only identity and checks that an admitted invocation fixes both the
+executed program and its forwarded `PATH`. The cache argument assumes collision-free
+digests and unchanged dependencies of the invoked program. Generated tests exercise
+installation changes, symlink retargeting, and a `PATH` change after admission.
+
 ## Evidence and limits
 
 Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with
