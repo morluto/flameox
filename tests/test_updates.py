@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.error import URLError
@@ -341,19 +342,57 @@ def test_release_check_bounds_metadata_bytes(monkeypatch: pytest.MonkeyPatch) ->
         latest_release_version()
 
 
-@pytest.mark.parametrize("edited", ["invalid JSON", "{}", "wrong pin"])
+@pytest.mark.parametrize(
+    "edited",
+    [
+        "invalid JSON",
+        "{}",
+        "wrong pin",
+        pytest.param({"UV_CACHE_DIR": "cache", "EXTRA": "value"}, id="added-key"),
+        pytest.param({"UV_CACHE_DIR": "other"}, id="changed-value"),
+        pytest.param({}, id="removed-key"),
+        pytest.param({"UV_CACHE_DIR": "cache"}, id="same-environment"),
+    ],
+)
 def test_update_verifies_the_edited_registration_before_preparation(
-    tmp_path: Path, edited: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edited: str | dict[str, str]
 ) -> None:
-    from dataclasses import replace
-
-    installed = plan_client_setup([SetupClient.CURSOR], [], home=tmp_path)
+    clients = [SetupClient.CODEX, SetupClient.CURSOR]
+    installed = plan_client_setup(clients, [], home=tmp_path)
     apply_client_setup(installed)
-    (plan,) = plan_client_update([SetupClient.CURSOR], "1.2.3", home=tmp_path)
-    content = plan.setup.content.replace("==1.2.3", "==1.2.4") if edited == "wrong pin" else edited
-    with pytest.raises(SetupFailure):
-        prepare_updated_releases([replace(plan, setup=replace(plan.setup, content=content))], 1)
-    assert plan.setup.path.read_text() == installed[0].content
+    cursor = SetupClient.CURSOR.config_path(tmp_path)
+    document = json.loads(cursor.read_text())
+    environment = {"UV_CACHE_DIR": "cache"}
+    document["mcpServers"]["flameox"]["env"] = environment
+    cursor.write_text(json.dumps(document))
+    originals = {plan.path: plan.path.read_bytes() for plan in installed}
+
+    first, second = plan_client_update(clients, "1.2.3", home=tmp_path)
+    if isinstance(edited, dict):
+        document = json.loads(second.setup.content)
+        document["mcpServers"]["flameox"]["env"] = edited
+        content = json.dumps(document)
+    elif edited == "wrong pin":
+        content = second.setup.content.replace("==1.2.3", "==1.2.4")
+    else:
+        content = edited
+    plans = [first, replace(second, setup=replace(second.setup, content=content))]
+    verified: list[tuple[str, dict[str, str]]] = []
+
+    def verify(requirement: str, *, environment: dict[str, str], timeout_seconds: float) -> None:
+        verified.append((requirement, environment))
+
+    monkeypatch.setattr("flameox.installation._verify_release", verify)
+    if edited == environment:
+        prepare_updated_releases(plans, 10)
+        assert len(verified) == 2
+        assert ("flameox==1.2.3", {}) in verified
+        assert ("flameox==1.2.3", environment) in verified
+    else:
+        with pytest.raises(SetupFailure):
+            prepare_updated_releases(plans, 10)
+        assert verified == []
+    assert {path: path.read_bytes() for path in originals} == originals
 
 
 @pytest.mark.parametrize("source", ["client", "inherited"])
