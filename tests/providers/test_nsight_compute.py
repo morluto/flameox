@@ -113,6 +113,7 @@ def test_report_completeness_tracks_omitted_observations(
         "def load_report(path): return Report()\n"
     )
     monkeypatch.setattr("flameox.providers.nsight_compute._INSTALL_ROOTS", (tmp_path,))
+    monkeypatch.setenv("PATH", "")
     artifact = tmp_path / "report.ncu-rep"
     artifact.write_bytes(b"fixture")
     runtime = AnalysisRuntime(
