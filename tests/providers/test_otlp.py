@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
@@ -20,6 +20,7 @@ def _write_otlp_trace(
     include_event: bool = False,
     timestamp_offset: int = 0,
     json_encoding: bool = False,
+    duration_ns: int = 10,
 ) -> None:
     from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
         ExportTraceServiceRequest,
@@ -35,7 +36,7 @@ def _write_otlp_trace(
         span.span_id = index.to_bytes(8, "big")
         span.name = f"span-{index}"
         span.start_time_unix_nano = timestamp_offset + start
-        span.end_time_unix_nano = timestamp_offset + start + 10
+        span.end_time_unix_nano = timestamp_offset + start + duration_ns
         if include_event and index == 2:
             event = span.events.add()
             event.name = "checkpoint"
@@ -278,17 +279,21 @@ def test_otlp_nonfinite_attributes_preserve_native_types(
     start=st.integers(75, 325),
     width=st.integers(1, 110),
     use_json=st.booleans(),
+    duration=st.integers(0, 10),
 )
+@example(origin=1, start=100, width=100, use_json=False, duration=0)
 @settings(max_examples=20, deadline=None)
 def test_native_otlp_window_returns_exactly_overlapping_spans(
-    origin: int, start: int, width: int, use_json: bool
+    origin: int, start: int, width: int, use_json: bool, duration: int
 ) -> None:
     from tempfile import TemporaryDirectory
 
     with TemporaryDirectory() as directory:
         root = Path(directory)
         artifact = root / "trace"
-        _write_otlp_trace(artifact, timestamp_offset=origin, json_encoding=use_json)
+        _write_otlp_trace(
+            artifact, timestamp_offset=origin, json_encoding=use_json, duration_ns=duration
+        )
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
             result = runtime.analyze(
@@ -301,7 +306,11 @@ def test_native_otlp_window_returns_exactly_overlapping_spans(
     expected = [
         origin + tick
         for tick in (100, 200, 300)
-        if max(start, tick) < min(start + width, tick + 10)
+        if (
+            start <= tick < start + width
+            if duration == 0
+            else max(start, tick) < min(start + width, tick + duration)
+        )
     ]
     rows = result["blocks"][1]["rows"]
     assert (

@@ -148,6 +148,10 @@ before applying row, byte, or worker limits, and `rows_observed`, `complete`, an
 describe that same projected population. A bounded prefix of unrelated native rows is not evidence
 that the requested activity is absent. OTLP time windows apply their span predicate before resource
 and scope rows consume the normalization budget; only owning context for retained spans is emitted.
+Trace windows include instants at the start and exclude instants at the end. Positive-duration
+spans and slices match when their intervals overlap. Perfetto counts matching rows before paging.
+For PyTorch, `source_slice_count` counts all positive-duration slices and `pytorch_event_count`
+counts the subset matching the PyTorch selection.
 
 Nsight Systems CUDA runtime, driver, and synchronization tables feed `summarize_trace_operations`.
 `inspect_gpu_launches` selects device kernel and memory activity; CUDA API calls and profiler overhead

@@ -125,13 +125,11 @@ def _normalize(
                 start = int(span.start_time_unix_nano)
                 end = int(span.end_time_unix_nano)
                 duration = end - start if start and end and end >= start else None
-                if (
-                    start_ns is not None
-                    and end_ns is not None
-                    and (end <= start_ns or start >= end_ns)
-                ):
-                    source_ordinal += 1
-                    continue
+                if start_ns is not None and end_ns is not None:
+                    instant_at_start = duration == 0 and start == start_ns
+                    if start >= end_ns or (end <= start_ns and not instant_at_start):
+                        source_ordinal += 1
+                        continue
                 if not resource_added:
                     append(resources, "resources", resource_row)
                     resource_added = True
