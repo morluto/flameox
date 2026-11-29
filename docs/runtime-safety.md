@@ -108,7 +108,9 @@ files while workload and oracle processes may still write. Other captures and ev
 materializations count that reservation even before its output exists; written bytes consume the
 reservation rather than being counted twice. Finalization releases unused growth capacity after
 those processes settle. The resulting files still count toward session usage and stay pinned
-until the request releases them. When new and active reservations alone exceed a
+until the request releases them. Readers that stage Coverage and Memray files reserve
+session capacity for the private input and their worker protocol files together. Memray
+also reserves capacity for its derived tables. When new and active reservations alone exceed a
 session ceiling, admission fails before evicting any analysis or native scratch. Active capture
 roots cannot be evicted. The capture scope releases the reservation and removes unretained scratch
 on every exit, including cancellation and progress-callback failure.
