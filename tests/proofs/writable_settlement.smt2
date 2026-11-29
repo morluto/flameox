@@ -30,3 +30,24 @@
 (assert (not accepts-new))
 (check-sat)
 (pop)
+
+; Reaping the root still permits work by a descendant. A settled scope does not.
+(declare-const root-exited Bool)
+(declare-const scope-settled Bool)
+(declare-const pending-descendant-output Int)
+(assert (>= pending-descendant-output 0))
+(assert (=> scope-settled (and root-exited (= pending-descendant-output 0))))
+
+(push)
+(assert root-exited)
+(assert (<= sampled limit))
+(assert (> (+ sampled pending-descendant-output) limit))
+(check-sat)
+(pop)
+
+(push)
+(assert scope-settled)
+(assert (<= sampled limit))
+(assert (> (+ sampled pending-descendant-output) limit))
+(check-sat)
+(pop)

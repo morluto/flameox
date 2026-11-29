@@ -102,8 +102,8 @@ runs. The POSIX cancellation case holds the sample until the child receives its 
 signal and checks that the caller's receipt waits for both to settle.
 The [writable settlement model](../tests/proofs/writable_settlement.smt2) assumes quiescent
 output during its final sample. It finds the missed limit when settlement is checked after a
-live sample. Generated broker cases write files beyond either ceiling and exit before the
-in-flight sample returns.
+live sample or assumed from the root's exit. Generated broker cases write files beyond either
+ceiling before the in-flight sample returns and while a descendant still lives during cleanup.
 
 ## Evidence and limits
 

@@ -672,12 +672,16 @@ async def test_broker_storage_samples_allow_other_loop_work(stage: str, size: in
         async def unrelated_request() -> None:
             await sample_started.wait()
             other_request_ran.set()
+            (root / "continue").touch()
 
         patch.setattr("flameox.execution.bounded_tree_size", sample)
         job = request(
             root,
             "-c",
-            "pass",
+            "import time; from pathlib import Path\n"
+            "while not Path('continue').exists(): time.sleep(.005)"
+            if stage == "live-growth"
+            else "pass",
             resource_policy=ResourcePolicy(
                 filesystem_path=root,
                 staging_root=staging,
@@ -1214,6 +1218,7 @@ Path('written').touch()
         exit_root = """
 while not Path('reparented.pid').exists():
     time.sleep(.005)
+print('finished root', flush=True)
 sys.exit(7)
 """
 
@@ -1255,6 +1260,8 @@ sys.exit(7)
             "",
             write_late_output,
             exit_root,
+            output_directory=root / "console",
+            output_root=root,
             resource_policy=ResourcePolicy(
                 filesystem_path=root,
                 writable_roots=(writable,),
@@ -1273,10 +1280,14 @@ sys.exit(7)
                 except ProcessExecutionError as rejected:
                     failure = rejected
             assert (root / "written").exists()
+            assert not process_is_alive(int((root / "reparented.pid").read_text()))
             assert failure is not None
             assert failure.code is ErrorCode.LIMIT_EXCEEDED
             assert failure.process.cleanup_complete
             assert failure.process.termination == ExitedProcessTermination(exit_code=7)
+            assert failure.stdout == b"finished root\n"
+            assert failure.output_sink is not None
+            assert failure.output_sink.stdout_complete and failure.output_sink.stderr_complete
             assert failure.process.resources is not None
             if by_file_count:
                 assert failure.process.resources.observed_file_limit == limit

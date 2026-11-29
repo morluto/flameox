@@ -61,9 +61,10 @@ context rather than substituting a distant deadline. Cleanup grace
 periods and reader-settlement bounds remain finite; they are not workload budgets.
 
 Writable-root growth checks account for the pre-launch baseline and perform a final persistent-output
-check after process exit. When a root needed for growth enforcement cannot be measured or already
-exceeds the file ceiling, the broker rejects the request before starting the process or opening
-its console sink. Report-only measurements can be unavailable without preventing execution.
+check after descendant cleanup and, on POSIX, confirmed group settlement. When a root needed for
+growth enforcement cannot be measured or already exceeds the file ceiling, the broker rejects
+the request before starting the process or opening its console sink. Report-only measurements
+can be unavailable without preventing execution.
 Baseline measurement runs off the broker event loop under the same request deadline as process
 startup. If cancellation or the deadline interrupts that measurement, the broker waits for the
 filesystem read to settle before releasing the request's paths or returning the failure receipt.
@@ -76,8 +77,8 @@ file reports the configured file-count ceiling. A byte-limit termination retains
 growth sample. Read failures prevent admission when session scratch usage cannot be established.
 After launch, storage polling and the final tree sample run off the broker event loop.
 Process cleanup can signal the child during a pending sample and joins the sample before
-returning the receipt. A sample started during execution can trigger a limit, and successful
-enforcement requires a sample begun after the monitor observes exit or receives its stop signal.
+returning the receipt. Live polling can trigger a limit. The final sample starts after the
+scope is settled and supplies both enforcement and the reported writable growth.
 Enforcement is sampled, not an atomic filesystem snapshot or strict disk
 quota. When a process exits before its RSS can be read, the broker keeps the other readings
 from that sample. A permission failure during enumeration or measurement marks `peak_rss_bytes`

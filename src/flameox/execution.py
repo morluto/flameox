@@ -10,7 +10,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from concurrent.futures import CancelledError as FutureCancelledError
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -324,6 +324,20 @@ class _ResourcePolicyExceeded(Exception):
         return ErrorCode.LIMIT_EXCEEDED
 
 
+async def _wait_for_owned_task[Result](pending: asyncio.Task[Result]) -> Result:
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        # Join a filesystem read before the caller can release its paths.
+        with anyio.CancelScope(shield=True):
+            while not pending.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait((pending,))
+            if not pending.cancelled():
+                pending.exception()
+        raise
+
+
 @dataclass(frozen=True, slots=True)
 class _ResourceBaseline:
     policy: ResourcePolicy
@@ -334,17 +348,7 @@ class _ResourceBaseline:
     @classmethod
     async def measure(cls, policy: ResourcePolicy) -> _ResourceBaseline:
         pending = asyncio.create_task(asyncio.to_thread(cls._measure, policy))
-        try:
-            return await asyncio.shield(pending)
-        except asyncio.CancelledError:
-            # Join the filesystem read before the caller can release its paths.
-            with anyio.CancelScope(shield=True):
-                while not pending.done():
-                    with suppress(asyncio.CancelledError):
-                        await asyncio.wait((pending,))
-                if not pending.cancelled():
-                    pending.exception()
-            raise
+        return await _wait_for_owned_task(pending)
 
     @classmethod
     def _measure(cls, policy: ResourcePolicy) -> _ResourceBaseline:
@@ -389,6 +393,22 @@ class _ResourceBaseline:
             else None
         )
         return cls(policy, writable, staging, enforced)
+
+
+@dataclass(slots=True)
+class _ResourceReadings:
+    minimum_free: int | None = None
+    peak_rss: int | None = None
+    unavailable: set[str] = field(default_factory=set)
+
+    def sample_free_space(self, path: Path) -> int | None:
+        try:
+            free = shutil.disk_usage(path).free
+        except OSError:
+            self.unavailable.add("minimum_free_bytes")
+            return None
+        self.minimum_free = free if self.minimum_free is None else min(self.minimum_free, free)
+        return free
 
 
 @dataclass(frozen=True, slots=True)
@@ -625,8 +645,10 @@ class SubprocessBroker:
 
         async def finish_sampling() -> None:
             stop_observation.set()
-            await asyncio.shield(self._collect_resource(resource_task))
+            await asyncio.shield(asyncio.gather(resource_task, return_exceptions=True))
 
+        final_resource_task: asyncio.Task[RuntimeResourceSummary] | None = None
+        execution_settled = False
         stdin_task: asyncio.Task[None] | None = None
         if request.stdin_bytes is not None:
             assert process.stdin is not None
@@ -670,13 +692,22 @@ class SubprocessBroker:
                 )
                 stdout = cast(bytes, results[0])
                 stderr = cast(bytes, results[1])
-                resources = cast(RuntimeResourceSummary | None, results[3])
+                execution_settled = True
+                resources = None
+                if baseline is not None:
+                    readings = cast(_ResourceReadings, results[3])
+                    final_resource_task = asyncio.create_task(
+                        asyncio.to_thread(
+                            self._resource_summary, baseline, readings, enforce_policy=True
+                        )
+                    )
+                    resources = await _wait_for_owned_task(final_resource_task)
         except BaseException as exc:
             # Cleanup belongs to the broker, including under AnyIO's repeated
             # cancellation. Callers must not need their own task/shield wrappers.
             with anyio.CancelScope(shield=True):
                 try:
-                    cleanup_complete = await self._terminate_with_observation(
+                    cleanup_complete = execution_settled or await self._terminate_with_observation(
                         process,
                         request,
                         process_observations,
@@ -687,11 +718,17 @@ class SubprocessBroker:
                     stop_observation.set()
                     await self._settle_readers(stdout_task, stderr_task)
                     self._close_async_process_transport(process)
-                    resources = await self._collect_resource(resource_task)
+                    resources = (
+                        exc.summary
+                        if isinstance(exc, _ResourcePolicyExceeded)
+                        else await self._failure_resource_summary(
+                            baseline, resource_task, final_resource_task
+                        )
+                    )
                     await self._settle_task(stdin_task)
             partial_stdout, partial_stderr = bytes(stdout_buffer), bytes(stderr_buffer)
             # EOF observed during cleanup cannot establish that all writers finished normally.
-            if retention is not None:
+            if retention is not None and not execution_settled:
                 retention.mark_incomplete()
             console = await finish_console(retention)
             retryable = False
@@ -707,7 +744,6 @@ class SubprocessBroker:
                 message = f"Process output exceeded {request.max_output_bytes} bytes."
             elif isinstance(exc, _ResourcePolicyExceeded):
                 failure_cause = exc.cause
-                resources = exc.summary
                 code = exc.code
                 message = _RESOURCE_FAILURE_MESSAGES[failure_cause]
             elif isinstance(exc, OutputSinkFailure):
@@ -1062,7 +1098,7 @@ class SubprocessBroker:
         tracked_descendants: dict[int, float | None],
         stop: asyncio.Event,
         baseline: _ResourceBaseline | None,
-    ) -> RuntimeResourceSummary | None:
+    ) -> _ResourceReadings | None:
         if baseline is None:
             while process.returncode is None and not stop.is_set():
                 self._remember_descendants(self._descendants(process.pid), tracked_descendants)
@@ -1071,22 +1107,9 @@ class SubprocessBroker:
             return None
         policy = baseline.policy
         interval = policy.sampling_interval_ms / 1_000
-        minimum_free: int | None = None
-        peak_rss: int | None = None
-        unavailable: set[str] = set()
-        final_sample = False
-        while not final_sample:
-            # A sample started while the process was live can miss files it
-            # writes before exiting. Only a sample begun at settlement can
-            # complete enforcement.
-            final_sample = process.returncode is not None or stop.is_set()
-            try:
-                free = (await asyncio.to_thread(shutil.disk_usage, policy.filesystem_path)).free
-            except OSError:
-                unavailable.add("minimum_free_bytes")
-                free = None
-            else:
-                minimum_free = free if minimum_free is None else min(minimum_free, cast(int, free))
+        readings = _ResourceReadings()
+        while process.returncode is None and not stop.is_set():
+            free = await asyncio.to_thread(readings.sample_free_space, policy.filesystem_path)
             rss = None
             if process.returncode is None:
                 retained = tracked_descendants.copy()
@@ -1097,9 +1120,11 @@ class SubprocessBroker:
                 tracked_descendants.update(sample.identities)
                 rss = sample.size_bytes
                 if sample.access_denied:
-                    unavailable.add("peak_rss_bytes")
+                    readings.unavailable.add("peak_rss_bytes")
                 if rss is not None:
-                    peak_rss = rss if peak_rss is None else max(peak_rss, rss)
+                    readings.peak_rss = (
+                        rss if readings.peak_rss is None else max(readings.peak_rss, rss)
+                    )
             cause: ResourcePolicyCancellationCause | None = None
             triggering_growth = None
             if free is not None and free < policy.minimum_free_bytes:
@@ -1113,7 +1138,7 @@ class SubprocessBroker:
             elif policy.maximum_writable_growth_bytes is not None:
                 growth = await asyncio.to_thread(self._writable_growth, baseline)
                 if isinstance(growth, TreeScanFailure):
-                    unavailable.add("writable_root_growth_bytes")
+                    readings.unavailable.add("writable_root_growth_bytes")
                     cause = _WRITABLE_SCAN_FAILURE_CAUSES[growth]
                 elif growth > policy.maximum_writable_growth_bytes:
                     cause = ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED
@@ -1122,24 +1147,15 @@ class SubprocessBroker:
                 summary = await asyncio.to_thread(
                     self._resource_summary,
                     baseline,
-                    minimum_free=minimum_free,
-                    peak_rss=peak_rss,
-                    unavailable=unavailable,
+                    readings,
                     termination=cause,
                     triggering_growth=triggering_growth,
                 )
                 raise _ResourcePolicyExceeded(summary, cause)
-            if not final_sample and process.returncode is None and not stop.is_set():
+            if process.returncode is None and not stop.is_set():
                 with suppress(TimeoutError):
                     await asyncio.wait_for(stop.wait(), timeout=interval)
-        return await asyncio.to_thread(
-            self._resource_summary,
-            baseline,
-            minimum_free=minimum_free,
-            peak_rss=peak_rss,
-            unavailable=unavailable,
-            termination=None,
-        )
+        return readings
 
     def _sample_rss(self, pid: int, tracked_descendants: Mapping[int, float | None]) -> _RssSample:
         """Observe the process family that the broker owns and can still identify."""
@@ -1186,10 +1202,15 @@ class SubprocessBroker:
     def _writable_growth(
         self,
         baseline: _ResourceBaseline,
+        final_sizes: Mapping[Path, int | TreeScanFailure] | None = None,
     ) -> int | TreeScanFailure:
         growth = 0
         for root, initial in baseline.enforced.items():
-            current = bounded_tree_size(root, max_files=baseline.policy.max_observed_files)
+            current = (
+                bounded_tree_size(root, max_files=baseline.policy.max_observed_files)
+                if final_sizes is None
+                else final_sizes[root]
+            )
             if isinstance(current, TreeScanFailure):
                 return current
             growth += max(0, current - initial)
@@ -1198,17 +1219,32 @@ class SubprocessBroker:
     def _resource_summary(
         self,
         baseline: _ResourceBaseline,
+        readings: _ResourceReadings,
         *,
-        minimum_free: int | None,
-        peak_rss: int | None,
-        unavailable: set[str],
-        termination: ResourcePolicyCancellationCause | None,
+        enforce_policy: bool = False,
+        termination: ResourcePolicyCancellationCause | None = None,
         triggering_growth: int | None = None,
     ) -> RuntimeResourceSummary:
         policy = baseline.policy
+        free = readings.sample_free_space(policy.filesystem_path) if termination is None else None
+        unavailable = readings.unavailable.copy()
+        final_sizes = {
+            root: bounded_tree_size(root, max_files=policy.max_observed_files)
+            for root in baseline.writable
+        }
+        if enforce_policy and free is not None and free < policy.minimum_free_bytes:
+            termination = ProcessCancellationCause.STORAGE_RESERVE_EXCEEDED
+        elif enforce_policy and policy.maximum_writable_growth_bytes is not None:
+            measured = self._writable_growth(baseline, final_sizes)
+            if isinstance(measured, TreeScanFailure):
+                unavailable.add("writable_root_growth_bytes")
+                termination = _WRITABLE_SCAN_FAILURE_CAUSES[measured]
+            elif measured > policy.maximum_writable_growth_bytes:
+                termination = ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED
+                triggering_growth = measured
         growth: dict[str, int] = {}
         for root, initial in baseline.writable.items():
-            final = bounded_tree_size(root, max_files=policy.max_observed_files)
+            final = final_sizes[root]
             if not isinstance(initial, int) or not isinstance(final, int):
                 unavailable.add(f"writable_root_growth:{root}")
             else:
@@ -1224,17 +1260,19 @@ class SubprocessBroker:
                 unavailable.add("staging_growth_bytes")
             else:
                 staging_growth = max(0, final_staging - baseline.staging)
-        if peak_rss is None:
+        if readings.peak_rss is None:
             unavailable.add("peak_rss_bytes")
-        if minimum_free is None:
+        if readings.minimum_free is None:
             unavailable.add("minimum_free_bytes")
-        return RuntimeResourceSummary(
+        summary = RuntimeResourceSummary(
             sampling_interval_ms=policy.sampling_interval_ms,
-            minimum_free_bytes=minimum_free,
+            minimum_free_bytes=readings.minimum_free,
             staging_growth_bytes=staging_growth,
             writable_root_growth_bytes=growth,
-            peak_rss_bytes=peak_rss,
-            peak_rss_backend=("psutil_recursive_polling" if peak_rss is not None else None),
+            peak_rss_bytes=readings.peak_rss,
+            peak_rss_backend=(
+                "psutil_recursive_polling" if readings.peak_rss is not None else None
+            ),
             unavailable_metrics=tuple(sorted(unavailable)),
             policy_termination=termination,
             observed_file_limit=policy.max_observed_files
@@ -1242,6 +1280,9 @@ class SubprocessBroker:
             else None,
             triggering_writable_growth_bytes=triggering_growth,
         )
+        if enforce_policy and termination is not None:
+            raise _ResourcePolicyExceeded(summary, termination)
+        return summary
 
     async def _terminate(
         self,
@@ -1442,13 +1483,20 @@ class SubprocessBroker:
         if transport is not None:
             transport.close()
 
-    async def _collect_resource(
+    async def _failure_resource_summary(
         self,
-        task: asyncio.Task[RuntimeResourceSummary | None],
+        baseline: _ResourceBaseline | None,
+        live: asyncio.Task[_ResourceReadings | None],
+        final: asyncio.Task[RuntimeResourceSummary] | None,
     ) -> RuntimeResourceSummary | None:
-        values = await asyncio.gather(task, return_exceptions=True)
-        value = values[0]
-        return value if isinstance(value, RuntimeResourceSummary) else None
+        if final is not None:
+            (summary,) = await asyncio.gather(final, return_exceptions=True)
+            return summary if isinstance(summary, RuntimeResourceSummary) else None
+        (readings,) = await asyncio.gather(live, return_exceptions=True)
+        if baseline is None or not isinstance(readings, _ResourceReadings):
+            return None
+        pending = asyncio.create_task(asyncio.to_thread(self._resource_summary, baseline, readings))
+        return await _wait_for_owned_task(pending)
 
     async def _settle_task(self, task: asyncio.Task[Any] | None) -> None:
         if task is None:

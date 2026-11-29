@@ -24,7 +24,7 @@ import pytest
         ("writable_tree", ["sat", "unsat", "sat"]),
         ("scratch_commitment", ["unsat"] * 4),
         ("writable_admission", ["sat", "unsat", "unsat"]),
-        ("writable_settlement", ["sat", "unsat", "unsat"]),
+        ("writable_settlement", ["sat", "unsat", "unsat", "sat", "unsat"]),
         ("baseline_ownership", ["sat", "unsat", "unsat", "sat"]),
     ],
 )
