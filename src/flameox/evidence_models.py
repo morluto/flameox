@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
@@ -16,6 +17,7 @@ from pydantic import (
     model_validator,
 )
 
+from flameox.canonical import canonical_bytes
 from flameox.capture_outcome import (
     CaptureFailureReason,
     CaptureSucceeded,
@@ -501,6 +503,15 @@ class EvidenceManifest(EvidenceModel):
     format_version: str
     evidence_id: Digest
     body: ManifestBody
+
+    @model_validator(mode="before")
+    @classmethod
+    def verify_stored_body(cls, value: object) -> object:
+        if not isinstance(value, dict) or "body" not in value:
+            return value
+        if hashlib.sha256(canonical_bytes(value["body"])).hexdigest() != value.get("evidence_id"):
+            raise ValueError("Evidence identity does not match its stored body")
+        return value
 
     @model_validator(mode="after")
     def artifact_versions_match_manifest(self) -> EvidenceManifest:
