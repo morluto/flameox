@@ -28,7 +28,14 @@ Capture snapshots the target and experiment design at admission. Later edits to 
 request objects cannot change workload arguments, oracle execution or recorded provenance.
 Capture and analysis run inside the live MCP request. Progress uses the request
 context. Cancellation propagates to the broker, which terminates the process
-group and settles bounded output readers before unwinding. In-progress work cannot be polled or
+group and settles bounded output readers before unwinding. On POSIX the broker checks
+for live members of its group after the root settles. A reparented member can retain
+that group. Zombie processes count as settled when the broker can establish group membership.
+If the group still exists and enumeration is incomplete or finds no members, cleanup remains
+unconfirmed until a later sample establishes settlement. An incomplete cleanup retains the
+root's observed termination and console output.
+The broker signals the root, joins any resource sample in progress, and settles
+descendants whose identities became available during that sample. In-progress work cannot be polled or
 resumed after restart. Analysis continuations require available inputs with matching identities
 and analysis arguments; they do not resume execution.
 Post-analysis identity checks use each source’s admitted byte and member counts. Directory
@@ -71,16 +78,33 @@ context rather than substituting a distant deadline. Cleanup grace
 periods and reader-settlement bounds remain finite; they are not workload budgets.
 
 Writable-root growth checks account for the pre-launch baseline and perform a final persistent-output
-check after process exit. The broker and session sample regular file sizes without charging
-static symlink targets. Staging growth excludes writable subtrees. Read failures make the broker
-measurement unavailable. A scan that encounters an extra regular file reports the configured
-file-count ceiling. A byte-limit termination retains the triggering growth sample. Read failures
-prevent admission when session scratch usage cannot be established.
+check after descendant cleanup and, on POSIX, confirmed group settlement. When a root needed for
+growth enforcement cannot be measured or already exceeds the file ceiling, the broker rejects
+the request before starting the process or opening its console sink. Report-only measurements
+can be unavailable without preventing execution.
+Baseline measurement runs off the broker event loop under the same request deadline as process
+startup. If cancellation or the deadline interrupts that measurement, the broker waits for the
+filesystem read to settle before releasing the request's paths or returning the failure receipt.
+The broker and session sample regular file sizes without charging
+static symlink targets. On POSIX, each stat is bound to the opened directory, including
+when a queued name is replaced or a directory is renamed during sampling. The scan keeps
+its descriptor use independent of tree depth. Staging growth excludes writable subtrees.
+Read failures make the broker measurement unavailable. A scan that encounters an extra regular
+file reports the configured file-count ceiling. A byte-limit termination retains the triggering
+growth sample. Read failures prevent admission when session scratch usage cannot be established.
+After launch, storage polling and the final tree sample run off the broker event loop.
+Process cleanup can signal the child during a pending sample and joins the sample before
+returning the receipt. Live polling can trigger a limit. The final sample starts after the
+scope is settled and supplies both enforcement and the reported writable growth.
+If cancellation interrupts the final sample, the receipt retains the completed measurements
+while reporting cancellation as its primary cause.
 Enforcement is sampled, not an atomic filesystem snapshot or strict disk
 quota. When a process exits before its RSS can be read, the broker keeps the other readings
 from that sample. A permission failure during enumeration or measurement marks `peak_rss_bytes`
-in `unavailable_metrics`. The reported peak then covers the readable processes and can still
-trigger the memory budget. Without any RSS reading, the peak and backend are null on both
+in `unavailable_metrics`. The sampled population includes
+current descendants, POSIX group members, and previously observed descendants whose process
+identity still matches. The reported peak covers readable members and can still trigger the
+memory budget. Without any RSS reading, the peak and backend are null on both
 successful and policy-terminated runs.
 
 Synchronous adapters running in an AnyIO worker thread return broker execution to the
