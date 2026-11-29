@@ -82,7 +82,7 @@ from flameox.providers.cpu import CpuProfileProvider
 from flameox.providers.inference_exports import InferenceExportProvider
 from flameox.providers.kernel_evidence import KernelEvidenceProvider
 from flameox.providers.memray import MemrayProvider
-from flameox.providers.nsight_compute import NsightComputeProvider
+from flameox.providers.nsight_compute import NsightComputeProvider, NsightComputeReader
 from flameox.providers.nsight_systems import NsightSystemsParquetProvider
 from flameox.providers.nvbench import NvbenchProvider
 from flameox.providers.otlp import OtlpProvider
@@ -122,7 +122,7 @@ from flameox.runtime_contracts import (
     WorkloadBudget,
 )
 from flameox.runtime_errors import DomainError, ErrorCode
-from flameox.scratch_usage import regular_file_sizes
+from flameox.scratch_usage import ScratchCommitment, ScratchReservation, scratch_commitment
 from flameox.source_files import (
     NativeMember,
     NativeSource,
@@ -163,6 +163,7 @@ class CachedAnalysis:
     replay_sources: list[dict[str, Any]]
     analysis_source_indices: list[int] | None = None
     preserved: dict[str, Any] | None = None
+    capture_reader: NsightComputeReader | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +178,7 @@ class BoundCapture:
     collector_binding: ResolvedExecutable
     workload_binding: ResolvedExecutable
     oracle_binding: ResolvedExecutable | None
+    ncu_reader: NsightComputeReader | None
 
     def provenance(self, cwd: Path) -> dict[str, Any]:
         return {
@@ -199,19 +201,6 @@ class BoundCapture:
 class AdmittedCapture:
     executions: tuple[BoundCapture, ...]
     diagnostic_bytes: int
-
-
-@dataclass(frozen=True, slots=True)
-class _ScratchCommitment:
-    size_bytes: int
-    file_count: int
-    writable_root_files: int
-
-
-@dataclass(frozen=True, slots=True)
-class _CaptureGrowing:
-    size_bytes: int
-    file_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,7 +269,7 @@ class AnalysisRuntime:
         self.rescues: OrderedDict[tuple[str, str], RescueReceipt] = OrderedDict()
         self.scratch_artifacts: OrderedDict[tuple[str, str], Path] = OrderedDict()
         self._protected_sources: set[Path] = set()
-        self._active_capture_scratch: dict[Path, _CaptureGrowing | _CaptureSettled] = {}
+        self._active_capture_scratch: dict[Path, ScratchReservation | _CaptureSettled] = {}
         self._request_lock = anyio.Lock()
         self._active_preparations = 0
         self.dependencies = ProviderDependencies(
@@ -455,15 +444,11 @@ class AnalysisRuntime:
         reserved_bytes: int = 0,
         reserved_files: int = 0,
     ) -> None:
-        growing = [
-            capture
-            for capture in self._active_capture_scratch.values()
-            if isinstance(capture, _CaptureGrowing)
-        ]
+        commitments = self._pending_capture_reservations().values()
         if (
-            reserved_bytes + sum(capture.size_bytes for capture in growing)
+            reserved_bytes + sum(reservation.size_bytes for reservation in commitments)
             > MAX_SESSION_SCRATCH_BYTES
-            or reserved_files + sum(capture.file_count for capture in growing)
+            or reserved_files + sum(reservation.file_count for reservation in commitments)
             > MAX_SESSION_SCRATCH_FILES
         ):
             raise RuntimeFailure(
@@ -539,6 +524,7 @@ class AnalysisRuntime:
         limits: RequestLimits | None = None,
         continuation: str | None = None,
         capture_request: dict[str, Any] | None = None,
+        capture_reader: NsightComputeReader | None = None,
     ) -> dict[str, Any]:
         spec = OPERATION_BY_NAME.get(operation)
         if spec is None:
@@ -613,6 +599,30 @@ class AnalysisRuntime:
         if isinstance(validated, CpuHotspotArguments):
             validated.validate_formats(item.format for item in resolved)
         implementation = self._projection_runtime_identity(operation, resolved)
+        nsight_reader = None
+        if (
+            len(resolved) == 1
+            and resolved[0].format == "nsight-compute"
+            and operation
+            in {
+                "inspect_gpu_kernel_metrics",
+                "compare_kernel_validation",
+            }
+        ):
+            if capture_reader is None and continuation is not None:
+                capture_reader = next(
+                    (
+                        item.capture_reader
+                        for item in reversed(self.analyses.values())
+                        if item.capture_reader is not None
+                        and item.result.get("continuation") == continuation
+                    ),
+                    None,
+                )
+            if capture_reader is not None:
+                capture_reader = self._revalidate_nsight_reader(capture_reader)
+            nsight_reader = capture_reader or self._bind_nsight_reader()
+            implementation["nsight-compute"] = nsight_reader.identity
         identity: dict[str, Any] = {
             "operation": operation,
             "inputs": [
@@ -633,12 +643,22 @@ class AnalysisRuntime:
         projection_key = hashlib.sha256(canonical_bytes(identity)).hexdigest()
 
         def project() -> ProviderAnalysis | None:
+            if nsight_reader is not None:
+                return self._provider_projection(
+                    projection_key,
+                    lambda: self._nsight_compute_projection(
+                        resolved[0], nsight_reader, selected_limits
+                    ),
+                )
             return self._provider_projection(
                 projection_key,
-                operation=operation,
-                sources=resolved,
-                arguments=validated.model_dump(mode="python"),
-                limits=selected_limits,
+                lambda: self._provider_analysis(
+                    operation,
+                    resolved,
+                    validated.model_dump(mode="python"),
+                    max_rows=MAX_ROWS + 1,
+                    limits=selected_limits,
+                ),
             )
 
         # SARIF resolves source paths against the live workspace. The same native
@@ -802,33 +822,44 @@ class AnalysisRuntime:
                 body,
                 replay_sources=replay_sources,
                 analysis_source_indices=list(range(len(resolved))),
+                capture_reader=capture_reader,
             ),
         )
         return self._copy_result(validated_result)
 
+    def _nsight_compute_projection(
+        self, source: NativeSource, reader: NsightComputeReader, limits: RequestLimits
+    ) -> ProviderAnalysis:
+        worker_bytes, worker_files = self.nsight_compute.worker_scratch_budget(
+            limits.max_output_bytes
+        )
+        self._prune_scratch(
+            reserved_bytes=source.size_bytes + worker_bytes, reserved_files=1 + worker_files
+        )
+        try:
+            return self.nsight_compute.analyze(
+                source,
+                reader=reader,
+                max_rows=MAX_ROWS + 1,
+                timeout_seconds=limits.timeout_seconds,
+                maximum_rss_bytes=limits.max_memory_bytes,
+                maximum_output_bytes=limits.max_output_bytes,
+            )
+        except OSError as error:
+            raise RuntimeFailure(
+                "IO_FAILURE", "Could not stage or read the admitted Nsight Compute report."
+            ) from error
+
     def _provider_projection(
         self,
         projection_key: str,
-        *,
-        operation: str,
-        sources: list[NativeSource],
-        arguments: Mapping[str, Any],
-        limits: RequestLimits,
+        decode: Callable[[], ProviderAnalysis | None],
     ) -> ProviderAnalysis | None:
         cached = self._cached_projection(projection_key)
         if cached is not None:
             return cached
         try:
-            projected = canonical_provider_projection(
-                self._provider_analysis(
-                    operation,
-                    sources,
-                    arguments,
-                    # Every page slices the same bounded provider population.
-                    max_rows=MAX_ROWS + 1,
-                    limits=limits,
-                )
-            )
+            return canonical_provider_projection(decode())
         except ProviderFailure as error:
             raise RuntimeFailure(
                 error.code,
@@ -837,7 +868,29 @@ class AnalysisRuntime:
                 details=error.details,
                 remediation=error.remediation,
             ) from error
-        return projected
+        except DomainError as error:
+            raise RuntimeFailure(
+                error.code.value,
+                error.message,
+                retryable=error.retryable,
+                remediation=error.remediation,
+            ) from error
+
+    def _bind_nsight_reader(self, executable: Path | None = None) -> NsightComputeReader:
+        try:
+            return self.nsight_compute.bind_reader(executable)
+        except ProviderFailure as error:
+            raise RuntimeFailure(
+                error.code, error.message, details=error.details, remediation=error.remediation
+            ) from error
+
+    def _revalidate_nsight_reader(self, reader: NsightComputeReader) -> NsightComputeReader:
+        try:
+            return self.nsight_compute.revalidate_reader(reader)
+        except ProviderFailure as error:
+            raise RuntimeFailure(
+                error.code, error.message, details=error.details, remediation=error.remediation
+            ) from error
 
     def _projection_runtime_identity(
         self, operation: str, sources: Sequence[NativeSource]
@@ -882,11 +935,6 @@ class AnalysisRuntime:
                 "inspect_trace_window",
             }:
                 identity["perfetto"] = self.perfetto.projection_identity()
-            if any(source.format == "nsight-compute" for source in sources) and operation in {
-                "inspect_gpu_kernel_metrics",
-                "compare_kernel_validation",
-            }:
-                identity["nsight-compute"] = self.nsight_compute.projection_identity()
         except ProviderFailure as error:
             raise RuntimeFailure(
                 error.code,
@@ -1008,19 +1056,11 @@ class AnalysisRuntime:
                         environment={**os.environ, **invocation.environment},
                         provider_id=target.provider_id,
                     )
-                    if (
-                        target.provider_id == "nsight-compute"
-                        and self.nsight_compute.resolve_interface(collector_binding.invocation_path)
-                        is None
-                    ):
-                        raise RuntimeFailure(
-                            "UNAVAILABLE_CAPABILITY",
-                            "The official Nsight Compute ncu_report.py interface is missing.",
-                            details={
-                                "provider_id": target.provider_id,
-                            },
-                            remediation=(SYSTEM_PROVIDER_GUIDANCE[target.provider_id],),
-                        )
+                    ncu_reader = (
+                        self._bind_nsight_reader(collector_binding.invocation_path)
+                        if target.provider_id == "nsight-compute"
+                        else None
+                    )
                     self.dependencies.verify_capture_binding(target.provider_id, collector_binding)
                     oracle_binding = None
                     if experiment is not None and experiment.semantic_oracle is not None:
@@ -1041,6 +1081,7 @@ class AnalysisRuntime:
                             collector_binding,
                             workload_binding,
                             oracle_binding,
+                            ncu_reader,
                         )
                     )
                 receipts = [
@@ -1326,6 +1367,9 @@ class AnalysisRuntime:
                             limits=selected_limits,
                             capture_request=self._capture_request_body(
                                 target, mode, experiment, executions
+                            ),
+                            capture_reader=(
+                                admitted.executions[0].ncu_reader if admitted.executions else None
                             ),
                         )
                 except RuntimeFailure as error:
@@ -1786,7 +1830,7 @@ class AnalysisRuntime:
             reserved_bytes += sum(len(content) for _, content in invocation.support_files)
             reserved_files += len(invocation.support_files)
         self._prune_scratch(reserved_bytes=reserved_bytes, reserved_files=reserved_files)
-        self._active_capture_scratch[request_scratch] = _CaptureGrowing(
+        self._active_capture_scratch[request_scratch] = ScratchReservation(
             reserved_bytes, reserved_files
         )
 
@@ -2692,13 +2736,8 @@ class AnalysisRuntime:
                 and sources[0].format == "nsight-compute"
                 and operation in {"inspect_gpu_kernel_metrics", "compare_kernel_validation"}
             ):
-                return self.nsight_compute.analyze(
-                    sources[0].path,
-                    max_rows=max_rows,
-                    timeout_seconds=limits.timeout_seconds,
-                    maximum_rss_bytes=limits.max_memory_bytes,
-                    maximum_output_bytes=limits.max_output_bytes,
-                )
+                reader = self._bind_nsight_reader()
+                return self._nsight_compute_projection(sources[0], reader, limits)
             if platform_trace := self._platform_trace_analysis(
                 operation, sources, max_rows=max_rows, limits=limits
             ):
@@ -3061,28 +3100,22 @@ class AnalysisRuntime:
         except (OSError, ValueError, RuntimeError) as exc:
             raise RuntimeFailure("INVALID_INPUT", "cwd must be an existing directory") from exc
 
-    def _scratch_commitment(self, *, consuming_root: Path | None = None) -> _ScratchCommitment:
+    def _pending_capture_reservations(self) -> dict[Path, ScratchReservation]:
+        return {
+            path: state
+            for path, state in self._active_capture_scratch.items()
+            if isinstance(state, ScratchReservation)
+        }
+
+    def _scratch_commitment(self, *, consuming_root: Path | None = None) -> ScratchCommitment:
         try:
-            sizes = dict(regular_file_sizes(self.scratch))
+            return scratch_commitment(
+                self.scratch, self._pending_capture_reservations(), consuming_root=consuming_root
+            )
         except OSError as error:
             raise RuntimeFailure(
                 "LIMIT_EXCEEDED", "Session scratch usage could not be measured"
             ) from error
-        used_bytes, used_files = sum(sizes.values()), len(sizes)
-        for root, capture in self._active_capture_scratch.items():
-            if isinstance(capture, _CaptureSettled):
-                continue
-            if consuming_root is not None and consuming_root.is_relative_to(root):
-                continue
-            allocated = [size for path, size in sizes.items() if path.is_relative_to(root)]
-            used_bytes += max(0, capture.size_bytes - sum(allocated))
-            used_files += max(0, capture.file_count - len(allocated))
-        root_files = (
-            sum(path.is_relative_to(consuming_root) for path in sizes)
-            if consuming_root is not None
-            else 0
-        )
-        return _ScratchCommitment(used_bytes, used_files, root_files)
 
     @asynccontextmanager
     async def _capture_scope(self) -> AsyncIterator[Path]:
