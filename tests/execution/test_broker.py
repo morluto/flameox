@@ -1378,7 +1378,10 @@ sys.exit(7)
         return visible
 
     def group_id_of(pid: int) -> int:
-        if settlement.startswith("unreadable") and pid_path.exists():
+        enumeration_unavailable = settlement.startswith("unreadable") and (
+            not eventually_settles or probes < 3
+        )
+        if enumeration_unavailable and pid_path.exists():
             owner = pid_path.read_text().strip()
             if owner and pid == int(owner):
                 raise PermissionError("test cannot inspect the reparented member")
