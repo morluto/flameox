@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
+from fractions import Fraction
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
@@ -28,6 +29,32 @@ MetricName = Annotated[
 ]
 DimensionValue = Annotated[str, StringConstraints(max_length=200)]
 SampleValue = StrictInt | StrictFloat
+
+
+class BenchmarkSampleSum:
+    """Sum native integers and binary floating-point samples without intermediate rounding."""
+
+    def __init__(self) -> None:
+        self._integers = 0
+        self._numerators: dict[int, int] = {}
+
+    def add(self, value: int | float) -> None:
+        if isinstance(value, int):
+            self._integers += value
+        else:
+            numerator, denominator = value.as_integer_ratio()
+            self._numerators[denominator] = self._numerators.get(denominator, 0) + numerator
+
+    def total(self) -> int | Fraction:
+        if not self._numerators:
+            return self._integers
+        # Finite binary floats have power-of-two denominators; the largest is
+        # a common denominator. There are at most 1,075 denominator buckets.
+        denominator = max(self._numerators)
+        numerator = self._integers * denominator + sum(
+            partial * (denominator // divisor) for divisor, partial in self._numerators.items()
+        )
+        return Fraction(numerator, denominator)
 
 
 def benchmark_series_identity(

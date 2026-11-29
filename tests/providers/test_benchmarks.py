@@ -966,3 +966,51 @@ def test_pooled_comparison_emits_only_series_measured_in_every_input(
         assert row["ratio"] == (
             float(Fraction(sum(right) * len(left), sum(left) * len(right))) if sum(left) else None
         )
+
+
+@pytest.mark.process
+@given(exponent=st.integers(54, 100), remainder=st.floats(0.125, 3.0))
+@example(exponent=54, remainder=1.0)
+@example(exponent=54, remainder=2.0**-1074)
+@settings(max_examples=5, deadline=None)
+def test_benchmark_comparison_is_invariant_to_sample_grouping(
+    exponent: int, remainder: float
+) -> None:
+    large = float(2**exponent)
+    samples = [large, remainder, -large]
+    expected_mean = float(sum(map(Fraction, samples)) / len(samples))
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = []
+        for index, groups in enumerate(
+            ([samples], [samples[:2], samples[2:]], [[samples[0]], [samples[2]], [samples[1]]])
+        ):
+            path = root / f"{index}.samples.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "flameox.benchmark-samples.v1",
+                        "producer": "example",
+                        "benchmarks": [
+                            {
+                                "name": "work",
+                                "unit": "ratio",
+                                "measurement_clock": "unknown",
+                                "synchronization": "unknown",
+                                "samples": group,
+                            }
+                            for group in groups
+                        ],
+                    }
+                )
+            )
+            sources.append(PathSource(path=str(path), format="samples"))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze("compare_benchmarks", sources, {})
+        finally:
+            runtime.close()
+    rows = result["blocks"][-1]["rows"]
+    assert len(rows) == 2
+    assert all(row["baseline_mean"] == row["candidate_mean"] == expected_mean for row in rows)
+    assert all(row["ratio"] == 1.0 for row in rows)

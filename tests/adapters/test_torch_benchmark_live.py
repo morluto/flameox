@@ -1,9 +1,17 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
+import os
+from collections import Counter
+from multiprocessing.synchronize import Barrier
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from flameox.sdk import torch_benchmark
 
@@ -64,6 +72,37 @@ def test_torch_benchmark_preserves_ambiguous_existing_output(
         torch_benchmark("second", lambda: None)
 
     assert output.read_bytes() == ambiguous
+
+
+@settings(max_examples=4, deadline=None)
+@given(samples=st.integers(1, 8), threads=st.integers(1, 3))
+@example(samples=2, threads=1)
+def test_sdk_applies_integral_json_benchmark_controls(samples: int, threads: int) -> None:
+    torch = pytest.importorskip("torch")
+    observed_threads: set[int] = set()
+
+    def workload() -> None:
+        observed_threads.add(torch.get_num_threads())
+
+    with TemporaryDirectory() as directory:
+        output = Path(directory) / "samples.json"
+        config = {
+            "min_run_time_seconds": 0.01,
+            "max_samples": float(samples),
+            "num_threads": float(threads),
+        }
+        with patch.dict(
+            os.environ,
+            {
+                "FLAMEOX_BENCHMARK_OUTPUT": str(output),
+                "FLAMEOX_TORCH_BENCHMARK_CONFIG": json.dumps(config),
+            },
+        ):
+            torch_benchmark("host", workload)
+        (host,) = json.loads(output.read_bytes())["benchmarks"]
+    assert observed_threads == {threads}
+    assert host["measurement_clock"] == "host_monotonic"
+    assert 1 <= len(host["samples"]) <= samples
 
 
 def test_torch_benchmark_records_distinct_host_and_cuda_event_series(
@@ -140,3 +179,68 @@ def test_torch_benchmark_records_distinct_host_and_cuda_event_series(
         assert series["dimensions"] == {"shape": "256x256", "dtype": "float32"}
     assert all(sample >= 0 for sample in host["samples"])
     assert all(sample > 0 for sample in cuda_event["samples"])
+
+
+def _record_on_cpu(name: str, start: Barrier) -> None:
+    from torch.utils.benchmark import Timer
+
+    Timer(stmt="None").blocked_autorange(min_run_time=0.002)
+    start.wait(timeout=45)
+    torch_benchmark(name, lambda: None)
+
+
+@pytest.mark.process
+def test_concurrent_torch_benchmarks_retain_each_observation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    output = tmp_path / "samples.json"
+    monkeypatch.setenv("FLAMEOX_BENCHMARK_OUTPUT", str(output))
+    monkeypatch.setenv(
+        "FLAMEOX_TORCH_BENCHMARK_CONFIG", '{"min_run_time_seconds":0.002,"max_samples":1}'
+    )
+    # A populated document exercises the read/append/replace path for both writers.
+    output.write_text(
+        json.dumps(
+            {
+                "schema_version": "flameox.benchmark-samples.v1",
+                "producer": "torch.utils.benchmark",
+                "producer_version": str(torch.__version__),
+                "benchmarks": [
+                    {
+                        "name": "existing",
+                        "unit": "ns",
+                        "measurement_clock": "cuda_event",
+                        "synchronization": "device_synchronize",
+                        "samples": [7] * 120_000,
+                    }
+                ],
+            }
+        )
+    )
+    context = multiprocessing.get_context("spawn")
+    start = context.Barrier(2)
+    writers = [
+        context.Process(target=_record_on_cpu, args=(name, start)) for name in ("left", "right")
+    ]
+    try:
+        for writer in writers:
+            writer.start()
+        for writer in writers:
+            writer.join(timeout=50)
+            assert writer.exitcode == 0
+    finally:
+        for writer in writers:
+            if writer.is_alive():
+                writer.kill()
+                writer.join()
+    published = output.read_bytes()
+    series = json.loads(published)["benchmarks"]
+    assert Counter(item["name"] for item in series) == {"existing": 1, "left": 1, "right": 1}
+    assert series[0]["samples"] == [7] * 120_000
+    with pytest.raises(ValueError, match="timing clocks or synchronization"):
+        torch_benchmark("existing", lambda: None)
+    assert output.read_bytes() == published
+    torch_benchmark("right", lambda: None)
+    names = [item["name"] for item in json.loads(output.read_bytes())["benchmarks"]]
+    assert Counter(names) == {"existing": 1, "left": 1, "right": 2}
