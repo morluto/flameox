@@ -64,6 +64,9 @@ Writable-root growth checks account for the pre-launch baseline and perform a fi
 check after process exit. When a root needed for growth enforcement cannot be measured or already
 exceeds the file ceiling, the broker rejects the request before starting the process or opening
 its console sink. Report-only measurements can be unavailable without preventing execution.
+Baseline measurement runs off the broker event loop under the same request deadline as process
+startup. If cancellation or the deadline interrupts that measurement, the broker waits for the
+filesystem read to settle before releasing the request's paths or returning the failure receipt.
 The broker and session sample regular file sizes without charging
 static symlink targets. On POSIX, each stat is bound to the opened directory, including
 when a queued name is replaced or a directory is renamed during sampling. The scan keeps

@@ -85,6 +85,11 @@ Windows concurrent traversal awaits a matching host check.
 The [writable admission model](../tests/proofs/writable_admission.smt2) finds the counterexample
 for launching before testing an enforced baseline. Generated broker cases cover unavailable and
 over-limit baselines, along with report-only execution and failure receipts without a child.
+A blocked baseline also exercises the launch deadline, scope cancellation, and repeated task
+cancellation. Each case checks that the scan settles without acquiring a sink or starting a child,
+including when the completed read reports an unreadable root.
+The [baseline ownership model](../tests/proofs/baseline_ownership.smt2) shows why a receipt that
+can release the request's paths must wait for the interrupted read to join.
 
 The [scratch commitment model](../tests/proofs/scratch_commitment.smt2) checks
 that debiting each observed file gives the same remaining reservation as debiting

@@ -694,7 +694,11 @@ async def test_broker_storage_samples_allow_other_loop_work(stage: str, size: in
 
 
 @pytest.mark.anyio
-async def test_cancel_joins_the_baseline_before_the_run_can_unwind(tmp_path: Path) -> None:
+@pytest.mark.parametrize("interrupt", ["scope", "task", "deadline"])
+@pytest.mark.parametrize("unreadable", [False, True])
+async def test_interrupted_baseline_is_joined_before_a_receipt(
+    tmp_path: Path, interrupt: str, unreadable: bool
+) -> None:
     root = tmp_path.resolve()
     writable = root / "writable"
     writable.mkdir()
@@ -705,7 +709,14 @@ async def test_cancel_joins_the_baseline_before_the_run_can_unwind(tmp_path: Pat
     release = threading.Event()
     finished = threading.Event()
     scope = anyio.CancelScope()
-    receipts: list[ProcessCancelledError] = []
+    receipts: list[ProcessCancelledError | ProcessExecutionError] = []
+    runner: asyncio.Task[None] | None = None
+    launches: list[tuple[object, ...]] = []
+    create_process = asyncio.create_subprocess_exec
+
+    async def observe_launch(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        launches.append(args)
+        return await create_process(*args, **kwargs)
 
     def sample(
         path: Path, *, max_files: int, exclude: tuple[Path, ...] = ()
@@ -714,14 +725,18 @@ async def test_cancel_joins_the_baseline_before_the_run_can_unwind(tmp_path: Pat
             loop.call_soon_threadsafe(sample_started.set)
             if not release.wait(3):
                 raise TimeoutError("test could not cancel the pending sample")
+        size = bounded_tree_size(path, max_files=max_files, exclude=exclude)
+        if path == writable:
             finished.set()
-        return bounded_tree_size(path, max_files=max_files, exclude=exclude)
+            if unreadable:
+                return TreeScanFailure.UNAVAILABLE
+        return size
 
     job = request(
         root,
         "-c",
         "from pathlib import Path; Path('spawned').touch()",
-        timeout_seconds=None,
+        timeout_seconds=0.5 if interrupt == "deadline" else None,
         output_directory=sink,
         output_root=root,
         resource_policy=ResourcePolicy(
@@ -733,17 +748,32 @@ async def test_cancel_joins_the_baseline_before_the_run_can_unwind(tmp_path: Pat
     )
 
     async def execute() -> None:
-        with scope, pytest.raises(ProcessCancelledError) as cancelled:
+        nonlocal runner
+        runner = asyncio.current_task()
+        expected = ProcessExecutionError if interrupt == "deadline" else ProcessCancelledError
+        with scope, pytest.raises(expected) as stopped:
             await SubprocessBroker().run(job)
-        receipts.append(cancelled.value)
+        assert isinstance(stopped.value, (ProcessCancelledError, ProcessExecutionError))
+        receipts.append(stopped.value)
 
     with pytest.MonkeyPatch.context() as patch, anyio.fail_after(7):
         patch.setattr("flameox.execution.bounded_tree_size", sample)
+        patch.setattr(asyncio, "create_subprocess_exec", observe_launch)
         async with anyio.create_task_group() as group:
             group.start_soon(execute)
             try:
                 await sample_started.wait()
-                scope.cancel()
+                assert runner is not None
+                if interrupt == "scope":
+                    scope.cancel()
+                elif interrupt == "task":
+                    runner.cancel()
+                    await anyio.wait_all_tasks_blocked()
+                    runner.cancel()
+                else:
+                    with anyio.fail_after(2):
+                        while not runner.cancelling():
+                            await anyio.sleep(0.01)
                 await anyio.wait_all_tasks_blocked()
                 assert not finished.is_set()
                 assert not receipts
@@ -753,9 +783,16 @@ async def test_cancel_joins_the_baseline_before_the_run_can_unwind(tmp_path: Pat
 
     assert finished.is_set()
     assert len(receipts) == 1
-    assert receipts[0].process.cancellation_cause is ProcessCancellationCause.CALLER_CANCELLED
-    assert receipts[0].process.cleanup_complete
-    assert isinstance(receipts[0].process.termination, UnreportedProcessTermination)
+    receipt = receipts[0]
+    if interrupt == "deadline":
+        assert isinstance(receipt, ProcessExecutionError)
+        assert receipt.code is ErrorCode.EXECUTION_TIMEOUT
+        assert receipt.process.cancellation_cause is ProcessCancellationCause.TIMEOUT
+    else:
+        assert receipt.process.cancellation_cause is ProcessCancellationCause.CALLER_CANCELLED
+    assert receipt.process.cleanup_complete
+    assert isinstance(receipt.process.termination, UnreportedProcessTermination)
+    assert not launches
     assert not sink.exists()
     assert not marker.exists()
 

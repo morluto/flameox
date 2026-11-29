@@ -25,6 +25,7 @@ import pytest
         ("scratch_commitment", ["unsat"] * 4),
         ("writable_admission", ["sat", "unsat", "unsat"]),
         ("writable_settlement", ["sat", "unsat", "unsat"]),
+        ("baseline_ownership", ["sat", "unsat", "unsat", "sat"]),
     ],
 )
 def test_model_verdicts_match(problem: str, expected_verdicts: list[str]) -> None:
