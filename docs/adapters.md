@@ -298,7 +298,8 @@ provider's request contract.
 Pyperf command capture preserves multiline typed argv through a metadata-safe launcher because
 pyperf rejects newline characters in its display metadata. The launcher executes the original argv
 without shell parsing, but its startup is included in each command measurement; exact Flameox
-capture provenance remains authoritative for the requested argv.
+capture provenance remains authoritative for the requested argv. Pyperf workers inherit the
+collector environment assembled by Flameox, including target and experiment-case overrides.
 
 Memray frame extraction applies record, frame, and aggregate bounds to the requested high-watermark
 or retained-end population. Allocation history contributes scalar byte/operation totals without

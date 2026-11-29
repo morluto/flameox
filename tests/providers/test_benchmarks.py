@@ -751,6 +751,13 @@ def test_benchmark_scaling_keeps_non_axis_dimensions_as_distinct_series(tmp_path
 
 @pytest.mark.process
 def test_pyperf_capture_binds_native_output_before_analysis(tmp_path: Path) -> None:
+    program = (
+        "import json, os\nfrom pathlib import Path\n"
+        "values = [os.environ.get('FLX,variant'), os.environ.get('FLX label')]\n"
+        "Path('measured.json').write_text(json.dumps(values))"
+    )
+    argv = [sys.executable, "-c", program]
+
     async def exercise() -> None:
         runtime = AnalysisRuntime(
             evidence_directory=tmp_path / ".flameox", limits=RequestLimits(timeout_seconds=20)
@@ -758,7 +765,8 @@ def test_pyperf_capture_binds_native_output_before_analysis(tmp_path: Path) -> N
         try:
             result = await runtime.capture_and_analyze(
                 CaptureTarget(
-                    argv=[sys.executable, "-c", "value = 1\nassert value == 1"],
+                    argv=argv,
+                    environment={"FLX,variant": "warm", "FLX label": "trial,one"},
                     cwd=str(tmp_path),
                     provider_id="pyperf",
                     capture_arguments={
@@ -775,11 +783,8 @@ def test_pyperf_capture_binds_native_output_before_analysis(tmp_path: Path) -> N
             assert result["provider"]["id"] == "pyperf"
             assert result["blocks"][0]["values"]["measurement_count"] == 1
             assert result["inputs"][0]["format"] == "pyperf"
-            assert result["capture"]["executions"][0]["argv"] == [
-                sys.executable,
-                "-c",
-                "value = 1\nassert value == 1",
-            ]
+            assert result["capture"]["executions"][0]["argv"] == argv
+            assert json.loads((tmp_path / "measured.json").read_text()) == ["warm", "trial,one"]
             assert result["capture"]["executions"][0]["status"] == "succeeded"
             assert result["capture"]["executions"][0]["capture_argv"][1:4] == [
                 "-m",
