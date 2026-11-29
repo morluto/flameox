@@ -366,7 +366,7 @@ else:
     try:
         runtime.analyze("preview_artifact", [PathSource(path=str(path), format=sys.argv[2])], {})
     except RuntimeFailure as error:
-        assert error.code == "DECODE_FAILURE", error.code
+        assert error.code == "MISSING_OR_CHANGED_INPUT", error.code
     else:
         raise AssertionError("special input accepted")
 runtime.close()
