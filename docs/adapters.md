@@ -192,6 +192,9 @@ With `unavailable`, Perfetto exposes no shape values. This includes both absent 
 and arrays made up entirely of empty arrays.
 
 Nsight Systems CUDA runtime, driver, and synchronization tables feed `summarize_trace_operations`.
+MPI rank and communicator mappings, OS runtime callchains and arguments, NVTX schema and scope
+metadata, and Vulkan memory type entries remain available in `summarize_trace`. They do not
+contribute to operation counts. An empty event table contributes zero observed events.
 `inspect_gpu_launches` selects device kernel and memory activity; CUDA API calls and profiler overhead
 cannot establish that a GPU launch occurred. The native `CUPTI_ACTIVITY_KIND_*` table family
 contains both host and device evidence and must not be selected as one accelerator population.
