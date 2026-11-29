@@ -384,10 +384,8 @@ def _coverage(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvo
             "coverage capture requires a Python interpreter followed by a script or -m",
         )
     output = request.directory / ".coverage"
-    config = request.directory / "coverage.toml"
-    # coverage expands environment references in config strings after TOML parsing.
     selectors = {
-        name: [value.replace("$", "$$") for value in values]
+        name: values
         for name, values in (
             ("source", arguments.source),
             ("include", arguments.include),
@@ -395,8 +393,27 @@ def _coverage(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvo
         )
         if values
     }
-    settings = {"branch": arguments.branch, **selectors}
-    content = tomlkit.dumps({"tool": {"coverage": {"run": settings}}}).encode("utf-8")
+    options = ["--branch"] if arguments.branch else []
+    needs_array = any("," in value for values in selectors.values() for value in values)
+    if sys.platform == "win32":
+        needs_array |= any(
+            values[0].startswith("'") or values[-1].endswith("'") for values in selectors.values()
+        )
+    if needs_array:
+        # Native argv splits commas and strips surrounding quotes on Windows.
+        # TOML preserves each item, then coverage expands dollars inside it.
+        config = request.directory / "coverage.toml"
+        literal = {
+            name: [value.replace("$", "$$") for value in values]
+            for name, values in selectors.items()
+        }
+        content = tomlkit.dumps({"tool": {"coverage": {"run": literal}}}).encode("utf-8")
+    else:
+        # Python 3.10 coverage installations can read INI without an optional TOML reader.
+        config = request.directory / "coverage.ini"
+        content = b"[run]\n"
+        for name, values in selectors.items():
+            options.extend((f"--{name}", ",".join(values)))
     argv = (
         request.target_argv[0],
         "-m",
@@ -406,6 +423,7 @@ def _coverage(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvo
         str(output),
         "--rcfile",
         str(config),
+        *options,
         *request.target_argv[1:],
     )
     return CaptureInvocation(

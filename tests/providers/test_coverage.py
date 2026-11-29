@@ -1,17 +1,20 @@
 from __future__ import annotations
 
+import asyncio
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
 from coverage import CoverageData
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     MAX_ROWS,
+    CaptureTarget,
     PathSource,
     RequestLimits,
 )
@@ -158,3 +161,44 @@ def test_provider_continuation_stops_at_a_truthfully_reported_bounded_prefix(
     }
     assert pages[-1]["truncation"] == {"reason": "provider_limit", "next_offset": 1_001}
     assert any("truncated to 1001" in item for item in pages[0]["limitations"])
+
+
+@pytest.mark.process
+@settings(max_examples=6, deadline=None)
+@given(
+    included=st.sets(st.integers(0, 2), min_size=1),
+    omitted=st.sets(st.integers(0, 2)),
+)
+@example(included={0, 1, 2}, omitted={1})
+def test_coverage_hits_equal_included_files_minus_omissions(
+    included: set[int], omitted: set[int]
+) -> None:
+    async def capture(root: Path) -> None:
+        files = [root / name for name in ("one,$HOME.py", "two,$HOME.py", "three.py")]
+        for path in files:
+            path.write_text("measured = True\n")
+        driver = root / "driver.py"
+        driver.write_text(
+            "import runpy\n" + "".join(f"runpy.run_path({str(p)!r})\n" for p in files)
+        )
+        runtime = AnalysisRuntime(evidence_directory=root / "evidence")
+        try:
+            result = await runtime.capture_and_analyze(
+                CaptureTarget(
+                    provider_id="coverage",
+                    cwd=str(root),
+                    argv=[sys.executable, str(driver)],
+                    capture_arguments={
+                        "include": [str(files[i]) for i in sorted(included)],
+                        "omit": [str(files[i]) for i in sorted(omitted)],
+                    },
+                ),
+                "summarize_coverage",
+            )
+        finally:
+            runtime.close()
+        hits = {(row["file"], row["line_from"]) for row in result["blocks"][1]["rows"]}
+        assert hits == {(str(files[i]), 1) for i in included - omitted}
+
+    with TemporaryDirectory() as directory:
+        asyncio.run(capture(Path(directory).resolve()))
