@@ -422,7 +422,8 @@ OpenCode JSON/JSONC files retain their comments and unrelated settings while set
 updates the active registration. Setup and update recognize both `mcp.flameox` (V1) and
 `mcp.servers.flameox` (V2). Fresh profiles use the V1-compatible form. A profile with both
 registrations requires choosing one before setup or update. OpenCode JSONC accepts JSON5 whitespace, including U+FEFF between
-tokens. Ambiguous duplicate JSON or JSONC keys and configuration nesting beyond
+tokens and its native numeric constants. Clients using strict JSON reject unquoted
+`NaN`, `Infinity`, and `-Infinity` during setup and update planning. Ambiguous duplicate JSON or JSONC keys and configuration nesting beyond
 parser limits are rejected before provider preparation or writes. Setup and update also validate
 the saved Flameox environment during planning, including dry runs. Escaped Unicode characters in environment names
 and values have the same meaning as their literal spellings. Unpaired surrogates and duplicate
