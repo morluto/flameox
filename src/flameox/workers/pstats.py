@@ -15,7 +15,7 @@ from flameox.workers.pstats_contract import PSTATS_WORKER, PstatsWorkerRequest, 
 def _handle(request: PstatsWorkerRequest, _job_root: Path) -> PstatsWorkerResult:
     stats = cast(Any, pstats.Stats(request.artifact_path)).stats
     for values in stats.values():
-        _measurements(values[:4])
+        _measurements(*values[:4])
         if not isinstance(values[4], dict):
             raise ValueError("pstats callers must be an object")
         for caller, edge in values[4].items():
@@ -80,6 +80,7 @@ def _call_graph(request: PstatsWorkerRequest, stats: dict[Any, Any]) -> PstatsWo
             )
     rows.sort(
         key=lambda row: (
+            row["cumulative_time_seconds"] is None,
             -float(row["cumulative_time_seconds"] or 0),
             str(row["caller_file"]),
             int(row["caller_line"]),
@@ -87,6 +88,16 @@ def _call_graph(request: PstatsWorkerRequest, stats: dict[Any, Any]) -> PstatsWo
             int(row["callee_line"]),
         )
     )
+    limitations = [
+        "pstats caller edges are deterministic instrumentation, not sampled stack frequency.",
+        "pstats files have no compatibility guarantee across Python versions or profilers.",
+        "Caller relationships show observed attribution and do not prove causal dependence.",
+    ]
+    if any(row["primitive_calls"] is None for row in rows):
+        limitations.append(
+            "Count-only pstats edges record total calls. Primitive counts and timings are "
+            "unavailable. These edges follow edges with measured cumulative time."
+        )
     return PstatsWorkerResult(
         reader_version=".".join(map(str, sys.version_info[:3])),
         metric=request.metric,
@@ -94,11 +105,7 @@ def _call_graph(request: PstatsWorkerRequest, stats: dict[Any, Any]) -> PstatsWo
         edge_count=len(rows),
         rows=cast(tuple[dict[str, JsonValue], ...], tuple(rows[: request.max_rows])),
         truncated=len(rows) > request.max_rows,
-        limitations=(
-            "pstats caller edges are deterministic instrumentation, not sampled stack frequency.",
-            "pstats files have no compatibility guarantee across Python versions or profilers.",
-            "Caller relationships show observed attribution and do not prove causal dependence.",
-        ),
+        limitations=tuple(limitations),
     )
 
 
@@ -124,29 +131,28 @@ def _matches_edge(
     return caller_matches or callee_matches
 
 
-def _edge_values(value: Any) -> tuple[int, int, float | None, float | None]:
+def _edge_values(value: Any) -> tuple[int | None, int, float | None, float | None]:
     if isinstance(value, tuple) and len(value) == 4:
         # cProfile stores (total, primitive) on an edge, the reverse of a function row.
-        total, primitive, self_time, cumulative_time = _measurements(value)
-        return primitive, total, self_time, cumulative_time
-    calls = _call_count(value)
-    return calls, calls, None, None
+        total, primitive, self_time, cumulative_time = value
+        return _measurements(primitive, total, self_time, cumulative_time)
+    return None, _call_count(value), None, None
 
 
-def _measurements(value: Any) -> tuple[int, int, float, float]:
-    primitive_calls, total_calls, self_time, cumulative_time = value
+def _measurements(
+    primitive: Any, total: Any, self_time: Any, cumulative_time: Any
+) -> tuple[int, int, float, float]:
+    primitive_calls = _call_count(primitive)
+    total_calls = _call_count(total)
+    if primitive_calls > total_calls:
+        raise ValueError("pstats primitive calls cannot exceed total calls")
     times = (self_time, cumulative_time)
     if any(
         not isinstance(item, int | float) or isinstance(item, bool) or not math.isfinite(item)
         for item in times
     ):
         raise ValueError("pstats timings must be finite numbers")
-    return (
-        _call_count(primitive_calls),
-        _call_count(total_calls),
-        float(self_time),
-        float(cumulative_time),
-    )
+    return primitive_calls, total_calls, float(self_time), float(cumulative_time)
 
 
 def _call_count(value: Any) -> int:

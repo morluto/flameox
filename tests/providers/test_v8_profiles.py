@@ -3,9 +3,11 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, Literal
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
@@ -14,7 +16,9 @@ from flameox.runtime_contracts import (
     RequestLimits,
     RuntimeFailure,
 )
-from flameox.source_files import NativeSource
+from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
+from flameox.workers.v8_profiles_contract import V8_PROFILE_WORKER, V8ProfileRequest
 
 
 @pytest.mark.process
@@ -23,88 +27,100 @@ from flameox.source_files import NativeSource
 def test_v8_profiles_rank_globally_without_merging_artifact_weights(
     tmp_path: Path, profile_kind: str
 ) -> None:
-    format_name = "cpuprofile" if profile_kind == "cpu" else "heapprofile"
+    cpu = profile_kind == "cpu"
+    format_name = "cpuprofile" if cpu else "heapprofile"
+    operation = "rank_cpu_hotspots" if cpu else "rank_allocation_hotspots"
     sources = []
-    for index, weight in enumerate([1, 3]):
-        work = {
-            "id": 2,
-            "callFrame": {"functionName": "work", "url": "work.js"},
-            "children": [],
-            "selfSize": weight * 10,
-        }
+    digests = []
+    # Each profile fits the provider bound. Together their 1,002 rows exceed it.
+    leaf_ids = list(range(2, 502))
+    for weight in (1, 3):
+        leaves = [
+            {
+                "id": node_id,
+                "callFrame": {"functionName": f"work-{node_id}"},
+                "selfSize": 10 * weight,
+                "children": [],
+            }
+            for node_id in leaf_ids
+        ]
         root = {
             "id": 1,
             "callFrame": {"functionName": "root"},
-            "children": [2] if profile_kind == "cpu" else [work],
             "selfSize": 0,
+            "children": leaf_ids if cpu else leaves,
         }
         payload = (
-            {"nodes": [root, work], "samples": [2] * weight}
-            if profile_kind == "cpu"
-            else {"head": root, "samples": [{"nodeId": 2, "size": weight * 10}]}
+            {"nodes": [root, *leaves], "samples": leaf_ids * weight}
+            if cpu
+            else {
+                "head": root,
+                "samples": [{"nodeId": node_id, "size": 10 * weight} for node_id in leaf_ids],
+            }
         )
-        path = tmp_path / f"profile-{index}.{format_name}"
+        path = tmp_path / f"profile-{weight}.{format_name}"
         data = json.dumps(payload).encode()
         path.write_bytes(data)
-        sources.append(
-            NativeSource(
-                path, hashlib.sha256(data).hexdigest(), len(data), format_name, None, str(index)
-            )
-        )
-    operation = "rank_cpu_hotspots" if profile_kind == "cpu" else "rank_allocation_hotspots"
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        result = runtime.structured_workers.analyze(
-            operation,
-            sources,
-            {},
-            max_rows=2,
-            timeout_seconds=10,
-            maximum_rss_bytes=512 * 1024**2,
-            maximum_output_bytes=1024**2,
-        )
-        assert result is not None
-        assert result.rows_observed == 4
-        assert result.complete is False
-        metrics = result.blocks[0]["values"]
-        assert metrics == (
-            {"profile_count": 2, "node_count": 4, "sample_count": 4}
-            if profile_kind == "cpu"
-            else {"profile_count": 2, "node_count": 4, "sample_count": 2, "total_sampled_bytes": 40}
-        )
-        rows = result.blocks[1]["rows"]
-        assert [row["self_value"] for row in rows] == (
-            [3, 1] if profile_kind == "cpu" else [30, 10]
-        )
-        assert rows[0]["frame_id"] == rows[1]["frame_id"]
-        assert [row["artifact_id"] for row in rows] == [
-            source.sha256 for source in reversed(sources)
-        ]
+        sources.append(PathSource(path=str(path), format=format_name))
+        digests.append(hashlib.sha256(data).hexdigest())
 
-        request_sources = [
-            PathSource(path=str(source.path), format=format_name) for source in sources
-        ]
+    runtime = AnalysisRuntime(
+        evidence_directory=tmp_path / "store", limits=RequestLimits(max_rows=1000)
+    )
+    try:
         with pytest.raises(RuntimeFailure) as too_many:
-            runtime.analyze(operation, request_sources * 17, {})
+            runtime.analyze(operation, sources * 17, {})
         assert too_many.value.code == "INVALID_INPUT"
-        mixed_sources = [
-            request_sources[0],
-            request_sources[1].model_copy(
-                update={"format": "pstats" if profile_kind == "cpu" else "memray"}
-            ),
-        ]
         with pytest.raises(RuntimeFailure) as mixed:
-            runtime.analyze(operation, mixed_sources, {})
+            runtime.analyze(
+                operation,
+                [
+                    sources[0],
+                    sources[1].model_copy(update={"format": "pstats" if cpu else "memray"}),
+                ],
+                {},
+            )
         assert mixed.value.code == "INVALID_INPUT"
-        first = runtime.analyze(operation, request_sources, {}, limits=RequestLimits(max_rows=1))
-        second = runtime.analyze(
-            operation,
-            request_sources,
-            {},
-            limits=RequestLimits(max_rows=1),
-            continuation=first["continuation"],
+
+        first = runtime.analyze(operation, sources, {})
+        second = runtime.analyze(operation, sources, {}, continuation=first["continuation"])
+        assert first["blocks"][0]["values"] == (
+            {"profile_count": 2, "node_count": 1002, "sample_count": 2000}
+            if cpu
+            else {
+                "profile_count": 2,
+                "node_count": 1002,
+                "sample_count": 1000,
+                "total_sampled_bytes": 20000,
+            }
         )
-        assert first["blocks"][1]["rows"] + second["blocks"][1]["rows"] == rows
+        assert first["coverage"] == {
+            "rows_observed": 1002,
+            "rows_returned": 1000,
+            "complete": False,
+        }
+        rows = first["blocks"][1]["rows"]
+        high, low = rows[:500], rows[500:]
+        assert {(r["artifact_id"], r["self_value"]) for r in high} == {
+            (digests[1], 3 if cpu else 30)
+        }
+        assert {(r["artifact_id"], r["self_value"]) for r in low} == {
+            (digests[0], 1 if cpu else 10)
+        }
+        assert {r["function"] for r in high} == {f"work-{node_id}" for node_id in leaf_ids}
+        assert {r["function"]: r["frame_id"] for r in high} == {
+            r["function"]: r["frame_id"] for r in low
+        }
+
+        assert second["coverage"] == {"rows_observed": 1002, "rows_returned": 1, "complete": False}
+        (last,) = second["blocks"][1]["rows"]
+        assert (last["function"], last["artifact_id"], last["self_value"]) == (
+            "root",
+            digests[1],
+            0,
+        )
+        assert second["truncation"]["reason"] == "provider_limit"
+        assert second["continuation"] is None
     finally:
         runtime.close()
 
@@ -389,6 +405,7 @@ def test_v8_heap_profile_reports_unresolved_samples_without_guessing_frames(tmp_
     assert metrics["sample_count"] == 1
     assert result["blocks"][1]["rows"][0]["sample_count"] == 0
     assert result["coverage"]["complete"] is False
+    assert result["truncation"] is None
     assert result["continuation"] is None
     assert any("frame attribution is unavailable" in item for item in result["limitations"])
 
@@ -616,7 +633,6 @@ def test_native_v8_tree_attributes_each_sample_to_its_call_path(
     data: st.DataObject, node_count: int
 ) -> None:
     from collections import Counter
-    from tempfile import TemporaryDirectory
 
     parents = [data.draw(st.integers(0, child - 1)) for child in range(1, node_count)]
     names = data.draw(
@@ -648,6 +664,15 @@ def test_native_v8_tree_attributes_each_sample_to_its_call_path(
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
             result = runtime.analyze("rank_cpu_hotspots", [PathSource(path=str(path))], {})
+            detached = {"id": node_count + 1, "callFrame": {"functionName": "detached"}}
+            path.write_text(
+                json.dumps({"samples": [i + 1 for i in samples], "nodes": [*nodes, detached]})
+            )
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze(
+                    "rank_cpu_hotspots", [PathSource(path=str(path), format="cpuprofile")], {}
+                )
+            assert failure.value.code == "DECODE_FAILURE"
         finally:
             runtime.close()
     assert result["blocks"][0]["values"]["sample_count"] == len(samples)
@@ -656,3 +681,52 @@ def test_native_v8_tree_attributes_each_sample_to_its_call_path(
         row["function"]: (row["self_value"], row["inclusive_value"])
         for row in result["blocks"][1]["rows"]
     } == {name: (self_counts[name], inclusive[name]) for name in names}
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("profile_kind", ["cpu", "heap"])
+@settings(max_examples=4, deadline=None)
+@given(
+    parents=st.lists(st.integers(0, 9), min_size=1, max_size=8),
+    samples=st.lists(st.integers(0, 9), min_size=2, max_size=10),
+)
+@example(parents=[0, 0, 1], samples=[3, 1])
+def test_v8_reader_enforces_node_and_sample_budgets_before_frame_aggregation(
+    profile_kind: Literal["cpu", "heap"], parents: list[int], samples: list[int]
+) -> None:
+    nodes: list[dict[str, Any]] = [
+        {"id": index + 1, "callFrame": {"functionName": "shared"}, "selfSize": 0, "children": []}
+        for index in range(len(parents) + 1)
+    ]
+    for child, parent in enumerate(parents, 1):
+        nodes[parent % child]["children"].append(
+            nodes[child]["id"] if profile_kind == "cpu" else nodes[child]
+        )
+    sampled_ids = [nodes[i % len(nodes)]["id"] for i in samples]
+    payload = (
+        {"nodes": nodes, "samples": sampled_ids}
+        if profile_kind == "cpu"
+        else {"head": nodes[0], "samples": [{"nodeId": i, "size": 1} for i in sampled_ids]}
+    )
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "profile.json"
+        path.write_text(json.dumps(payload))
+        harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
+        request = V8ProfileRequest(
+            profile_kind=profile_kind,
+            artifact_path=str(path),
+            artifact_id=hashlib.sha256(path.read_bytes()).hexdigest(),
+            max_nodes=len(nodes),
+            max_samples=len(samples),
+            max_rows=1,
+        )
+        result = harness.run_typed_sync(V8_PROFILE_WORKER, request)
+        assert (result.node_count, result.sample_count) == (len(nodes), len(samples))
+        assert result.frame_count == 1 and not result.truncated
+        for bound, count in (("max_nodes", len(nodes)), ("max_samples", len(samples))):
+            with pytest.raises(DomainError) as failure:
+                harness.run_typed_sync(
+                    V8_PROFILE_WORKER, request.validated_copy(update={bound: count - 1})
+                )
+            assert failure.value.code == ErrorCode.LIMIT_EXCEEDED

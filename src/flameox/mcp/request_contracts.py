@@ -21,6 +21,7 @@ from pydantic import (
     model_validator,
 )
 
+from flameox.evidence_query import creation_bounds_reversed
 from flameox.providers.availability import MANAGED_PROVIDER_EXTRAS, SYSTEM_PROVIDER_GUIDANCE
 from flameox.runtime_contracts import (
     LOWERCASE_SHA256_PATTERN,
@@ -297,6 +298,6 @@ class QueryArguments(StrictModel):
         cls, value: datetime | None, info: ValidationInfo
     ) -> datetime | None:
         after = info.data.get("created_after")
-        if value is not None and after is not None and value < after:
+        if creation_bounds_reversed(after, value):
             raise ValueError("created_before must not precede created_after")
         return value

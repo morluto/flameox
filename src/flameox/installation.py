@@ -9,6 +9,8 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+from packaging.version import Version
 from pydantic import BaseModel, Field, ValidationError
 
 from flameox.command_binding import ExecutableResolver
@@ -132,9 +134,11 @@ def _verify_release(
             metadata = _ReleaseMetadata.model_validate_json(
                 probe("python", "-c", RELEASE_METADATA_PROBE), strict=True
             )
-            if metadata.version != expected_version:
+            if Version(metadata.version) != Version(expected_version):
                 raise SetupFailure(f"Prepared release does not match {requirement}.")
-            if not requested.extras.issubset(metadata.extras):
+            if not {canonicalize_name(extra) for extra in requested.extras}.issubset(
+                canonicalize_name(extra) for extra in metadata.extras
+            ):
                 raise SetupFailure(f"Prepared release does not provide extras for {requirement}.")
             _ToolCatalog.model_validate_json(probe("flameox", "mcp", "inspect"), strict=True)
         except ValidationError as error:

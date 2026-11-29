@@ -229,7 +229,13 @@ def test_nvbench_comparison_and_scaling_retain_partly_decoded_native_labels(
 def test_nvbench_scaling_uses_numeric_state_dimensions(tmp_path: Path) -> None:
     sources = [
         PathSource(
-            path=str(_bundle(tmp_path / f"size-{elements}", [duration], elements=elements)),
+            path=str(
+                _bundle(
+                    tmp_path / f"size-{elements}",
+                    ([0.0, -1.0] if elements == 10 else []) + [duration],
+                    elements=elements,
+                )
+            ),
             format="nvbench",
         )
         for elements, duration in ((10, 1.0), (20, 4.0), (40, 16.0))
@@ -360,3 +366,20 @@ def test_nvbench_decodes_exact_declared_sidecar_population(
                 assert [row["value_float"] for row in result["blocks"][1]["rows"]] == samples
         finally:
             runtime.close()
+
+
+def test_nvbench_pooled_mean_is_independent_of_sidecar_sample_order(tmp_path: Path) -> None:
+    samples = [float(2**54), 1.0, 1.0, 1.0, 1.0]
+    paths = [_bundle(tmp_path / "baseline", samples), _bundle(tmp_path / "permuted", samples[::-1])]
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        result = runtime.analyze(
+            "compare_benchmarks",
+            [PathSource(path=str(path), format="nvbench") for path in paths],
+            {},
+        )
+    finally:
+        runtime.close()
+    row = result["blocks"][-1]["rows"][0]
+    assert row["baseline_mean"] == row["candidate_mean"] == (2**54 + 4) / 5
+    assert row["ratio"] == 1.0

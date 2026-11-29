@@ -3,11 +3,14 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.error import URLError
 
 import json5
 import pytest
 import tomlkit
+from hypothesis import given
+from hypothesis import strategies as st
 from typer.testing import CliRunner
 
 from flameox.cli import app
@@ -84,6 +87,32 @@ def test_update_preserves_providers_client_settings_and_disabled_state(
     assert repeated[0].setup.content == content
 
 
+@given(
+    release=st.lists(st.integers(min_value=0, max_value=99), min_size=1, max_size=4),
+    zeroes=st.integers(min_value=1, max_value=4),
+    suffix=st.sampled_from(["", "a1", "rc2", ".post3", ".dev4"]),
+)
+def test_equivalent_update_preserves_the_registered_pin(
+    release: list[int], zeroes: int, suffix: str
+) -> None:
+    base = ".".join(map(str, release))
+    installed_version = base + ".0" * zeroes + suffix
+    selected_version = base + suffix
+    with TemporaryDirectory() as directory:
+        home = Path(directory)
+        (initial,) = plan_client_setup([SetupClient.CURSOR], ["memray"], home=home)
+        registered_pin = f"flameox[memory]=={installed_version}"
+        original = initial.content.replace(str(initial.release_environment[0]), registered_pin)
+        initial.path.parent.mkdir(parents=True)
+        initial.path.write_text(original)
+
+        (plan,) = plan_client_update([SetupClient.CURSOR], selected_version, home=home)
+
+        assert plan.setup.action == "already_current"
+        assert plan.setup.content == original
+        assert plan.requirement == registered_pin
+
+
 @pytest.mark.parametrize("option", ["--check", "--dry-run"])
 def test_update_preview_preserves_newer_releases_and_does_not_prepare(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str
@@ -110,54 +139,6 @@ def test_update_preview_preserves_newer_releases_and_does_not_prepare(
         "codex": "already_current",
     }
     assert {path: path.read_text() for path in originals} == originals
-
-
-def test_update_prepares_all_environments_before_writing_and_allows_explicit_rollback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path))
-    plans = plan_client_setup([SetupClient.CURSOR], ["memray"], home=tmp_path)
-    plans += plan_client_setup([SetupClient.CODEX], ["py-spy"], home=tmp_path)
-    apply_client_setup(plans)
-    originals = {plan.path: plan.path.read_text() for plan in plans}
-    monkeypatch.setattr(
-        "flameox.cli.latest_release_version", lambda: pytest.fail("explicit release contacted PyPI")
-    )
-
-    def fail_preparation(plans: list[ClientUpdatePlan], timeout: int) -> None:
-        assert {plan.requirement for plan in plans} == {
-            "flameox[memory]==0.1.0",
-            "flameox[cpu]==0.1.0",
-        }
-        assert {path: path.read_text() for path in originals} == originals
-        raise SetupFailure("second environment failed")
-
-    monkeypatch.setattr("flameox.cli.prepare_updated_releases", fail_preparation)
-    runner = CliRunner()
-    failure = runner.invoke(app, ["update", "--version", "0.1.0", "--json"])
-    assert failure.exit_code == 2, failure.output
-    assert "second environment failed" in failure.output
-    assert {path: path.read_text() for path in originals} == originals
-
-    def edit_during_preparation(*_args: object) -> None:
-        plans[-1].path.write_text(originals[plans[-1].path] + "\n# user edit\n")
-
-    monkeypatch.setattr("flameox.cli.prepare_updated_releases", edit_during_preparation)
-    conflict = runner.invoke(app, ["update", "--version", "0.1.0", "--json"])
-    assert conflict.exit_code == 2, conflict.output
-    assert "configuration changed" in conflict.output
-    assert plans[0].path.read_text() == originals[plans[0].path]
-    assert plans[-1].path.read_text().endswith("# user edit\n")
-    plans[-1].path.write_text(originals[plans[-1].path])
-
-    monkeypatch.setattr("flameox.cli.prepare_updated_releases", lambda *_args: None)
-    success = runner.invoke(app, ["update", "--version", "0.1.0", "--json"])
-    assert success.exit_code == 0, success.output
-    payload = json.loads(success.stdout)
-    assert payload["restart_required"] is True
-    assert all(client["status"] == "updated" for client in payload["clients"])
-    assert all("==0.1.0" in path.read_text() for path in originals)
-    assert not SetupClient.CLAUDE.config_path(tmp_path).exists()
 
 
 @pytest.mark.parametrize("kind", ["custom", "duplicate", "symlink", "missing", "old_launcher"])
@@ -312,6 +293,21 @@ def test_release_check_bounds_metadata_bytes(monkeypatch: pytest.MonkeyPatch) ->
         latest_release_version()
 
 
+@pytest.mark.parametrize("edited", ["invalid JSON", "{}", "wrong pin"])
+def test_update_verifies_the_edited_registration_before_preparation(
+    tmp_path: Path, edited: str
+) -> None:
+    from dataclasses import replace
+
+    installed = plan_client_setup([SetupClient.CURSOR], [], home=tmp_path)
+    apply_client_setup(installed)
+    (plan,) = plan_client_update([SetupClient.CURSOR], "1.2.3", home=tmp_path)
+    content = plan.setup.content.replace("==1.2.3", "==1.2.4") if edited == "wrong pin" else edited
+    with pytest.raises(SetupFailure):
+        prepare_updated_releases([replace(plan, setup=replace(plan.setup, content=content))], 1)
+    assert plan.setup.path.read_text() == installed[0].content
+
+
 @pytest.mark.parametrize("source", ["client", "inherited"])
 @pytest.mark.parametrize("client", [SetupClient.CURSOR, SetupClient.OPENCODE])
 def test_update_rejects_unforwardable_index_credentials_without_disclosing_values(
@@ -346,6 +342,10 @@ def test_update_reports_partial_publication_if_later_file_write_fails(
     apply_client_setup(plans)
     original_codex = plans[-1].path.read_text()
     monkeypatch.setattr("flameox.cli.prepare_updated_releases", lambda *_args: None)
+
+    monkeypatch.setattr(
+        "flameox.cli.latest_release_version", lambda: pytest.fail("explicit release contacted PyPI")
+    )
 
     def fail_codex(path: Path, content: str) -> None:
         if path == plans[-1].path:

@@ -11,6 +11,15 @@ _I_JSON_INTEGER_MIN = -(2**53) + 1
 _I_JSON_INTEGER_MAX = 2**53 - 1
 
 
+def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON object key")
+        result[key] = value
+    return result
+
+
 def canonical_bytes(value: object) -> bytes:
     """Encode a JSON value with the one canonical representation used for identities."""
     return rfc8785.dumps(cast(Any, value))

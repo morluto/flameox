@@ -84,40 +84,39 @@ def _aggregate_cpu(
                 _malformed("V8 CPU profile contains a node with multiple parents.")
             parents[child_id] = node_id
     roots = tuple(node_id for node_id in nodes if node_id not in parents)
-    if not roots and nodes:
-        _malformed("V8 CPU profile node tree contains a cycle.")
+    if len(roots) != 1:
+        _malformed("V8 CPU profile node tree must have exactly one root.")
 
     identities: dict[tuple[str, str, int, int, str | None, str], dict[str, Any]] = {}
     frame_rows: dict[str, dict[str, Any]] = {}
     aggregates: dict[str, dict[str, int]] = {}
     visited: set[int] = set()
     subtree_totals: dict[int, int] = {}
-    for root in roots:
-        stack = [(root, _Visit.ENTER)]
-        while stack:
-            node_id, phase = stack.pop()
-            if phase is _Visit.AGGREGATE_CHILDREN:
-                node = nodes[node_id]
-                identity = _frame_identity(node["call_frame"], request, identities)
-                subtree = node["self_samples"] + sum(
-                    subtree_totals[child_id] for child_id in node["children"]
-                )
-                values = aggregates.setdefault(
-                    identity["frame_id"], {"self": 0, "inclusive": 0, "samples": 0}
-                )
-                values["self"] += node["self_samples"]
-                values["inclusive"] += subtree
-                values["samples"] += node["self_samples"]
-                subtree_totals[node_id] = subtree
-                frame_rows.setdefault(identity["frame_id"], identity)
-                continue
-            if node_id in visited:
-                _malformed("V8 CPU profile tree contains a repeated node.")
-            visited.add(node_id)
+    stack = [(roots[0], _Visit.ENTER)]
+    while stack:
+        node_id, phase = stack.pop()
+        if phase is _Visit.AGGREGATE_CHILDREN:
             node = nodes[node_id]
-            stack.append((node_id, _Visit.AGGREGATE_CHILDREN))
-            for child_id in reversed(node["children"]):
-                stack.append((child_id, _Visit.ENTER))
+            identity = _frame_identity(node["call_frame"], request, identities)
+            subtree = node["self_samples"] + sum(
+                subtree_totals[child_id] for child_id in node["children"]
+            )
+            values = aggregates.setdefault(
+                identity["frame_id"], {"self": 0, "inclusive": 0, "samples": 0}
+            )
+            values["self"] += node["self_samples"]
+            values["inclusive"] += subtree
+            values["samples"] += node["self_samples"]
+            subtree_totals[node_id] = subtree
+            frame_rows.setdefault(identity["frame_id"], identity)
+            continue
+        if node_id in visited:
+            _malformed("V8 CPU profile tree contains a repeated node.")
+        visited.add(node_id)
+        node = nodes[node_id]
+        stack.append((node_id, _Visit.AGGREGATE_CHILDREN))
+        for child_id in reversed(node["children"]):
+            stack.append((child_id, _Visit.ENTER))
 
     if len(visited) != len(nodes):
         _malformed("V8 CPU profile contains disconnected or unreachable nodes.")

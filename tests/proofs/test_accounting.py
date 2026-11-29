@@ -15,6 +15,7 @@ import pytest
         ("accounting", 3),
         ("request_limits", 1),
         ("query_pagination", 2),
+        ("trace_window", 2),
         ("sanitizer_population", 2),
     ],
 )

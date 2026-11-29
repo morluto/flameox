@@ -17,7 +17,7 @@ from pydantic import (
     model_validator,
 )
 
-from flameox.environment_policy import blocked_environment_override
+from flameox.environment_policy import blocked_environment_override, is_valid_environment_entry
 
 MAX_INPUTS = 32
 MAX_ROWS = 1_000
@@ -123,12 +123,21 @@ Source = Annotated[
 ]
 
 
+def _integral_json_number(value: object) -> object:
+    # JSON Schema integers include 2.0. Let strict model validation reject other scalar types.
+    return int(value) if isinstance(value, float) and value.is_integer() else value
+
+
+_JsonInteger = Annotated[int, BeforeValidator(_integral_json_number)]
+_OptionalJsonInteger = Annotated[int | None, BeforeValidator(_integral_json_number)]
+
+
 class EmptyArguments(StrictModel):
     pass
 
 
 class PreviewArguments(StrictModel):
-    text_fragment_chars: int | None = Field(
+    text_fragment_chars: _OptionalJsonInteger = Field(
         default=None,
         description=(
             "For text files only, return bounded fragments of this many decoded characters "
@@ -139,7 +148,7 @@ class PreviewArguments(StrictModel):
         ge=1,
         le=4096,
     )
-    offset: int = Field(
+    offset: _JsonInteger = Field(
         default=0,
         description=(
             "Zero-based logical row offset: text lines, JSONL records, CSV data records, "
@@ -335,7 +344,7 @@ class CompareArguments(StrictModel):
         min_length=1,
         max_length=120,
     )
-    baseline_index: int = Field(
+    baseline_index: _JsonInteger = Field(
         default=0,
         description="Zero-based source index used as the comparison baseline.",
         ge=0,
@@ -367,16 +376,16 @@ ArgumentModel = type[
 
 
 class RequestLimits(StrictModel):
-    max_rows: int = Field(
+    max_rows: _JsonInteger = Field(
         default=100, description="Maximum evidence rows returned on this page.", ge=1, le=MAX_ROWS
     )
-    max_input_bytes: int = Field(
+    max_input_bytes: _JsonInteger = Field(
         default=1024**3,
         description="Maximum total bytes read from source artifacts.",
         ge=1024,
         le=1024**3,
     )
-    max_input_files: int = Field(
+    max_input_files: _JsonInteger = Field(
         default=4096, description="Maximum files traversed across source artifacts.", ge=1, le=4096
     )
     timeout_seconds: float = Field(
@@ -385,19 +394,19 @@ class RequestLimits(StrictModel):
         gt=0,
         le=3600,
     )
-    max_output_bytes: int = Field(
+    max_output_bytes: _JsonInteger = Field(
         default=16 * 1024 * 1024,
         description="Maximum output bytes from each bounded process or generated artifact.",
         ge=1024,
         le=64 * 1024 * 1024,
     )
-    max_memory_bytes: int = Field(
+    max_memory_bytes: _JsonInteger = Field(
         default=1024**3,
         description="Maximum RSS for each analysis worker tree; not the capture target.",
         ge=16 * 1024 * 1024,
         le=16 * 1024**3,
     )
-    max_provenance_bytes: int = Field(
+    max_provenance_bytes: _JsonInteger = Field(
         default=16 * 1024 * 1024,
         description="Maximum captured execution metadata retained for preservation, in bytes.",
         ge=4 * 1024,
@@ -443,7 +452,7 @@ class WorkloadBudget(StrictModel):
             "Omitted or null means no Flameox workload deadline; cancellation still applies."
         ),
     )
-    max_memory_bytes: int | None = Field(
+    max_memory_bytes: _OptionalJsonInteger = Field(
         default=None,
         gt=0,
         le=2**53 - 1,
@@ -507,16 +516,16 @@ class CaptureTarget(DirectTarget):
 
 
 class PyperfCaptureArguments(StrictModel):
-    processes: int = Field(
+    processes: _JsonInteger = Field(
         default=1, description="Number of worker processes used by pyperf.", ge=1, le=32
     )
-    values: int = Field(
+    values: _JsonInteger = Field(
         default=3, description="Measured values collected per pyperf process.", ge=1, le=100
     )
-    warmups: int = Field(
+    warmups: _JsonInteger = Field(
         default=1, description="Warmup values collected per pyperf process.", ge=0, le=100
     )
-    loops: int = Field(
+    loops: _JsonInteger = Field(
         default=0,
         description="Loops per value; zero lets pyperf calibrate automatically.",
         ge=0,
@@ -535,7 +544,7 @@ class PyperfCaptureArguments(StrictModel):
 
 
 class PySpyCaptureArguments(StrictModel):
-    rate: int = Field(
+    rate: _JsonInteger = Field(
         default=100, description="Sampling frequency in samples per second.", ge=1, le=1_000
     )
     gil: bool = Field(
@@ -551,7 +560,7 @@ class PySpyCaptureArguments(StrictModel):
 
 
 class PerfCaptureArguments(StrictModel):
-    frequency: int = Field(
+    frequency: _JsonInteger = Field(
         default=99, description="Sampling frequency in samples per second.", ge=1, le=1_000
     )
     call_graph: Literal["dwarf", "fp"] = Field(
@@ -588,13 +597,13 @@ class NsightComputeCaptureArguments(StrictModel):
     replay_mode: Literal["kernel", "application", "range"] = Field(
         default="kernel", description="Nsight Compute replay mode."
     )
-    launch_skip: int = Field(
+    launch_skip: _JsonInteger = Field(
         default=0,
         description="Matching kernel launches to skip before profiling.",
         ge=0,
         le=1_000_000,
     )
-    launch_count: int = Field(
+    launch_count: _JsonInteger = Field(
         default=1, description="Matching kernel launches to profile.", ge=1, le=1_000_000
     )
     section: list[Annotated[str, Field(min_length=1, max_length=200, pattern=r"^[^\u0000]+$")]] = (
@@ -645,20 +654,20 @@ def _default_torch_activities() -> list[Literal["cpu", "cuda", "cuda_if_availabl
 class TorchProfilerCaptureArguments(StrictModel):
     activities: list[Literal["cpu", "cuda", "cuda_if_available"]] = Field(
         default_factory=_default_torch_activities,
-        description="Profiler activities to record; cuda_if_available falls back without error.",
+        description="Profiler activities. cuda_if_available uses CPU when CUDA is unavailable.",
         min_length=1,
         max_length=2,
     )
-    wait: int = Field(
+    wait: _JsonInteger = Field(
         default=0, description="Profiler schedule steps to wait per cycle.", ge=0, le=10_000
     )
-    warmup: int = Field(
+    warmup: _JsonInteger = Field(
         default=1, description="Profiler schedule warmup steps per cycle.", ge=0, le=10_000
     )
-    active: int = Field(
+    active: _JsonInteger = Field(
         default=1, description="Profiler schedule recording steps per cycle.", ge=1, le=10_000
     )
-    skip_first: int = Field(
+    skip_first: _JsonInteger = Field(
         default=0, description="Initial target steps skipped before the schedule.", ge=0, le=10_000
     )
     record_shapes: bool = Field(default=False, description="Record operator input shapes.")
@@ -690,10 +699,10 @@ class TorchBenchmarkRuntimeArguments(StrictModel):
         gt=0,
         le=60,
     )
-    max_samples: int = Field(
+    max_samples: _JsonInteger = Field(
         default=100, description="Maximum raw timing samples to retain.", ge=1, le=1_000
     )
-    num_threads: int = Field(
+    num_threads: _JsonInteger = Field(
         default=1, description="PyTorch intra-op threads used by the benchmark.", ge=1, le=256
     )
     cuda_event_timing: bool = Field(
@@ -898,12 +907,12 @@ class ExperimentDesign(StrictModel):
         min_length=2,
         max_length=16,
     )
-    blocks: int = Field(
+    blocks: _JsonInteger = Field(
         description="Paired repetitions; case order is randomized independently within each block.",
         ge=1,
         le=100,
     )
-    seed: int = Field(
+    seed: _JsonInteger = Field(
         description="Seed for reproducible case ordering and confidence-interval resampling.",
         ge=-MAX_SAFE_JSON_INTEGER,
         le=MAX_SAFE_JSON_INTEGER,
@@ -946,7 +955,7 @@ class ExperimentDesign(StrictModel):
 
 def _valid_environment(value: dict[str, str]) -> dict[str, str]:
     if any(
-        not key or len(key) > 256 or "\x00" in key + item or "=" in key or len(item) > 8192
+        not is_valid_environment_entry(key, item) or len(key) > 256 or len(item) > 8192
         for key, item in value.items()
     ):
         raise ValueError("environment overrides must be bounded names and values")
@@ -1022,7 +1031,7 @@ class AnalysisResult(StrictModel):
     blocks: list[EvidenceBlock] = Field(description="Bounded metrics and evidence tables.")
     coverage: Coverage
     truncation: Truncation | None = Field(
-        description="The terminating bound and next unread offset, or null when complete."
+        description="Bound and next unread offset, or null when no bound was reached."
     )
     limitations: list[str] = Field(
         description="Constraints on interpreting or generalizing the evidence."

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -406,6 +407,7 @@ class KernelEvidenceProvider:
         observed = 0
         skipped = 0
         unavailable_count = 0
+        incomplete_count = 0
         cache_hit_count = 0
         event_count = 0
         limitations: list[str] = []
@@ -430,16 +432,21 @@ class KernelEvidenceProvider:
                             limitations.append(_text(unavailable, "listener limitation"))
                             unavailable_count += 1
                             continue
-                        row = _triton_row(event)
+                        row, complete = _triton_row(event)
                     except (ValueError, RecursionError, ProviderFailure):
                         skipped += 1
                         continue
                     observed += 1
+                    incomplete_count += int(not complete)
                     cache_hit_count += int(row["cache_hit"])
                     if len(rows) < max_rows:
                         rows.append(row)
         except OSError as error:
             raise ProviderFailure("DECODE_FAILURE", "Triton event stream is unreadable") from error
+        if incomplete_count:
+            limitations.append(
+                f"{incomplete_count} selection(s) have incomplete candidate or timing evidence."
+            )
         if skipped:
             limitations.append(f"{skipped} invalid Triton event(s) were omitted.")
         if unavailable_count:
@@ -458,7 +465,7 @@ class KernelEvidenceProvider:
             )
         return ProviderAnalysis(
             provider_id="triton-autotune",
-            provider_version="listener-v1",
+            provider_version="listener-v2",
             blocks=[
                 {
                     "type": "metrics",
@@ -470,7 +477,8 @@ class KernelEvidenceProvider:
                 {"type": "table", "rows": rows},
             ],
             rows_observed=observed,
-            complete=observed <= len(rows) and skipped == 0 and unavailable_count == 0,
+            complete=observed <= len(rows)
+            and not (skipped or unavailable_count or incomplete_count),
             limitations=limitations,
         )
 
@@ -597,50 +605,74 @@ def _triton_cache(path: Path, *, max_rows: int) -> ProviderAnalysis:
     )
 
 
-def _triton_row(event: Mapping[str, Any]) -> dict[str, Any]:
+def _elapsed_ms(value: object, subject: str) -> int | float | None:
+    elapsed = _finite_or_none(value, subject)
+    if elapsed is not None and elapsed < 0:
+        raise ProviderFailure("DECODE_FAILURE", f"{subject} must be nonnegative")
+    return elapsed
+
+
+def _triton_row(event: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
     candidates = event.get("candidates")
-    if (
-        not isinstance(candidates, list)
-        or not candidates
-        or len(candidates) > _MAX_TRITON_CANDIDATES
-    ):
+    if not isinstance(candidates, list) or not 1 <= len(candidates) <= _MAX_TRITON_CANDIDATES:
         raise ProviderFailure("DECODE_FAILURE", "Triton candidates are invalid")
+    count = event.get("candidate_count", len(candidates))
+    if type(count) is not int or count < len(candidates):
+        raise ProviderFailure("DECODE_FAILURE", "Triton candidate count is invalid")
+    candidates_truncated = count > len(candidates)
+    if event.get("candidates_truncated", candidates_truncated) is not candidates_truncated:
+        raise ProviderFailure("DECODE_FAILURE", "Triton candidate count and truncation disagree")
+    timings_truncated = event.get("timings_truncated", False)
+    if not isinstance(timings_truncated, bool):
+        raise ProviderFailure("DECODE_FAILURE", "Triton timing truncation flag is invalid")
+
     normalized_candidates: list[dict[str, Any]] = []
+    candidate_ids: set[str] = set()
+    timings_complete = not timings_truncated
     for candidate_value in candidates:
         candidate = _object(candidate_value, "Triton candidate")
         config = _json_object(candidate.get("config"), "Triton candidate config")
+        config_id = content_id(canonical_identity_bytes(config))
+        if config_id in candidate_ids:
+            raise ProviderFailure("DECODE_FAILURE", "Triton selection repeats a candidate")
+        candidate_ids.add(config_id)
         timings = candidate.get("timings_ms")
         if not isinstance(timings, list) or not timings or len(timings) > 32:
             raise ProviderFailure("DECODE_FAILURE", "Triton candidate timings are invalid")
-        finite_timings = [float(_finite(value, "Triton timing")) for value in timings]
-        mean_ms = float(mean(finite_timings))
+        measurements = [_elapsed_ms(value, "Triton timing") for value in timings]
+        observed = [value for value in measurements if value is not None]
+        candidate_complete = len(observed) == len(measurements) and not timings_truncated
+        timings_complete = timings_complete and candidate_complete
         normalized_candidates.append(
             {
-                "config_id": content_id(canonical_identity_bytes(config)),
+                "config_id": config_id,
                 "config": config,
-                "timings_ms": finite_timings,
-                "mean_ms": mean_ms,
+                "timings_ms": measurements,
+                "mean_ms": mean(observed) if candidate_complete else None,
             }
         )
     winner = _json_object(event.get("winner"), "Triton winner")
     winner_id = content_id(canonical_identity_bytes(winner))
-    if winner_id not in {str(item["config_id"]) for item in normalized_candidates}:
+    if winner_id not in candidate_ids:
         raise ProviderFailure("DECODE_FAILURE", "Triton winner is absent from candidates")
     cache_hit = event.get("cache_hit")
     if not isinstance(cache_hit, bool):
         raise ProviderFailure("DECODE_FAILURE", "Triton cache_hit is invalid")
-    duration = _finite_or_none(event.get("duration_ms"), "Triton duration")
+    duration = _elapsed_ms(event.get("duration_ms"), "Triton duration")
     if cache_hit and duration is not None:
         raise ProviderFailure("DECODE_FAILURE", "Triton cache hit reports a tuning duration")
+    complete = not candidates_truncated and timings_complete and (cache_hit or duration is not None)
     return {
         "function_name": _text(event.get("function_name"), "Triton function name"),
         "key_digest": _digest(event.get("key_digest"), "Triton key digest"),
         "cache_hit": cache_hit,
         "duration_ms": duration,
         "winner_config_id": winner_id,
-        "candidate_count": len(candidates),
+        "candidate_count": count,
+        "candidates_truncated": candidates_truncated,
+        "timings_truncated": timings_truncated,
         "candidates": normalized_candidates,
-    }
+    }, complete
 
 
 def _object(value: object, subject: str) -> dict[str, Any]:
@@ -667,7 +699,7 @@ def _text(value: object, subject: str) -> str:
 
 def _digest(value: object, subject: str) -> str:
     result = _text(value, subject)
-    if not result.startswith("sha256:") or len(result) != 71:
+    if re.fullmatch(r"sha256:[0-9a-f]{64}", result) is None:
         raise ProviderFailure("DECODE_FAILURE", f"{subject} is invalid")
     return result
 

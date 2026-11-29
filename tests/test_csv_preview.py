@@ -83,3 +83,15 @@ def test_csv_rejects_records_that_cannot_be_decoded_without_loss(cell: str, faul
             assert failure.value.code == "DECODE_FAILURE"
         finally:
             runtime.close()
+
+
+def test_preview_rejects_an_oversized_csv_field(tmp_path: Path) -> None:
+    artifact = tmp_path / "invalid.csv"
+    artifact.write_text("a\n" + "x" * 200_000)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
+        assert failure.value.code == "DECODE_FAILURE"
+    finally:
+        runtime.close()
