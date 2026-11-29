@@ -5,12 +5,15 @@ import errno
 import hashlib
 import json
 import os
+import subprocess
 import sys
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 from typing import Any
 
 import anyio
@@ -426,6 +429,66 @@ def test_metadata_less_malformed_layout_is_corrupt_for_reads_and_publication(
         assert sorted(tmp_path.rglob("*")) == before
         if kind == "file":
             assert selected.read_bytes() == b"existing contents"
+    finally:
+        runtime.close()
+
+
+@pytest.mark.process
+def test_concurrent_cleanup_retains_live_staging_and_reclaims_it_after_exit(tmp_path: Path) -> None:
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        runtime.repository.initialize()
+        staging = runtime.repository.root / ".staging"
+        existing = set(staging.iterdir())
+        with subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE
+        ) as child:
+            owner = staging / f"{child.pid}-session"
+            owner.mkdir()
+            for i in range(32):
+                (owner / str(i)).write_bytes(b"native")
+            runtime.repository.cleanup_abandoned_staging()
+            assert child.poll() is None
+            assert len(list(owner.iterdir())) == 32
+            child.communicate(timeout=10)
+
+        # Stop the cleaner at the filesystem deletion boundary. Its real rename
+        # must leave a recoverable claim, even if the cleaner never returns.
+        crash = """
+import os, shutil, sys
+from pathlib import Path
+from flameox.runtime import AnalysisRuntime
+root = Path(sys.argv[1])
+remove = shutil.rmtree
+def stop_before_delete(claim):
+    shutil.rmtree = remove
+    peer = AnalysisRuntime(evidence_directory=root)
+    peer.repository.cleanup_abandoned_staging()
+    assert (claim / "0").read_bytes() == b"native"
+    os._exit(19)
+shutil.rmtree = stop_before_delete
+AnalysisRuntime(evidence_directory=root).repository.cleanup_abandoned_staging()
+"""
+        interrupted = subprocess.run(
+            [sys.executable, "-c", crash, str(runtime.repository.root)], timeout=15, check=False
+        )
+        assert interrupted.returncode == 19
+        assert not owner.exists()
+        (abandoned_claim,) = set(staging.iterdir()) - existing
+        assert len(list(abandoned_claim.iterdir())) == 32
+
+        together = Barrier(4)
+
+        def sweep() -> None:
+            together.wait(timeout=10)
+            runtime.repository.cleanup_abandoned_staging()
+
+        with ThreadPoolExecutor(max_workers=4) as cleaners:
+            results = [cleaners.submit(sweep) for _ in range(4)]
+            for result in results:
+                result.result()
+        assert not owner.exists()
+        assert set(staging.iterdir()) == existing
     finally:
         runtime.close()
 

@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from flameox.atomic import atomic_write_json
 from flameox.benchmark_samples import (
@@ -112,17 +112,20 @@ def torch_benchmark(
     config = _torch_benchmark_config()
     output = _torch_benchmark_output()
     host_label = BenchmarkSeriesLabel(name=name, dimensions=dict(dimensions or {}))
-    event_label = (
-        BenchmarkSeriesLabel(name=f"{name}.cuda_event", dimensions=host_label.dimensions)
-        if config.cuda_event_timing
-        else None
-    )
     try:
         import torch
         from torch.utils.benchmark import Timer
     except ImportError as exc:
         raise RuntimeError("PyTorch is unavailable in the workload environment") from exc
 
+    event_clock: Literal["hip_event", "cuda_event"] = (
+        "hip_event" if torch.version.hip else "cuda_event"
+    )
+    event_label = (
+        BenchmarkSeriesLabel(name=f"{name}.{event_clock}", dimensions=host_label.dimensions)
+        if config.cuda_event_timing
+        else None
+    )
     if event_label is not None and not torch.cuda.is_available():
         raise RuntimeError("CUDA-event timing was requested, but CUDA is unavailable")
     synchronize = torch.accelerator.is_available()
@@ -145,24 +148,32 @@ def torch_benchmark(
         measurement_clock="host_monotonic",
         synchronization="device_synchronize" if synchronize else "not_required",
         scope="operator",
+        intra_op_threads=config.num_threads,
         loop_count=_timer_loop_count(measurement),
         dimensions=host_label.dimensions,
         samples=host_samples,
     )
     benchmarks = [host]
     if event_label is not None:
-        device, event_samples = _cuda_event_samples(
-            torch,
-            operation,
-            sample_count=config.max_samples,
-        )
+        prior_threads = torch.get_num_threads()
+        try:
+            torch.set_num_threads(config.num_threads)
+            device, event_samples = _cuda_event_samples(
+                torch,
+                operation,
+                sample_count=config.max_samples,
+                device_type="hip" if event_clock == "hip_event" else "cuda",
+            )
+        finally:
+            torch.set_num_threads(prior_threads)
         benchmarks.append(
             BenchmarkSeries(
                 name=event_label.name,
                 unit="ns",
-                measurement_clock="cuda_event",
+                measurement_clock=event_clock,
                 synchronization="device_synchronize",
                 scope="device",
+                intra_op_threads=config.num_threads,
                 loop_count=1,
                 device=device,
                 dimensions=event_label.dimensions,
@@ -221,12 +232,13 @@ def _cuda_event_samples(
     operation: Callable[[], object],
     *,
     sample_count: int,
+    device_type: Literal["cuda", "hip"],
 ) -> tuple[BenchmarkDevice, tuple[int, ...]]:
     index = torch.cuda.current_device()
     stream = torch.cuda.current_stream()
     stream_id = getattr(stream, "cuda_stream", None)
     device = BenchmarkDevice(
-        type="cuda",
+        type=device_type,
         index=index,
         stream=str(stream_id) if stream_id is not None else None,
     )

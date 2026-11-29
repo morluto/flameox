@@ -231,6 +231,8 @@ Projection identity includes every non-axis dimension that can distinguish a ser
 device, dtype, variant, scope, and worker identity where applicable. Providers must not blend those
 series. When a composite native label is successfully decomposed into named dimensions, the raw
 label must not remain as a redundant identity that changes with the selected axis.
+An NVBench directory contains exactly one root regular file with a case-insensitive
+`.json` extension. Nested files and empty directories do not select the report.
 NVBench reads schema major 1 and accepts a boolean skip marker on each state. Malformed
 collection types are decode failures, and oversized collections report the applicable limit.
 The root report and each referenced sidecar are read from the admitted directory inventory.
