@@ -245,20 +245,20 @@ def _sidecar_reference(summary: Mapping[str, Any]) -> tuple[str, int]:
     data = summary.get("data")
     if not isinstance(data, list) or len(data) > 100:
         raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar metadata is invalid")
-    values: dict[str, Any] = {}
-    types: dict[str, Any] = {}
+    fields: dict[str, tuple[Any, Any]] = {}
     for datum_value in data:
         datum = _object(datum_value, "NVBench summary datum")
         name = datum.get("name")
-        if isinstance(name, str):
-            values[name] = datum.get("value")
-            types[name] = datum.get("type")
-    filename = values.get("filename")
-    raw_count = values.get("size")
-    if types.get("filename") != "string" or not isinstance(filename, str) or not filename:
+        if name in ("filename", "size"):
+            if name in fields:
+                raise ProviderFailure("DECODE_FAILURE", f"Duplicate NVBench sidecar {name}")
+            fields[name] = datum.get("type"), datum.get("value")
+    filename_type, filename = fields.get("filename", (None, None))
+    size_type, raw_count = fields.get("size", (None, None))
+    if filename_type != "string" or not isinstance(filename, str) or not filename:
         raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar filename is invalid")
     if (
-        types.get("size") != "int64"
+        size_type != "int64"
         or not isinstance(raw_count, str)
         or not raw_count.isascii()
         or not raw_count.isdigit()
