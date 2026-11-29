@@ -332,8 +332,7 @@ jobs:
           gh auth setup-git
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -a "$RELEASE_TAG" -m "$RELEASE_TAG"
-          git push origin "$RELEASE_TAG"
+          bash tools/push_release_tag.sh "$RELEASE_TAG"
 
       - name: Dispatch release workflow
         env:
