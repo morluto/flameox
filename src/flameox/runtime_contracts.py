@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -921,7 +922,6 @@ class ExperimentDesign(StrictModel):
             "Being within this margin does not establish statistical or semantic equivalence."
         ),
         ge=0,
-        allow_inf_nan=False,
     )
     semantic_oracle: Argv | None = Field(
         default=None,
@@ -935,6 +935,13 @@ class ExperimentDesign(StrictModel):
         ),
         max_length=256,
     )
+
+    @field_validator("practical_threshold")
+    @classmethod
+    def finite_threshold(cls, value: int | float) -> int | float:
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("experiment threshold must be finite")
+        return value
 
     @field_serializer("practical_threshold", when_used="json")
     def canonical_threshold(self, value: int | float) -> int | float | str:

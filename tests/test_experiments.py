@@ -132,7 +132,11 @@ def test_paired_classification_uses_exact_estimate_at_a_rounded_threshold(
         assert row["estimate"] == exact.numerator
 
 
-def test_wide_integer_threshold_round_trips_through_canonical_capture_metadata() -> None:
+@given(st.integers(2**53, 10**400))
+@example(10**400)
+def test_wide_integer_threshold_round_trips_through_canonical_capture_metadata(
+    threshold: int,
+) -> None:
     from flameox.canonical import canonical_bytes
 
     design = ExperimentDesign(
@@ -141,7 +145,7 @@ def test_wide_integer_threshold_round_trips_through_canonical_capture_metadata()
         seed=0,
         metric="wall_time_ns",
         estimand="mean_difference",
-        practical_threshold=2**53 + 1,
+        practical_threshold=threshold,
     )
     payload = canonical_bytes(design.model_dump(mode="json"))
-    assert ExperimentDesign.model_validate_json(payload).practical_threshold == 2**53 + 1
+    assert ExperimentDesign.model_validate_json(payload).practical_threshold == threshold
