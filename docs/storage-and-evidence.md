@@ -31,7 +31,9 @@ selects `full`. CLI capture exposes the same choice as `--console-output`.
 Diagnostics retain at most 4,096 bytes per stream, lowered further to fit the
 request's provenance budget. Text uses UTF-8 replacement decoding; byte counts
 describe the original stream, not the encoded size of the decoded excerpt.
-Full streams have `output_streams` metadata; excerpts have `console_diagnostics`.
+Full streams have `output_streams` metadata. Each recorded byte count must match its retained
+stdout or stderr file, including oracle logs and partial prefixes. For excerpts,
+`console_diagnostics` counts must agree with the retained text under UTF-8 replacement decoding.
 `inspect_evidence` exposes counts and completeness, not excerpt text.
 Failed captures with no native artifacts can still preserve their diagnostics,
 execution outcome, and analysis failure without creating placeholder log files.

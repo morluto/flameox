@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import base64
 import csv
 import hashlib
-import json
 import os
 import secrets
 import shutil
@@ -39,7 +37,12 @@ from flameox.capture_outcome import CaptureSucceeded, assess_capture, oracle_sta
 from flameox.capture_plan import plan_capture
 from flameox.capture_provenance import artifact_rejection, limit_receipt, terminal_metadata_envelope
 from flameox.command_binding import ExecutableResolver
-from flameox.evidence_models import ConsoleDiagnostics, OutputStreams
+from flameox.evidence_models import (
+    MAX_CAPTURE_DIAGNOSTIC_BYTES,
+    ConsoleDiagnostics,
+    OutputStreams,
+    capture_role_prefix,
+)
 from flameox.executable_models import ResolvedExecutable
 from flameox.execution import (
     ExecutionOutcome,
@@ -51,6 +54,7 @@ from flameox.execution import (
 )
 from flameox.experiments import experiment_blocks
 from flameox.filesystem import open_binary
+from flameox.pagination import analysis_continuation, analysis_offset
 from flameox.paths import default_data_directory
 from flameox.process_models import ProcessResult, process_exit_code, process_returncode
 from flameox.providers.aiperf import AIPerfProvider
@@ -565,7 +569,7 @@ class AnalysisRuntime:
             "projection_implementation": self._projection_runtime_identity(operation, resolved),
         }
         default_offset = validated.offset if isinstance(validated, PreviewArguments) else 0
-        offset = self._decode_continuation(continuation, identity, default_offset)
+        offset = analysis_offset(continuation, identity, default_offset)
         analysis_request = {**identity, "offset": offset}
         replay_sources = [
             requested.model_dump(mode="json", exclude_none=True)
@@ -696,7 +700,7 @@ class AnalysisRuntime:
             "continuation": None,
         }
         if continuation_available:
-            result["continuation"] = self._encode_continuation(identity, offset + len(rows))
+            result["continuation"] = analysis_continuation(identity, offset + len(rows))
         if truncation_reason is not None:
             result["truncation"] = {
                 "reason": truncation_reason,
@@ -995,7 +999,9 @@ class AnalysisRuntime:
                 )
                 # JSON escaping expands each retained source byte by at most six bytes.
                 diagnostic_bytes = (
-                    min(4096, remaining // (6 * diagnostic_streams)) if diagnostic_streams else 0
+                    min(MAX_CAPTURE_DIAGNOSTIC_BYTES, remaining // (6 * diagnostic_streams))
+                    if diagnostic_streams
+                    else 0
                 )
                 self._reserve_capture_capacity(
                     bound_captures,
@@ -1016,6 +1022,7 @@ class AnalysisRuntime:
             executions: list[dict[str, Any]] = []
             for item in bound_captures:
                 sequence_number, block, case = item.sequence_number, item.block, item.case
+                role_prefix = capture_role_prefix(sequence_number)
                 if progress:
                     await progress(sequence_number - 1, total, f"capture {case.name} block {block}")
                 environment, directory = item.environment, item.directory
@@ -1071,7 +1078,7 @@ class AnalysisRuntime:
                             self._capture_console_output,
                             receipt,
                             provider_id=target.provider_id,
-                            role_prefix=f"capture-{sequence_number:04d}/",
+                            role_prefix=role_prefix,
                         )
                     )
                 captured.extend(output_sources)
@@ -1119,7 +1126,7 @@ class AnalysisRuntime:
                             native.size_bytes,
                             native.format,
                             native.producer,
-                            f"capture-{sequence_number:04d}/{native.role}",
+                            role_prefix + native.role,
                         )
                         captured.append(captured_native)
                         analysis_sources.append(captured_native)
@@ -1190,7 +1197,7 @@ class AnalysisRuntime:
                                 self._capture_console_output,
                                 oracle_receipt,
                                 provider_id=target.provider_id,
-                                role_prefix=f"capture-{sequence_number:04d}/oracle_",
+                                role_prefix=role_prefix + "oracle_",
                             )
                         )
                         captured.extend(oracle_sources)
@@ -2803,50 +2810,6 @@ class AnalysisRuntime:
             "succeeded_count": succeeded,
             "failed_count": failed,
         }
-
-    def _encode_continuation(self, identity: Mapping[str, Any], offset: int) -> str:
-        payload = {
-            "request": self._continuation_digest(identity),
-            "offset": offset,
-        }
-        checksum = hashlib.sha256(canonical_bytes(payload)).hexdigest()
-        return (
-            base64.urlsafe_b64encode(canonical_bytes({"checksum": checksum, "payload": payload}))
-            .decode()
-            .rstrip("=")
-        )
-
-    def _decode_continuation(
-        self, token: str | None, identity: Mapping[str, Any], default: int
-    ) -> int:
-        if token is None:
-            return default
-        try:
-            value = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))
-            payload = value["payload"]
-            expected = hashlib.sha256(canonical_bytes(payload)).hexdigest()
-            if not secrets.compare_digest(value["checksum"], expected) or payload[
-                "request"
-            ] != self._continuation_digest(identity):
-                raise ValueError
-            offset = payload["offset"]
-            if type(offset) is not int or offset < 0:
-                raise ValueError
-            return offset
-        except (ValueError, TypeError, KeyError, RecursionError) as exc:
-            raise RuntimeFailure(
-                "INVALID_INPUT", "Continuation does not match this request and its inputs"
-            ) from exc
-
-    @staticmethod
-    def _continuation_digest(identity: Mapping[str, Any]) -> str:
-        semantic = dict(identity)
-        if "inputs" in semantic:
-            semantic["inputs"] = [
-                {key: value for key, value in item.items() if key not in {"path", "role"}}
-                for item in semantic["inputs"]
-            ]
-        return hashlib.sha256(canonical_bytes(semantic)).hexdigest()
 
     @staticmethod
     def _resolve_capture_cwd(value: str) -> Path:
