@@ -442,6 +442,7 @@ def test_benchmark_publication_waits_for_a_paused_writer(tmp_path: Path) -> None
 @pytest.mark.parametrize("parent_exits", [False, True], ids=["commits", "exits"])
 @settings(max_examples=4, deadline=None)
 @given(sample=st.integers(0, 1024))
+@example(sample=0)
 def test_forked_benchmark_writer_can_publish_after_its_parent_releases_the_lock(
     parent_exits: bool, sample: int
 ) -> None:
