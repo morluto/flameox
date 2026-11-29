@@ -13,8 +13,8 @@ from typing import Any, Literal, Never
 
 import json5
 import tomlkit
-from packaging.requirements import InvalidRequirement, Requirement
-from packaging.version import InvalidVersion, Version
+from packaging.requirements import Requirement
+from packaging.version import Version
 from tomlkit.exceptions import TOMLKitError
 from tomlkit.items import InlineTable
 
@@ -648,7 +648,7 @@ def _installed_launcher_requirement(command_line: object, path: Path) -> Require
         ):
             raise SetupFailure(message)
         Version(pins[0].version)
-    except (InvalidRequirement, InvalidVersion) as error:
+    except ValueError as error:
         raise SetupFailure(message) from error
     return requirement
 
