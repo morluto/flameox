@@ -5,6 +5,11 @@ import sys
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
+def absolute_environment_directory(name: str, default: Path) -> Path:
+    configured = Path(os.environ.get(name, ""))
+    return configured if configured.is_absolute() else default
+
+
 def default_data_directory() -> Path:
     """Return the user-owned Flameox data directory without creating it."""
 
@@ -12,11 +17,11 @@ def default_data_directory() -> Path:
     if configured:
         return Path(configured).expanduser().absolute()
     if os.name == "nt":
-        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        base = absolute_environment_directory("LOCALAPPDATA", Path.home() / "AppData" / "Local")
         return base / "flameox"
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "flameox"
-    base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    base = absolute_environment_directory("XDG_DATA_HOME", Path.home() / ".local" / "share")
     return base / "flameox"
 
 
