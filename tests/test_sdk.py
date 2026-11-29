@@ -9,6 +9,7 @@ from contextlib import ExitStack, closing
 from multiprocessing.synchronize import Event
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -487,41 +488,68 @@ def test_profiler_handle_expires_on_context_exit(
 @pytest.mark.optional
 @pytest.mark.requires_torch
 @pytest.mark.serial
-@pytest.mark.parametrize("export_collision", [False, True])
-def test_workload_exception_during_partial_cpu_trace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, export_collision: bool
+@pytest.mark.parametrize("cleanup_fault", ["none", "phase", "export", "both"])
+@settings(max_examples=4, deadline=None)
+@given(active_steps=st.integers(2, 5))
+@example(active_steps=3)
+def test_workload_exception_survives_partial_cpu_trace_cleanup(
+    cleanup_fault: str, active_steps: int
 ) -> None:
     torch = pytest.importorskip("torch")
-    monkeypatch.setenv("FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT", str(tmp_path))
-    monkeypatch.setenv(
-        "FLAMEOX_TORCH_PROFILER_CONFIG",
-        json.dumps(
-            {
-                "mode": "sdk",
-                "activities": ["cpu"],
-                "schedule": {"wait": 0, "warmup": 1, "active": 3, "repeat": 1, "skip_first": 0},
-                "record_shapes": False,
-                "profile_memory": False,
-                "with_stack": False,
-                "with_flops": False,
-                "with_modules": False,
-            }
-        ),
-    )
-    output = tmp_path / "torch-trace-cycle-0000.json"
-    if export_collision:
-        output.write_bytes(b"prior trace")
-    failure = LookupError("workload stopped during recording")
-    with pytest.raises(LookupError) as caught, torch_profiler() as session:
-        session.step()
-        with session.phase("interrupted"):
-            torch.ones(1)
-            raise failure
+    original_exit = torch.profiler.record_function.__exit__
 
-    assert caught.value is failure
-    if export_collision:
-        assert output.read_bytes() == b"prior trace"
-        assert any("profiler" in note and "RuntimeError" in note for note in caught.value.__notes__)
-        return
-    trace = json.loads(output.read_bytes())
-    assert any(event.get("name") == "flameox.phase:interrupted" for event in trace["traceEvents"])
+    def fail_after_closing_range(recording: Any, *exception: Any) -> None:
+        original_exit(recording, *exception)
+        if recording.name == "flameox.phase:interrupted":
+            raise OSError("recording range cleanup failed")
+
+    with TemporaryDirectory() as directory, ExitStack() as resources:
+        root = Path(directory)
+        config = TorchProfilerCaptureArguments(activities=["cpu"], warmup=1, active=active_steps)
+        resources.enter_context(
+            patch.dict(
+                os.environ,
+                FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT=str(root),
+                FLAMEOX_TORCH_PROFILER_CONFIG=encode_config(config),
+                FLAMEOX_OBSERVATIONS_PATH=str(root / "observations.jsonl"),
+            )
+        )
+        output = root / "torch-trace-cycle-0000.json"
+        if cleanup_fault in {"export", "both"}:
+            output.write_bytes(b"prior trace")
+        if cleanup_fault in {"phase", "both"}:
+            resources.enter_context(
+                patch.object(torch.profiler.record_function, "__exit__", fail_after_closing_range)
+            )
+
+        failure = LookupError("workload stopped during recording")
+        with pytest.raises(LookupError) as caught, torch_profiler() as session:
+            session.step()
+            with session.phase("interrupted"):
+                torch.ones(1)
+                raise failure
+
+        assert caught.value is failure
+        notes = getattr(caught.value, "__notes__", [])
+        assert any("phase" in note and "OSError" in note for note in notes) == (
+            cleanup_fault in {"phase", "both"}
+        )
+        assert any("profiler cleanup" in note and "RuntimeError" in note for note in notes) == (
+            cleanup_fault in {"export", "both"}
+        )
+        with pytest.raises(RuntimeError, match="session is closed"):
+            session.step()
+        observations = [
+            json.loads(line) for line in (root / "observations.jsonl").read_bytes().splitlines()
+        ]
+        assert [(event["name"], event["phase"]) for event in observations] == [
+            ("flameox.phase.start", "interrupted"),
+            ("flameox.phase.end", "interrupted"),
+        ]
+        if cleanup_fault in {"export", "both"}:
+            assert output.read_bytes() == b"prior trace"
+        else:
+            trace = json.loads(output.read_bytes())
+            assert any(
+                event.get("name") == "flameox.phase:interrupted" for event in trace["traceEvents"]
+            )

@@ -74,6 +74,12 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The [profiler cleanup model](../tests/proofs/profiler_cleanup.smt2) checks exception
+precedence across a phase range and its enclosing profiler. Generated CPU schedules
+exercise phase cleanup, trace export, and combined failures with a real PyTorch
+workload. They verify exception identity, phase observations, partial trace retention,
+and expiration of the session handle.
+
 The [group settlement model](../tests/proofs/process_group_settlement.smt2) checks
 that a graceful root exit or a pending signal alone cannot yield complete cleanup.
 The broker test reparents a group member between polls and generates root exit statuses.

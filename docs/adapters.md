@@ -378,8 +378,8 @@ With the PyTorch profiler SDK, call `session.step()` after each scheduled worklo
 Closing the context early can flush a partial native trace. Flameox retains that trace for
 inspection and reports an incomplete schedule as a workload failure. Selecting only
 `cuda_if_available` records CPU activity when CUDA is unavailable.
-If the workload and partial trace export both fail, the SDK raises the workload exception
-with a note identifying the secondary profiler failure.
+If the workload fails while closing a phase range or exporting a partial trace also fails,
+the SDK raises the workload exception with notes identifying the secondary failures.
 The PyTorch SDK session is active inside the `torch_profiler()` context. After exit,
 `step()` and entering a session phase raise `RuntimeError`, including after a workload exception.
 The PyTorch profiler SDK validates its environment before creating the output directory or
