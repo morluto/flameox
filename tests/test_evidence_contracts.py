@@ -403,9 +403,6 @@ def test_directory_sources_preserve_portable_and_legacy_windows_identities(suffi
         try:
             generated = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
             assert generated["inputs"][0]["sha256"] == portable
-            admitted = runtime.analyze(
-                "preview_artifact", [PathSource(path=str(source), expected_sha256=legacy)], {}
-            )
             with patch.object(Path, "__lt__", lambda a, b: PureWindowsPath(a) < PureWindowsPath(b)):
                 first = runtime.analyze(
                     "preview_artifact",
@@ -413,6 +410,7 @@ def test_directory_sources_preserve_portable_and_legacy_windows_identities(suffi
                     {},
                     limits=RequestLimits(max_rows=1),
                 )
+            assert first["inputs"][0]["sha256"] == legacy
             reference = runtime.preserve_evidence(first["analysis_id"])
         finally:
             runtime.close()
@@ -424,7 +422,6 @@ def test_directory_sources_preserve_portable_and_legacy_windows_identities(suffi
                 {},
             )
             assert replay["inputs"][0]["sha256"] == legacy
-            assert admitted["inputs"][0]["sha256"] == legacy
             assert [row["path"] for row in replay["blocks"][1]["rows"]] == names
             paths = [row["path"] for row in first["blocks"][1]["rows"]]
             token = first["continuation"]
