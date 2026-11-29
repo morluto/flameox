@@ -35,6 +35,7 @@ from flameox.adapters.text_preview import iter_text_fragments
 from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
 from flameox.capture_outcome import CaptureSucceeded, assess_capture, oracle_status
+from flameox.capture_provenance import artifact_rejection, limit_receipt, terminal_metadata_envelope
 from flameox.command_binding import ExecutableResolver
 from flameox.evidence_models import ConsoleDiagnostics, OutputStreams
 from flameox.executable_models import ResolvedExecutable
@@ -171,6 +172,22 @@ class BoundCapture:
     collector_binding: ResolvedExecutable
     workload_binding: ResolvedExecutable
     oracle_binding: ResolvedExecutable | None
+
+    def provenance(self, cwd: Path) -> dict[str, Any]:
+        return {
+            "case": self.case.name,
+            "block": self.block,
+            "argv": self.argv,
+            "capture_argv": list(self.invocation.argv),
+            "cwd": str(cwd),
+            "collector_executable_sha256": self.collector_binding.identity.sha256.removeprefix(
+                "sha256:"
+            ),
+            "workload_executable_sha256": self.workload_binding.identity.sha256.removeprefix(
+                "sha256:"
+            ),
+            "returncode_scope": self.invocation.returncode_scope,
+        }
 
 
 class _SessionState(Enum):
@@ -955,7 +972,6 @@ class AnalysisRuntime:
 
             def admit() -> list[BoundCapture]:
                 nonlocal diagnostic_bytes
-                pending_executions: list[dict[str, Any]] = []
                 bound_captures: list[BoundCapture] = []
                 probed_workloads: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
                 for sequence_number, block, case in sequence:
@@ -1026,38 +1042,32 @@ class AnalysisRuntime:
                             oracle_binding,
                         )
                     )
-                    pending_executions.append(
-                        self._pending_capture_execution(case, block, argv, invocation.argv, cwd)
-                        | {
-                            "collector_executable_sha256": (
-                                collector_binding.identity.sha256.removeprefix("sha256:")
-                            ),
-                            "workload_executable_sha256": (
-                                workload_binding.identity.sha256.removeprefix("sha256:")
-                            ),
-                            "returncode_scope": invocation.returncode_scope,
-                            "workload_returncode": None,
-                        }
+                receipts = [
+                    item.provenance(cwd)
+                    | terminal_metadata_envelope(
+                        full_output=full_output,
+                        max_output_bytes=selected_limits.max_output_bytes,
+                        artifact_roles=[role for _, _, role in item.invocation.artifacts],
+                        workload_returncode=item.invocation.returncode_scope == "workload",
+                        oracle_argv=experiment.semantic_oracle if experiment else None,
+                        full_oracle_output=full_oracle_output,
                     )
-                self._check_capture_provenance_capacity(
-                    target=target,
-                    mode=mode,
-                    experiment=experiment,
-                    executions=pending_executions,
-                    limit=selected_limits.max_provenance_bytes,
-                )
+                    for item in bound_captures
+                ]
                 request_bytes = len(
-                    canonical_bytes(
-                        self._capture_request_body(target, mode, experiment, pending_executions)
-                    )
+                    canonical_bytes(self._capture_request_body(target, mode, experiment, receipts))
                 )
-                # JSON escaping can expand each retained byte to six bytes. Share
-                # half the remaining budget between both streams of all executions;
-                # the other half remains available for completed execution metadata.
-                diagnostic_bytes = min(
-                    4096,
-                    (selected_limits.max_provenance_bytes - request_bytes)
-                    // (24 * total * (1 + has_oracle)),
+                remaining = selected_limits.max_provenance_bytes - request_bytes
+                if remaining < 0:
+                    raise RuntimeFailure(
+                        "LIMIT_EXCEEDED", "Capture provenance exceeds max_provenance_bytes"
+                    )
+                diagnostic_streams = (
+                    2 * total * (int(not full_output) + int(has_oracle and not full_oracle_output))
+                )
+                # JSON escaping expands each retained source byte by at most six bytes.
+                diagnostic_bytes = (
+                    min(4096, remaining // (6 * diagnostic_streams)) if diagnostic_streams else 0
                 )
                 self._reserve_capture_capacity(
                     total,
@@ -1081,7 +1091,7 @@ class AnalysisRuntime:
                 sequence_number, block, case = item.sequence_number, item.block, item.case
                 if progress:
                     await progress(sequence_number - 1, total, f"capture {case.name} block {block}")
-                argv, environment, directory = item.argv, item.environment, item.directory
+                environment, directory = item.environment, item.directory
                 invocation = item.invocation
                 binding = item.collector_binding
                 failure_code: str | None = None
@@ -1157,31 +1167,10 @@ class AnalysisRuntime:
                             )
                         )
                     except RuntimeFailure as error:
-                        artifact_rejections.append(
-                            {
-                                "role": role,
-                                "code": error.code,
-                                "message": (
-                                    "Capture artifact exceeds session storage bounds; "
-                                    "the case's native output bundle was discarded."
-                                    if error.code == "LIMIT_EXCEEDED"
-                                    else "Capture artifact failed validation; "
-                                    "the case's native output bundle was discarded."
-                                ),
-                            }
-                        )
+                        artifact_rejections.append(artifact_rejection(role, error.code))
                         break
                     except OSError:
-                        artifact_rejections.append(
-                            {
-                                "role": role,
-                                "code": "ARTIFACT_IO_FAILURE",
-                                "message": (
-                                    "Capture artifact could not be inspected; "
-                                    "the case's native output bundle was discarded."
-                                ),
-                            }
-                        )
+                        artifact_rejections.append(artifact_rejection(role, "ARTIFACT_IO_FAILURE"))
                         break
                     if not natives:
                         missing_artifact_roles.append(role)
@@ -1302,19 +1291,8 @@ class AnalysisRuntime:
                 )
                 executions.append(
                     {
-                        "case": case.name,
-                        "block": block,
-                        "argv": argv,
-                        "capture_argv": list(invocation.argv),
-                        "cwd": str(cwd),
+                        **item.provenance(cwd),
                         "returncode": returncode,
-                        "collector_executable_sha256": (
-                            binding.identity.sha256.removeprefix("sha256:")
-                        ),
-                        "workload_executable_sha256": (
-                            item.workload_binding.identity.sha256.removeprefix("sha256:")
-                        ),
-                        "returncode_scope": invocation.returncode_scope,
                         "workload_returncode": returncode
                         if invocation.returncode_scope == "workload"
                         else None,
@@ -1628,30 +1606,6 @@ class AnalysisRuntime:
             "mode": mode,
             "experiment": experiment.model_dump(mode="json") if experiment else None,
             "executions": list(executions),
-        }
-
-    @staticmethod
-    def _pending_capture_execution(
-        case: ExperimentCase,
-        block: int,
-        argv: Sequence[str],
-        capture_argv: Sequence[str],
-        cwd: Path,
-    ) -> dict[str, Any]:
-        return {
-            "case": case.name,
-            "block": block,
-            "argv": list(argv),
-            "capture_argv": list(capture_argv),
-            "cwd": str(cwd),
-            "returncode": None,
-            "status": "pending",
-            "failure_code": None,
-            "missing_artifact_roles": [],
-            "semantic_oracle": None,
-            "wall_time_ns": None,
-            "containment": "broker",
-            "limit": None,
         }
 
     def _check_capture_provenance_capacity(
@@ -2198,49 +2152,24 @@ class AnalysisRuntime:
         resources = process.resources
         configured: int | float | None = None
         observed: int | float | None = None
-        unit: str | None = None
-        recovery: str | None = None
         if cause.value == "timeout":
             configured = budget.timeout_seconds
             observed = process.wall_time_ns / 1_000_000_000 if process.wall_time_ns else None
-            unit = "seconds"
-            recovery = "Adjust target.budget.timeout_seconds if the workload duration is expected."
         elif cause.value == "output_limit":
             configured = limits.max_output_bytes
-            unit = "bytes"
-            recovery = (
-                "Reduce target output or raise limits.max_output_bytes within the server ceiling. "
-                "A higher server ceiling requires restart or reconnect with --limits."
-            )
         elif cause.value == "memory_limit_exceeded":
             configured = budget.max_memory_bytes
             observed = process.peak_rss_bytes
-            unit = "bytes"
-            recovery = "Adjust target.budget.max_memory_bytes only if the workload is trusted."
         elif cause.value == "writable_limit_exceeded":
             configured = limits.max_output_bytes
             if resources is not None and resources.writable_root_growth_bytes:
                 observed = sum(resources.writable_root_growth_bytes.values())
-            unit = "bytes"
-            recovery = (
-                "Reduce capture artifacts or raise limits.max_output_bytes within the server "
-                "ceiling. A higher server ceiling requires restart or reconnect with --limits."
-            )
         elif cause.value == "storage_reserve_exceeded":
             configured = MINIMUM_FREE_STORAGE_BYTES
             observed = resources.minimum_free_bytes if resources is not None else None
-            unit = "bytes_free"
-            recovery = "Free storage before retrying; do not lower the reserve blindly."
         else:
             return None
-        return {
-            "kind": cause.value,
-            "configured": configured,
-            "observed": observed,
-            "unit": unit,
-            "observation_available": observed is not None,
-            "recovery": recovery,
-        }
+        return limit_receipt(cause.value, configured, observed)
 
     @staticmethod
     def _durable_analysis(result: Mapping[str, Any]) -> dict[str, Any]:
