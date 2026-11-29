@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sys
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -628,13 +629,15 @@ def _relative_source_path(
         return None, "the result has no physical artifact URI"
     if uri_base_id not in {None, "SRCROOT"}:
         return None, "the result uses an unsupported URI base"
+    if re.search(r"%(?![0-9a-fA-F]{2})", uri):
+        return None, "the result URI contains a malformed percent escape"
     try:
         parsed = urlsplit(uri)
     except ValueError:
         return None, "the result has a malformed artifact URI"
     if parsed.scheme not in {"", "file"} or parsed.netloc not in {"", "localhost"}:
         return None, "the result URI is not a local source path"
-    if parsed.query or parsed.fragment:
+    if "?" in uri or "#" in uri:
         return None, "the result URI contains a query or fragment"
     try:
         raw_path = unquote(parsed.path if parsed.scheme == "file" else uri, errors="strict")

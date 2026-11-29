@@ -47,7 +47,9 @@ SARIF analysis accepts an explicit absolute `source_root` in its options when th
 report is exported outside the source tree. Paths and include/exclude filters are
 normalized against that root without reading source contents. Outside-root paths,
 traversal, remote URIs and unsupported URI bases remain rejected. If omitted, the
-artifact's analysis directory remains the default; use an explicit root for replay.
+artifact's analysis directory remains the default; use an explicit root for replay. Relative
+paths and file URIs accept percent escapes for literal percent signs, question marks, and number
+signs in filenames. Malformed escapes and query or fragment delimiters invalidate that candidate.
 
 The registry covers CPU profiles, memory profiles, benchmarks, inference
 exports, execution traces, GPU launches and kernel metrics, correctness and
