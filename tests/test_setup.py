@@ -650,24 +650,31 @@ def test_codex_remote_settings_never_become_a_mixed_stdio_registration(
 
 
 @pytest.mark.parametrize(
-    ("client", "remote"),
+    ("client", "field", "value", "nested"),
     [
-        (SetupClient.CLAUDE, {"type": "http", "url": "https://private.invalid/"}),
-        (SetupClient.CLAUDE, {"type": "sse", "url": "https://private.invalid/"}),
-        (SetupClient.GEMINI, {"url": "https://private.invalid/"}),
-        (SetupClient.GEMINI, {"httpUrl": "https://private.invalid/"}),
-        (SetupClient.GEMINI, {"type": "http", "url": "https://private.invalid/"}),
-        (SetupClient.GEMINI, {"type": "sse", "url": "https://private.invalid/"}),
+        (SetupClient.CLAUDE, "type", "http", False),
+        (SetupClient.CLAUDE, "type", "sse", False),
+        (SetupClient.GEMINI, "url", "https://private.invalid/", False),
+        (SetupClient.GEMINI, "httpUrl", "https://private.invalid/", False),
+        (SetupClient.GEMINI, "type", "http", False),
+        (SetupClient.GEMINI, "type", "sse", False),
+        (SetupClient.CURSOR, "url", "https://private.invalid/", False),
+        (SetupClient.ANTIGRAVITY, "url", "https://private.invalid/", False),
+        (SetupClient.ANTIGRAVITY, "serverUrl", "https://private.invalid/", False),
+        (SetupClient.OPENCODE, "type", "remote", False),
+        (SetupClient.OPENCODE, "type", "remote", True),
+        (SetupClient.OPENCODE, "url", "https://private.invalid/", True),
     ],
 )
 def test_native_remote_selection_is_checked_even_with_a_matching_local_pin(
-    tmp_path: Path, client: SetupClient, remote: dict[str, str]
+    tmp_path: Path, client: SetupClient, field: str, value: str, nested: bool
 ) -> None:
     (plan,) = plan_client_setup([client], [], home=tmp_path)
     local = json.loads(plan.content)[client.server_section]["flameox"]
     plan.path.parent.mkdir(exist_ok=True, parents=True)
-    for registration in (remote, local | remote):
-        source = json.dumps({client.server_section: {"flameox": registration}})
+    for registration in ({field: value}, local | {field: value}):
+        section = {"flameox": registration}
+        source = json.dumps({client.server_section: {"servers": section} if nested else section})
         plan.path.write_text(source)
         with pytest.raises(SetupFailure, match="transport") as setup:
             plan_client_setup([client], [], home=tmp_path)
