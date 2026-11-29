@@ -601,7 +601,7 @@ class AnalysisRuntime:
         implementation = self._projection_runtime_identity(operation, resolved)
         if native_decoder is not None:
             implementation[native_decoder.decoder] = native_decoder.projection_identity
-        identity = {
+        identity: dict[str, Any] = {
             "operation": operation,
             "inputs": [
                 {
@@ -618,6 +618,27 @@ class AnalysisRuntime:
             "limits": selected_limits.model_dump(mode="json"),
             "projection_implementation": implementation,
         }
+        projection_key = hashlib.sha256(canonical_bytes(identity)).hexdigest()
+
+        def project() -> ProviderAnalysis | None:
+            return self._provider_projection(
+                projection_key,
+                operation=operation,
+                sources=resolved,
+                arguments=validated.model_dump(mode="python"),
+                limits=selected_limits,
+                native_decoder=native_decoder,
+            )
+
+        # SARIF resolves source paths against the live workspace. The same native
+        # report and filters can select different rows when a symlink changes.
+        provider_analysis = project() if isinstance(validated, StaticArguments) else None
+        if provider_analysis is not None:
+            population = hashlib.sha256(canonical_bytes(provider_analysis.blocks)).hexdigest()
+            identity = {
+                **identity,
+                "projection_implementation": {**implementation, "candidate_population": population},
+            }
         default_offset = validated.offset if isinstance(validated, PreviewArguments) else 0
         position = analysis_position(
             continuation, identity, default_offset, bind_projection=native_decoder is not None
@@ -646,15 +667,8 @@ class AnalysisRuntime:
         if cached := self.analyses.get(analysis_id):
             self.analyses.move_to_end(analysis_id)
             return self._copy_result(cached.result)
-        projection_key = hashlib.sha256(canonical_bytes(identity)).hexdigest()
-        provider_analysis = self._provider_projection(
-            projection_key,
-            operation=operation,
-            sources=resolved,
-            arguments=validated.model_dump(mode="python"),
-            limits=selected_limits,
-            native_decoder=native_decoder,
-        )
+        if provider_analysis is None:
+            provider_analysis = project()
         if provider_analysis is None and spec.name != "preview_artifact":
             raise RuntimeFailure(
                 "UNSUPPORTED_FORMAT",
@@ -863,6 +877,10 @@ class AnalysisRuntime:
         self, operation: str, sources: Sequence[NativeSource]
     ) -> dict[str, str]:
         identity = {"flameox": __version__}
+        if operation in NSYS_OPERATIONS and any(
+            source.format in {"nsys-parquet", "nsys-rep"} for source in sources
+        ):
+            identity["nsys_table_order"] = "filename-v1"
         try:
             if any(
                 source.format in {"perfetto", "chrome-trace", "pytorch", "rocprof-pftrace"}

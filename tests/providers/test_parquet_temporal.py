@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,13 +16,13 @@ from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import PathSource, RuntimeFailure
 
 
-def _project_row(operation: str, table: pa.Table) -> dict[str, Any]:
+def _project_row(operation: str, table: pa.Table, *, int96: bool = False) -> dict[str, Any]:
     with TemporaryDirectory() as directory:
         root = Path(directory)
         bundle = root / "tables"
         bundle.mkdir()
         path = bundle / "CUDA_GPU_KERN_SUM.parquet"
-        pq.write_table(table, path)
+        pq.write_table(table, path, use_deprecated_int96_timestamps=int96)
         source = (
             PathSource(path=str(path), format="parquet")
             if operation == "preview_artifact"
@@ -70,6 +71,73 @@ def test_parquet_preserves_nanosecond_times_in_nested_rows(
             for n, t in samples
         ],
     ]
+
+
+@pytest.mark.parametrize("operation", ["preview_artifact", "inspect_gpu_launches"])
+@given(
+    ticks=st.integers(-(2**63), 2**63 - 1),
+    zone=st.sampled_from(["Europe/Paris", "Africa/Monrovia", "+14:00", "-14:00"]),
+)
+@example(ticks=-2_208_988_800_000_000_001, zone="Europe/Paris")
+@example(ticks=-2_208_988_800_000_000_001, zone="Africa/Monrovia")
+@example(ticks=9_222_253_200_000_000_000, zone="Europe/Paris")
+@example(ticks=2**63 - 1, zone="+14:00")
+@example(ticks=-(2**63), zone="-14:00")
+@settings(max_examples=8, deadline=None)
+def test_zoned_parquet_timestamps_preserve_civil_time_and_instant(
+    operation: str, ticks: int, zone: str
+) -> None:
+    dtype = pa.list_(pa.timestamp("ns", zone))
+    row = _project_row(operation, pa.table({"times": pa.array([[None, ticks]], type=dtype)}))
+    missing, rendered = row["times"]
+    assert missing is None
+    clock, fraction_and_offset = rendered.split(".")
+    fraction, offset = fraction_and_offset[:9], fraction_and_offset[9:]
+    assert len(fraction) == 9 and fraction.isdigit()
+    civil = datetime.fromisoformat(clock + offset)
+    elapsed = civil - datetime(1970, 1, 1, tzinfo=UTC)
+    assert (elapsed.days * 86400 + elapsed.seconds) * 10**9 + int(fraction) == ticks
+    if zone.startswith(("+", "-")):
+        assert offset == zone.replace(":", "")
+    elif ticks == -2_208_988_800_000_000_001:
+        assert offset == {"Europe/Paris": "+000921", "Africa/Monrovia": "-004308"}[zone]
+
+
+@pytest.mark.parametrize("operation", ["preview_artifact", "inspect_gpu_launches"])
+@given(day=st.dates(), micros=st.integers(0, 999_999))
+@example(day=date(1500, 1, 1), micros=123_456)
+@example(day=date(2500, 7, 6), micros=999_999)
+@example(day=date(1969, 12, 31), micros=0)
+@example(day=date(2025, 7, 6), micros=123456)
+@settings(max_examples=8, deadline=None)
+def test_legacy_int96_timestamp_range(operation: str, day: date, micros: int) -> None:
+    # Older Arrow writers encode pre-epoch sub-day values inconsistently. Whole
+    # days are portable fixtures across the supported writer versions.
+    wide = datetime.combine(day, time(0, 0, 0, micros if day.year >= 1970 else 0))
+    entries = pa.map_(pa.string(), pa.timestamp("us"))
+    dtype = pa.list_(pa.struct([("observed", entries)]))
+    data = pa.array([[None, {"observed": [("t", wide), ("t", None)]}]], type=dtype)
+    native = pa.table({"data": data, "tick": pa.array([123456789], type=pa.timestamp("ns"))})
+    since_epoch = wide - datetime(1970, 1, 1)
+    ticks = (
+        (since_epoch.days * 86400 + since_epoch.seconds) * 10**6 + since_epoch.microseconds
+    ) * 1000
+    if not -(2**63) <= ticks < 2**63:
+        with pytest.raises(RuntimeFailure) as failure:
+            _project_row(operation, native, int96=True)
+        assert failure.value.code == "DECODE_FAILURE"
+        return
+    row = _project_row(operation, native, int96=True)
+    assert row["data"] == [
+        None,
+        {
+            "observed": [
+                ["t", f"{wide.isoformat(sep=' ', timespec='microseconds')}000"],
+                ["t", None],
+            ]
+        },
+    ]
+    assert row["tick"] == "1970-01-01 00:00:00.123456789"
 
 
 @pytest.mark.parametrize("operation", ["preview_artifact", "inspect_gpu_launches"])
