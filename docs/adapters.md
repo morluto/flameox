@@ -180,6 +180,10 @@ Across open objects, the streaming reader
 retains up to 65,536 names and object scopes and 1,048,576 characters of member names. Closing an
 object releases its names. A document that exceeds either bound returns `LIMIT_EXCEEDED`.
 
+Pytest and SDK observation projections finish verifying the admitted stream before
+reporting an event decoding failure. Malformed admitted records produce a decode error.
+A changed stream produces `MISSING_OR_CHANGED_INPUT`.
+
 ## Input and output ownership
 
 Kernel validation, Triton and inference exports use the admitted length and digest when reading
