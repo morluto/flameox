@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
 from flameox.providers.contracts import ProviderAnalysis
+from flameox.source_files import NativeSource
 from flameox.workers.harness import IsolatedWorkerHarness
-from flameox.workers.otlp_contract import OTLP_WORKER, OtlpOperation, OtlpWorkerRequest
+from flameox.workers.otlp_contract import (
+    OTLP_WORKER,
+    OtlpInventoryCounts,
+    OtlpOperation,
+    OtlpWorkerRequest,
+)
 
 
 class OtlpProvider:
@@ -17,7 +22,7 @@ class OtlpProvider:
 
     def analyze(
         self,
-        path: Path,
+        source: NativeSource,
         operation: str,
         arguments: Mapping[str, Any],
         *,
@@ -29,7 +34,9 @@ class OtlpProvider:
         response = self.harness.run_typed_sync(
             OTLP_WORKER,
             OtlpWorkerRequest(
-                artifact_path=str(path),
+                artifact_path=str(source.path),
+                artifact_size_bytes=source.size_bytes,
+                artifact_sha256=source.sha256,
                 operation=OtlpOperation(operation),
                 row_limit=max_rows,
                 start_ns=arguments.get("start_ns"),
@@ -43,10 +50,14 @@ class OtlpProvider:
             provider_id="otlp",
             provider_version=OTLP_WORKER.implementation,
             blocks=[
-                {"type": "metrics", "values": response.metrics.model_dump()},
+                {"type": "metrics", "values": response.metrics.model_dump(exclude_none=True)},
                 {"type": "table", "rows": list(response.rows)},
             ],
             rows_observed=response.metrics.rows_observed,
             complete=len(response.rows) == response.metrics.rows_observed,
             limitations=list(response.limitations),
+            source_complete=not (
+                isinstance(response.metrics, OtlpInventoryCounts)
+                and response.metrics.spans_without_valid_interval
+            ),
         )

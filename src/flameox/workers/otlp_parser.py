@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
+import os
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -10,12 +12,31 @@ from pathlib import Path
 from typing import Any
 
 from flameox.canonical import unique_json_object
+from flameox.filesystem import BoundedFileSystem
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.workers.otlp_contract import OtlpRow
 
 
-def read_otlp(path: Path) -> Any:
-    payload = path.read_bytes()
+def _read_admitted_bytes(path: Path, *, size_bytes: int, expected_sha256: str) -> bytes:
+    message = "The OTLP artifact changed after source admission."
+    try:
+        with (
+            BoundedFileSystem((path.parent,)).open_regular(
+                path, max_bytes=size_bytes
+            ) as descriptor,
+            os.fdopen(descriptor, "rb", closefd=False) as stream,
+        ):
+            readable = min(size_bytes, os.fstat(descriptor).st_size)
+            payload = stream.read(readable + 1)
+    except (DomainError, OSError) as error:
+        raise DomainError(ErrorCode.MISSING_OR_CHANGED_INPUT, message) from error
+    if len(payload) != size_bytes or hashlib.sha256(payload).hexdigest() != expected_sha256:
+        raise DomainError(ErrorCode.MISSING_OR_CHANGED_INPUT, message)
+    return payload
+
+
+def read_otlp(path: Path, *, size_bytes: int, expected_sha256: str) -> Any:
+    payload = _read_admitted_bytes(path, size_bytes=size_bytes, expected_sha256=expected_sha256)
     try:
         from google.protobuf import json_format  # type: ignore[import-untyped]
         from google.protobuf.message import DecodeError  # type: ignore[import-untyped]
@@ -100,6 +121,7 @@ def _prepare_json_message(document: object, descriptor: Any) -> None:
 class SpanDiagnostics:
     identities: set[tuple[str, str]] = field(default_factory=set)
     messages: set[str] = field(default_factory=set)
+    spans_without_valid_interval: int = 0
 
     def warn(self, message: str) -> None:
         # Reserve room for a summary and projection-wide limitations in the worker response.
@@ -177,6 +199,10 @@ def inventory_rows(
                 end = int(span.end_time_unix_nano)
                 duration = span_duration(start, end)
                 if start_ns is not None and end_ns is not None:
+                    if duration is None:
+                        diagnostics.spans_without_valid_interval += 1
+                        source_ordinal += 1
+                        continue
                     instant_at_start = duration == 0 and start == start_ns
                     if start >= end_ns or (end <= start_ns and not instant_at_start):
                         source_ordinal += 1

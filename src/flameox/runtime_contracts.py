@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,7 @@ from pydantic import (
 from flameox.environment_policy import blocked_environment_override, is_valid_environment_entry
 
 MAX_INPUTS = 32
+MAX_CAPTURE_ENVIRONMENT_ENTRIES = 32
 MAX_ROWS = 1_000
 MAX_SAFE_JSON_INTEGER = 2**53 - 1
 LOWERCASE_SHA256_PATTERN = r"^[0-9a-f]{64}$"
@@ -474,6 +476,25 @@ class WorkloadBudget(StrictModel):
     )
 
 
+def _valid_environment(value: dict[str, str]) -> dict[str, str]:
+    if any(
+        len(key) > 256 or len(item) > 8192 or not is_valid_environment_entry(key, item)
+        for key, item in value.items()
+    ):
+        raise ValueError("environment overrides must be bounded UTF-8 names and values")
+    blocked = blocked_environment_override(value)
+    if blocked is not None:
+        raise ValueError("an environment override name is blocked by policy")
+    return value
+
+
+_CaptureEnvironment = Annotated[
+    dict[str, str],
+    Field(max_length=MAX_CAPTURE_ENVIRONMENT_ENTRIES),
+    AfterValidator(_valid_environment),
+]
+
+
 class DirectTarget(StrictModel):
     budget: WorkloadBudget = Field(
         default_factory=WorkloadBudget,
@@ -497,13 +518,12 @@ class DirectTarget(StrictModel):
         max_length=4_096,
         pattern=r"^[^\x00]*$",
     )
-    environment: dict[str, str] = Field(
+    environment: _CaptureEnvironment = Field(
         default_factory=dict,
         description=(
             "Variables added to Flameox's minimal allowlisted environment (normally PATH); "
             "credential names and sensitive loader overrides are rejected."
         ),
-        max_length=32,
     )
 
     @field_validator("cwd")
@@ -513,16 +533,19 @@ class DirectTarget(StrictModel):
             raise ValueError("cwd must be an absolute path")
         return value
 
-    @field_validator("environment")
-    @classmethod
-    def valid_environment(cls, value: dict[str, str]) -> dict[str, str]:
-        return _valid_environment(value)
-
 
 class CaptureTarget(DirectTarget):
     provider_id: str = Field(min_length=1, max_length=80)
     capture_arguments: dict[str, Any] = Field(default_factory=dict)
     analysis_arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+# pyperf strips Python whitespace from names. Spell out that set so JSON Schema
+# validators in other languages enforce the same boundary.
+_PYPERF_WHITESPACE = (
+    r"\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000"
+)
+_PYPERF_INVALID_NAME = rf"[\u0000\r\n]|^[{_PYPERF_WHITESPACE}]|[{_PYPERF_WHITESPACE}]$"
 
 
 class PyperfCaptureArguments(StrictModel):
@@ -546,11 +569,18 @@ class PyperfCaptureArguments(StrictModel):
     )
     name: str = Field(
         default="command",
-        description="Benchmark name recorded in the pyperf suite.",
+        description="Single-line benchmark name, without leading or trailing whitespace.",
         min_length=1,
         max_length=120,
-        pattern=r"^[^\x00]*$",
+        json_schema_extra={"not": {"pattern": _PYPERF_INVALID_NAME}},
     )
+
+    @field_validator("name")
+    @classmethod
+    def native_benchmark_name(cls, value: str) -> str:
+        if re.search(_PYPERF_INVALID_NAME, value):
+            raise ValueError("pyperf benchmark names must be single-line and trim-stable")
+        return value
 
 
 class PySpyCaptureArguments(StrictModel):
@@ -721,7 +751,8 @@ class TorchBenchmarkRuntimeArguments(StrictModel):
         default=1, description="PyTorch intra-op threads used by the benchmark.", ge=1, le=256
     )
     cuda_event_timing: bool = Field(
-        default=False, description="Also record a separate synchronized CUDA-event series."
+        default=False,
+        description="Also record a synchronized device-event series using CUDA or ROCm/HIP.",
     )
 
 
@@ -905,16 +936,10 @@ class ExperimentCase(StrictModel):
         description="Case-specific executable and arguments; omit to inherit target.argv.",
         max_length=256,
     )
-    environment: dict[str, str] = Field(
+    environment: _CaptureEnvironment = Field(
         default_factory=dict,
         description="Case variables merged over target.environment.",
-        max_length=32,
     )
-
-    @field_validator("environment")
-    @classmethod
-    def valid_environment(cls, value: dict[str, str]) -> dict[str, str]:
-        return _valid_environment(value)
 
 
 class ExperimentDesign(StrictModel):
@@ -977,18 +1002,6 @@ class ExperimentDesign(StrictModel):
         if len(names) != len(set(names)):
             raise ValueError("experiment case names must be unique")
         return self
-
-
-def _valid_environment(value: dict[str, str]) -> dict[str, str]:
-    if any(
-        not is_valid_environment_entry(key, item) or len(key) > 256 or len(item) > 8192
-        for key, item in value.items()
-    ):
-        raise ValueError("environment overrides must be bounded names and values")
-    blocked = blocked_environment_override(value)
-    if blocked is not None:
-        raise ValueError("an environment override name is blocked by policy")
-    return value
 
 
 class InputIdentity(StrictModel):

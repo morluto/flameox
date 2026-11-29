@@ -8,6 +8,7 @@ from typing import cast
 
 from flameox.runtime_contracts import (
     CAPTURE_PROVIDER_CONTRACTS,
+    MAX_CAPTURE_ENVIRONMENT_ENTRIES,
     MAX_INPUTS,
     OPERATION_BY_NAME,
     CaptureArguments,
@@ -27,6 +28,7 @@ class CapturePlan:
     capture_arguments: CaptureArguments
     limits: RequestLimits
     sequence: tuple[tuple[int, int, ExperimentCase], ...]
+    case_environments: dict[str, dict[str, str]]
 
 
 def capture_sequence(
@@ -111,6 +113,18 @@ def plan_capture(
     spec.validate_source_count(source_count, formats=output_formats)
     if experiment is not None and not spec.supports_experiments:
         raise RuntimeFailure("INVALID_INPUT", f"{operation} does not support capture experiments.")
+    case_environments = {
+        case.name: target.environment | case.environment for _, _, case in sequence
+    }
+    if any(
+        len(environment) > MAX_CAPTURE_ENVIRONMENT_ENTRIES
+        for environment in case_environments.values()
+    ):
+        raise RuntimeFailure(
+            "INVALID_INPUT",
+            "merged capture environment must contain at most "
+            f"{MAX_CAPTURE_ENVIRONMENT_ENTRIES} entries",
+        )
     return CapturePlan(
         target=target.model_copy(
             update={"analysis_arguments": analysis_arguments.model_dump(mode="json")}
@@ -118,4 +132,5 @@ def plan_capture(
         capture_arguments=capture_arguments,
         limits=selected_limits,
         sequence=sequence,
+        case_environments=case_environments,
     )
