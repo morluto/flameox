@@ -100,6 +100,7 @@ def _prepare_json_message(document: object, descriptor: Any) -> None:
 class SpanDiagnostics:
     identities: set[tuple[str, str]] = field(default_factory=set)
     messages: set[str] = field(default_factory=set)
+    spans_without_valid_interval: int = 0
 
     def warn(self, message: str) -> None:
         # Reserve room for a summary and projection-wide limitations in the worker response.
@@ -177,6 +178,10 @@ def inventory_rows(
                 end = int(span.end_time_unix_nano)
                 duration = span_duration(start, end)
                 if start_ns is not None and end_ns is not None:
+                    if duration is None:
+                        diagnostics.spans_without_valid_interval += 1
+                        source_ordinal += 1
+                        continue
                     instant_at_start = duration == 0 and start == start_ns
                     if start >= end_ns or (end <= start_ns and not instant_at_start):
                         source_ordinal += 1

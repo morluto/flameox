@@ -846,6 +846,10 @@ class AnalysisRuntime:
         self, operation: str, sources: Sequence[NativeSource]
     ) -> dict[str, str]:
         identity = {"flameox": __version__}
+        if operation == "inspect_trace_window" and any(
+            source.format == "otlp" for source in sources
+        ):
+            identity["otlp_window"] = "valid-interval-v1"
         if operation in NSYS_OPERATIONS and any(
             source.format in {"nsys-parquet", "nsys-rep"} for source in sources
         ):
