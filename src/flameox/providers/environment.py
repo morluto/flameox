@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import importlib.metadata
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Literal
 
 from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 from flameox import __version__
 from flameox.providers.availability import (
@@ -33,6 +35,21 @@ class ExternalRequirement:
     guidance: str
 
 
+class ProviderActivation(StrEnum):
+    READY = "ready"
+    RESTART_REQUIRED = "restart_required"
+    UNKNOWN = "unknown"
+    NOT_APPLICABLE = "not_applicable"
+
+    @property
+    def reconnect_necessity(self) -> Literal["required", "conditional"] | None:
+        if self is ProviderActivation.RESTART_REQUIRED:
+            return "required"
+        if self is ProviderActivation.UNKNOWN:
+            return "conditional"
+        return None
+
+
 @dataclass(frozen=True, slots=True)
 class ProviderPreparation:
     requested_providers: list[str]
@@ -41,7 +58,7 @@ class ProviderPreparation:
     preparation_command: list[str]
     launcher_command: str
     launcher_args: list[str]
-    activation_status: Literal["ready", "restart_required", "unknown", "not_applicable"] = "unknown"
+    activation_status: ProviderActivation
 
     @property
     def preparation_status(self) -> Literal["prepared", "not_applicable"]:
@@ -49,12 +66,8 @@ class ProviderPreparation:
 
     @property
     def restart_required(self) -> bool | None:
-        if not self.prepared_managed_providers or self.activation_status in {
-            "ready",
-            "not_applicable",
-        }:
-            return False
-        return True if self.activation_status == "restart_required" else None
+        necessity = self.activation_status.reconnect_necessity
+        return None if necessity == "conditional" else necessity == "required"
 
     @property
     def workload_requirements(self) -> list[ExternalRequirement]:
@@ -65,13 +78,19 @@ class ProviderPreparation:
         ]
 
 
-def active_provider_status(providers: list[str]) -> Literal["ready", "restart_required", "unknown"]:
+def active_provider_status(providers: list[str]) -> ProviderActivation:
     """Compare the active distribution against the complete requested release contract."""
     try:
         distribution = importlib.metadata.distribution("flameox")
         if distribution.version != __version__:
-            return "unknown"
+            return ProviderActivation.UNKNOWN
         extras = {MANAGED_PROVIDER_EXTRAS[item] for item in providers}
+        advertised = {
+            canonicalize_name(name)
+            for name in distribution.metadata.get_all("Provides-Extra") or []
+        }
+        if not extras.issubset(advertised):
+            return ProviderActivation.UNKNOWN
         requirements = [Requirement(item) for item in distribution.requires or []]
         for requirement in requirements:
             if requirement.marker is not None and not any(
@@ -81,12 +100,12 @@ def active_provider_status(providers: list[str]) -> Literal["ready", "restart_re
             try:
                 version = importlib.metadata.version(requirement.name)
             except importlib.metadata.PackageNotFoundError:
-                return "restart_required"
+                return ProviderActivation.RESTART_REQUIRED
             if not requirement.specifier.contains(version, prereleases=True):
-                return "restart_required"
-        return "ready" if requirements else "unknown"
+                return ProviderActivation.RESTART_REQUIRED
+        return ProviderActivation.READY if requirements else ProviderActivation.UNKNOWN
     except (importlib.metadata.PackageNotFoundError, ValueError):
-        return "unknown"
+        return ProviderActivation.UNKNOWN
 
 
 def _validate_providers(providers: list[str]) -> None:

@@ -8,6 +8,7 @@ from pydantic import Field, GetJsonSchemaHandler, JsonValue, RootModel, field_va
 from pydantic.json_schema import JsonSchemaValue
 
 from flameox.evidence_models import CaptureExecution
+from flameox.providers.environment import ProviderActivation
 from flameox.runtime_contracts import (
     LOWERCASE_SHA256_PATTERN,
     OPERATION_BY_NAME,
@@ -164,7 +165,7 @@ class PreparationEnvelope(StrictModel):
     preparation: PreparationStatusEnvelope
     launcher: LauncherEnvelope
     next_action: ReconnectAction | None
-    activation_status: Literal["ready", "restart_required", "unknown", "not_applicable"]
+    activation_status: ProviderActivation
     workload_requirements: list[ExternalRequirementEnvelope]
 
 
