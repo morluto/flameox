@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import base64
 import csv
 import hashlib
-import json
 import os
 import secrets
 import shutil
@@ -48,6 +46,7 @@ from flameox.execution import (
 )
 from flameox.experiments import capture_sequence, experiment_blocks
 from flameox.filesystem import open_binary
+from flameox.pagination import analysis_continuation, analysis_offset
 from flameox.paths import default_data_directory
 from flameox.process_models import ProcessResult, process_exit_code, process_returncode
 from flameox.providers.aiperf import AIPerfProvider
@@ -569,7 +568,7 @@ class AnalysisRuntime:
             "projection_implementation": self._projection_runtime_identity(operation, resolved),
         }
         default_offset = validated.offset if isinstance(validated, PreviewArguments) else 0
-        offset = self._decode_continuation(continuation, identity, default_offset)
+        offset = analysis_offset(continuation, identity, default_offset)
         analysis_request = {**identity, "offset": offset}
         replay_sources = [
             requested.model_dump(mode="json", exclude_none=True)
@@ -693,7 +692,7 @@ class AnalysisRuntime:
         }
         if not complete:
             if continuation_available:
-                result["continuation"] = self._encode_continuation(identity, offset + len(rows))
+                result["continuation"] = analysis_continuation(identity, offset + len(rows))
             result["truncation"] = {
                 "reason": truncation_reason,
                 "next_offset": offset + len(rows),
@@ -2963,50 +2962,6 @@ class AnalysisRuntime:
             "succeeded_count": succeeded,
             "failed_count": failed,
         }
-
-    def _encode_continuation(self, identity: Mapping[str, Any], offset: int) -> str:
-        payload = {
-            "request": self._continuation_digest(identity),
-            "offset": offset,
-        }
-        checksum = hashlib.sha256(canonical_bytes(payload)).hexdigest()
-        return (
-            base64.urlsafe_b64encode(canonical_bytes({"checksum": checksum, "payload": payload}))
-            .decode()
-            .rstrip("=")
-        )
-
-    def _decode_continuation(
-        self, token: str | None, identity: Mapping[str, Any], default: int
-    ) -> int:
-        if token is None:
-            return default
-        try:
-            value = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))
-            payload = value["payload"]
-            expected = hashlib.sha256(canonical_bytes(payload)).hexdigest()
-            if not secrets.compare_digest(value["checksum"], expected) or payload[
-                "request"
-            ] != self._continuation_digest(identity):
-                raise ValueError
-            offset = payload["offset"]
-            if type(offset) is not int or offset < 0:
-                raise ValueError
-            return offset
-        except (ValueError, TypeError, KeyError, RecursionError) as exc:
-            raise RuntimeFailure(
-                "INVALID_INPUT", "Continuation does not match this request and its inputs"
-            ) from exc
-
-    @staticmethod
-    def _continuation_digest(identity: Mapping[str, Any]) -> str:
-        semantic = dict(identity)
-        if "inputs" in semantic:
-            semantic["inputs"] = [
-                {key: value for key, value in item.items() if key not in {"path", "role"}}
-                for item in semantic["inputs"]
-            ]
-        return hashlib.sha256(canonical_bytes(semantic)).hexdigest()
 
     @staticmethod
     def _resolve_capture_cwd(value: str) -> Path:

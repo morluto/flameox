@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import errno
 import hashlib
 import json
@@ -34,6 +33,7 @@ from flameox.evidence_models import (
 )
 from flameox.evidence_query import EvidenceQueryFilters
 from flameox.filesystem import BoundedFileSystem
+from flameox.pagination import decode_page_token, encode_page_token, page_offset
 from flameox.runtime_contracts import LOWERCASE_SHA256_PATTERN, RuntimeFailure
 from flameox.runtime_errors import DomainError
 from flameox.source_files import (
@@ -672,7 +672,9 @@ class EvidenceRepository:
                 break
             matches.append(self._summary(manifest))
         continuation = (
-            self._encode_cursor(inventory_digest, query_digest, next_offset)
+            encode_page_token(
+                {"inventory": inventory_digest, "query": query_digest, "offset": next_offset}
+            )
             if next_offset is not None
             else None
         )
@@ -928,29 +930,18 @@ class EvidenceRepository:
         }
 
     @staticmethod
-    def _encode_cursor(inventory_digest: str, query_digest: str, offset: int) -> str:
-        value = canonical_bytes(
-            {"inventory": inventory_digest, "query": query_digest, "offset": offset}
-        )
-        return base64.urlsafe_b64encode(value).decode().rstrip("=")
-
-    @staticmethod
     def _decode_cursor(cursor: str | None, inventory_digest: str, query_digest: str) -> int:
         if cursor is None:
             return 0
         try:
-            padding = "=" * (-len(cursor) % 4)
-            value = json.loads(base64.urlsafe_b64decode(cursor + padding))
+            value = decode_page_token(cursor)
             if value["inventory"] != inventory_digest:
                 raise RepositoryError("INVALID_INPUT", "Repository query continuation is stale.")
             if value["query"] != query_digest:
                 raise RepositoryError(
                     "INVALID_INPUT", "Repository query continuation does not match its filters."
                 )
-            offset = value["offset"]
-            if type(offset) is not int or offset < 0:
-                raise ValueError
-            return offset
+            return page_offset(value["offset"])
         except RepositoryError:
             raise
         except (ValueError, TypeError, KeyError, RecursionError) as exc:
