@@ -32,9 +32,11 @@ def iter_preview_rows(path: Path, format_name: str) -> Iterator[dict[str, Any]]:
                 if None in row or any(value is None for value in row.values()):
                     raise ValueError("CSV row does not match its headers")
                 yield dict(row)
-    elif format_name == "jsonl":
+    elif format_name in {"jsonl", "pytest", "observations"}:
         with open_text(path, encoding="utf-8") as stream:
             for line in stream:
+                if format_name != "jsonl" and not line.strip():
+                    continue
                 value = json.loads(line)
                 yield value if isinstance(value, dict) else {"value": value}
     elif format_name in {
@@ -43,8 +45,6 @@ def iter_preview_rows(path: Path, format_name: str) -> Iterator[dict[str, Any]]:
         "pyperf",
         "nvbench",
         "kernel-validation",
-        "observations",
-        "pytest",
         "coverage",
     }:
         yield from iter_json_rows(path)
