@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+import signal
 import subprocess
 import sys
 from contextlib import ExitStack, closing
@@ -434,6 +435,87 @@ def test_benchmark_publication_waits_for_a_paused_writer(tmp_path: Path) -> None
                 writer.join()
     names = [item["name"] for item in json.loads(output.read_bytes())["benchmarks"]]
     assert names == ["first", "second"]
+
+
+@pytest.mark.process
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires POSIX fork")
+@pytest.mark.parametrize("parent_exits", [False, True], ids=["commits", "exits"])
+@settings(max_examples=4, deadline=None)
+@given(sample=st.integers(0, 1024))
+def test_forked_benchmark_writer_can_publish_after_its_parent_releases_the_lock(
+    parent_exits: bool, sample: int
+) -> None:
+    script = """
+import os
+import sys
+import threading
+from pathlib import Path
+
+from flameox import sdk
+from flameox.benchmark_samples import BenchmarkSeries
+
+output = Path(sys.argv[1])
+parent_exits = sys.argv[2] == 'True'
+sample = int(sys.argv[3])
+
+def append(name, value):
+    sdk._append_torch_benchmark_document(
+        output,
+        producer_version='fixture',
+        benchmarks=(BenchmarkSeries(
+            name=name, unit='ns', measurement_clock='host_monotonic',
+            synchronization='not_required', samples=(value,),
+        ),),
+    )
+
+append('existing', sample)
+commit = sdk.atomic_write_json
+paused, release = threading.Event(), threading.Event()
+def hold_parent(path, document):
+    paused.set()
+    assert release.wait(10)
+    commit(path, document)
+sdk.atomic_write_json = hold_parent
+
+writer = threading.Thread(target=append, args=('parent', sample + 1))
+writer.start()
+assert paused.wait(10)
+child = os.fork()
+if child == 0:
+    sdk.atomic_write_json = commit
+    append('child', sample + 2)
+    os._exit(0)
+if parent_exits:
+    os._exit(0)
+release.set()
+writer.join(10)
+assert not writer.is_alive()
+_, status = os.waitpid(child, 0)
+assert os.waitstatus_to_exitcode(status) == 0
+"""
+    with TemporaryDirectory() as directory:
+        output = Path(directory) / "samples.json"
+        with subprocess.Popen(
+            [sys.executable, "-c", script, str(output), str(parent_exits), str(sample)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        ) as workload:
+            try:
+                _, stderr = workload.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(workload.pid, signal.SIGKILL)
+                _, stderr = workload.communicate()
+                pytest.fail(f"Benchmark publisher stalled after fork. Child output: {stderr}")
+        assert workload.returncode == 0, stderr
+        records = json.loads(output.read_bytes())["benchmarks"]
+        expected = [
+            ("existing", [sample]),
+            *([] if parent_exits else [("parent", [sample + 1])]),
+            ("child", [sample + 2]),
+        ]
+        assert [(series["name"], series["samples"]) for series in records] == expected
 
 
 @pytest.mark.optional
