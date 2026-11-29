@@ -17,6 +17,10 @@ _MAX_LIVE_NAME_CHARS = 1_048_576
 type JsonLocation = tuple[str | None, ...]
 
 
+class DuplicateJsonKeyError(ValueError):
+    """Raised when one JSON object declares the same member name twice."""
+
+
 def checked_json_events(stream: BinaryIO) -> Iterator[tuple[str, Any]]:
     # An object can be scanned without producing a row. Bound the names held
     # across all still-open objects, releasing its entire budget on end_map.
@@ -29,7 +33,7 @@ def checked_json_events(stream: BinaryIO) -> Iterator[tuple[str, Any]]:
         elif event == "map_key":
             names = objects[-1][0]
             if value in names:
-                raise ValueError("Duplicate JSON object key")
+                raise DuplicateJsonKeyError("Duplicate JSON object key")
             live_entries += 1
             live_chars += len(value)
             names.add(value)
