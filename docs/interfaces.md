@@ -274,8 +274,9 @@ cyclic paths and malformed preview artifacts produce typed failures. `--format` 
 path inputs; combining it with `--evidence` is rejected because preserved sources retain their format.
 
 Requests may lower analysis row limits, decoder timeout and RSS limits, process-output limits, and
-durable-provenance limits. Durable provenance includes captured argv and execution metadata.
-Requests cannot raise server limits.
+durable-provenance limits. Before starting a workload, capture budgets for the terminal receipt
+of each scheduled execution, including its command, console metadata, and any semantic oracle.
+Diagnostic text uses the remaining space. Requests cannot raise server limits.
 
 `query_evidence` returns 1-200 manifests per page. Its cursor is bound to both the immutable
 inventory snapshot and the original filters; callers resume by repeating those filters unchanged.
