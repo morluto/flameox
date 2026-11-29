@@ -54,7 +54,11 @@ measurement unavailable. A scan that encounters an extra regular file reports th
 file-count ceiling. A byte-limit termination retains the triggering growth sample. Read failures
 prevent admission when session scratch usage cannot be established.
 Enforcement is sampled, not an atomic filesystem snapshot or strict disk
-quota. RSS remains unavailable when the process exits without a sample.
+quota. When a process exits before its RSS can be read, the broker keeps the other readings
+from that sample. A permission failure during enumeration or measurement marks `peak_rss_bytes`
+in `unavailable_metrics`. The reported peak then covers the readable processes and can still
+trigger the memory budget. Without any RSS reading, the peak and backend are null on both
+successful and policy-terminated runs.
 
 Synchronous adapters running in an AnyIO worker thread return broker execution to the
 originating request's event loop and cancellation scope. They do not create a second event loop

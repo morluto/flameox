@@ -976,9 +976,7 @@ class SubprocessBroker:
                     await asyncio.wait_for(stop.wait(), timeout=interval)
             return None
         minimum_free: int | None = None
-        peak_rss = 0
-        free_sampled = False
-        rss_sampled = False
+        peak_rss: int | None = None
         unavailable: set[str] = set()
         # Check persistent output even if the child exits before the first sample,
         # and once more when the stop notification arrives between samples.
@@ -990,14 +988,14 @@ class SubprocessBroker:
                 unavailable.add("minimum_free_bytes")
                 free = None
             else:
-                free_sampled = True
                 minimum_free = free if minimum_free is None else min(minimum_free, cast(int, free))
-            rss = self._tree_rss(process.pid) if process.returncode is None else None
-            if rss is not None:
-                rss_sampled = True
-                peak_rss = max(peak_rss, rss)
-            elif process.returncode is None:
-                unavailable.add("peak_rss_bytes")
+            rss = None
+            if process.returncode is None:
+                rss, access_denied = self._tree_rss(process.pid)
+                if access_denied:
+                    unavailable.add("peak_rss_bytes")
+                if rss is not None:
+                    peak_rss = rss if peak_rss is None else max(peak_rss, rss)
             cause: ResourcePolicyCancellationCause | None = None
             triggering_growth = None
             if free is not None and free < policy.minimum_free_bytes:
@@ -1036,10 +1034,6 @@ class SubprocessBroker:
                 break
             with suppress(TimeoutError):
                 await asyncio.wait_for(stop.wait(), timeout=interval)
-        if not free_sampled:
-            unavailable.add("minimum_free_bytes")
-        if not rss_sampled or peak_rss == 0:
-            unavailable.add("peak_rss_bytes")
         return self._resource_summary(
             policy,
             initial_sizes=initial_sizes,
@@ -1051,17 +1045,29 @@ class SubprocessBroker:
         )
 
     @staticmethod
-    def _tree_rss(pid: int) -> int | None:
+    def _tree_rss(pid: int) -> tuple[int | None, bool]:
+        """Return observed bytes and whether a permissions failure hid part of this sample."""
+        processes: list[psutil.Process] = []
+        access_denied = False
         try:
             parent = psutil.Process(pid)
-            processes = (parent, *parent.children(recursive=True))
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            return None
-        rss = 0
+            processes.append(parent)
+            processes.extend(parent.children(recursive=True))
+        except psutil.NoSuchProcess:
+            return None, False
+        except psutil.AccessDenied:
+            access_denied = True
+        rss: int | None = None
         for observed in processes:
-            with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
-                rss += observed.memory_info().rss
-        return rss
+            try:
+                measured = observed.memory_info().rss
+            except psutil.NoSuchProcess:
+                continue
+            except psutil.AccessDenied:
+                access_denied = True
+            else:
+                rss = (rss or 0) + measured
+        return rss, access_denied
 
     def _writable_growth(
         self,
@@ -1088,7 +1094,7 @@ class SubprocessBroker:
         initial_sizes: dict[str, int | TreeScanFailure],
         initial_staging: int | TreeScanFailure | None,
         minimum_free: int | None,
-        peak_rss: int,
+        peak_rss: int | None,
         unavailable: set[str],
         termination: ResourcePolicyCancellationCause | None,
         triggering_growth: int | None = None,
@@ -1112,13 +1118,17 @@ class SubprocessBroker:
                 unavailable.add("staging_growth_bytes")
             else:
                 staging_growth = max(0, final_staging - initial_staging)
+        if peak_rss is None:
+            unavailable.add("peak_rss_bytes")
+        if minimum_free is None:
+            unavailable.add("minimum_free_bytes")
         return RuntimeResourceSummary(
             sampling_interval_ms=policy.sampling_interval_ms,
             minimum_free_bytes=minimum_free,
             staging_growth_bytes=staging_growth,
             writable_root_growth_bytes=growth,
-            peak_rss_bytes=peak_rss or None,
-            peak_rss_backend=("psutil_recursive_polling" if peak_rss else None),
+            peak_rss_bytes=peak_rss,
+            peak_rss_backend=("psutil_recursive_polling" if peak_rss is not None else None),
             unavailable_metrics=tuple(sorted(unavailable)),
             policy_termination=termination,
             observed_file_limit=policy.max_observed_files
