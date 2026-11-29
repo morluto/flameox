@@ -46,7 +46,7 @@ from flameox.process_models import (
     process_termination_from_returncode,
 )
 from flameox.runtime_errors import DomainError, ErrorCode
-from flameox.scratch_usage import bounded_tree_size
+from flameox.scratch_usage import TreeScanFailure, bounded_tree_size
 
 INSTALLER_ENVIRONMENT_ALLOWLIST = (
     "PATH",
@@ -284,6 +284,15 @@ class ProcessCancelledError(asyncio.CancelledError):
         self.stderr = stderr
         self.output_sink = output_sink
         self.diagnostic_output = diagnostic_output
+
+
+_RESOURCE_FAILURE_MESSAGES = {
+    ProcessCancellationCause.WRITABLE_SCAN_UNAVAILABLE: "Could not measure the writable roots.",
+    ProcessCancellationCause.WRITABLE_FILE_LIMIT_EXCEEDED: "Writable root exceeded its file limit.",
+    ProcessCancellationCause.STORAGE_RESERVE_EXCEEDED: "Free space fell below the storage reserve.",
+    ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED: "Runtime writable-byte policy was exceeded.",
+    ProcessCancellationCause.MEMORY_LIMIT_EXCEEDED: "Process tree exceeded the memory budget.",
+}
 
 
 class _ResourcePolicyExceeded(Exception):
@@ -595,16 +604,12 @@ class SubprocessBroker:
             elif isinstance(exc, _ResourcePolicyExceeded):
                 cause = exc.cause
                 resources = exc.summary
-                code = ErrorCode.LIMIT_EXCEEDED
-                message = (
-                    "Runtime writable-byte policy was exceeded."
-                    if cause
-                    in {
-                        ProcessCancellationCause.STORAGE_RESERVE_EXCEEDED,
-                        ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED,
-                    }
-                    else "Process tree exceeded the configured memory budget."
+                code = (
+                    ErrorCode.EXECUTION_FAILURE
+                    if cause is ProcessCancellationCause.WRITABLE_SCAN_UNAVAILABLE
+                    else ErrorCode.LIMIT_EXCEEDED
                 )
+                message = _RESOURCE_FAILURE_MESSAGES[cause]
             elif isinstance(exc, OutputSinkFailure):
                 cause = ProcessCancellationCause.IO_FAILURE
                 code = ErrorCode.EXECUTION_FAILURE
@@ -960,8 +965,8 @@ class SubprocessBroker:
         policy: ResourcePolicy | None,
         tracked_descendants: dict[int, float | None],
         stop: asyncio.Event,
-        initial_sizes: dict[str, int | None],
-        initial_staging: int | None,
+        initial_sizes: dict[str, int | TreeScanFailure],
+        initial_staging: int | TreeScanFailure | None,
     ) -> RuntimeResourceSummary | None:
         interval = 0.1 if policy is None else policy.sampling_interval_ms / 1_000
         if policy is None:
@@ -987,79 +992,46 @@ class SubprocessBroker:
             else:
                 free_sampled = True
                 minimum_free = free if minimum_free is None else min(minimum_free, cast(int, free))
-            rss = 0
-            if process.returncode is None:
-                try:
-                    parent = psutil.Process(process.pid)
-                    processes = (parent, *parent.children(recursive=True))
-                    for observed in processes:
-                        try:
-                            rss += observed.memory_info().rss
-                        except (psutil.NoSuchProcess, psutil.AccessDenied):
-                            continue
-                    rss_sampled = True
-                    peak_rss = max(peak_rss, rss)
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    unavailable.add("peak_rss_bytes")
+            rss = self._tree_rss(process.pid) if process.returncode is None else None
+            if rss is not None:
+                rss_sampled = True
+                peak_rss = max(peak_rss, rss)
+            elif process.returncode is None:
+                unavailable.add("peak_rss_bytes")
+            cause: ResourcePolicyCancellationCause | None = None
+            triggering_growth = None
             if free is not None and free < policy.minimum_free_bytes:
-                summary = self._resource_summary(
-                    policy,
-                    initial_sizes=initial_sizes,
-                    initial_staging=initial_staging,
-                    minimum_free=minimum_free,
-                    peak_rss=peak_rss,
-                    unavailable=unavailable,
-                    termination=ProcessCancellationCause.STORAGE_RESERVE_EXCEEDED,
-                )
-                raise _ResourcePolicyExceeded(
-                    summary,
-                    ProcessCancellationCause.STORAGE_RESERVE_EXCEEDED,
-                )
-            if policy.maximum_rss_bytes is not None and rss > policy.maximum_rss_bytes:
-                summary = self._resource_summary(
-                    policy,
-                    initial_sizes=initial_sizes,
-                    initial_staging=initial_staging,
-                    minimum_free=minimum_free,
-                    peak_rss=peak_rss,
-                    unavailable=unavailable,
-                    termination=ProcessCancellationCause.MEMORY_LIMIT_EXCEEDED,
-                )
-                raise _ResourcePolicyExceeded(
-                    summary,
-                    ProcessCancellationCause.MEMORY_LIMIT_EXCEEDED,
-                )
-            if policy.maximum_writable_growth_bytes is not None:
+                cause = ProcessCancellationCause.STORAGE_RESERVE_EXCEEDED
+            elif (
+                rss is not None
+                and policy.maximum_rss_bytes is not None
+                and rss > policy.maximum_rss_bytes
+            ):
+                cause = ProcessCancellationCause.MEMORY_LIMIT_EXCEEDED
+            elif policy.maximum_writable_growth_bytes is not None:
                 growth = self._writable_growth(policy, initial_sizes)
-                if growth is None:
+                if isinstance(growth, TreeScanFailure):
                     unavailable.add("writable_root_growth_bytes")
-                    summary = self._resource_summary(
-                        policy,
-                        initial_sizes=initial_sizes,
-                        initial_staging=initial_staging,
-                        minimum_free=minimum_free,
-                        peak_rss=peak_rss,
-                        unavailable=unavailable,
-                        termination=ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED,
-                    )
-                    raise _ResourcePolicyExceeded(
-                        summary,
-                        ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED,
+                    cause = (
+                        ProcessCancellationCause.WRITABLE_FILE_LIMIT_EXCEEDED
+                        if growth is TreeScanFailure.FILE_LIMIT
+                        else ProcessCancellationCause.WRITABLE_SCAN_UNAVAILABLE
                     )
                 elif growth > policy.maximum_writable_growth_bytes:
-                    summary = self._resource_summary(
-                        policy,
-                        initial_sizes=initial_sizes,
-                        initial_staging=initial_staging,
-                        minimum_free=minimum_free,
-                        peak_rss=peak_rss,
-                        unavailable=unavailable,
-                        termination=ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED,
-                    )
-                    raise _ResourcePolicyExceeded(
-                        summary,
-                        ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED,
-                    )
+                    cause = ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED
+                    triggering_growth = growth
+            if cause is not None:
+                summary = self._resource_summary(
+                    policy,
+                    initial_sizes=initial_sizes,
+                    initial_staging=initial_staging,
+                    minimum_free=minimum_free,
+                    peak_rss=peak_rss,
+                    unavailable=unavailable,
+                    termination=cause,
+                    triggering_growth=triggering_growth,
+                )
+                raise _ResourcePolicyExceeded(summary, cause)
             if process.returncode is not None or stop.is_set():
                 break
             with suppress(TimeoutError):
@@ -1078,19 +1050,34 @@ class SubprocessBroker:
             termination=None,
         )
 
+    @staticmethod
+    def _tree_rss(pid: int) -> int | None:
+        try:
+            parent = psutil.Process(pid)
+            processes = (parent, *parent.children(recursive=True))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            return None
+        rss = 0
+        for observed in processes:
+            with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                rss += observed.memory_info().rss
+        return rss
+
     def _writable_growth(
         self,
         policy: ResourcePolicy,
-        initial_sizes: dict[str, int | None],
-    ) -> int | None:
+        initial_sizes: dict[str, int | TreeScanFailure],
+    ) -> int | TreeScanFailure:
         growth = 0
         for root in set(policy.writable_roots):
             if any(parent in policy.writable_roots for parent in root.parents):
                 continue
             initial = initial_sizes[str(root)]
             current = bounded_tree_size(root, max_files=policy.max_observed_files)
-            if initial is None or current is None:
-                return None
+            if isinstance(initial, TreeScanFailure):
+                return initial
+            if isinstance(current, TreeScanFailure):
+                return current
             growth += max(0, current - initial)
         return growth
 
@@ -1098,18 +1085,19 @@ class SubprocessBroker:
         self,
         policy: ResourcePolicy,
         *,
-        initial_sizes: dict[str, int | None],
-        initial_staging: int | None,
+        initial_sizes: dict[str, int | TreeScanFailure],
+        initial_staging: int | TreeScanFailure | None,
         minimum_free: int | None,
         peak_rss: int,
         unavailable: set[str],
         termination: ResourcePolicyCancellationCause | None,
+        triggering_growth: int | None = None,
     ) -> RuntimeResourceSummary:
         growth: dict[str, int] = {}
         for root in policy.writable_roots:
             initial = initial_sizes[str(root)]
             final = bounded_tree_size(root, max_files=policy.max_observed_files)
-            if initial is None or final is None:
+            if not isinstance(initial, int) or not isinstance(final, int):
                 unavailable.add(f"writable_root_growth:{root}")
             else:
                 growth[str(root)] = max(0, final - initial)
@@ -1120,7 +1108,7 @@ class SubprocessBroker:
                 max_files=policy.max_observed_files,
                 exclude=policy.writable_roots,
             )
-            if initial_staging is None or final_staging is None:
+            if not isinstance(initial_staging, int) or not isinstance(final_staging, int):
                 unavailable.add("staging_growth_bytes")
             else:
                 staging_growth = max(0, final_staging - initial_staging)
@@ -1133,6 +1121,10 @@ class SubprocessBroker:
             peak_rss_backend=("psutil_recursive_polling" if peak_rss else None),
             unavailable_metrics=tuple(sorted(unavailable)),
             policy_termination=termination,
+            observed_file_limit=policy.max_observed_files
+            if termination is ProcessCancellationCause.WRITABLE_FILE_LIMIT_EXCEEDED
+            else None,
+            triggering_writable_growth_bytes=triggering_growth,
         )
 
     async def _terminate(
