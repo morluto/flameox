@@ -223,13 +223,12 @@ class ReliabilityProvider:
             event_name = event["event"]
             if event_name == "test_collected":
                 collected.add(event["nodeid"])
-            elif event_name == "test_phase":
+            elif event_name in ("test_phase", "subtest"):
                 identity = (event.get("worker_id"), event["nodeid"])
                 phase, outcome = event["phase"], event["outcome"]
-                if identity in executions:
-                    executions[identity].observe(phase, outcome)
-                else:
-                    executions[identity] = TestAttempts(index, phase, outcome)
+                if identity not in executions:
+                    executions[identity] = TestAttempts(index)
+                executions[identity].observe(phase, outcome, subtest=event_name == "subtest")
             elif event_name == "collection_error":
                 collection_errors.append(
                     {
@@ -373,12 +372,17 @@ class ReliabilityProvider:
             kind = event.get("event")
             if not isinstance(kind, str):
                 raise ProviderFailure("DECODE_FAILURE", "Pytest event name must be text")
-            if kind in ("test_collected", "collection_error", "test_phase"):
+            if kind in ("test_collected", "collection_error", "test_phase", "subtest"):
                 worker = event.get("worker_id")
                 if not isinstance(event.get("nodeid"), str) or (
                     worker is not None and not isinstance(worker, str)
                 ):
                     raise ProviderFailure("DECODE_FAILURE", "Pytest report identity is invalid")
+            if kind == "subtest" and (
+                event.get("phase") != "call"
+                or event.get("outcome") not in ("passed", "failed", "skipped")
+            ):
+                raise ProviderFailure("DECODE_FAILURE", "Pytest subtest report is invalid")
             if kind == "test_phase" and (
                 event.get("phase") not in TestAttempts.phase_order
                 or event.get("outcome") not in ("passed", "failed", "skipped", "rerun")

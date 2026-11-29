@@ -275,6 +275,10 @@ def test_pytest_capture_produces_analyzable_session_evidence(tmp_path: Path) -> 
         "def test_skips():\n"
         "    import pytest\n"
         "    pytest.skip('bounded example')\n"
+        "def test_subcases(subtests):\n"
+        "    for value in (0, 1):\n"
+        "        with subtests.test(value=value):\n"
+        "            assert value > 0\n"
     )
 
     async def exercise() -> dict[str, Any]:
@@ -282,7 +286,7 @@ def test_pytest_capture_produces_analyzable_session_evidence(tmp_path: Path) -> 
         try:
             return await runtime.capture_and_analyze(
                 CaptureTarget(
-                    argv=[sys.executable, "-m", "pytest", "-q", str(test_file)],
+                    argv=[sys.executable, "-m", "pytest", "-p", "no:terminal", str(test_file)],
                     cwd=str(tmp_path),
                     provider_id="pytest",
                 ),
@@ -294,16 +298,19 @@ def test_pytest_capture_produces_analyzable_session_evidence(tmp_path: Path) -> 
     result = anyio.run(exercise)
     assert result["provider"] == {"id": "pytest", "version": "event-stream-v1"}
     assert result["blocks"][0]["values"] == {
-        "completion": "complete",
-        "collected": 2,
-        "executed": 2,
+        "completion": "failed",
+        "exit_status": 1,
+        "collected": 3,
+        "executed": 3,
         "unexecuted": 0,
         "passed": 1,
-        "failed": 0,
+        "failed": 1,
         "skipped": 1,
         "errored": 0,
     }
-    assert result["capture"]["executions"][0]["status"] == "succeeded"
+    assert result["capture"]["executions"][0]["status"] == "failed"
+    (failure,) = result["blocks"][1]["rows"]
+    assert failure["phase_outcomes"] == {"setup": "passed", "call": "failed", "teardown": "passed"}
     assert result["inputs"][0]["format"] == "pytest"
     assert not (tmp_path / ".flameox").exists()
 
@@ -631,6 +638,8 @@ def _analyze_pytest_events(operation: str, events: list[dict[str, Any]]) -> dict
         [
             {"event": []},
             {"event": "collection_error"},
+            {"event": "subtest", "phase": "call", "outcome": "passed"},
+            {"event": "subtest", "nodeid": "case", "phase": "setup", "outcome": "passed"},
             {"event": "test_collected", "nodeid": 7},
             {"event": "test_phase", "phase": "teardown", "outcome": "failed"},
             {"event": "test_phase", "nodeid": "case", "phase": "call"},
@@ -693,7 +702,18 @@ def test_pytest_retries_preserve_attempts_and_classify_the_terminal_attempt(
         for attempt in histories
         for phase, outcome in attempt.items()
     ]
-    result = _analyze_pytest_events("summarize_failures", events)
+    with_subtests = []
+    for event in events:
+        if event["phase"] == "call":
+            with_subtests.extend(
+                {**event, "event": "subtest", "outcome": outcome}
+                for outcome in (
+                    "passed",
+                    "failed" if event["outcome"] in ("failed", "rerun") else "skipped",
+                )
+            )
+        with_subtests.append(event)
+    result = _analyze_pytest_events("summarize_failures", with_subtests)
     metrics = result["blocks"][0]["values"]
     classification = {
         "passed": "passed",

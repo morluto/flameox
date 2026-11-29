@@ -18,6 +18,7 @@ _MAX_EVENT_BYTES = 64 * 1024
 _FIXTURE_INVOCATIONS = itertools.count(1)
 _output_path: Path | None = None
 _current_worker_id = "main"
+_subtest_report_types: tuple[type, ...] = ()
 
 
 def pytest_addoption(parser: Any) -> None:
@@ -25,7 +26,13 @@ def pytest_addoption(parser: Any) -> None:
 
 
 def pytest_configure(config: Any) -> None:
-    global _current_worker_id, _output_path
+    global _current_worker_id, _output_path, _subtest_report_types
+    plugin = config.pluginmanager.getplugin("subtests")
+    _subtest_report_types = tuple(
+        cls
+        for cls in (getattr(pytest, "SubtestReport", None), getattr(plugin, "SubTestReport", None))
+        if isinstance(cls, type)
+    )
     _output_path = Path(str(config.getoption("--flameox-output")))
     _current_worker_id = _worker_id(config)
 
@@ -165,7 +172,7 @@ def pytest_runtest_logreport(report: Any) -> None:
         return
     _write(
         {
-            "event": "test_phase",
+            "event": "subtest" if isinstance(report, _subtest_report_types) else "test_phase",
             "nodeid": _identity(report.nodeid),
             "phase": _text(report.when),
             "outcome": _text(report.outcome),
