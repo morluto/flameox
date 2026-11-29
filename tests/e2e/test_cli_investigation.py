@@ -329,10 +329,36 @@ def test_capture_preserve_restart_and_replay_native_evidence(tmp_path: Path) -> 
     digest = hashlib.sha256(native).hexdigest()
     assert (store / "artifacts" / "sha256" / digest[:2] / digest / "payload").read_bytes() == native
 
-    inventory = run_cli(store, "evidence", "query", "--operation", "preview_artifact")
-    assert [item["evidence_id"] for item in inventory["evidence"]] == [evidence_id]
-    replay = run_cli(store, "analyze", "preview_artifact", "--evidence", evidence_id)
-    assert [row["text"] for row in replay["blocks"][1]["rows"]] == ["first", "second"]
+    episode_ids = [evidence_id]
+    for _ in range(2):
+        replay = run_cli(
+            store, "analyze", "preview_artifact", "--evidence", evidence_id, "--preserve"
+        )
+        assert [row["text"] for row in replay["blocks"][1]["rows"]] == ["first", "second"]
+        episode_ids.append(replay["preserved"]["evidence_id"])
+
+    argv = [
+        "evidence",
+        "query",
+        "--operation",
+        "preview_artifact",
+        "--provider",
+        captured["provider"]["id"],
+        "--input-sha256",
+        digest,
+        "--limit",
+        "1",
+    ]
+    for index, expected_id in enumerate(sorted(episode_ids), 1):
+        page = run_cli(store, *argv)
+        assert [item["evidence_id"] for item in page["evidence"]] == [expected_id]
+        if index < len(episode_ids):
+            handoff = page["next_page"]
+            assert handoff["command"] == "flameox"
+            argv = handoff["argv"]
+        else:
+            assert page["continuation"] is None
+            assert page.get("next_page") is None
 
 
 def test_failed_capture_preserves_native_output_across_restart(tmp_path: Path) -> None:

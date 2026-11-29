@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -12,7 +13,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import PathSource, RuntimeFailure
+from flameox.runtime_contracts import EvidenceSource, PathSource, RuntimeFailure
 
 
 @given(
@@ -120,28 +121,67 @@ def test_streaming_json_preserves_unicode_scalars_across_read_boundaries(
             runtime.close()
 
 
+@pytest.mark.parametrize("format_name", ["json", "jsonl"])
+@settings(max_examples=16, deadline=None)
+@given(
+    coefficient=st.integers(-(2**128), 2**128),
+    exponent=st.integers(-450, 450),
+)
+@example(coefficient=9007199254740993, exponent=0)
+@example(coefficient=10000000000000001, exponent=-17)
+@example(coefficient=1, exponent=-400)
+@example(coefficient=1, exponent=400)
+@example(coefficient=1, exponent=10000000)
+@example(coefficient=125, exponent=-3)
+def test_preview_preserves_finite_json_numbers_across_storage(
+    format_name: str, coefficient: int, exponent: int
+) -> None:
+    native = f"{coefficient}e{exponent}"
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / f"native.{format_name}"
+        record = '{"value":' + native + "}"
+        artifact.write_text("[" + record + "]" if format_name == "json" else record + "\n")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
+            value = result["blocks"][1]["rows"][0]["value"]
+            assert Decimal(str(value)) == Decimal(native)
+            saved = runtime.preserve_evidence(result["analysis_id"])
+            artifact.unlink()
+            replay = runtime.analyze(
+                "preview_artifact",
+                [EvidenceSource(kind="evidence", evidence_id=saved["evidence_id"])],
+                {},
+            )
+            assert replay["blocks"] == result["blocks"]
+        finally:
+            runtime.close()
+
+
 @pytest.mark.parametrize(
-    "format_name,native,expected",
-    [
-        (format_name, native, expected)
-        for format_name in ("json", "jsonl")
+    ("format_name", "native", "expected"),
+    [("json", "NaN", None), ("jsonl", "NaN", "NaN"), ("jsonl", '"\\ud800"', None)]
+    + [(kind, str(2**53 + 42), str(2**53 + 42)) for kind in ("json", "jsonl")]
+    + [
+        (kind, native, expected)
+        for kind in ("json", "jsonl")
         for native, expected in (
-            (str(2**53 + 42), str(2**53 + 42)),
-            ("NaN", "NaN"),
-            ("1e400", "Infinity"),
+            ("125e-3", 0.125),
+            ("9007199254740993e0", "9007199254740993"),
+            ("1e999999999999999999999999999", None),
         )
-    ]
-    + [("jsonl", '"\\ud800"', None)],
+    ],
 )
 def test_preview_native_values_stay_preservable_or_fail_with_typed_error(
-    tmp_path: Path, format_name: str, native: str, expected: str | None
+    tmp_path: Path, format_name: str, native: str, expected: str | float | None
 ) -> None:
     artifact = tmp_path / f"native.{format_name}"
     document = '{"value":' + native + "}"
     artifact.write_text("[" + document + "]" if format_name == "json" else document + "\n")
     runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
     try:
-        if expected is None or (format_name == "json" and native in {"NaN", "1e400"}):
+        if expected is None:
             with pytest.raises(RuntimeFailure) as failure:
                 runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
             assert failure.value.code == "DECODE_FAILURE"

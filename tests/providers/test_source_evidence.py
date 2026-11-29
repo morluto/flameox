@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import quote
 
 import pytest
 from hypothesis import example, given, settings
@@ -72,6 +73,46 @@ def test_sarif_export_uses_explicit_source_root_and_preserves_containment(
     assert metrics["invalid_count"] == 1
     assert result["blocks"][1]["rows"][0]["relative_path"] == "work.py"
     assert not (root / "work.py").exists()
+
+
+@given(
+    name=st.text(alphabet="abcXYZ123", min_size=1, max_size=8),
+    reserved=st.sampled_from(["%", "?", "#", "%23", "%3F"]),
+    broken_escape=st.sampled_from(["%", "%a", "%0g", "%Z0", "%zz"]),
+)
+def test_sarif_decodes_escaped_path_delimiters_once_in_relative_and_file_uris(
+    name: str, reserved: str, broken_escape: str
+) -> None:
+    filename = f"{name}{reserved}.py"
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        artifact = root / "native.sarif"
+        encoded = quote(filename)
+        tails = [encoded, name + broken_escape, encoded + "?", encoded + "#"]
+        uris = [prefix + tail for prefix in ("", root.as_uri() + "/") for tail in tails]
+        run = {
+            "tool": {"driver": {"name": "scanner"}},
+            "results": [
+                {
+                    "message": {"text": uri},
+                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
+                }
+                for uri in uris
+            ],
+        }
+        artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "inspect_performance_candidates", [PathSource(path=str(artifact))], {}
+            )
+        finally:
+            runtime.close()
+    assert result["blocks"][0]["values"]["invalid_count"] == 6
+    assert [(row["result_index"], row["relative_path"]) for row in result["blocks"][1]["rows"]] == [
+        (0, filename),
+        (4, filename),
+    ]
 
 
 @pytest.mark.golden

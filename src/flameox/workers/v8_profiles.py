@@ -370,11 +370,15 @@ def _frame(call_frame: dict[str, Any]) -> _Frame:
     function = call_frame.get("functionName")
     url = call_frame.get("url")
     script_id = call_frame.get("scriptId")
+    line = _strict_int(call_frame.get("lineNumber", -1), "line number")
+    column = _strict_int(call_frame.get("columnNumber", -1), "column number")
+    if min(line, column) < -1:
+        _malformed("V8 profile coordinates must be zero-based or -1 when unavailable.")
     return _Frame(
         function=function if isinstance(function, str) and function else "(anonymous)",
         file=url if isinstance(url, str) else "",
-        line=_strict_int(call_frame.get("lineNumber", -1), "line number"),
-        column=_strict_int(call_frame.get("columnNumber", -1), "column number"),
+        line=line,
+        column=column,
         script_id=(
             str(script_id)
             if isinstance(script_id, (str, int)) and not isinstance(script_id, bool)
