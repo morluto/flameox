@@ -6,6 +6,43 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import ClassVar, Literal
 
+from flameox.execution import ExecutionOutcome, ProcessContainment, ProcessExecutionError
+from flameox.process_models import ProcessResult, process_returncode
+from flameox.runtime_contracts import RuntimeFailure
+from flameox.runtime_errors import DomainError
+
+
+@dataclass(frozen=True, slots=True)
+class CaptureProcessAttempt:
+    """A broker receipt or a rejection that prevented one from being produced."""
+
+    outcome: ExecutionOutcome | DomainError | RuntimeFailure
+
+    @property
+    def receipt(self) -> ExecutionOutcome | ProcessExecutionError | None:
+        if isinstance(self.outcome, (ExecutionOutcome, ProcessExecutionError)):
+            return self.outcome
+        return None
+
+    @property
+    def process(self) -> ProcessResult | None:
+        receipt = self.receipt
+        return receipt.process if receipt is not None else None
+
+    @property
+    def returncode(self) -> int | None:
+        process = self.process
+        return process_returncode(process.termination) if process is not None else None
+
+    @property
+    def failure_code(self) -> str | None:
+        return None if isinstance(self.outcome, ExecutionOutcome) else str(self.outcome.code)
+
+    @property
+    def containment(self) -> str:
+        receipt = self.receipt
+        return receipt.containment.value if receipt is not None else ProcessContainment.BROKER.value
+
 
 class CaptureFailureReason(StrEnum):
     MISSING = "CAPTURE_ARTIFACT_MISSING"

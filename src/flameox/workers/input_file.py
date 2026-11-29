@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from contextlib import AbstractContextManager
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
@@ -16,12 +17,18 @@ class WorkerInputFile(ContractModel):
     byte_length: int = Field(strict=True, ge=0)
 
 
-def open_verified_worker_input(source: WorkerInputFile) -> AbstractContextManager[BinaryIO]:
+@contextmanager
+def open_verified_worker_input(
+    source: WorkerInputFile, *, verify_on_error: tuple[type[Exception], ...] = ()
+) -> Iterator[BinaryIO]:
+    """Verify unread bytes at normal exit or before reporting a selected decoder error."""
     path = Path(source.path)
-    return open_verified_file(
+    with open_verified_file(
         path,
         root=path.parent,
         size_bytes=source.byte_length,
         sha256=source.sha256,
         subject="worker input",
-    )
+        verify_on_error=verify_on_error,
+    ) as stream:
+        yield stream

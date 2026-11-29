@@ -91,15 +91,20 @@ def test_json_launcher_lifecycle_preserves_neighbors_and_current_bytes(
 
 
 @settings(max_examples=20, deadline=None)
-@given(st.integers(1, 999999), st.integers(-600, 600))
-@example(1, 400)
-def test_setup_and_update_preserve_unrelated_json_tokens(mantissa: int, exponent: int) -> None:
+@given(st.integers(1, 999999), st.integers(-600, 600), st.sampled_from(["\u2028", "\u2029"]))
+@example(1, 400, "\u2028")
+def test_setup_and_update_preserve_unrelated_json_tokens(
+    mantissa: int, exponent: int, separator: str
+) -> None:
     with TemporaryDirectory() as directory:
         home = Path(directory)
         path = SetupClient.CURSOR.active_config_path(home)
         path.parent.mkdir(parents=True)
-        neighbor = f'"scale" : {mantissa}.0000000000000000001e{exponent}'
-        path.write_text("{" + neighbor + ',"mcpServers":{}}')
+        neighbor = f'"work{separator}scale" : {mantissa}.0000000000000000001e{exponent}'
+        previous = json.dumps(
+            {"flameox": {"command": f"old{separator}launcher"}}, ensure_ascii=False
+        )
+        path.write_text("{" + neighbor + ',"mcpServers":' + previous + "}")
         apply_client_setup(plan_client_setup([SetupClient.CURSOR], [], home=home))
         assert neighbor in path.read_text()
         (installation,) = read_client_installations([SetupClient.CURSOR], home=home)
@@ -693,3 +698,47 @@ def test_claude_stdio_registration_can_keep_unrelated_url_metadata(tmp_path: Pat
     plan.path.write_text(json.dumps(document))
     assert plan_client_setup([client], [], home=tmp_path)[0].action == "already_current"
     assert len(read_client_installations([client], home=tmp_path)) == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses native symlink and parent traversal")
+@pytest.mark.parametrize("entry_kind", ["symlink", "missing", "regular-file"])
+def test_client_override_follows_native_parent_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry_kind: str
+) -> None:
+    lexical, physical = tmp_path / "lexical", tmp_path / "physical"
+    lexical.mkdir()
+    child = physical / "child"
+    child.mkdir(parents=True)
+    entry = lexical / "entry"
+    if entry_kind == "symlink":
+        entry.symlink_to(child, target_is_directory=True)
+    elif entry_kind == "regular-file":
+        entry.write_text("not a directory")
+
+    expected = physical / "profile.jsonc"
+    expected.write_text('{ /* physical comment */ theme: "native" }')
+    lexical_peer = lexical / expected.name
+    lexical_bytes = b'{ /* lexical comment */ theme: "other" }'
+    lexical_peer.write_bytes(lexical_bytes)
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(entry / ".." / expected.name))
+    clients = [SetupClient.OPENCODE]
+
+    if entry_kind != "symlink":
+        with pytest.raises(SetupFailure, match="Could not inspect OpenCode configuration"):
+            plan_client_setup(clients, [], home=tmp_path)
+        with pytest.raises(SetupFailure, match="Could not inspect OpenCode configuration"):
+            read_client_installations(clients, home=tmp_path)
+        assert lexical_peer.read_bytes() == lexical_bytes
+        return
+
+    (plan,) = plan_client_setup(clients, [], home=tmp_path)
+    assert "physical comment" in plan.content
+    assert apply_client_setup([plan])[0].path.samefile(expected)
+    (installed,) = read_client_installations(clients, home=tmp_path)
+    apply_client_setup([installed.plan_update("9.1.2").setup])
+    document = json5.loads(expected.read_text())
+    assert document["theme"] == "native"
+    assert "physical comment" in expected.read_text()
+    assert "flameox==9.1.2" in document["mcp"]["flameox"]["command"]
+    assert lexical_peer.read_bytes() == lexical_bytes
