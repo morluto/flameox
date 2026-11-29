@@ -1040,6 +1040,7 @@ def test_speedscope_equivalent_time_units_produce_identical_rank_weights(
     from tempfile import TemporaryDirectory
 
     from flameox.providers.cpu import CpuProfileProvider
+    from flameox.source_files import NativeSource, sha256_file
 
     nanoseconds = ticks if fractional else ticks * 1_000
     microseconds = f"{ticks}e-3" if fractional else str(ticks)
@@ -1060,8 +1061,10 @@ def test_speedscope_equivalent_time_units_produce_identical_rank_weights(
     with TemporaryDirectory() as directory:
         profile = Path(directory) / "profile.json"
         profile.write_text(document.replace('"MICRO"', microseconds))
+        digest, size = sha256_file(profile)
+        source = NativeSource(profile, digest, size, "py-spy", None, "input")
         result = CpuProfileProvider().analyze(
-            "rank_cpu_hotspots", profile, "py-spy", {}, max_rows=2
+            "rank_cpu_hotspots", source, {}, max_rows=2
         )
     assert result is not None
     expected = float(Fraction(nanoseconds, 10**9))
