@@ -107,7 +107,9 @@ remain in the total counts and estimated bytes, with separate `unresolved_sample
 `unresolved_sampled_bytes` metrics, incomplete coverage, and an explicit attribution limitation.
 
 `inspect_triton_autotune` reads native `*.autotune.json` caches (`triton-cache`) emitted
-by Triton's `cache_results=True`, and listener events.
+by Triton's `cache_results=True`, and listener events. Listener rows retain the reported candidate
+population, truncation flags, and nullable millisecond timings. A missing measurement or a
+truncated timing vector leaves its mean unavailable and coverage incomplete.
 Native timing values retain producer order, including positive-infinity sentinels;
 they are not averaged as repeated samples. The best configuration is derived
 using Triton's lexicographic comparison. Native caches do not prove cache hits,
