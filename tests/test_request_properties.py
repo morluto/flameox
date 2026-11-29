@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import UTC, datetime
 from itertools import product
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zoneinfo import ZoneInfo
 
 import anyio
 import pytest
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
@@ -132,3 +136,39 @@ def test_query_date_filters_reject_epoch_strings(bound: str, epoch: int) -> None
     assert not Draft202012Validator(QueryArguments.model_json_schema()).is_valid(values)
     with pytest.raises(ValidationError):
         QueryArguments.model_validate(values)
+
+
+@given(
+    first=st.integers(0, 59),
+    second=st.integers(0, 59),
+    reverse=st.booleans(),
+)
+@example(first=0, second=0, reverse=True)
+@example(first=55, second=5, reverse=False)
+def test_query_creation_bounds_follow_elapsed_time_across_a_clock_fold(
+    first: int, second: int, reverse: bool
+) -> None:
+    zone = ZoneInfo("America/New_York")
+    early = datetime(2025, 11, 2, 1, first, tzinfo=zone, fold=0)
+    late = datetime(2025, 11, 2, 1, second, tzinfo=zone, fold=1)
+    after, before = (late, early) if reverse else (early, late)
+    with TemporaryDirectory() as directory:
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            if reverse:
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.query_evidence(created_after=after, created_before=before)
+                assert failure.value.code == "INVALID_INPUT"
+                with pytest.raises(ValidationError):
+                    QueryArguments(created_after=after, created_before=before)
+            else:
+                assert (
+                    QueryArguments(created_after=after, created_before=before).created_before
+                    == before
+                )
+                local = runtime.query_evidence(created_after=after, created_before=before)
+                assert local == runtime.query_evidence(
+                    created_after=after.astimezone(UTC), created_before=before.astimezone(UTC)
+                )
+        finally:
+            runtime.close()

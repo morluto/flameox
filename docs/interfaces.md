@@ -276,7 +276,8 @@ Requests cannot raise server limits.
 
 `query_evidence` returns 1-200 manifests per page. Its cursor is bound to both the immutable
 inventory snapshot and the original filters; callers resume by repeating those filters unchanged.
-Creation bounds accept timezone-aware RFC3339 timestamps exactly representable in microseconds.
+Creation bounds accept timezone-aware RFC3339 timestamps exactly representable in microseconds. Their UTC instants determine the order, including
+when local clocks repeat an hour.
 The upper bound must be at least the lower bound. Advertised JSON Schema types are enforced before execution, including rejection of
 numeric strings and booleans for integer fields, except the explicit decimal-string form of
 trace-window bounds. Integral JSON numbers such as `2.0` remain valid.
