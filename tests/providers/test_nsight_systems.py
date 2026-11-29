@@ -263,39 +263,82 @@ def test_nsight_systems_trace_projections_select_semantic_table_families(
     assert ("no_lifecycle_activity_observed" in lifecycle["limitations"]) == (lifecycle_count == 0)
 
 
-@pytest.mark.golden
-@pytest.mark.parametrize("page_size", [1, 2, 3])
-def test_nsight_parquetdir_pages_follow_native_filenames(tmp_path: Path, page_size: int) -> None:
-    export = tmp_path / "report.parquetdir"
-    export.mkdir()
-    tables = ("CUDA_GPU_Z.parquet", "cuda_gpu_a.PARQUET", "cuda_gpu_b.Parquet")
-    for name in reversed(tables):
-        pq.write_table(pa.table({"start_ns": [1]}), export / name)
-    (export / "CUDA_GPU_directory.parquet").mkdir()
-    source = [PathSource(path=str(export), format="nsys-parquet")]
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        names: list[str] = []
-        token = None
-        while True:
-            page = runtime.analyze(
-                "inspect_gpu_launches",
-                source,
-                {},
-                limits=RequestLimits(max_rows=page_size),
-                continuation=token,
+@pytest.mark.parametrize(
+    "convert",
+    [
+        pytest.param(False, id="parquetdir"),
+        pytest.param(
+            True,
+            id="report-export",
+            marks=[
+                pytest.mark.process,
+                pytest.mark.skipif(os.name != "posix", reason="Uses a local exporter executable"),
+            ],
+        ),
+    ],
+)
+@settings(max_examples=4, deadline=None)
+@given(page_size=st.integers(1, 3), extra_tables=st.integers(0, 3))
+@example(page_size=1, extra_tables=0)
+def test_nsight_pages_and_warm_reads_use_the_whole_table_inventory(
+    convert: bool, page_size: int, extra_tables: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        export = root / "report.parquetdir"
+        export.mkdir()
+        tables = ["CUDA_GPU_Z.parquet", "cuda_gpu_a.PARQUET", "cuda_gpu_b.Parquet"]
+        tables.extend(f"cuda_gpu_extra_{number}.parquet" for number in range(extra_tables))
+        for name in reversed(tables):
+            pq.write_table(pa.table({"start_ns": [1]}), export / name)
+        (export / "CUDA_GPU_directory.parquet").mkdir()
+        source = PathSource(path=str(export), format="nsys-parquet")
+        calls = root / "exports"
+        if convert:
+            report = root / "input.nsys-rep"
+            report.write_bytes(b"native report fixture")
+            executable = root / "nsys"
+            executable.write_text(
+                f"#!{sys.executable}\n"
+                "import shutil, sys\nfrom pathlib import Path\n"
+                f"with Path({str(calls)!r}).open('a') as stream: stream.write('export\\n')\n"
+                "output = Path(sys.argv[sys.argv.index('--output') + 1])\n"
+                "output = output.with_suffix('.parquetdir')\n"
+                f"shutil.copytree({str(export)!r}, output)\n"
             )
-            assert page["provider"]["id"] == "nsight-systems-parquetdir"
-            assert page["coverage"]["rows_observed"] == len(tables)
-            names.extend(row["table"] for row in page["blocks"][1]["rows"])
-            token = page["continuation"]
-            if token is None:
-                break
-    finally:
-        runtime.close()
+            executable.chmod(0o755)
+            patch.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])
+            source = PathSource(path=str(report), format="nsys-rep")
 
-    assert names == [Path(name).stem for name in tables]
-    assert not (tmp_path / ".flameox").exists()
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        expected = [Path(name).stem for name in tables]
+        try:
+            names: list[str] = []
+            token = None
+            while True:
+                page = runtime.analyze(
+                    "inspect_gpu_launches",
+                    [source],
+                    {},
+                    limits=RequestLimits(max_rows=page_size),
+                    continuation=token,
+                )
+                assert page["provider"]["id"] == "nsight-systems-parquetdir"
+                assert page["coverage"]["rows_observed"] == len(tables)
+                names.extend(row["table"] for row in page["blocks"][1]["rows"])
+                token = page["continuation"]
+                if token is None:
+                    break
+            assert names == expected
+            if convert:
+                warm = runtime.analyze(
+                    "inspect_gpu_launches", [source], {}, limits=RequestLimits(max_rows=len(tables))
+                )
+                assert [row["table"] for row in warm["blocks"][1]["rows"]] == expected
+                assert calls.read_text().splitlines() == ["export"]
+        finally:
+            runtime.close()
+        assert not (root / "store").exists()
 
 
 @pytest.mark.process

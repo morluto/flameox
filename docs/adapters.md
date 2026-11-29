@@ -187,11 +187,21 @@ Across open objects, the streaming reader
 retains up to 65,536 names and object scopes and 1,048,576 characters of member names. Closing an
 object releases its names. A document that exceeds either bound returns `LIMIT_EXCEEDED`.
 
+Pytest and SDK observation projections finish verifying the admitted stream before
+reporting an event decoding failure. Malformed admitted records produce a decode error.
+A changed stream produces `MISSING_OR_CHANGED_INPUT`.
+
 ## Input and output ownership
 
 perf script, Nsight Systems export, and xctrace export read verified private copies of the
 admitted native inputs. Conversion outputs become reusable only after the staged input is
-rechecked. Direct Nsight Systems Parquet analysis also uses a verified private directory
+rechecked. Reuse takes a verified snapshot of the cached output. The admitted member inventory supplies
+the file budget for copying and verifying each directory snapshot. When an admitted output has
+changed or disappeared, the runtime discards it and rebuilds the conversion from native input.
+Admission binds the converter bytes, invocation and target paths, and forwarded `PATH`.
+Projection identity and conversion reuse use that same binding. The conversion key also
+binds the native digest and kind, the working directory, and decoder ceilings.
+Direct Nsight Systems Parquet analysis also uses a verified private directory
 because its table readers seek.
 
 Kernel validation, Triton and inference exports use the admitted length and digest when reading

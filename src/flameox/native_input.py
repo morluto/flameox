@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 from collections.abc import Buffer, Iterator
@@ -11,11 +12,20 @@ from typing import BinaryIO, Never
 from flameox.filesystem import BoundedFileSystem
 from flameox.runtime_errors import DomainError, ErrorCode
 
+_MISSING_OR_CHANGED_ERRNOS = {errno.ENOENT, errno.ENOTDIR, errno.EISDIR}
+
 
 def _input_changed(subject: str) -> DomainError:
     return DomainError(
         ErrorCode.MISSING_OR_CHANGED_INPUT, f"The {subject} changed after admission."
     )
+
+
+def _is_missing_or_changed_io(error: OSError) -> bool:
+    """Return True when the path disappeared or changed type after admission."""
+    if isinstance(error, (FileNotFoundError, NotADirectoryError, IsADirectoryError)):
+        return True
+    return error.errno in _MISSING_OR_CHANGED_ERRNOS
 
 
 class _InputState(Enum):
@@ -52,7 +62,9 @@ class _VerifyingRawInput(io.RawIOBase):
                 destination = view[: self._remaining]
                 count = self._file.readinto(destination)
             except OSError as error:
-                self._reject(error)
+                if _is_missing_or_changed_io(error):
+                    self._reject(error)
+                raise
             if not count:
                 self._reject()
             self._digest.update(destination[:count])
@@ -86,8 +98,12 @@ def open_verified_file(
                 BoundedFileSystem((root,)).open_regular(path, max_bytes=size_bytes)
             )
             file = opened.enter_context(io.FileIO(descriptor, "rb", closefd=False))
-        except (DomainError, OSError) as error:
+        except DomainError as error:
             raise _input_changed(subject) from error
+        except OSError as error:
+            if _is_missing_or_changed_io(error):
+                raise _input_changed(subject) from error
+            raise
         with io.BufferedReader(_VerifyingRawInput(file, size_bytes, sha256, subject)) as stream:
             try:
                 yield stream
