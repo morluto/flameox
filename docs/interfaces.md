@@ -190,7 +190,8 @@ reports a missing or malformed version, readiness remains unknown unless another
 dependency is known to be missing or incompatible.
 `activation_status` is `ready`, `restart_required`, `unknown`, or `not_applicable`. `next_action` is
 null for ready or host-only requests. Otherwise `reconnect_mcp` explicitly says whether reconnection
-is required or conditional and tells the caller to preserve needed session analyses first. An
+is required or conditional and tells the caller to preserve needed session analyses first. The launcher
+retains the current server’s startup ceilings when changing its provider environment. An
 unknown identity does not establish a required restart. A prepared server environment is verified
 with its version command; preparation does not replace active imports.
 
@@ -246,7 +247,7 @@ so a key containing a dot is not confused with a nested path. Pagination can sto
 of the document; only a complete preview has validated JSON through end-of-file.
 Native row fields named `input_sha256`, or `section` in JSON section rows, remain under
 `value` when they collide with preview metadata. CSV requires UTF-8, distinct headers, matching record widths and complete quoted fields.
-Newlines and escaped quotes inside a quoted field belong to that field. Preview rows use the same canonical
+Blank data records have zero fields. Newlines and escaped quotes inside a quoted field belong to that field. Preview rows use the same canonical
 value projection as typed providers: integers outside the interoperable JSON range and nonfinite
 native numeric values become strings before inline output or preservation. Native JSON parser
 limits still apply; YAJL can replace unpaired escaped surrogates during JSON decoding, while
@@ -321,7 +322,8 @@ never converted into empty successful evidence.
 
 An `experiment` runs 2–16 cases across 1–100 blocks. Flameox evaluates
 `wall_time_ns` with a paired `median_difference` or `mean_difference`. The result's estimate and
-classification are descriptive; experiment limits and interpretation are defined in
+classification are descriptive. Eligible process timings remain available when artifact analysis
+fails. Experiment limits and interpretation are defined in
 [investigations and evidence quality](investigations.md). Work remains owned by this request and
 supports progress and cancellation.
 
@@ -434,9 +436,10 @@ When another `flameox` executable on `PATH` reports a different version, setup e
 advisory in human and JSON output. It never upgrades or removes that independently managed CLI.
 
 `update` changes existing setup-owned MCP registrations. Without `--client`, it targets every
-configured Flameox client; it does not add registrations for merely detected clients. It reads
-the selected configurations before checking PyPI for the latest stable release. `--version`
-selects an exact published version, including prereleases and intentional rollback. Automatic
+configured Flameox client. Update skips clients without a `flameox` entry. A present entry must
+be a launcher object. Update checks every selected configuration before looking up the latest
+stable release on PyPI. `--version` selects an exact published version, including prereleases
+and intentional rollback. Automatic
 selection never downgrades a newer configured release. `--check` and `--dry-run` report paths,
 old versions, and planned requirements without preparing environments or writing configuration.
 No startup or MCP request performs a background update check.
@@ -452,8 +455,10 @@ Named-index uv password/token environment variables cannot pass the broker's cre
 update rejects them explicitly with manual update guidance before changing pins.
 
 Setup and updated launchers disable implicit uv configuration and source overrides, so project
-`uv.toml` files cannot change their package resolution. Custom launcher commands are rejected with
-manual setup guidance. Provider extras, client environment, disabled state, server limits, unrelated settings, and TOML/JSONC
+`uv.toml` files cannot change their package resolution. Update recognizes the setup launcher ending
+in `flameox mcp serve` with one optional `--limits JSON` or `--limits=JSON`. Before release lookup
+or preparation it validates the startup limits, including unique fields, and rejects custom arguments.
+Provider extras, client environment, disabled state, server limits, unrelated settings, and TOML/JSONC
 comments are retained. Preparation failure leaves all client configurations unchanged; publication
 checks for intervening configuration edits and replaces each file atomically. If selected clients
 need different changes to the same file, select one at a time or use distinct configuration files. Multiple client

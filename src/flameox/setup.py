@@ -39,6 +39,7 @@ from flameox.providers.environment import (
     external_provider_requirements,
     mcp_launcher,
 )
+from flameox.runtime_contracts import RequestLimits
 from flameox.runtime_errors import DomainError
 
 PATH_CLI_PROBE_TIMEOUT_SECONDS = 5
@@ -408,8 +409,15 @@ def _codex_plan(
     if not isinstance(entry, MutableMapping):
         entry = tomlkit.inline_table() if isinstance(servers, InlineTable) else tomlkit.table()
         servers["flameox"] = entry
-    entry["command"] = command
-    entry["args"] = args
+    if entry.get("command") != command:
+        entry["command"] = command
+    existing_args = entry.get("args")
+    if isinstance(existing_args, list) and len(existing_args) == len(args):
+        for index, value in enumerate(args):
+            if existing_args[index] != value:
+                existing_args[index] = value
+    else:
+        entry["args"] = args
     return source, tomlkit.dumps(document), action
 
 
@@ -493,9 +501,9 @@ def read_client_installations(
             raise SetupFailure(
                 f"{client.display_name} configuration {section_name!r} must be a table."
             )
-        entry = section.get("flameox")
-        if entry is None:
+        if "flameox" not in section:
             continue
+        entry = section["flameox"]
         if not isinstance(entry, MutableMapping):
             raise SetupFailure(f"Unrecognized Flameox launcher in {path}; rerun setup.")
         command_line = _entry_command(client, entry)
@@ -534,6 +542,22 @@ def _installed_launcher_requirement(command_line: object, path: Path) -> Require
         or command_line[7:10] != ["flameox", "mcp", "serve"]
     ):
         raise SetupFailure(message)
+    match command_line[10:]:
+        case []:
+            limits_json = None
+        case ["--limits", value]:
+            limits_json = value
+        case [option] if option.startswith("--limits="):
+            limits_json = option.removeprefix("--limits=")
+        case _:
+            raise SetupFailure(message)
+    if limits_json is not None:
+        try:
+            RequestLimits.model_validate(
+                json.loads(limits_json, object_pairs_hook=unique_json_object), strict=True
+            )
+        except (ValueError, RecursionError) as error:
+            raise SetupFailure(f"Invalid --limits in the Flameox launcher in {path}.") from error
     try:
         requirement = Requirement(command_line[6])
         pins = list(requirement.specifier)

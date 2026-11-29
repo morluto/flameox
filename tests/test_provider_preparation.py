@@ -92,39 +92,79 @@ def test_active_dependencies_distinguish_invalid_metadata_from_a_known_mismatch(
 @pytest.mark.e2e
 @pytest.mark.process
 @pytest.mark.skipif(os.name == "nt", reason="POSIX launcher fixture")
-def test_stdio_returns_conditional_reconnect_for_an_unadvertised_extra(tmp_path: Path) -> None:
-    _install_metadata(tmp_path, "flameox", __version__, ["Requires-Dist: anyio"])
+@pytest.mark.parametrize(
+    ("advertises_extra", "initial_status", "necessity"),
+    [(True, "restart_required", "required"), (False, "unknown", "conditional")],
+)
+def test_stdio_reconnect_preserves_server_limits_and_activates_prepared_dependencies(
+    tmp_path: Path, advertises_extra: bool, initial_status: str, necessity: str
+) -> None:
+    initial, prepared = tmp_path / "initial", tmp_path / "prepared"
+    initial.mkdir()
+    prepared.mkdir()
+    requirements = ["Provides-Extra: memory", "Requires-Dist: flameox-reconnect-dep>=1"]
+    _install_metadata(initial, "flameox", __version__, requirements if advertises_extra else [])
+    _install_metadata(prepared, "flameox", __version__, requirements)
+    _install_metadata(prepared, "flameox_reconnect_dep", "1", [])
+    artifact = tmp_path / "rows.json"
+    artifact.write_text("[1, 2, 3]")
+    limits = {"max_rows": 2, "max_input_files": 7, "max_output_bytes": 32 * 1024**2}
+    cli = Path(sys.executable).with_name("flameox")
     uvx = tmp_path / "uvx"
     uvx.write_text(
-        f"#!{sys.executable}\nimport sys\n"
-        f"assert 'flameox[memory]=={__version__}' in sys.argv and sys.argv[-1] == '--version'\n"
-        f"print('v{__version__}')\n"
+        f"#!{sys.executable}\nimport os, sys\n"
+        f"assert 'flameox[memory]=={__version__}' in sys.argv\n"
+        "if 'serve' in sys.argv:\n"
+        f"    os.environ['PYTHONPATH'] = {str(prepared)!r}\n"
+        "    args = sys.argv[sys.argv.index('flameox') + 1:]\n"
+        f"    os.execv({str(cli)!r}, ['flameox', *args])\n"
+        "assert sys.argv[-1] == '--version'\n"
+        f"print({__version__!r})\n"
     )
     uvx.chmod(0o755)
 
     async def exercise() -> None:
         params = StdioServerParameters(
-            command=sys.executable,
-            args=["-m", "flameox", "mcp", "serve"],
+            command=str(cli),
+            args=["mcp", "serve", "--limits", json.dumps(limits)],
             cwd=tmp_path,
             env={
                 "PATH": str(tmp_path) + os.pathsep + os.environ.get("PATH", ""),
-                "PYTHONPATH": str(tmp_path),
+                "PYTHONPATH": str(initial),
                 "FLAMEOX_DATA_DIR": str(tmp_path / "store"),
             },
         )
         async with stdio_client(params) as streams, ClientSession(*streams) as session:
             await session.initialize()
-            await session.list_tools()
+            preview_args = {"sources": [{"path": str(artifact)}]}
+            first = await session.call_tool("preview_artifact", preview_args)
+            assert not first.is_error
+            previous_limits = first.structured_content["next_page"]["arguments"]["limits"]
+            assert limits.items() <= previous_limits.items()
             result = await session.call_tool("prepare_providers", {"provider_ids": ["memray"]})
             await session.validate_tool_result("prepare_providers", result)
             assert not result.is_error
             value = result.structured_content
-            assert value["activation_status"] == "unknown"
+            assert value["activation_status"] == initial_status
             action = value["next_action"]
             assert action["kind"] == "reconnect_mcp"
-            assert action["necessity"] == "conditional"
+            assert action["necessity"] == necessity
             assert action["launcher"] == value["launcher"]
+
+        launcher = action["launcher"]
+        reconnected = StdioServerParameters(
+            command=launcher["command"], args=launcher["args"], env=params.env, cwd=params.cwd
+        )
+        async with stdio_client(reconnected) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            ready = await session.call_tool("prepare_providers", {"provider_ids": ["memray"]})
+            await session.validate_tool_result("prepare_providers", ready)
+            assert ready.structured_content["activation_status"] == "ready"
+            assert ready.structured_content["next_action"] is None
+            resumed = await session.call_tool("preview_artifact", preview_args)
+            await session.validate_tool_result("preview_artifact", resumed)
+            assert resumed.structured_content["blocks"] == first.structured_content["blocks"]
+            assert resumed.structured_content["next_page"]["arguments"]["limits"] == previous_limits
 
     anyio.run(exercise)
 
