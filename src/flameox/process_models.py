@@ -57,6 +57,13 @@ def process_exit_code(termination: ProcessTermination) -> int | None:
     return termination.exit_code if isinstance(termination, ExitedProcessTermination) else None
 
 
+def process_returncode(termination: ProcessTermination) -> int | None:
+    """Recover the subprocess return code, including a reported POSIX signal."""
+    if isinstance(termination, SignalledProcessTermination):
+        return -termination.signal
+    return process_exit_code(termination)
+
+
 type ResourcePolicyCancellationCause = Literal[
     ProcessCancellationCause.STORAGE_RESERVE_EXCEEDED,
     ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED,

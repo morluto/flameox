@@ -88,7 +88,7 @@ def _runtime(limits_json: str = "{}") -> AnalysisRuntime:
 
 def _startup_limits(value: str) -> RequestLimits:
     try:
-        return RequestLimits.model_validate(_json_object(value, option="--limits"))
+        return RequestLimits.model_validate(_json_object(value, option="--limits"), strict=True)
     except ValidationError as error:
         _cli_failure(error)
 
@@ -572,14 +572,16 @@ def capture(
     """Capture a typed argv target after `--` and immediately analyze its output."""
     try:
         experiment = (
-            ExperimentDesign.model_validate(_json_object(experiment_json, option="--experiment"))
+            ExperimentDesign.model_validate(
+                _json_object(experiment_json, option="--experiment"), strict=True
+            )
             if experiment_json is not None
             else None
         )
         target = CaptureTarget(
             argv=argv,
             budget=WorkloadBudget.model_validate(
-                _json_object(workload_budget, option="--workload-budget")
+                _json_object(workload_budget, option="--workload-budget"), strict=True
             ),
             console_output=TypeAdapter(Literal["diagnostics", "full"]).validate_python(
                 console_output

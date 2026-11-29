@@ -54,7 +54,7 @@ class NvbenchProvider:
             return None
         if not paths or any(format_name != "nvbench" for format_name in formats):
             return None
-        parsed = [self._read_bundle(path, max_rows=max_rows) for path in paths]
+        parsed = [self._read_bundle(path, operation=operation, max_rows=max_rows) for path in paths]
         if operation == "compare_benchmarks":
             return self._compare(parsed, arguments, max_rows=max_rows)
         if operation == "analyze_benchmark_scaling":
@@ -126,7 +126,7 @@ class NvbenchProvider:
 
     @staticmethod
     def _read_bundle(  # noqa: C901 - bounded traversal mirrors the NVBench document hierarchy
-        path: Path, *, max_rows: int | None
+        path: Path, *, operation: str, max_rows: int | None
     ) -> _NvbenchBundle:
         if not path.is_dir():
             raise ProviderFailure(
@@ -221,8 +221,10 @@ class NvbenchProvider:
                         series=series_name,
                     ):
                         measurement_count += 1
-                        total += float(cast(float, row["value_float"]))
-                        seen += 1
+                        value = cast(float, row["value_float"])
+                        if operation != "analyze_benchmark_scaling" or value > 0:
+                            total += value
+                            seen += 1
                         if max_rows is None or len(rows) < max_rows:
                             rows.append(row)
                     series[key] = identity, total, seen

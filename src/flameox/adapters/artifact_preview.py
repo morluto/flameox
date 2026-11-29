@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from flameox.adapters.json_preview import iter_json_rows
-from flameox.filesystem import open_binary, open_text
+from flameox.filesystem import open_text
 from flameox.source_files import directory_files
 
 
@@ -18,10 +18,10 @@ def iter_preview_rows(path: Path, format_name: str) -> Iterator[dict[str, Any]]:
         for item in directory_files(path):
             yield {"path": item.relative_to(path).as_posix(), "size_bytes": item.stat().st_size}
     elif format_name == "parquet":
-        import pyarrow.parquet as parquet
+        from flameox.adapters.parquet import open_parquet
 
-        with open_binary(path) as stream:
-            for batch in parquet.ParquetFile(stream).iter_batches(batch_size=256):
+        with open_parquet(path) as parquet:
+            for batch in parquet.iter_batches(batch_size=256):
                 yield from (dict(row) for row in batch.to_pylist())
     elif format_name == "csv":
         with open_text(path, newline="", encoding="utf-8") as stream:

@@ -21,7 +21,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel
 
-from flameox.canonical import canonical_bytes
+from flameox.canonical import canonical_bytes, unique_json_object
 from flameox.evidence_models import (
     AnalysisRequest,
     ArtifactMetadata,
@@ -767,7 +767,7 @@ class EvidenceRepository:
                 BoundedFileSystem((self.root,)).open_regular(path) as descriptor,
                 os.fdopen(descriptor, "rb", closefd=False) as stream,
             ):
-                value = json.load(stream)
+                value = json.load(stream, object_pairs_hook=unique_json_object)
             header = VersionHeader.model_validate(value)
             if header.format_version != REPOSITORY_FORMAT:
                 raise RepositoryError(

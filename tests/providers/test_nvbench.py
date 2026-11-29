@@ -229,7 +229,13 @@ def test_nvbench_comparison_and_scaling_retain_partly_decoded_native_labels(
 def test_nvbench_scaling_uses_numeric_state_dimensions(tmp_path: Path) -> None:
     sources = [
         PathSource(
-            path=str(_bundle(tmp_path / f"size-{elements}", [duration], elements=elements)),
+            path=str(
+                _bundle(
+                    tmp_path / f"size-{elements}",
+                    ([0.0, -1.0] if elements == 10 else []) + [duration],
+                    elements=elements,
+                )
+            ),
             format="nvbench",
         )
         for elements, duration in ((10, 1.0), (20, 4.0), (40, 16.0))

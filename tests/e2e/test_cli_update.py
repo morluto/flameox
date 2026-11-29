@@ -32,6 +32,7 @@ pytestmark = [
         *(
             (SetupClient.CODEX, failure)
             for failure in (
+                "invalid_environment",
                 "resolver",
                 "version",
                 "extras",
@@ -67,10 +68,16 @@ def test_installed_update_verifies_every_environment_before_switching_client_pin
             document = json.loads(setup_plan.path.read_text())
             entry = document[setup_plan.client.server_section]["flameox"]
         environment_key = "environment" if setup_plan.client is SetupClient.OPENCODE else "env"
+        if setup_plan.client == second_client and failure is None:
+            argv = entry["command"] if second_client is SetupClient.OPENCODE else entry["args"]
+            index = argv.index("--from") + 1
+            argv[index] = argv[index].replace("[memory]", "[MeMoRy]")
         entry[environment_key] = {
             "UV_DEFAULT_INDEX": f"https://{setup_plan.client.value}.example.invalid/simple",
             "UV_CACHE_DIR": str(tmp_path / f"cache-{setup_plan.client.value}"),
         }
+        if setup_plan.client == second_client and failure == "invalid_environment":
+            entry[environment_key]["PRIVATE_SETTING"] = "private-value\x00"
         setup_plan.path.write_text(
             tomlkit.dumps(document)
             if setup_plan.client is SetupClient.CODEX
@@ -102,8 +109,9 @@ def test_installed_update_verifies_every_environment_before_switching_client_pin
         "        sys.stdout.buffer.write(b'x' * (2 * 1024 * 1024))\n"
         "        sys.exit(0)\n"
         "    if failure in ('version', 'extras', 'extras_object') and args[-2] == '-c':\n"
-        f"        version = '0.0.0' if failure == 'version' else {__version__!r}\n"
+        f"        version = {__version__!r} + ('+local' if failure == 'version' else '')\n"
         "        extras = {'memory': False} if failure == 'extras_object' else []\n"
+        "        if failure == 'version': extras = ['memory']\n"
         "        print(json.dumps({'version': version, 'extras': extras}))\n"
         "        sys.exit(0)\n"
         "    if failure in ('catalog','unnamed_tool') and args[-1] == 'inspect':\n"
@@ -123,7 +131,8 @@ def test_installed_update_verifies_every_environment_before_switching_client_pin
         "FLAMEOX_DATA_DIR": str(tmp_path / "evidence"),
         "NO_COLOR": "1",
     }
-    command = [str(cli), "update", "--version", __version__, "--json"]
+    target_version = __version__ if failure else f"{__version__}.0"
+    command = [str(cli), "update", "--version", target_version, "--json"]
     if failure == "timeout":
         command += ["--timeout-seconds", "2"]
     completed = subprocess.run(
@@ -133,6 +142,10 @@ def test_installed_update_verifies_every_environment_before_switching_client_pin
         assert completed.returncode == 2, completed.stdout + completed.stderr
         assert {path: path.read_text() for path in originals} == originals
         assert "Traceback" not in completed.stderr
+        if failure == "invalid_environment":
+            assert "Invalid Flameox environment" in completed.stderr
+            assert "private-value" not in completed.stderr
+            assert not record.exists()
         if failure == "resolver":
             assert "resolver diagnostic" in completed.stderr
     else:
@@ -140,7 +153,7 @@ def test_installed_update_verifies_every_environment_before_switching_client_pin
         payload = json.loads(completed.stdout)
         assert payload["restart_required"] is True
         assert {client["status"] for client in payload["clients"]} == {"updated"}
-        assert all(f"=={__version__}" in path.read_text() for path in originals)
+        assert all(f"=={target_version}" in path.read_text() for path in originals)
         prepared = [json.loads(line) for line in record.read_text().splitlines()]
         assert len(prepared) == 4
         assert {item["index"] for item in prepared} == {

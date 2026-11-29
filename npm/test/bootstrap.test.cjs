@@ -85,3 +85,31 @@ test(
     }
   },
 );
+
+test(
+  "bootstrap preserves failure when the runtime terminates by signal",
+  { skip: process.platform === "win32" },
+  () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "flameox-signals-"));
+    try {
+      const uvx = path.join(directory, "uvx");
+      fs.writeFileSync(uvx, '#!/bin/sh\nkill -s "$CHILD_SIGNAL" "$$"\nexit 65\n', { mode: 0o700 });
+      for (const name of ["TERM", "PIPE", "USR1"]) {
+        const result = spawnSync(process.execPath, [bootstrap, "update", "--check"], {
+          encoding: "utf8",
+          env: { ...process.env, FLAMEOX_UV_EXECUTABLE: uvx, CHILD_SIGNAL: name },
+          timeout: 5000,
+        });
+        assert.ifError(result.error);
+        if (name === "TERM") {
+          assert.equal(result.signal, "SIGTERM");
+        } else {
+          assert.equal(result.status, 128 + os.constants.signals[`SIG${name}`]);
+        }
+        assert.doesNotMatch(result.stderr, /Debugger listening/);
+      }
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  },
+);

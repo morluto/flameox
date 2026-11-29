@@ -511,3 +511,41 @@ def test_query_distinguishes_unavailable_empty_and_no_matches(tmp_path: Path) ->
     assert no_matches["inventory_status"] == "available"
     assert no_matches["inventory_size"] == 1
     assert no_matches["match_status"] == "no_matches"
+
+
+@pytest.mark.parametrize("source_kind", ["report", "directory"])
+def test_preview_handoff_reopens_inferred_native_sources(tmp_path: Path, source_kind: str) -> None:
+    expected: list[dict[str, Any]]
+    if source_kind == "report":
+        artifact = tmp_path / "report.sarif"
+        artifact.write_text(
+            json.dumps({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "tool"}}}]})
+        )
+        expected = [
+            {"key": "version", "value": "2.1.0"},
+            {"section": "runs", "tool": {"driver": {"name": "tool"}}},
+        ]
+    else:
+        artifact = tmp_path / "bundle"
+        artifact.mkdir()
+        for filename in ("a", "b"):
+            (artifact / filename).write_bytes(b"x")
+        expected = [{"path": filename, "size_bytes": 1} for filename in ("a", "b")]
+
+    async def exercise() -> None:
+        async with Client(
+            FlameoxServer(evidence_directory=tmp_path / "store"), raise_exceptions=True
+        ) as client:
+            first = await client.call_tool(
+                "preview_artifact",
+                {"sources": [{"kind": "path", "path": str(artifact)}], "page_size": 1},
+            )
+            next_page = first.structured_content["next_page"]
+            second = await client.call_tool(next_page["tool"], next_page["arguments"])
+            assert not second.is_error, second.structured_content
+            assert second.structured_content["next_page"] is None
+            rows = [page.structured_content["blocks"][1]["rows"][0] for page in (first, second)]
+            digest = next_page["arguments"]["sources"][0]["expected_sha256"]
+            assert rows == [{**row, "input_sha256": digest} for row in expected]
+
+    anyio.run(exercise)

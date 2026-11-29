@@ -162,45 +162,49 @@ def test_codex_toml_setup_preserves_comments_and_unrelated_settings(tmp_path: Pa
     assert "# keep this comment" in config.read_text()
 
 
-@pytest.mark.parametrize("client", list(SetupClient))
-@pytest.mark.parametrize(
-    "environment", [{"UV_DEFAULT_INDEX": "https://custom.invalid/simple"}, {"UV_OFFLINE": False}]
+@given(
+    client=st.sampled_from(list(SetupClient)),
+    suffix=st.text(alphabet="abc-_ 09é", max_size=12),
+    value=st.text(alphabet="abc =:09é", max_size=20),
+    case=st.sampled_from(["valid", "empty_name", "equals_name", "nul_name", "nul_value", "type"]),
 )
-def test_setup_prepares_preserved_client_environments_before_writing(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    client: SetupClient,
-    environment: dict[str, object],
+def test_setup_and_update_admit_only_launchable_client_environment_entries(
+    client: SetupClient, suffix: str, value: str, case: str
 ) -> None:
-    from flameox.setup import prepare_providers
-
-    initial = plan_client_setup([client], [], home=tmp_path)[0]
-    apply_client_setup([initial])
-    document = (
-        tomlkit.parse(initial.path.read_text())
-        if client is SetupClient.CODEX
-        else json5.loads(initial.path.read_text())
-    )
-    key = "environment" if client is SetupClient.OPENCODE else "env"
-    document[client.server_section]["flameox"][key] = environment
-    original = tomlkit.dumps(document) if client is SetupClient.CODEX else json.dumps(document)
-    initial.path.write_text(original)
-    plans = plan_client_setup([client], ["memray"], home=tmp_path)
-    verified: list[tuple[str, dict[str, str]]] = []
-
-    def verify(releases: list[tuple[str, dict[str, str]]], *, timeout_seconds: float) -> None:
-        assert timeout_seconds == 10
-        verified.extend(releases)
-
-    monkeypatch.setattr("flameox.setup.verify_releases", verify)
-    if isinstance(next(iter(environment.values())), str):
-        prepare_providers(plans, ["memray"], 10)
-        assert verified == [(f"flameox[memory]=={__version__}", environment)]
-    else:
-        with pytest.raises(SetupFailure, match="Invalid Flameox environment"):
-            prepare_providers(plans, ["memray"], 10)
-        assert not verified
-    assert initial.path.read_text() == original
+    name = "LOCAL_" + suffix
+    environment = {
+        "valid": {name: value},
+        "empty_name": {"": value},
+        "equals_name": {"LOCAL=" + suffix: value},
+        "nul_name": {"LOCAL\x00" + suffix: value},
+        "nul_value": {name: value + "\x00"},
+        "type": {name: False},
+    }[case]
+    with TemporaryDirectory() as directory:
+        home = Path(directory)
+        (initial,) = plan_client_setup([client], [], home=home)
+        path = initial.path
+        document = (
+            tomlkit.parse(initial.content)
+            if client is SetupClient.CODEX
+            else json.loads(initial.content)
+        )
+        key = "environment" if client is SetupClient.OPENCODE else "env"
+        document[client.server_section]["flameox"][key] = environment
+        original = tomlkit.dumps(document) if client is SetupClient.CODEX else json.dumps(document)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(original)
+        if case == "valid":
+            (setup,) = plan_client_setup([client], ["memray"], home=home)
+            (installation,) = read_client_installations([client], home=home)
+            assert setup.release_environment[1] == environment
+            assert installation.plan_update("1.2").environment == environment
+        else:
+            with pytest.raises(SetupFailure, match="Invalid Flameox environment"):
+                plan_client_setup([client], ["memray"], home=home)
+            with pytest.raises(SetupFailure, match="Invalid Flameox environment"):
+                read_client_installations([client], home=home)
+        assert path.read_text() == original
 
 
 @pytest.mark.process

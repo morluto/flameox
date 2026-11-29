@@ -3,11 +3,14 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.error import URLError
 
 import json5
 import pytest
 import tomlkit
+from hypothesis import given
+from hypothesis import strategies as st
 from typer.testing import CliRunner
 
 from flameox.cli import app
@@ -82,6 +85,32 @@ def test_update_preserves_providers_client_settings_and_disabled_state(
     repeated = plan_client_update([client], "9.8.7", home=tmp_path)
     assert repeated[0].setup.action == "already_current"
     assert repeated[0].setup.content == content
+
+
+@given(
+    release=st.lists(st.integers(min_value=0, max_value=99), min_size=1, max_size=4),
+    zeroes=st.integers(min_value=1, max_value=4),
+    suffix=st.sampled_from(["", "a1", "rc2", ".post3", ".dev4"]),
+)
+def test_equivalent_update_preserves_the_registered_pin(
+    release: list[int], zeroes: int, suffix: str
+) -> None:
+    base = ".".join(map(str, release))
+    installed_version = base + ".0" * zeroes + suffix
+    selected_version = base + suffix
+    with TemporaryDirectory() as directory:
+        home = Path(directory)
+        (initial,) = plan_client_setup([SetupClient.CURSOR], ["memray"], home=home)
+        registered_pin = f"flameox[memory]=={installed_version}"
+        original = initial.content.replace(str(initial.release_environment[0]), registered_pin)
+        initial.path.parent.mkdir(parents=True)
+        initial.path.write_text(original)
+
+        (plan,) = plan_client_update([SetupClient.CURSOR], selected_version, home=home)
+
+        assert plan.setup.action == "already_current"
+        assert plan.setup.content == original
+        assert plan.requirement == registered_pin
 
 
 @pytest.mark.parametrize("option", ["--check", "--dry-run"])

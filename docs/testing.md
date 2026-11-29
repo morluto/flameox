@@ -81,6 +81,6 @@ do not establish project or administrator policy precedence, Windows behavior, o
 resolution. Real uvx preparation and native-client loading require separate matching host checks.
 
 Other proof gaps include resource-baseline races and unavailable metrics, cancellation during
-process startup, V8 traversal-ceiling overflow, perf demangled/unknown frames, and a managed
+process startup, V8 traversal-ceiling overflow, and a managed
 dependency reconnect branch. Vendor hardware, permissions, and other platforms require matching
 host workflows. A skipped provider test is not provider verification.
