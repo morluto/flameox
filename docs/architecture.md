@@ -60,6 +60,7 @@ and rescue receipts and releases its scratch. Further requests on the same runti
 Closing during a serialized request, reserved capture, or provider preparation returns
 `SESSION_BUSY`. Concurrent preparations retain scratch until the last one settles. Finish or
 cancel the work and close again. A failed filesystem cleanup can also be retried.
+The runtime completes shutdown only after it confirms that the scratch entry is absent.
 
 ## Package boundaries
 

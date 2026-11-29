@@ -332,7 +332,13 @@ class AnalysisRuntime:
         self.scratch_artifacts.clear()
         self._protected_sources.clear()
         self._temporary.cleanup()
-        self._session_state = _SessionState.CLOSED
+        # A retry can skip removal if TemporaryDirectory's existence probe cannot read scratch.
+        try:
+            os.lstat(self.scratch)
+        except FileNotFoundError:
+            self._session_state = _SessionState.CLOSED
+        else:
+            raise OSError("Session scratch remains after cleanup")
 
     def _require_active_session(self) -> None:
         if self._session_state is not _SessionState.ACTIVE:
