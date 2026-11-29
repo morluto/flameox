@@ -31,7 +31,11 @@ from flameox.execution import (
     ResourcePolicy,
     SubprocessBroker,
 )
-from flameox.process_models import ExitedProcessTermination, ProcessCancellationCause
+from flameox.process_models import (
+    ExitedProcessTermination,
+    ProcessCancellationCause,
+    UnreportedProcessTermination,
+)
 from flameox.runtime_errors import DomainError, ErrorCode
 from tests.support.processes import process_is_alive, wait_for_pid_file
 
@@ -549,41 +553,89 @@ if sys.argv[2] == 'stay':
         assert resources.triggering_writable_growth_bytes == extra_bytes
 
 
-def test_unreadable_writable_root_has_no_observed_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.anyio
+@pytest.mark.parametrize("file_ceiling", [False, True], ids=["read-failure", "file-limit"])
+@pytest.mark.parametrize("enforce_growth", [False, True], ids=["collect-only", "enforce"])
+@settings(max_examples=4, deadline=None)
+@given(file_limit=st.integers(1, 8))
+async def test_writable_baseline_controls_process_admission(
+    file_ceiling: bool, enforce_growth: bool, file_limit: int
 ) -> None:
-    root = tmp_path / "output"
-    root.mkdir()
-    scandir = os.scandir
-    identity = root.stat()
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        base = Path(directory).resolve()
+        root = base / "writable"
+        root.mkdir()
+        console = base / "console"
+        scandir = os.scandir
+        identity = root.stat()
+        processes: list[int] = []
 
-    def denied(path: Any = ".") -> Any:
-        matches = (
-            os.path.samestat(os.fstat(path), identity)
-            if isinstance(path, int)
-            else Path(os.fsdecode(path)) == root
-        )
-        if matches:
-            raise PermissionError("test directory unavailable")
-        return scandir(path)
-
-    monkeypatch.setattr(os, "scandir", denied)
-    with pytest.raises(ProcessExecutionError) as failure:
-        SubprocessBroker().run_sync(
-            request(
-                tmp_path,
-                "-c",
-                "pass",
-                resource_policy=ResourcePolicy(
-                    filesystem_path=tmp_path,
-                    writable_roots=(root,),
-                    maximum_writable_growth_bytes=1024,
-                    minimum_free_bytes=0,
-                ),
+        def denied(path: Any = ".") -> Any:
+            matches = (
+                os.path.samestat(os.fstat(path), identity)
+                if isinstance(path, int)
+                else Path(os.fsdecode(path)) == root
             )
+            if matches:
+                raise PermissionError("test directory unavailable")
+            return scandir(path)
+
+        async def started(pid: int) -> None:
+            processes.append(pid)
+
+        if file_ceiling:
+            for index in range(file_limit + 1):
+                (root / str(index)).touch()
+        else:
+            patch.setattr(os, "scandir", denied)
+        work = request(
+            base,
+            "-c",
+            "print('started')",
+            output_directory=console,
+            output_root=base,
+            resource_policy=ResourcePolicy(
+                filesystem_path=base,
+                writable_roots=(root,),
+                max_observed_files=file_limit,
+                maximum_writable_growth_bytes=1024 if enforce_growth else None,
+                minimum_free_bytes=0,
+            ),
         )
-    assert failure.value.code is ErrorCode.EXECUTION_FAILURE
-    assert failure.value.process.cancellation_cause == "writable_scan_unavailable"
+        broker = SubprocessBroker()
+        if not enforce_growth:
+            outcome = await broker.run(work, on_started=started)
+            assert len(processes) == 1
+            assert outcome.stdout == b"started\n"
+            assert outcome.process.resources is not None
+            assert f"writable_root_growth:{root}" in outcome.process.resources.unavailable_metrics
+            return
+
+        with pytest.raises(ProcessExecutionError) as failure:
+            await broker.run(work, on_started=started)
+
+        assert not processes
+        assert not console.exists()
+        error = failure.value
+        assert error.process_observations == ()
+        assert error.console is None
+        assert isinstance(error.process.termination, UnreportedProcessTermination)
+        assert error.process.cleanup_complete is True
+        cause = (
+            ProcessCancellationCause.WRITABLE_FILE_LIMIT_EXCEEDED
+            if file_ceiling
+            else ProcessCancellationCause.WRITABLE_SCAN_UNAVAILABLE
+        )
+        assert error.code is (
+            ErrorCode.LIMIT_EXCEEDED if file_ceiling else ErrorCode.EXECUTION_FAILURE
+        )
+        assert error.process.cancellation_cause is cause
+        resources = error.process.resources
+        assert resources is not None
+        assert resources.policy_termination is cause
+        assert resources.observed_file_limit == (file_limit if file_ceiling else None)
+        assert resources.writable_root_growth_bytes == {}
+        assert f"writable_root_growth:{root}" in resources.unavailable_metrics
 
 
 @pytest.mark.anyio

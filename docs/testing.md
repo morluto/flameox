@@ -82,6 +82,10 @@ admitted directory and verify descriptor closure at the file ceiling and after a
 The model assumes the operating system binds directory-relative reads to the opened handle.
 Windows concurrent traversal awaits a matching host check.
 
+The [writable admission model](../tests/proofs/writable_admission.smt2) finds the counterexample
+for launching before testing an enforced baseline. Generated broker cases cover unavailable and
+over-limit baselines, along with report-only execution and failure receipts without a child.
+
 The [scratch commitment model](../tests/proofs/scratch_commitment.smt2) checks
 that debiting each observed file gives the same remaining reservation as debiting
 the full sample. The argument applies independently to bytes and files. Generated

@@ -23,6 +23,7 @@ import pytest
         ("process_population", ["sat", "sat", "unsat", "unsat", "sat", "unsat"]),
         ("writable_tree", ["sat", "unsat", "sat"]),
         ("scratch_commitment", ["unsat"] * 4),
+        ("writable_admission", ["sat", "unsat", "unsat"]),
     ],
 )
 def test_model_verdicts_match(problem: str, expected_verdicts: list[str]) -> None:

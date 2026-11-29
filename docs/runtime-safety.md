@@ -61,7 +61,10 @@ context rather than substituting a distant deadline. Cleanup grace
 periods and reader-settlement bounds remain finite; they are not workload budgets.
 
 Writable-root growth checks account for the pre-launch baseline and perform a final persistent-output
-check after process exit. The broker and session sample regular file sizes without charging
+check after process exit. When a root needed for growth enforcement cannot be measured or already
+exceeds the file ceiling, the broker rejects the request before starting the process or opening
+its console sink. Report-only measurements can be unavailable without preventing execution.
+The broker and session sample regular file sizes without charging
 static symlink targets. On POSIX, each stat is bound to the opened directory, including
 when a queued name is replaced or a directory is renamed during sampling. The scan keeps
 its descriptor use independent of tree depth. Staging growth excludes writable subtrees.
