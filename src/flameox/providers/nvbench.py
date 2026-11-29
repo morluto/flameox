@@ -159,6 +159,7 @@ class NvbenchProvider:
             provider_version = ".".join(
                 str(native_version.get(name, 0)) for name in ("major", "minor", "patch")
             )
+        devices = _device_models(root.get("devices"))
         benchmarks = root.get("benchmarks")
         if not isinstance(benchmarks, list) or len(benchmarks) > _MAX_BENCHMARKS:
             raise ProviderFailure("LIMIT_EXCEEDED", "NVBench benchmark count is invalid")
@@ -203,7 +204,7 @@ class NvbenchProvider:
                     identity = {
                         "benchmark": metric_name,
                         "unit": unit,
-                        "dimensions": _state_dimensions(state),
+                        "dimensions": _state_dimensions(state, devices),
                     }
                     try:
                         key = canonical_identity_bytes(identity)
@@ -306,11 +307,39 @@ def _sidecar_values(path: Path, count: int) -> Iterator[float]:
             yield value
 
 
-def _state_dimensions(state: Mapping[str, Any]) -> dict[str, Any]:
+def _device_models(raw: object) -> dict[int, dict[str, Any]] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise ProviderFailure("DECODE_FAILURE", "NVBench devices must be an array")
+    models = {}
+    for item in raw:
+        device = _object(item, "NVBench device")
+        ordinal = device.get("id")
+        if type(ordinal) is not int or ordinal < 0 or ordinal in models:
+            raise ProviderFailure("DECODE_FAILURE", "Invalid or duplicate NVBench device id")
+        model: dict[str, Any] = {"name": _text(device.get("name"), "NVBench device name")}
+        if "sm_version" in device:
+            sm_version = device["sm_version"]
+            if type(sm_version) is not int or sm_version < 0:
+                raise ProviderFailure("DECODE_FAILURE", "Invalid NVBench device SM version")
+            model["sm_version"] = sm_version
+        models[ordinal] = model
+    return models
+
+
+def _state_dimensions(
+    state: Mapping[str, Any], devices: dict[int, dict[str, Any]] | None
+) -> dict[str, Any]:
     dimensions = {
         "device": state.get("device"),
         "type_config_index": state.get("type_config_index"),
     }
+    ordinal = state.get("device")
+    if devices is not None and ordinal is not None:
+        if type(ordinal) is not int or ordinal not in devices:
+            raise ProviderFailure("DECODE_FAILURE", "NVBench state references an unknown device")
+        dimensions["device_model"] = devices[ordinal]
     if "axis_values" in state:
         return {**dimensions, **_native_axes(state["axis_values"])}
 
@@ -370,7 +399,9 @@ def _native_axes(axes: object) -> dict[str, Any]:
         ):
             raise ProviderFailure("DECODE_FAILURE", "NVBench float64 axis value is invalid")
         # Escape the prefix itself so a user axis can never impersonate an escaped key.
-        if name in ("device", "type_config_index", "axis_types") or name.startswith("axis."):
+        if name in ("device", "device_model", "type_config_index", "axis_types") or name.startswith(
+            "axis."
+        ):
             name = f"axis.{name}"
         if name in axis_types:
             raise ProviderFailure("DECODE_FAILURE", "NVBench axis_values repeats an axis name")

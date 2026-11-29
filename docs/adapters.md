@@ -173,6 +173,10 @@ Projection identity includes every non-axis dimension that can distinguish a ser
 device, dtype, variant, scope, and worker identity where applicable. Providers must not blend those
 series. When a composite native label is successfully decomposed into named dimensions, the raw
 label must not remain as a redundant identity that changes with the selected axis.
+When an NVBench export supplies its device inventory, each sampled state binds its local device
+ordinal to the reported model name and SM version when present. Comparisons and scaling retain
+that identity.
+
 NVBench reads exact coordinate strings and their native types from `axis_values`. Its display
 label can round floats and print powers of two as exponents. The `axis_types` dimension keeps
 identically spelled values of different native types distinct. Axes named `device`,
