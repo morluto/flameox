@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from enum import StrEnum
+from typing import Annotated
 
 from pydantic import Field, JsonValue, TypeAdapter, model_validator
 
@@ -10,8 +11,16 @@ from flameox.workers.protocol import WorkerDefinition, WorkerOperationId
 type OtlpRow = dict[str, JsonValue]
 
 
+class OtlpOperation(StrEnum):
+    SUMMARY = "summarize_trace"
+    WINDOW = "inspect_trace_window"
+    OPERATIONS = "summarize_trace_operations"
+    LIFECYCLE = "summarize_trace_lifecycle"
+
+
 class OtlpWorkerRequest(ContractModel):
     artifact_path: str = Field(min_length=1, max_length=4_096)
+    operation: OtlpOperation
     row_limit: Annotated[int, Field(gt=0, le=100_000_000)]
     start_ns: Annotated[int, Field(ge=0)] | None = None
     end_ns: Annotated[int, Field(gt=0)] | None = None
@@ -22,28 +31,62 @@ class OtlpWorkerRequest(ContractModel):
             raise ValueError("OTLP window bounds must be supplied together")
         if self.start_ns is not None and self.end_ns is not None and self.end_ns <= self.start_ns:
             raise ValueError("OTLP end_ns must be greater than start_ns")
+        if (self.operation is OtlpOperation.WINDOW) != (self.start_ns is not None):
+            raise ValueError("Only the OTLP window operation takes window bounds")
         return self
 
 
+type Count = Annotated[int, Field(ge=0)]
+
+
+class OtlpInventoryCounts(ContractModel):
+    resources_count: Count
+    scopes_count: Count
+    spans_count: Count
+    events_count: Count
+    links_count: Count
+    counts_are_lower_bounds: bool
+
+    @property
+    def rows_observed(self) -> int:
+        return (
+            self.resources_count
+            + self.scopes_count
+            + self.spans_count
+            + self.events_count
+            + self.links_count
+        )
+
+
+class OtlpOperationCounts(ContractModel):
+    operation_count: Count
+    span_count: Count
+    missing_duration_count: Count
+
+    @property
+    def rows_observed(self) -> int:
+        return self.operation_count
+
+
+class OtlpLifecycleCounts(ContractModel):
+    transition_count: Count
+    span_count: Count
+    event_count: Count
+
+    @property
+    def rows_observed(self) -> int:
+        return self.transition_count
+
+
 class OtlpWorkerResult(ContractModel):
-    row_limit_exceeded: bool = False
-    resources: tuple[OtlpRow, ...] = ()
-    scopes: tuple[OtlpRow, ...] = ()
-    spans: tuple[OtlpRow, ...] = ()
-    events: tuple[OtlpRow, ...] = ()
-    links: tuple[OtlpRow, ...] = ()
-    counts: dict[Literal["resources", "scopes", "spans", "events", "links"], int] = Field(
-        default_factory=dict, max_length=5
-    )
-    limitations: tuple[str, ...] = Field(default=(), max_length=1_024)
+    metrics: OtlpInventoryCounts | OtlpOperationCounts | OtlpLifecycleCounts
+    rows: tuple[OtlpRow, ...]
+    limitations: tuple[str, ...] = Field(max_length=1_024)
 
     @model_validator(mode="after")
-    def result_has_one_shape(self) -> OtlpWorkerResult:
-        if self.row_limit_exceeded:
-            if set(self.counts) != {"resources", "scopes", "spans", "events", "links"}:
-                raise ValueError("row-limit result requires observed counts")
-        elif self.counts:
-            raise ValueError("successful row result cannot carry limit counts")
+    def rows_within_population(self) -> OtlpWorkerResult:
+        if len(self.rows) > self.metrics.rows_observed:
+            raise ValueError("OTLP projection exceeds the observed population")
         return self
 
 
@@ -53,5 +96,5 @@ OTLP_WORKER = WorkerDefinition(
     request=TypeAdapter(OtlpWorkerRequest),
     response=TypeAdapter(OtlpWorkerResult),
     name="OTLP",
-    implementation="flameox.workers.otlp/v2",
+    implementation="flameox.workers.otlp/v3",
 )

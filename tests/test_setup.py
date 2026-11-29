@@ -383,3 +383,84 @@ def test_opencode_changing_provider_only_edits_the_pin(parts: list[str]) -> None
         apply_client_setup(plan_client_setup([client], ["memray"], home=home))
         expected = source.replace(f"flameox=={__version__}", f"flameox[memory]=={__version__}")
         assert plan.path.read_bytes() == expected.encode()
+
+
+@pytest.mark.parametrize("current_first", [True, False])
+def test_shared_configuration_can_keep_one_registration_and_add_another(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current_first: bool
+) -> None:
+    shared = tmp_path / ".claude.json"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(shared))
+    apply_client_setup(plan_client_setup([SetupClient.CLAUDE], [], home=tmp_path))
+    clients = [SetupClient.CLAUDE, SetupClient.OPENCODE]
+    if not current_first:
+        clients.reverse()
+    result = apply_client_setup(plan_client_setup(clients, [], home=tmp_path))
+    assert {item.client: item.action for item in result} == {
+        SetupClient.CLAUDE: "already_current",
+        SetupClient.OPENCODE: "created",
+    }
+    published = shared.read_bytes()
+    assert all(
+        plan.action == "already_current" for plan in plan_client_setup(clients, [], home=tmp_path)
+    )
+    assert shared.read_bytes() == published
+
+
+def test_identical_setup_requests_publish_one_registration_for_both(tmp_path: Path) -> None:
+    clients = [SetupClient.CURSOR, SetupClient.CURSOR]
+    plans = plan_client_setup(clients, [], home=tmp_path)
+    assert [plan.action for plan in plans] == ["create", "create"]
+
+    results = apply_client_setup(plans)
+
+    assert [(item.client, item.action) for item in results] == [(SetupClient.CURSOR, "created")] * 2
+    (current,) = plan_client_setup([SetupClient.CURSOR], [], home=tmp_path)
+    assert current.action == "already_current"
+
+
+def test_hard_linked_configurations_publish_each_clients_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(tmp_path))
+    clients = [SetupClient.CURSOR, SetupClient.OPENCODE]
+    cursor, opencode = (client.config_path(tmp_path) for client in clients)
+    cursor.parent.mkdir()
+    cursor.write_text('{"theme":"dark"}\n')
+    opencode.hardlink_to(cursor)
+
+    results = apply_client_setup(plan_client_setup(clients, [], home=tmp_path))
+
+    assert [item.action for item in results] == ["created", "created"]
+    for path, section in ((cursor, "mcpServers"), (opencode, "mcp")):
+        document = json.loads(path.read_bytes())
+        assert set(document) == {"theme", section}
+        assert document["theme"] == "dark"
+        assert "flameox" in document[section]
+    assert not cursor.samefile(opencode)
+
+
+def test_missing_case_variant_registrations_follow_the_host_filesystem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared = tmp_path / ".claude.json"
+    other = tmp_path / ".CLAUDE.JSON"
+    shared.touch()
+    aliases = other.exists()
+    shared.unlink()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(other))
+    clients = [SetupClient.CLAUDE, SetupClient.OPENCODE]
+    if aliases and sys.platform != "darwin":
+        pytest.skip("Filesystem has no supported read-only case-sensitivity query")
+    if aliases:
+        with pytest.raises(SetupFailure, match="distinct configuration files"):
+            plan_client_setup(clients, [], home=tmp_path)
+        assert not shared.exists()
+    else:
+        apply_client_setup(plan_client_setup(clients, [], home=tmp_path))
+        assert set(json.loads(shared.read_bytes())) == {"mcpServers"}
+        assert set(json.loads(other.read_bytes())) == {"mcp"}

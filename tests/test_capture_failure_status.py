@@ -171,7 +171,7 @@ def test_zero_exit_output_limit_is_preserved_as_failed_capture(
                     seed=7,
                     metric="wall_time_ns",
                     estimand="median_difference",
-                    practical_threshold=0,
+                    practical_threshold=1.0000000000000001e18 if noisy_oracle else 2**53 + 1,
                     semantic_oracle=[sys.executable, "-c", noisy],
                 ),
             )
@@ -198,8 +198,27 @@ def test_zero_exit_output_limit_is_preserved_as_failed_capture(
         reopened = AnalysisRuntime(evidence_directory=tmp_path / "evidence")
         try:
             manifest = reopened.read_evidence(evidence_id)
-            stored = manifest["body"]["capture_request"]["executions"]
+            from pydantic import ValidationError
+
+            from flameox.evidence_models import CaptureRequest
+
+            request = manifest["body"]["capture_request"]
+            assert request["experiment"]["practical_threshold"] == (
+                1.0000000000000001e18 if noisy_oracle else str(2**53 + 1)
+            )
+            stored = request["executions"]
             assert stored == result["capture"]["executions"]
+            assert CaptureRequest.model_validate(request | {"executions": stored[::-1]})
+            for mutation in (
+                {"experiment": None},
+                {"mode": "single"},
+                {"executions": stored[:-1]},
+                {"executions": [*stored, stored[0]]},
+                {"executions": [stored[0], stored[0]]},
+                {"executions": [stored[0], stored[1] | {"block": 2}]},
+            ):
+                with pytest.raises(ValidationError):
+                    CaptureRequest.model_validate(request | mutation)
         finally:
             reopened.close()
 

@@ -71,8 +71,8 @@ owns randomized case order and repeated measurements within one request.
 
 `analyze_benchmark_scaling` is distinct from both workflows. The caller names a declared numeric benchmark
 dimension such as `elements`; Flameox groups positive measurements for each compatible benchmark
-series while retaining all non-axis dimensions, averages repeated samples at each input value,
-and fits
+series while retaining all non-axis dimensions. It pools totals and counts across trials at each
+input value before converting the mean to floating point. It then fits
 `measurement = coefficient * input ** exponent` in log space. The result reports the observed
 input range, point count, exponent, and goodness of fit. A series with fewer than two distinct
 positive input values is explicitly inconclusive rather than falling back to a generic benchmark
@@ -99,6 +99,10 @@ Benchmark sample rows preserve each observation’s native numeric type. An inte
 `value_int` and a floating-point ratio appears in `value_float`. Integer values outside the JSON
 safe-integer range use exact decimal strings in the public result.
 
+Each JSON object in a Flameox benchmark sample document must have unique member names.
+Import returns `DECODE_FAILURE` for duplicates. The PyTorch SDK preserves the existing file when
+it encounters a duplicate while appending a series.
+
 ## Comparison compatibility
 
 Benchmark and kernel comparisons join only complete semantic identities. Units, dimensions,
@@ -121,6 +125,8 @@ differing axis. vLLM and SGLang comparisons select a named metric. Within each v
 entries for the same percentile rank count once. Conflicting values for one rank invalidate the
 export. Mooncake comparisons select a
 request measurement (timestamp, input length, output length, or prefix hash count).
+SGLang reports mean observed concurrency as the `sglang.concurrency` metric. Its configured
+`max_concurrency` is a workload identity field when present in the export.
 Mooncake summaries count every timestamp regression across the trace and report the zero-based
 line index of the first one, including when it falls beyond the requested page.
 Missing identity axes produce `partial`, not a

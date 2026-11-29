@@ -10,7 +10,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from flameox.canonical import digest_model, sha256_id
+from flameox.canonical import digest_model, sha256_id, unique_json_object
 from flameox.filesystem import open_binary, read_regular_bytes
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.providers.inference_comparison import compare_inference_metric, field_identities
@@ -189,7 +189,10 @@ class InferenceExportProvider:
         try:
             if path.stat().st_size > maximum_bytes:
                 raise ValueError(f"{label} exceeds its document-size bound")
-            payload = json.loads(read_regular_bytes(path, max_bytes=maximum_bytes))
+            payload = json.loads(
+                read_regular_bytes(path, max_bytes=maximum_bytes),
+                object_pairs_hook=unique_json_object,
+            )
             if not isinstance(payload, dict):
                 raise ValueError(f"{label} must be a JSON object")
             return payload
@@ -358,7 +361,7 @@ class InferenceExportProvider:
             lines = [line for line in document.split("\n") if line.strip(" \t\r")]
             if len(lines) != 1:
                 raise ValueError("SGLang export must contain one aggregate JSONL record")
-            payload = json.loads(lines[0])
+            payload = json.loads(lines[0], object_pairs_hook=unique_json_object)
             if not isinstance(payload, dict) or not _SGLANG_REQUIRED.issubset(payload):
                 raise ValueError("SGLang aggregate fields are missing")
             if _SENSITIVE_SGLANG_FIELDS.intersection(payload) or any(
@@ -391,38 +394,16 @@ class InferenceExportProvider:
                 "max_concurrency",
             ),
         )
-        system: dict[str, Any] = {
-            name: observed[name] for name in ("model", "tokenizer", "backend") if name in observed
-        }
-        workload: dict[str, Any] = {
-            name: selected[name]
-            for name in (
-                "completed",
-                "num_prompts",
-                "total_input_tokens",
-                "total_output_tokens",
-                "concurrency",
-            )
-            if name in selected
-        }
-        workload.update(
-            {
-                name: observed[name]
-                for name in ("dataset_name", "request_rate", "max_concurrency")
-                if name in observed
-            }
-        )
         comparison_identity, unavailable = field_identities(
             {
-                "system": (system, ("model", "tokenizer", "backend")),
+                "system": (observed, ("model", "tokenizer", "backend")),
                 "workload": (
-                    workload,
+                    {**observed, **selected},
                     (
                         "completed",
                         "num_prompts",
                         "total_input_tokens",
                         "total_output_tokens",
-                        "concurrency",
                         "dataset_name",
                         "request_rate",
                         "max_concurrency",
@@ -432,7 +413,7 @@ class InferenceExportProvider:
         )
         return ProviderAnalysis(
             provider_id="sglang-benchmark",
-            provider_version="aggregate-v1",
+            provider_version="aggregate-v2",
             blocks=[
                 {
                     "type": "metrics",
@@ -496,7 +477,7 @@ class InferenceExportProvider:
                         raise ValueError("Mooncake trace line exceeds its byte bound")
                     if not raw.strip():
                         continue
-                    payload = json.loads(raw)
+                    payload = json.loads(raw, object_pairs_hook=unique_json_object)
                     row = self._mooncake_row(payload, line_index)
                     if first_timestamp is None:
                         first_timestamp = int(row["timestamp_ms"])

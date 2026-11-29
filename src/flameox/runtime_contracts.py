@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -934,13 +935,12 @@ class ExperimentDesign(StrictModel):
     estimand: Literal["median_difference", "mean_difference"] = Field(
         description="Summary statistic of candidate-minus-baseline paired differences."
     )
-    practical_threshold: float = Field(
+    practical_threshold: int | float = Field(
         description=(
             "Absolute margin for describing the observed point estimate, in nanoseconds. "
             "Being within this margin does not establish statistical or semantic equivalence."
         ),
         ge=0,
-        allow_inf_nan=False,
     )
     semantic_oracle: Argv | None = Field(
         default=None,
@@ -954,6 +954,17 @@ class ExperimentDesign(StrictModel):
         ),
         max_length=256,
     )
+
+    @field_validator("practical_threshold")
+    @classmethod
+    def finite_threshold(cls, value: int | float) -> int | float:
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("experiment threshold must be finite")
+        return value
+
+    @field_serializer("practical_threshold", when_used="json")
+    def canonical_threshold(self, value: int | float) -> int | float | str:
+        return str(value) if isinstance(value, int) and value > MAX_SAFE_JSON_INTEGER else value
 
     @model_validator(mode="after")
     def case_names_are_unique(self) -> ExperimentDesign:
@@ -971,7 +982,7 @@ def _valid_environment(value: dict[str, str]) -> dict[str, str]:
         raise ValueError("environment overrides must be bounded names and values")
     blocked = blocked_environment_override(value)
     if blocked is not None:
-        raise ValueError(f"environment override {blocked!r} is blocked by policy")
+        raise ValueError("an environment override name is blocked by policy")
     return value
 
 

@@ -8,7 +8,12 @@ from typing import Any, NoReturn, cast
 
 import ijson
 
-from flameox.adapters.json_events import json_items, parse_json_events
+from flameox.adapters.json_events import (
+    DuplicateJsonKeyError,
+    checked_json_events,
+    json_items,
+    parse_json_events,
+)
 from flameox.canonical import digest_model
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.workers.protocol import WorkerApplication, WorkerFailureKind, run_typed_worker
@@ -302,31 +307,28 @@ def _parse_heap(request: V8ProfileRequest) -> V8ProfileResult:  # noqa: C901 - s
 
 
 def _validate_profile_root(path: Path, required: dict[str, str]) -> None:
+    # The shared event stream owns duplicate-member checks and the live-name budget.
     missing = set(required)
     pending: str | None = None
-    objects: list[set[str] | None] = []
+    depth = 0
     with path.open("rb") as stream:
-        for event, value in ijson.basic_parse(stream):
-            if not objects and event != "start_map":
-                _malformed("V8 profile root must be an object.")
-            if pending is not None:
-                if event != required[pending]:
-                    _malformed(f"V8 profile field {pending!r} has an invalid container type.")
-                pending = None
-            if event == "map_key":
-                key = str(value)
-                current_keys = objects[-1]
-                assert current_keys is not None
-                if key in current_keys:
-                    _malformed("V8 profile contains duplicate object fields.")
-                current_keys.add(key)
-                if len(objects) == 1 and key in required:
-                    missing.discard(key)
-                    pending = key
-            if event in {"start_map", "start_array"}:
-                objects.append(set() if event == "start_map" else None)
-            elif event in {"end_map", "end_array"}:
-                objects.pop()
+        try:
+            for event, value in checked_json_events(stream):
+                if depth == 0 and event != "start_map":
+                    _malformed("V8 profile root must be an object.")
+                if pending is not None:
+                    if event != required[pending]:
+                        _malformed(f"V8 profile field {pending!r} has an invalid container type.")
+                    pending = None
+                if event == "map_key" and depth == 1 and value in required:
+                    missing.discard(value)
+                    pending = value
+                if event in {"start_map", "start_array"}:
+                    depth += 1
+                elif event in {"end_map", "end_array"}:
+                    depth -= 1
+        except DuplicateJsonKeyError:
+            _malformed("V8 profile contains duplicate object fields.")
     if missing:
         _malformed(f"V8 profile must contain {', '.join(required)}.")
 
@@ -368,11 +370,15 @@ def _frame(call_frame: dict[str, Any]) -> _Frame:
     function = call_frame.get("functionName")
     url = call_frame.get("url")
     script_id = call_frame.get("scriptId")
+    line = _strict_int(call_frame.get("lineNumber", -1), "line number")
+    column = _strict_int(call_frame.get("columnNumber", -1), "column number")
+    if min(line, column) < -1:
+        _malformed("V8 profile coordinates must be zero-based or -1 when unavailable.")
     return _Frame(
         function=function if isinstance(function, str) and function else "(anonymous)",
         file=url if isinstance(url, str) else "",
-        line=_strict_int(call_frame.get("lineNumber", -1), "line number"),
-        column=_strict_int(call_frame.get("columnNumber", -1), "column number"),
+        line=line,
+        column=column,
         script_id=(
             str(script_id)
             if isinstance(script_id, (str, int)) and not isinstance(script_id, bool)

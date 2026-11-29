@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 from collections.abc import MutableMapping
 from copy import deepcopy
@@ -38,6 +39,7 @@ from flameox.providers.environment import (
     external_provider_requirements,
     mcp_launcher,
 )
+from flameox.runtime_contracts import RequestLimits
 from flameox.runtime_errors import DomainError
 
 PATH_CLI_PROBE_TIMEOUT_SECONDS = 5
@@ -412,6 +414,48 @@ def _codex_plan(
     return source, tomlkit.dumps(document), action
 
 
+def _client_write_destination(path: Path) -> str | tuple[int, int] | tuple[int, int, str]:
+    destination = path.resolve()
+    if destination.exists():
+        info = destination.stat()
+        # One directory entry may have multiple spellings on this filesystem.
+        # Different hard links, however, are replaced independently.
+        if info.st_nlink == 1:
+            return info.st_dev, info.st_ino
+    if sys.platform == "darwin":
+        parent = next(directory for directory in destination.parents if directory.exists())
+        # Darwin sys/unistd.h defines _PC_CASE_SENSITIVE; Python omits its name.
+        try:
+            case_sensitive = os.pathconf(parent, 11)
+        except OSError:
+            case_sensitive = -1
+        suffix = destination.relative_to(parent).as_posix()
+        if case_sensitive == 0 and suffix.isascii():
+            info = parent.stat()
+            return info.st_dev, info.st_ino, suffix.lower()
+    return str(destination)
+
+
+def client_configuration_writes(plans: list[ClientSetupPlan]) -> list[ClientSetupPlan]:
+    """Group client registrations by their atomic replacement destination."""
+    writes: dict[str | tuple[int, int] | tuple[int, int, str], ClientSetupPlan] = {}
+    for plan in plans:
+        if plan.action == "already_current":
+            continue
+        try:
+            key = _client_write_destination(plan.path)
+        except (OSError, RuntimeError) as error:
+            raise SetupFailure(f"Could not resolve client configuration: {plan.path}") from error
+        previous = writes.setdefault(key, plan)
+        if previous.content != plan.content:
+            raise SetupFailure(
+                f"{previous.client.display_name} and {plan.client.display_name} require "
+                f"different changes to {plan.path}. Select one client at a time "
+                "or use distinct configuration files."
+            )
+    return list(writes.values())
+
+
 def plan_client_setup(
     clients: list[SetupClient],
     providers: list[str],
@@ -431,6 +475,7 @@ def plan_client_setup(
         plans.append(
             ClientSetupPlan(client, path, action, client.is_detected(root), original, content)
         )
+    client_configuration_writes(plans)
     return plans
 
 
@@ -449,9 +494,9 @@ def read_client_installations(
             raise SetupFailure(
                 f"{client.display_name} configuration {section_name!r} must be a table."
             )
-        entry = section.get("flameox")
-        if entry is None:
+        if "flameox" not in section:
             continue
+        entry = section["flameox"]
         if not isinstance(entry, MutableMapping):
             raise SetupFailure(f"Unrecognized Flameox launcher in {path}; rerun setup.")
         command_line = _entry_command(client, entry)
@@ -490,6 +535,22 @@ def _installed_launcher_requirement(command_line: object, path: Path) -> Require
         or command_line[7:10] != ["flameox", "mcp", "serve"]
     ):
         raise SetupFailure(message)
+    match command_line[10:]:
+        case []:
+            limits_json = None
+        case ["--limits", value]:
+            limits_json = value
+        case [option] if option.startswith("--limits="):
+            limits_json = option.removeprefix("--limits=")
+        case _:
+            raise SetupFailure(message)
+    if limits_json is not None:
+        try:
+            RequestLimits.model_validate(
+                json.loads(limits_json, object_pairs_hook=unique_json_object), strict=True
+            )
+        except (ValueError, RecursionError) as error:
+            raise SetupFailure(f"Invalid --limits in the Flameox launcher in {path}.") from error
     try:
         requirement = Requirement(command_line[6])
         pins = list(requirement.specifier)
@@ -525,17 +586,16 @@ def _verify_client_original(plan: ClientSetupPlan) -> None:
 
 
 def apply_client_setup(plans: list[ClientSetupPlan]) -> list[ClientSetupResult]:
+    writes = client_configuration_writes(plans)
     # Detect edits made during preparation before publishing the first client.
     for plan in plans:
         _verify_client_original(plan)
-    results: list[ClientSetupResult] = []
-    for plan in plans:
+    for index, plan in enumerate(writes):
         try:
             _verify_client_original(plan)
-            if plan.action != "already_current":
-                atomic_write_text(plan.path, plan.content)
+            atomic_write_text(plan.path, plan.content)
         except SetupFailure as error:
-            if any(result.action != "already_current" for result in results):
+            if index:
                 raise SetupFailure(
                     f"{error}. Earlier selected clients may already have been updated; "
                     "restart or reconnect changed clients and retry the remaining update."
@@ -547,12 +607,12 @@ def apply_client_setup(plans: list[ClientSetupPlan]) -> list[ClientSetupResult]:
                 "Selected clients may already have been configured; restart or reconnect "
                 "changed clients and retry the remaining update."
             ) from error
-        if plan.action == "already_current":
-            action: Literal["created", "updated", "already_current"] = "already_current"
-        else:
-            action = "created" if plan.action == "create" else "updated"
-        results.append(ClientSetupResult(plan.client, plan.path, action))
-    return results
+    actions: dict[str, Literal["created", "updated", "already_current"]] = {
+        "create": "created",
+        "update": "updated",
+        "already_current": "already_current",
+    }
+    return [ClientSetupResult(plan.client, plan.path, actions[plan.action]) for plan in plans]
 
 
 def prepare_providers(

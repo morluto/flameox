@@ -348,6 +348,63 @@ def test_inference_metric_must_identify_a_measurement(
         runtime.close()
 
 
+@given(baseline=st.integers(1, 16), candidate=st.integers(1, 16), change_cap=st.booleans())
+@example(baseline=4, candidate=8, change_cap=False)
+@example(baseline=4, candidate=4, change_cap=True)
+@settings(max_examples=12, deadline=None)
+def test_sglang_comparison_separates_measured_concurrency_from_the_configured_cap(
+    baseline: int, candidate: int, change_cap: bool
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = []
+        for name, measured, cap in (
+            ("baseline", baseline, 4),
+            ("candidate", candidate, 5 if change_cap else 4),
+        ):
+            path = root / f"{name}.jsonl"
+            path.write_text(
+                json.dumps(
+                    {
+                        "duration": 1,
+                        "num_prompts": 8,
+                        "completed": 8,
+                        "total_input_tokens": 16,
+                        "total_output_tokens": 24,
+                        "model": "m",
+                        "tokenizer": "t",
+                        "backend": "b",
+                        "dataset_name": "d",
+                        "request_rate": 8,
+                        "max_concurrency": cap,
+                        "concurrency": measured / 4,
+                    }
+                )
+                + "\n"
+            )
+            sources.append(PathSource(path=str(path), format="sglang-benchmark"))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            if change_cap:
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("compare_inference", sources, {"metric": "sglang.concurrency"})
+                assert failure.value.code == "INVALID_INPUT"
+                assert failure.value.details == {"differing_fields": ["workload.max_concurrency"]}
+            else:
+                result = runtime.analyze(
+                    "compare_inference", sources, {"metric": "sglang.concurrency"}
+                )
+                (row,) = result["blocks"][1]["rows"]
+                assert row["compatibility"] == "compatible"
+                assert (row["baseline_mean"], row["candidate_mean"], row["ratio"]) == (
+                    baseline / 4,
+                    candidate / 4,
+                    candidate / baseline,
+                )
+        finally:
+            runtime.close()
+
+
 def test_sglang_rejects_detailed_output_and_projects_scalars(tmp_path: Path) -> None:
     aggregate = tmp_path / "aggregate.jsonl"
     aggregate.write_text(
@@ -681,6 +738,50 @@ def test_aiperf_runtime_comparison_uses_prompt_free_request_metrics(tmp_path: Pa
     ]
     assert "must never leave the isolated reader" not in json.dumps(result)
     assert not (tmp_path / ".flameox").exists()
+
+
+def test_aiperf_rejects_records_with_duplicate_members(tmp_path: Path) -> None:
+    pytest.importorskip("aiperf")
+    record = {
+        "metadata": {
+            "session_num": 1,
+            "x_request_id": "request-0",
+            "conversation_id": "conversation-0",
+            "turn_index": 0,
+            "request_start_ns": 1_000,
+            "request_end_ns": 11_000_000,
+            "worker_id": "worker-0",
+            "record_processor_id": "processor-0",
+            "benchmark_phase": "profiling",
+            "was_cancelled": False,
+        },
+        "metrics": {
+            "input_sequence_length": {"value": 20, "unit": "tokens"},
+            "output_sequence_length": {"value": 3, "unit": "tokens"},
+            "time_to_first_token": {"value": 2, "unit": "ms"},
+            "request_latency": {"value": 10, "unit": "ms"},
+        },
+        "error": None,
+    }
+    text = json.dumps(record).replace(
+        '"request_latency": {"value": 10, "unit": "ms"}',
+        '"request_latency": {"value": 10, "unit": "ms"}, '
+        '"request_latency": {"value": 99, "unit": "ms"}',
+    )
+    assert text.count("request_latency") == 2
+    export = tmp_path / "duplicate.aiperf.jsonl"
+    export.write_text(text + "\n")
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze(
+                "summarize_inference",
+                [PathSource(path=str(export), format="aiperf", producer="aiperf")],
+                {},
+            )
+    finally:
+        runtime.close()
+    assert failure.value.code == "DECODE_FAILURE"
 
 
 @pytest.mark.process

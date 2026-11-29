@@ -8,6 +8,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from flameox.canonical import unique_json_object
 from flameox.filesystem import open_binary
 from flameox.observations import (
     MAX_OBSERVATION_EVENT_BYTES,
@@ -188,9 +189,11 @@ class ReliabilityProvider:
                 collected.add(event["nodeid"])
             elif event_name == "test_phase":
                 identity = (event.get("worker_id"), event["nodeid"])
-                if identity not in executions:
-                    executions[identity] = TestAttempts(index)
-                executions[identity].observe(event["phase"], event["outcome"])
+                phase, outcome = event["phase"], event["outcome"]
+                if identity in executions:
+                    executions[identity].observe(phase, outcome)
+                else:
+                    executions[identity] = TestAttempts(index, phase, outcome)
             elif event_name == "collection_error":
                 collection_errors.append(
                     {
@@ -218,7 +221,7 @@ class ReliabilityProvider:
             row = execution.outcome_row(nodeid)
             classification = row["classification"]
             outcomes["passed" if classification == "flaky" else classification] += 1
-            retried += len(execution.attempts) - 1
+            retried += execution.retry_count
             flaky += int(classification == "flaky")
             if classification in {"failed", "errored", "flaky"}:
                 if worker is not None:
@@ -361,6 +364,7 @@ class ReliabilityProvider:
                         continue
                     event = json.loads(
                         raw,
+                        object_pairs_hook=unique_json_object,
                         parse_float=_finite_float,
                         parse_constant=_finite_float,
                     )
