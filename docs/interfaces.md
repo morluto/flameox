@@ -226,7 +226,9 @@ the exact `next_page.environment` needed to open its alternate evidence store. A
 sets continuation to null and reports the exact preservation or rescue rerun because its scratch is
 released at exit. Scratch can be released immediately after preserved evidence is available.
 A changed input cannot reuse a continuation. Preview `offset` counts logical rows: text lines, JSONL
-records, CSV data records, Parquet records, and projected JSON entries. Parquet map values appear as ordered arrays of
+records, CSV data records, Parquet records, and projected JSON entries. JSONL and native pytest
+and observation streams split at LF (including CRLF). A carriage return inside a record is JSON
+whitespace between tokens. Parquet map values appear as ordered arrays of
 key/value pairs, preserving repeated keys and null values.
 Parquet times of day and timestamps stored at nanosecond precision retain all nine fractional
 digits in generic previews and Nsight table rows. A timezone-aware timestamp includes its offset.
