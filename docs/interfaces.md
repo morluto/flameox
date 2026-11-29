@@ -453,8 +453,10 @@ Named-index uv password/token environment variables cannot pass the broker's cre
 update rejects them explicitly with manual update guidance before changing pins.
 
 Setup and updated launchers disable implicit uv configuration and source overrides, so project
-`uv.toml` files cannot change their package resolution. Custom launcher commands are rejected with
-manual setup guidance. Provider extras, client environment, disabled state, server limits, unrelated settings, and TOML/JSONC
+`uv.toml` files cannot change their package resolution. Update recognizes the setup launcher ending
+in `flameox mcp serve` with one optional `--limits JSON` or `--limits=JSON`. Before release lookup
+or preparation it validates the startup limits, including unique fields, and rejects custom arguments.
+Provider extras, client environment, disabled state, server limits, unrelated settings, and TOML/JSONC
 comments are retained. Preparation failure leaves all client configurations unchanged; publication
 checks for intervening configuration edits and replaces each file atomically. If selected clients
 need different changes to the same file, select one at a time or use distinct configuration files. Multiple client
