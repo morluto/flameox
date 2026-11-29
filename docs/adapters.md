@@ -325,7 +325,8 @@ entering the workload. Schedule bounds, activities and recording flags use the c
 provider's request contract.
 
 The pyperf reader recognizes plain JSON and gzip suites from their bytes, including after
-preservation removes the original filename.
+preservation removes the original filename. The reader validates warmup values across the whole
+suite before applying the sample page or series projection.
 
 Pyperf command capture preserves multiline typed argv through a metadata-safe launcher because
 pyperf rejects newline characters in its display metadata. The launcher executes the original argv

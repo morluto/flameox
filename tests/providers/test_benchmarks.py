@@ -15,6 +15,7 @@ from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
+    MAX_ROWS,
     CaptureTarget,
     EvidenceSource,
     PathSource,
@@ -23,9 +24,16 @@ from flameox.runtime_contracts import (
 )
 
 
-def _write_pyperf_suite(path: Path, values: list[float], *, unit: str = "second") -> None:
+def _write_pyperf_suite(
+    path: Path,
+    values: list[float],
+    *,
+    unit: str = "second",
+    warmups: Sequence[tuple[int, float]] = (),
+) -> None:
     run = pyperf.Run(
         values,
+        warmups=warmups,
         metadata={"name": "workload", "unit": unit, "loops": 1},
         collect_metadata=False,
     )
@@ -274,6 +282,42 @@ def test_pyperf_fractional_counts_survive_summary_and_comparison(unit: str, quar
         candidate,
         candidate / baseline,
     )
+
+
+@pytest.mark.process
+@settings(max_examples=6, deadline=None)
+@given(
+    position=st.sampled_from((0, MAX_ROWS, MAX_ROWS + 1, MAX_ROWS + 2)),
+    operation=st.sampled_from(("summarize_benchmarks", "compare_benchmarks")),
+    invalid=st.sampled_from((float("inf"), 1e300)),
+)
+@example(position=MAX_ROWS + 1, operation="summarize_benchmarks", invalid=float("inf"))
+@example(position=0, operation="compare_benchmarks", invalid=float("inf"))
+def test_pyperf_admission_checks_warmups_outside_the_requested_projection(
+    position: int, operation: str, invalid: float
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "candidate.json"
+        warmups = [(1, 0.01)] * (MAX_ROWS + 3)
+        warmups[position] = (1, invalid)
+        _write_pyperf_suite(path, [0.01], warmups=warmups)
+        sources = [PathSource(path=str(path), format="pyperf")]
+        if operation == "compare_benchmarks":
+            baseline = root / "baseline.json"
+            _write_pyperf_suite(baseline, [0.02])
+            sources.insert(0, PathSource(path=str(baseline), format="pyperf"))
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze(operation, sources, {}, limits=RequestLimits(max_rows=1))
+            assert failure.value.code == (
+                "DECODE_FAILURE" if invalid == float("inf") else "LIMIT_EXCEEDED"
+            )
+            assert not store.exists()
+        finally:
+            runtime.close()
 
 
 @pytest.mark.process
