@@ -26,7 +26,8 @@ def _read_admitted_bytes(path: Path, *, size_bytes: int, expected_sha256: str) -
             ) as descriptor,
             os.fdopen(descriptor, "rb", closefd=False) as stream,
         ):
-            payload = stream.read(size_bytes + 1)
+            readable = min(size_bytes, os.fstat(descriptor).st_size)
+            payload = stream.read(readable + 1)
     except (DomainError, OSError) as error:
         raise DomainError(ErrorCode.MISSING_OR_CHANGED_INPUT, message) from error
     if len(payload) != size_bytes or hashlib.sha256(payload).hexdigest() != expected_sha256:
