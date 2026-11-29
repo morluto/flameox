@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from itertools import product
 
 import pytest
 from hypothesis import given
@@ -61,10 +62,7 @@ def test_page_alias_and_omitted_limits_obey_server_ceiling(
         }
 
 
-@given(
-    st.dictionaries(st.sampled_from(tuple(RequestLimits.model_fields)), st.sampled_from((1, 2, 3)))
-)
-def test_applying_reported_ceilings_recovers_every_requested_limit(scales: dict[str, int]) -> None:
+def test_applying_reported_ceilings_recovers_every_requested_limit() -> None:
     units = dict(
         max_rows=1,
         max_input_bytes=1024,
@@ -75,17 +73,21 @@ def test_applying_reported_ceilings_recovers_every_requested_limit(scales: dict[
         max_provenance_bytes=4096,
     )
     ceiling = RequestLimits.model_validate({name: 2 * value for name, value in units.items()})
-    overrides = {name: units[name] * scale for name, scale in scales.items()}
-    excessive = {name: getattr(ceiling, name) for name, scale in scales.items() if scale > 2}
-    if excessive:
-        with pytest.raises(RuntimeFailure) as error:
-            RequestLimits.model_validate(overrides).lowered_against(ceiling)
-        assert error.value.details["safe_retry"] == excessive
-        overrides.update(error.value.details["safe_retry"])
-    effective = RequestLimits.model_validate(overrides).lowered_against(ceiling)
-    assert effective.model_dump() == {
-        name: unit * min(2, scales.get(name, 2)) for name, unit in units.items()
-    }
+    assert set(units) == set(RequestLimits.model_fields)
+    # Each field is omitted, lower, equal, or excessive. Visit every joint state.
+    for state in product((0, 1, 2, 3), repeat=len(units)):
+        scales = dict(zip(units, state, strict=True))
+        overrides = {name: units[name] * scale for name, scale in scales.items() if scale}
+        excessive = {name: getattr(ceiling, name) for name, scale in scales.items() if scale > 2}
+        if excessive:
+            with pytest.raises(RuntimeFailure) as error:
+                RequestLimits.model_validate(overrides).lowered_against(ceiling)
+            assert error.value.details["safe_retry"] == excessive
+            overrides.update(error.value.details["safe_retry"])
+        effective = RequestLimits.model_validate(overrides).lowered_against(ceiling)
+        assert effective.model_dump() == {
+            name: unit * min(2, scales[name] or 2) for name, unit in units.items()
+        }
 
 
 @given(
