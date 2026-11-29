@@ -183,8 +183,9 @@ restart/reconnect. Before restarting a live process that still owns needed sessi
 validated, atomic evidence publication without changing the active configured repository. A live
 session can also rescue an already-preserved bundle whose store metadata becomes unusable: its
 recorded evidence ID pins the independently verified manifest, derived data, and native artifacts.
-Corrupt bundle contents still fail closed. Repeated rescues validate the destination without
-requiring the original store. Switching
+An existing rescue destination is verified against the session’s recorded evidence ID, even if
+the original store is offline. Publishing a new destination releases directory copies acquired
+for the rescue on success and failure. Live analyses keep their scratch inputs. Switching
 stores does not recover evidence that was not preserved or rescued. Do not delete existing data or
 synthesize replacement metadata.
 
