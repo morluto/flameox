@@ -179,6 +179,11 @@ object releases its names. A document that exceeds either bound returns `LIMIT_E
 
 ## Input and output ownership
 
+perf script, Nsight Systems export, and xctrace export read verified private copies of the
+admitted native inputs. Conversion outputs become reusable only after the staged input is
+rechecked. Direct Nsight Systems Parquet analysis also uses a verified private directory
+because its table readers seek.
+
 Kernel validation, Triton and inference exports use the admitted length and digest when reading
 native input. Small documents are decoded from verified byte snapshots. Streaming readers reach
 verified EOF before their results are accepted. Triton cache directory rows use member order
