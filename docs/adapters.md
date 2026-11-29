@@ -93,7 +93,8 @@ arguments without rerunning capture.
 V8 CPU and heap hotspot rows include their extracted function, file, frame identity,
 symbolization state, and native zero-based line/column coordinates. Omitted coordinates
 use `-1` for unavailable; explicitly exported zero remains a valid first line or column.
-Frames aggregate repeated call paths from the same script. If a function, URL, line and column
+An empty function name displays as `(anonymous)` and retains its own frame identity when a
+function is literally named `(anonymous)`. Frames aggregate repeated call paths from the same script. If a function, URL, line and column
 match across different native script IDs, each script gets a separate row. A missing script ID
 at that location remains unattributed to any specific script. Script-disambiguated frame IDs
 are scoped to the artifact because a different V8 isolate can reuse a script ID. Unambiguous
