@@ -2092,7 +2092,9 @@ class AnalysisRuntime:
         observed: int | float | None = None
         if cause.value == "timeout":
             configured = budget.timeout_seconds
-            observed = process.wall_time_ns / 1_000_000_000 if process.wall_time_ns else None
+            observed = (
+                process.wall_time_ns / 1_000_000_000 if process.wall_time_ns is not None else None
+            )
         elif cause.value == "output_limit":
             configured = limits.max_output_bytes
             observed = process.observed_output_bytes

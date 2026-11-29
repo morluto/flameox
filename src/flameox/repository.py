@@ -616,6 +616,7 @@ class EvidenceRepository:
                 "missing_artifact_roles": True,
                 "artifact_rejections": True,
                 "wall_time_ns": True,
+                "limit": True,
                 "containment": True,
                 "output_streams": True,
                 "console_diagnostics": diagnostic_counts,

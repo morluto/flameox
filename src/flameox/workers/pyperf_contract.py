@@ -32,5 +32,5 @@ PYPERF_WORKER = WorkerDefinition(
     request=TypeAdapter(PyperfWorkerRequest),
     response=TypeAdapter(PyperfWorkerResult),
     name="pyperf",
-    implementation="flameox.workers.pyperf/v1",
+    implementation="flameox.workers.pyperf/v2",
 )
