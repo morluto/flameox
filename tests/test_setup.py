@@ -110,6 +110,31 @@ def test_setup_and_update_preserve_unrelated_json_tokens(mantissa: int, exponent
         assert updated.version == "9.9.9"
 
 
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize(
+    "client", [client for client in SetupClient if client != SetupClient.CODEX]
+)
+def test_nonfinite_literals_follow_the_client_configuration_grammar(
+    tmp_path: Path, client: SetupClient, token: str
+) -> None:
+    (initial,) = plan_client_setup([client], [], home=tmp_path)
+    neighbor = f'"settings": [{{"value": {token}, "label": "{token}"}}]'
+    source = initial.content.replace("{", "{" + neighbor + ",", 1)
+    initial.path.parent.mkdir(parents=True, exist_ok=True)
+    initial.path.write_text(source)
+    if client is SetupClient.OPENCODE:
+        (plan,) = plan_client_setup([client], [], home=tmp_path)
+        assert plan.action == "already_current"
+        (installed,) = read_client_installations([client], home=tmp_path)
+        assert neighbor in installed.plan_update("9.9.9").setup.content
+    else:
+        with pytest.raises(SetupFailure, match="Could not read"):
+            plan_client_setup([client], [], home=tmp_path)
+        with pytest.raises(SetupFailure, match="Could not read"):
+            read_client_installations([client], home=tmp_path)
+    assert initial.path.read_text() == source
+
+
 @pytest.mark.parametrize("prefix", ["", "\ufeff"])
 def test_opencode_setup_edits_active_jsonc_without_losing_comments(
     tmp_path: Path, prefix: str

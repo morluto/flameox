@@ -8,7 +8,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Never
 
 import json5
 import tomlkit
@@ -306,6 +306,10 @@ def _read_client_configuration(
     return source, _parse_client_configuration(client, path, source)
 
 
+def _reject_json_constant(token: str) -> Never:
+    raise ValueError(f"{token} is not a JSON number")
+
+
 def _parse_client_configuration(
     client: SetupClient, path: Path, source: str
 ) -> MutableMapping[str, Any]:
@@ -315,7 +319,9 @@ def _parse_client_configuration(
             if client is SetupClient.CODEX
             else json5.loads(source, allow_duplicate_keys=False)
             if client is SetupClient.OPENCODE
-            else json.loads(source, object_pairs_hook=unique_json_object)
+            else json.loads(
+                source, object_pairs_hook=unique_json_object, parse_constant=_reject_json_constant
+            )
         )
     except (ValueError, RecursionError, TOMLKitError) as error:
         raise SetupFailure(f"Could not read {client.display_name} configuration: {path}") from error
