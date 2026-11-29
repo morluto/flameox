@@ -246,14 +246,16 @@ class RescueArguments(PreserveArguments):
 
 _RFC3339 = (
     r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt]"
-    r"[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})$"
+    r"[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6}0*)?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})$"
 )
 
 
 def _require_query_timestamp(value: object) -> object:
     if isinstance(value, datetime) or (isinstance(value, str) and re.fullmatch(_RFC3339, value)):
         return value
-    raise ValueError("Expected a timezone-aware RFC3339 date and time")
+    raise ValueError(
+        "Expected a timezone-aware RFC3339 timestamp exactly representable in microseconds"
+    )
 
 
 _QueryTimestamp = Annotated[

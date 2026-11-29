@@ -7,10 +7,11 @@ import json
 import os
 from collections.abc import Iterator
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.canonical import canonical_bytes
@@ -321,6 +322,95 @@ def test_repeated_preservation_revalidates_bundle_and_returns_defensive_referenc
         runtime.close()
 
 
+@settings(max_examples=30, deadline=None)
+@given(
+    st.one_of(st.booleans(), st.floats().filter(lambda n: not n.is_integer()), st.text(), st.none())
+)
+@example(1.5)
+def test_query_rejects_noninteger_limits_before_opening_a_repository(limit: Any) -> None:
+    with TemporaryDirectory() as directory:
+        store = Path(directory) / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.query_evidence(limit=limit)
+            assert failure.value.code == "INVALID_INPUT"
+            assert not store.exists()
+        finally:
+            runtime.close()
+
+
+@given(
+    st.sampled_from(
+        [
+            "evidence_kind",
+            "operation",
+            "provider_id",
+            "input_sha256",
+            "created_after",
+            "created_before",
+        ]
+    ),
+    st.one_of(st.integers(), st.booleans(), st.lists(st.text(), max_size=2)),
+)
+@settings(max_examples=20, deadline=None)
+def test_query_rejects_mistyped_filters_before_inventory_lookup(field: str, value: Any) -> None:
+    with TemporaryDirectory() as directory:
+        store = Path(directory) / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.query_evidence(**{field: value})
+            assert failure.value.code == "INVALID_INPUT"
+            assert not store.exists()
+        finally:
+            runtime.close()
+
+
+@settings(max_examples=12, deadline=None)
+@given(st.lists(st.integers(1, 4), min_size=1, max_size=5), st.integers(3, 7))
+def test_query_pages_survive_restart_and_expire_on_publication(
+    sizes: list[int], count: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        store = root / "store"
+        artifact = root / "sample.json"
+        ids = []
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            for index in range(count):
+                artifact.write_text(str(index))
+                result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
+                ids.append(runtime.preserve_evidence(result["analysis_id"])["evidence_id"])
+            first = runtime.query_evidence(limit=1)
+        finally:
+            runtime.close()
+        cursor = first["continuation"]
+        assert cursor is not None
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            seen = [first["evidence"][0]["evidence_id"]]
+            for index in range(count):
+                size = sizes[index % len(sizes)]
+                page = runtime.query_evidence(limit=size, cursor=cursor)
+                assert 1 <= len(page["evidence"]) <= size
+                seen.extend(item["evidence_id"] for item in page["evidence"])
+                cursor = page["continuation"]
+                if cursor is None:
+                    break
+            assert cursor is None
+            assert seen == sorted(ids)
+            artifact.write_text(str(count))
+            addition = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
+            runtime.preserve_evidence(addition["analysis_id"])
+            with pytest.raises(RuntimeFailure) as stale:
+                runtime.query_evidence(cursor=first["continuation"])
+            assert stale.value.code == "INVALID_INPUT"
+        finally:
+            runtime.close()
+
+
 def test_query_pagination_is_deterministic_and_inventory_bound(tmp_path: Path) -> None:
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
@@ -337,12 +427,6 @@ def test_query_pagination_is_deterministic_and_inventory_bound(tmp_path: Path) -
             runtime.preserve_evidence(result["analysis_id"])
 
         first = runtime.query_evidence(limit=2)
-        second = runtime.query_evidence(limit=2, cursor=first["continuation"])
-        ids = [item["evidence_id"] for item in first["evidence"] + second["evidence"]]
-        assert ids == sorted(ids)
-        assert len(ids) == 3
-        assert second["continuation"] is None
-
         recursive_cursor = base64.urlsafe_b64encode(b"[" * 10_000 + b"0" + b"]" * 10_000).decode()
         with pytest.raises(RuntimeFailure) as invalid_cursor:
             runtime.query_evidence(cursor=recursive_cursor)
@@ -380,10 +464,11 @@ def test_query_pagination_is_deterministic_and_inventory_bound(tmp_path: Path) -
             runtime.query_evidence(input_sha256="not-a-digest")
         assert malformed_digest.value.code == "INVALID_INPUT"
 
-        earliest = runtime.read_evidence(ids[0])
+        first_id = first["evidence"][0]["evidence_id"]
+        earliest = runtime.read_evidence(first_id)
         input_digest = earliest["body"]["inputs"][0]["sha256"]
         filtered = runtime.query_evidence(input_sha256=input_digest, limit=1)
-        assert [item["evidence_id"] for item in filtered["evidence"]] == [ids[0]]
+        assert [item["evidence_id"] for item in filtered["evidence"]] == [first_id]
         assert filtered["continuation"] is None
     finally:
         runtime.close()

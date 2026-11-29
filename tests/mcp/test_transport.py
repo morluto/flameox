@@ -176,7 +176,7 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
             rejected_query = await session.call_tool("query_evidence", obsolete_query)
             assert rejected_query.is_error is True
             assert rejected_query.structured_content["code"] == "INVALID_REQUEST"
-            iso_query = {"created_after": "2026-01-01T00:00:00Z"}
+            iso_query = {"created_after": "2026-01-01T00:00:00.123456000Z"}
             assert query_schema.is_valid(iso_query)
             queried = await session.call_tool("query_evidence", iso_query)
             await session.validate_tool_result("query_evidence", queried)
@@ -184,7 +184,7 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
             assert isinstance(inline, TextContent)
             assert json.loads(inline.text) == queried.structured_content
             assert queried.is_error is False
-            for bound in (0, "0", "1234567", "2026-01-01 00:00:00"):
+            for bound in (0, "0", "1234567", "2026-01-01 00:00:00", "2026-01-01T00:00:00.0000009Z"):
                 timestamp_query = {"created_after": bound}
                 assert not query_schema.is_valid(timestamp_query)
                 invalid_timestamp = await session.call_tool("query_evidence", timestamp_query)

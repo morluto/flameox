@@ -51,6 +51,13 @@ Hypothesis reports minimized counterexamples. Replay a generated run with
 `uv run pytest -o addopts='' -q tests/proofs` checks stream accounting, paired differences
 and request-limit recovery. The architecture CI job also runs those proofs.
 
+For a fixed inventory and predicate, the pagination proof checks the initial state and each
+scan transition. The emitted count stays within capacity and equals the number of matches
+consumed. A continuation starts at the first unread match and advances beyond the previous
+page start. Generated repository tests exercise publication, restart, and cursor invalidation
+against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
+during a scan.
+
 ## Evidence and limits
 
 The maintained workflows cover these boundaries:

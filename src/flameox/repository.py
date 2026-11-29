@@ -28,11 +28,11 @@ from flameox.evidence_models import (
     CaptureExecution,
     EvidenceManifest,
     LogicalSource,
-    ManifestBody,
     RepositoryMetadata,
     SourceLayout,
     VersionHeader,
 )
+from flameox.evidence_query import EvidenceQueryFilters
 from flameox.filesystem import BoundedFileSystem
 from flameox.runtime_contracts import LOWERCASE_SHA256_PATTERN, RuntimeFailure
 from flameox.runtime_errors import DomainError
@@ -604,19 +604,25 @@ class EvidenceRepository:
         limit: int = 50,
         cursor: str | None = None,
     ) -> dict[str, Any]:
-        if not 1 <= limit <= 200:
-            raise RepositoryError("INVALID_INPUT", "limit must be between 1 and 200")
-        if (
-            input_sha256 is not None
-            and re.fullmatch(LOWERCASE_SHA256_PATTERN, input_sha256) is None
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise RepositoryError("INVALID_INPUT", "limit must be an integer between 1 and 200")
+        for name, text in (
+            ("evidence_kind", evidence_kind),
+            ("operation", operation),
+            ("provider_id", provider_id),
+        ):
+            if text is not None and not isinstance(text, str):
+                raise RepositoryError("INVALID_INPUT", f"{name} must be a string")
+        if input_sha256 is not None and (
+            not isinstance(input_sha256, str)
+            or re.fullmatch(LOWERCASE_SHA256_PATTERN, input_sha256) is None
         ):
             raise RepositoryError(
                 "INVALID_INPUT", "input_sha256 must be a lowercase SHA-256 digest"
             )
-        if created_after is not None and created_after.tzinfo is None:
-            raise RepositoryError("INVALID_INPUT", "created_after must include a timezone")
-        if created_before is not None and created_before.tzinfo is None:
-            raise RepositoryError("INVALID_INPUT", "created_before must include a timezone")
+        for name, bound in (("created_after", created_after), ("created_before", created_before)):
+            if bound is not None and (not isinstance(bound, datetime) or bound.utcoffset() is None):
+                raise RepositoryError("INVALID_INPUT", f"{name} must include a timezone")
         if (
             created_after is not None
             and created_before is not None
@@ -641,7 +647,7 @@ class EvidenceRepository:
         inventory = sorted(self._validate_inventory_layout(evidence_root))
         inventory_ids = [path.parent.name for path in inventory]
         inventory_digest = hashlib.sha256("\n".join(inventory_ids).encode()).hexdigest()
-        query_digest = self._query_digest(
+        filters = EvidenceQueryFilters(
             evidence_kind=evidence_kind,
             operation=operation,
             provider_id=provider_id,
@@ -649,6 +655,7 @@ class EvidenceRepository:
             created_after=created_after,
             created_before=created_before,
         )
+        query_digest = filters.digest()
         offset = self._decode_cursor(cursor, inventory_digest, query_digest)
         if cursor is not None and offset >= len(inventory):
             raise RepositoryError(
@@ -658,16 +665,7 @@ class EvidenceRepository:
         next_offset: int | None = None
         for index, path in enumerate(inventory[offset:], offset):
             manifest = self._validate_evidence(path.parent)
-            body = manifest.body
-            if not self._matches(
-                body,
-                evidence_kind=evidence_kind,
-                operation=operation,
-                provider_id=provider_id,
-                input_sha256=input_sha256,
-                created_after=created_after,
-                created_before=created_before,
-            ):
+            if not filters.matches(manifest.body):
                 continue
             if len(matches) == limit:
                 next_offset = index
@@ -917,37 +915,6 @@ class EvidenceRepository:
                 )
 
     @staticmethod
-    def _matches(
-        body: ManifestBody,
-        *,
-        evidence_kind: str | None,
-        operation: str | None,
-        provider_id: str | None,
-        input_sha256: str | None,
-        created_after: datetime | None,
-        created_before: datetime | None,
-    ) -> bool:
-        if evidence_kind is not None and body.evidence_kind != evidence_kind:
-            return False
-        if operation is not None and body.operation != operation:
-            return False
-        if provider_id is not None:
-            analysis_provider_matches = body.provider.id == provider_id
-            capture_provider_matches = (
-                body.capture_request is not None
-                and body.capture_request.target.provider_id == provider_id
-            )
-            if not (analysis_provider_matches or capture_provider_matches):
-                return False
-        if input_sha256 is not None and all(item.sha256 != input_sha256 for item in body.inputs):
-            return False
-        created_at = datetime.fromisoformat(body.episode.created_at)
-        return not (
-            (created_after is not None and created_at < created_after)
-            or (created_before is not None and created_at > created_before)
-        )
-
-    @staticmethod
     def _summary(manifest: EvidenceManifest) -> dict[str, Any]:
         body = manifest.body
         return {
@@ -959,26 +926,6 @@ class EvidenceRepository:
             "coverage": body.coverage.model_dump(mode="json"),
             "limitations": body.limitations,
         }
-
-    @staticmethod
-    def _query_digest(
-        *,
-        evidence_kind: str | None,
-        operation: str | None,
-        provider_id: str | None,
-        input_sha256: str | None,
-        created_after: datetime | None,
-        created_before: datetime | None,
-    ) -> str:
-        filters = {
-            "evidence_kind": evidence_kind,
-            "operation": operation,
-            "provider_id": provider_id,
-            "input_sha256": input_sha256,
-            "created_after": created_after.isoformat() if created_after is not None else None,
-            "created_before": created_before.isoformat() if created_before is not None else None,
-        }
-        return hashlib.sha256(canonical_bytes(filters)).hexdigest()
 
     @staticmethod
     def _encode_cursor(inventory_digest: str, query_digest: str, offset: int) -> str:
