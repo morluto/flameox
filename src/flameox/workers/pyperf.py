@@ -108,8 +108,8 @@ def _handle(request: PyperfWorkerRequest, _job_root: Path) -> PyperfWorkerResult
         for run_index, run in enumerate(benchmark.get_runs()):
             for value_index, (loops, value) in enumerate(run.warmups):
                 warmup_count += 1
+                normalized_value, normalized_unit = _normalized_value(value, unit)
                 if request.projection == "samples" and len(rows) < request.max_rows:
-                    normalized_value, normalized_unit = _normalized_value(value, unit)
                     rows.append(
                         _sample_row(
                             benchmark_name,

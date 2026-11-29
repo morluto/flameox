@@ -348,7 +348,8 @@ entering the workload. Schedule bounds, activities and recording flags use the c
 provider's request contract.
 
 The pyperf reader recognizes plain JSON and gzip suites from their bytes, including after
-preservation removes the original filename.
+preservation removes the original filename. The reader validates warmup values across the whole
+suite before applying the sample page or series projection.
 
 Pyperf benchmark names must fit on one line without leading or trailing whitespace.
 Capture validates the name before starting the workload.
