@@ -508,12 +508,16 @@ def test_otlp_projections_rank_the_full_native_population(
 
 @pytest.mark.process
 @given(
+    raw_id=st.binary(min_size=8, max_size=8),
+    invalid=st.sampled_from(["!", " ", ".", "\x00", "é"]),
     extension=st.from_regex(r"future[A-Z][A-Za-z]{0,10}", fullmatch=True),
     value=st.one_of(st.none(), st.integers(), st.lists(st.text(max_size=15), max_size=4)),
 )
 @settings(max_examples=5, deadline=None)
-@example(extension="futureMetadata", value=37)
-def test_otlp_json_extensions_preserve_known_trace_evidence(extension: str, value: object) -> None:
+@example(extension="futureMetadata", value=37, raw_id=b"\xff" * 8, invalid="!")
+def test_otlp_json_extensions_preserve_known_trace_evidence(
+    extension: str, value: object, raw_id: bytes, invalid: str
+) -> None:
     import base64
     import json
     from tempfile import TemporaryDirectory
@@ -525,7 +529,6 @@ def test_otlp_json_extensions_preserve_known_trace_evidence(extension: str, valu
         resource = document["resourceSpans"][0]
         scope = resource["scopeSpans"][0]
         span = scope["spans"][1]
-        raw_id = b"\xff" * 8
         span["parentSpanId"] = raw_id.hex()
         attribute = {"bytesValue": base64.b64encode(raw_id).decode()}
         span["attributes"] = [{"key": "payload", "value": attribute}]
@@ -540,6 +543,11 @@ def test_otlp_json_extensions_preserve_known_trace_evidence(extension: str, valu
                 message[extension] = {"kind": "unknown-to-this-reader", "payload": value}
             trace.write_text(json.dumps(document))
             extended = runtime.analyze("summarize_trace", sources, {})
+            span["parentSpanId"] += invalid
+            trace.write_text(json.dumps(document))
+            with pytest.raises(RuntimeFailure) as malformed:
+                runtime.analyze("summarize_trace", sources, {})
+            assert malformed.value.code == "DECODE_FAILURE"
         finally:
             runtime.close()
     assert original["blocks"][0]["values"]["spans_count"] == 3
