@@ -82,8 +82,9 @@ causal performance change.
 Scaling uses stable positive means to avoid overflow from adding finite samples before averaging.
 It omits measurements outside its finite numeric range and reports the omission; a series without
 enough remaining points is inconclusive. Benchmark comparison returns a typed `LIMIT_EXCEEDED`
-when aggregate totals or derived ratios exceed the finite numeric range. Native exact integer
-samples remain unchanged.
+when aggregate totals or derived ratios exceed the finite numeric range. Integer samples from
+Flameox benchmark exports and pyperf keep exact sums through aggregation, including byte and
+count measurements above the JSON safe-integer range.
 
 Comparison and scaling aggregate native samples into per-series summaries inside their
 bounded readers. The sample population may therefore exceed the result-row page size without being
