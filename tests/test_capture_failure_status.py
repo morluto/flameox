@@ -22,8 +22,8 @@ from flameox.runtime_contracts import (
     ExperimentCase,
     ExperimentDesign,
     RequestLimits,
-    WorkloadBudget,
     RuntimeFailure,
+    WorkloadBudget,
 )
 
 
