@@ -3,9 +3,11 @@ from __future__ import annotations
 import gzip
 import io
 import math
+import sys
 import zlib
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from fractions import Fraction
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, cast
@@ -14,18 +16,22 @@ import pyperf
 from pydantic import JsonValue
 
 from flameox.benchmark_samples import BenchmarkSampleSum
-from flameox.filesystem import open_binary
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.workers.input_file import open_verified_worker_input
 from flameox.workers.protocol import WorkerApplication, WorkerFailureKind, run_typed_worker
 from flameox.workers.pyperf_contract import PYPERF_WORKER, PyperfWorkerRequest, PyperfWorkerResult
+
+_DECODER_ERRORS = (OSError, ValueError, TypeError, EOFError, zlib.error)
 
 
 def _normalized_value(value: int | float, unit: str) -> tuple[int | float, str]:
     if isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):
         raise ValueError("pyperf measurements must be finite numbers")
     if unit == "second":
-        nanoseconds = value * 1_000_000_000
-        if isinstance(nanoseconds, float) and not math.isfinite(nanoseconds):
+        if isinstance(value, int):
+            return value * 1_000_000_000, "ns"
+        nanoseconds = Fraction(value) * 1_000_000_000
+        if abs(nanoseconds) > Fraction(sys.float_info.max):
             raise DomainError(
                 ErrorCode.LIMIT_EXCEEDED, "pyperf duration exceeds the finite nanosecond range"
             )
@@ -85,13 +91,20 @@ class _Series:
 def _handle(request: PyperfWorkerRequest, _job_root: Path) -> PyperfWorkerResult:
     # Preserved payloads have no filename suffix. Select the native encoding from the bytes.
     with ExitStack() as inputs:
-        raw = inputs.enter_context(open_binary(Path(request.artifact_path)))
+        raw = cast(
+            io.BufferedReader,
+            inputs.enter_context(
+                open_verified_worker_input(request.source, verify_on_error=_DECODER_ERRORS)
+            ),
+        )
         stream = (
             inputs.enter_context(gzip.GzipFile(fileobj=raw, mode="rb"))
             if raw.peek(2)[:2] == b"\x1f\x8b"
             else raw
         )
-        text = inputs.enter_context(io.TextIOWrapper(stream, encoding="utf-8"))
+        text = io.TextIOWrapper(stream, encoding="utf-8")
+        # Preserve the raw stream for the verifier's final drain.
+        inputs.callback(text.detach)
         suite = pyperf.BenchmarkSuite.load(text)
     rows: list[dict[str, Any]] = []
     series_rows: dict[tuple[str, str, int, str | None], _Series] = {}
@@ -104,8 +117,8 @@ def _handle(request: PyperfWorkerRequest, _job_root: Path) -> PyperfWorkerResult
         for run_index, run in enumerate(benchmark.get_runs()):
             for value_index, (loops, value) in enumerate(run.warmups):
                 warmup_count += 1
+                normalized_value, normalized_unit = _normalized_value(value, unit)
                 if request.projection == "samples" and len(rows) < request.max_rows:
-                    normalized_value, normalized_unit = _normalized_value(value, unit)
                     rows.append(
                         _sample_row(
                             benchmark_name,
@@ -182,7 +195,7 @@ def main() -> int:
             handler=_handle,
             invalid_failure=WorkerFailureKind.INPUT_MALFORMED,
             invalid_message="pyperf benchmark suite is unsupported or invalid",
-            caught=(OSError, ValueError, TypeError, EOFError, zlib.error),
+            caught=_DECODER_ERRORS,
         )
     )
 

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import secrets
 import shutil
 import sys
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar, cast
@@ -30,6 +31,7 @@ from flameox.workers.protocol import (
     TYPED_WORKER_RESPONSE,
     WORKER_NATIVE_INPUT,
     WorkerDefinition,
+    WorkerExitCode,
     WorkerFailed,
     WorkerOutputFile,
     WorkerRequestEnvelope,
@@ -218,31 +220,44 @@ class IsolatedWorkerHarness:
         ) as (response, _job_root):
             return response
 
-    def validate_output_file(self, job_root: Path, output: WorkerOutputFile) -> Path:
-        """Open and identify one declared worker output through the trusted-root boundary."""
-        path = job_root / output.relative_path
+    @contextmanager
+    def open_verified_outputs(
+        self, job_root: Path, outputs: Sequence[WorkerOutputFile], *, max_bytes: int
+    ) -> Iterator[Mapping[str, io.BytesIO]]:
+        """Keep the exact verified bytes available for one bounded consumption scope."""
+        if sum(output.byte_length for output in outputs) > max_bytes:
+            raise DomainError(ErrorCode.LIMIT_EXCEEDED, "Worker outputs exceed the byte budget.")
+        if len({output.role for output in outputs}) != len(outputs):
+            raise DomainError(ErrorCode.DECODE_FAILURE, "Worker output roles must be unique.")
         filesystem = BoundedFileSystem((job_root,))
-        with filesystem.open_regular(
-            path,
-            max_bytes=output.byte_length,
-            require_single_link=True,
-        ) as descriptor:
-            metadata = os.fstat(descriptor)
-            digest = hashlib.sha256()
-            while chunk := os.read(descriptor, 1024 * 1024):
-                digest.update(chunk)
-        if metadata.st_size != output.byte_length:
-            raise DomainError(
-                ErrorCode.MISSING_OR_CHANGED_INPUT,
-                "Worker output size does not match its declaration.",
-            )
-        actual = sha256_id(digest.hexdigest())
-        if actual != output.sha256:
-            raise DomainError(
-                ErrorCode.MISSING_OR_CHANGED_INPUT,
-                "Worker output digest does not match its declaration.",
-            )
-        return path
+        with ExitStack() as scope:
+            snapshots: dict[str, io.BytesIO] = {}
+            for output in outputs:
+                snapshot = scope.enter_context(io.BytesIO())
+                with filesystem.open_regular(
+                    job_root / output.relative_path,
+                    max_bytes=output.byte_length,
+                    require_single_link=True,
+                ) as descriptor:
+                    remaining = output.byte_length
+                    digest = hashlib.sha256()
+                    while remaining and (chunk := os.read(descriptor, min(1024 * 1024, remaining))):
+                        digest.update(chunk)
+                        snapshot.write(chunk)
+                        remaining -= len(chunk)
+                    if remaining or os.read(descriptor, 1):
+                        raise DomainError(
+                            ErrorCode.MISSING_OR_CHANGED_INPUT,
+                            "Worker output size does not match its declaration.",
+                        )
+                if sha256_id(digest.hexdigest()) != output.sha256:
+                    raise DomainError(
+                        ErrorCode.MISSING_OR_CHANGED_INPUT,
+                        "Worker output digest does not match its declaration.",
+                    )
+                snapshot.seek(0)
+                snapshots[output.role] = snapshot
+            yield snapshots
 
     def _job_root(self, name: str) -> Path:
         return self.runtime.staging_root / "artifact-workers" / f"{name}-{secrets.token_hex(16)}"
@@ -322,7 +337,10 @@ class IsolatedWorkerHarness:
         definition: WorkerDefinition[RequestT, ResponseT],
         request_id: str,
     ) -> ResponseT:
-        if exit_code not in {0, 1} or not response_path.is_file():
+        if (
+            exit_code not in {WorkerExitCode.SUCCESS, WorkerExitCode.FAILURE}
+            or not response_path.is_file()
+        ):
             raise DomainError(
                 ErrorCode.DECODE_FAILURE,
                 f"{definition.name} worker transport failed before a trustworthy response.",
@@ -353,7 +371,7 @@ class IsolatedWorkerHarness:
                 f"{definition.name} worker response is bound to another request.",
             )
         if isinstance(envelope, WorkerSucceeded):
-            if exit_code != 0:
+            if exit_code != WorkerExitCode.SUCCESS:
                 raise DomainError(
                     ErrorCode.DECODE_FAILURE,
                     f"{definition.name} worker success envelope has a failure exit status.",
@@ -365,7 +383,7 @@ class IsolatedWorkerHarness:
                     ErrorCode.DECODE_FAILURE,
                     f"{definition.name} worker success payload violates its exact schema.",
                 ) from exc
-        if not isinstance(envelope, WorkerFailed) or exit_code != 1:
+        if not isinstance(envelope, WorkerFailed) or exit_code != WorkerExitCode.FAILURE:
             raise DomainError(
                 ErrorCode.DECODE_FAILURE,
                 f"{definition.name} worker failure envelope has an invalid exit status.",
