@@ -52,7 +52,7 @@ The [historical regression index](regression-properties.md) maps fixes to genera
 finite state checks, native examples and retired workflows. These tests run with the ordinary
 pytest suite. Hypothesis prints a minimized counterexample when it finds a failure. To replay a
 seeded run use `pytest --hypothesis-seed=<seed>` with the same test selection.
-With Z3 on `PATH`, `uv run pytest -o addopts='' tests/proofs` checks the integer arithmetic
+With Z3 on `PATH`, `uv run pytest -o addopts='' tests/proofs` checks the accounting and request-limit
 proofs. The architecture CI job installs Z3 when needed and runs those proofs on pull requests.
 
 ## Evidence and limits

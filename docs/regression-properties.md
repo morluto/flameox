@@ -71,6 +71,13 @@ linear integer arithmetic. Run `z3 tests/proofs/accounting.smt2`. All three quer
 exercise the corresponding implementations, including the conversion to presentation floats
 and the bytes actually drained from real subprocesses.
 
+Request limits have seven independently optional fields. The [runtime check](../tests/test_request_properties.py)
+visits all 16,384 combinations of omitted, lower, equal, and excessive settings. It applies the
+returned patch once and checks every effective value. The [SMT obligation](../tests/proofs/request_limits.smt2)
+rules out a counterexample for any ordered real-valued request and ceiling in one field. Applying
+the same rule independently to every field gives the product result. The finite check exercises
+the actual Python model, including omission and duration handling.
+
 ### Historical controls
 
 Small projections of five historical regressions were also executed against each named commit and its
