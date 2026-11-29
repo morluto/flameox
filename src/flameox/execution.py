@@ -44,6 +44,7 @@ from flameox.environment_policy import (
     is_valid_environment_entry,
 )
 from flameox.executable_models import ResolvedExecutable
+from flameox.filesystem import resolve_directory
 from flameox.models import ContractModel
 from flameox.process_models import (
     ProcessCancellationCause,
@@ -240,6 +241,7 @@ class ProcessExecutionError(_ExecutionConsole, DomainError):
         message: str,
         *,
         process: ProcessResult,
+        containment: ProcessContainment,
         process_observations: tuple[ProcessObservation, ...],
         stdout: bytes | None = None,
         stderr: bytes | None = None,
@@ -247,6 +249,7 @@ class ProcessExecutionError(_ExecutionConsole, DomainError):
         retryable: bool = False,
     ) -> None:
         self.process = process
+        self.containment = containment
         self.process_observations = process_observations
         self.stdout = stdout
         self.stderr = stderr
@@ -431,10 +434,12 @@ class SubprocessBroker:
                         cancellation_cause=ProcessCancellationCause.IO_FAILURE,
                         cleanup_complete=True,
                     ),
+                    containment=ProcessContainment.BROKER,
                     process_observations=(),
                 ) from error
         elif request.diagnostic_bytes is not None:
             retention = DiagnosticStreams(request.diagnostic_bytes)
+        start_new_session = os.name == "posix"
         acquisition_timeout = asyncio.timeout_at(deadline)
         try:
             async with acquisition_timeout:
@@ -454,7 +459,7 @@ class SubprocessBroker:
                         ),
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
-                        start_new_session=os.name == "posix",
+                        start_new_session=start_new_session,
                     )
         except BaseException as exc:
             if retention is not None:
@@ -492,12 +497,16 @@ class SubprocessBroker:
                 if timed_out
                 else "The operating system could not start the requested process.",
                 process=startup_result,
+                containment=ProcessContainment.BROKER,
                 process_observations=(),
                 console=console,
                 retryable=timed_out,
             ) from exc
         assert process.stdout is not None
         assert process.stderr is not None
+        containment = (
+            ProcessContainment.PROCESS_GROUP if start_new_session else ProcessContainment.PROCESS
+        )
 
         output_budget = OutputBudget(request.max_output_bytes)
         stdout_buffer = bytearray()
@@ -658,6 +667,7 @@ class SubprocessBroker:
                 code,
                 message,
                 process=failure_process,
+                containment=containment,
                 process_observations=tuple(process_observations),
                 stdout=partial_stdout,
                 stderr=partial_stderr,
@@ -690,6 +700,7 @@ class SubprocessBroker:
                 process=result.model_copy(
                     update={"cancellation_cause": ProcessCancellationCause.IO_FAILURE}
                 ),
+                containment=containment,
                 process_observations=tuple(process_observations),
                 stdout=stdout,
                 stderr=stderr,
@@ -701,11 +712,7 @@ class SubprocessBroker:
             stderr=stderr,
             resolved_executable=executable,
             executable_binding=binding,
-            containment=(
-                ProcessContainment.PROCESS_GROUP
-                if os.name == "posix"
-                else ProcessContainment.PROCESS
-            ),
+            containment=containment,
             process_observations=tuple(process_observations),
             console=console,
         )
@@ -1301,17 +1308,12 @@ class SubprocessBroker:
 
     def _resolve_cwd(self, cwd: Path, allowed_roots: tuple[Path, ...]) -> Path:
         try:
-            resolved = cwd.resolve()
-            roots = tuple(root.resolve() for root in allowed_roots)
+            resolved = resolve_directory(cwd)
+            roots = tuple(resolve_directory(root) for root in allowed_roots)
         except (OSError, RuntimeError, ValueError) as error:
             raise DomainError(
                 ErrorCode.INVALID_INPUT, "Working directory or allowed root cannot be resolved."
             ) from error
-        if not resolved.is_dir():
-            raise DomainError(
-                ErrorCode.INVALID_INPUT,
-                f"Working directory does not exist: {resolved}",
-            )
         for root in roots:
             try:
                 resolved.relative_to(root)
