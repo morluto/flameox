@@ -2873,8 +2873,8 @@ class AnalysisRuntime:
     def _native_snapshot(
         self, source: NativeSource, input_name: str, *, output_bytes: int = 0
     ) -> Iterator[Path]:
-        member_count = source.directory_file_count
-        input_files = 1 if member_count is None else member_count
+        admitted_members = source.directory_members
+        input_files = 1 if admitted_members is None else len(admitted_members)
         self._prune_scratch(
             protected_root=source.path,
             reserved_bytes=source.size_bytes + output_bytes,
@@ -2913,8 +2913,8 @@ class AnalysisRuntime:
                 ) from error
             unchanged = (
                 members is None and digest == source.sha256
-                if source.directory_members is None
-                else members is not None and set(members) == set(source.directory_members)
+                if admitted_members is None
+                else members is not None and set(members) == set(admitted_members)
             )
             if not unchanged or size != source.size_bytes:
                 raise RuntimeFailure("DECODE_FAILURE", "Reader modified its private native input.")
