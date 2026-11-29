@@ -74,6 +74,12 @@ union of current descendants, process-group membership, and retained identities.
 It finds counterexamples for tree-only sampling and summing overlapping populations.
 Generated workloads allocate memory after reparenting to exercise the process budget.
 
+The [writable-tree model](../tests/proofs/writable_tree.smt2) checks identity
+selection after a pathname change. POSIX tests replace queued or opened directories,
+and verify descriptor closure at the file ceiling and after a metadata error.
+The model assumes the operating system binds directory-relative reads to the opened handle.
+Windows concurrent traversal awaits a matching host check.
+
 ## Evidence and limits
 
 Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with

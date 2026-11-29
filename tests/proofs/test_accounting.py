@@ -21,6 +21,7 @@ import pytest
         ("sanitizer_population", ["unsat"] * 2),
         ("process_group_settlement", ["sat", "sat", "unsat"]),
         ("process_population", ["sat", "sat", "unsat", "unsat", "sat", "unsat"]),
+        ("writable_tree", ["sat", "unsat", "sat"]),
     ],
 )
 def test_model_verdicts_match(problem: str, expected_verdicts: list[str]) -> None:

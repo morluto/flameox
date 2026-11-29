@@ -484,58 +484,69 @@ time.sleep(10)
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("file_sizes", "cause"),
-    [([1_000_000], "writable_limit_exceeded"), ([0, 0], "writable_file_limit_exceeded")],
-)
+@pytest.mark.parametrize("by_file_count", [False, True], ids=["byte-limit", "file-limit"])
 @pytest.mark.parametrize("keep_alive", [True, False])
+@settings(max_examples=5, deadline=None)
+@given(file_limit=st.integers(1, 5), byte_limit=st.integers(32, 4096), excess=st.integers(1, 128))
 async def test_writable_policy_reports_the_limit_it_observed(
-    tmp_path: Path,
-    file_sizes: list[int],
-    cause: str,
-    keep_alive: bool,
+    by_file_count: bool, keep_alive: bool, file_limit: int, byte_limit: int, excess: int
 ) -> None:
-    output = tmp_path / "bounded-output"
-    output.mkdir()
-    code = (
-        "from pathlib import Path; import sys; "
-        "[(Path(sys.argv[1])/str(i)).write_bytes(bytes(int(n))) "
-        "for i,n in enumerate(sys.argv[2:])]"
-    )
-
-    if keep_alive:
-        code += "; import time; time.sleep(30)"
-
-    with pytest.raises(ProcessExecutionError) as error:
-        await SubprocessBroker().run(
-            request(
-                tmp_path,
-                "-c",
-                code,
-                str(output),
-                *map(str, file_sizes),
-                resource_policy=ResourcePolicy(
-                    filesystem_path=tmp_path,
-                    writable_roots=(output,),
-                    minimum_free_bytes=0,
-                    max_observed_files=1,
-                    maximum_writable_growth_bytes=1024,
-                    sampling_interval_ms=25,
-                ),
-            )
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        output = root / "bounded-output"
+        output.mkdir()
+        code = """
+from pathlib import Path
+import sys, time
+output = Path(sys.argv[1])
+for index, length in enumerate(sys.argv[3:]):
+    ready = output.parent / 'pending'
+    ready.write_bytes(bytes(int(length)))
+    ready.replace(output / str(index))
+if sys.argv[2] == 'stay':
+    time.sleep(30)
+"""
+        extra_bytes = byte_limit + excess
+        file_sizes = (
+            [0] * (file_limit + 1) if by_file_count else [0] * (file_limit - 1) + [extra_bytes]
         )
+        with pytest.raises(ProcessExecutionError) as error:
+            await SubprocessBroker().run(
+                request(
+                    root,
+                    "-c",
+                    code,
+                    str(output),
+                    "stay" if keep_alive else "exit",
+                    *map(str, file_sizes),
+                    resource_policy=ResourcePolicy(
+                        filesystem_path=root,
+                        writable_roots=(output,),
+                        minimum_free_bytes=0,
+                        max_observed_files=file_limit,
+                        maximum_writable_growth_bytes=byte_limit,
+                        sampling_interval_ms=25,
+                    ),
+                )
+            )
 
-    assert error.value.process.cleanup_complete
+    process = error.value.process
+    assert process.cleanup_complete
     assert error.value.code is ErrorCode.LIMIT_EXCEEDED
-    process = error.value.details["process"]
-    assert process["cancellation_cause"] == cause
-    assert process["resources"]["policy_termination"] == cause
-    resources = process["resources"]
-    if len(file_sizes) > 1:
-        assert resources["observed_file_limit"] == 1
-        assert resources["triggering_writable_growth_bytes"] is None
+    cause = (
+        ProcessCancellationCause.WRITABLE_FILE_LIMIT_EXCEEDED
+        if by_file_count
+        else ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED
+    )
+    assert process.cancellation_cause is cause
+    resources = process.resources
+    assert resources is not None
+    assert resources.policy_termination is cause
+    if by_file_count:
+        assert resources.observed_file_limit == file_limit
+        assert resources.triggering_writable_growth_bytes is None
     else:
-        assert resources["triggering_writable_growth_bytes"] == sum(file_sizes)
+        assert resources.triggering_writable_growth_bytes == extra_bytes
 
 
 def test_unreadable_writable_root_has_no_observed_limit(
@@ -543,14 +554,20 @@ def test_unreadable_writable_root_has_no_observed_limit(
 ) -> None:
     root = tmp_path / "output"
     root.mkdir()
-    walk = Path.walk
+    scandir = os.scandir
+    identity = root.stat()
 
-    def denied(path: Path, **kwargs: Any) -> Any:
-        if path == root:
+    def denied(path: Any = ".") -> Any:
+        matches = (
+            os.path.samestat(os.fstat(path), identity)
+            if isinstance(path, int)
+            else Path(os.fsdecode(path)) == root
+        )
+        if matches:
             raise PermissionError("test directory unavailable")
-        return walk(path, **kwargs)
+        return scandir(path)
 
-    monkeypatch.setattr(Path, "walk", denied)
+    monkeypatch.setattr(os, "scandir", denied)
     with pytest.raises(ProcessExecutionError) as failure:
         SubprocessBroker().run_sync(
             request(
@@ -621,18 +638,28 @@ async def test_writable_growth_observation_tolerates_disappearing_temporary_file
     output.mkdir()
     temporary = output / "temporary"
     temporary.write_bytes(b"x")
-    original_stat = Path.stat
+    original_stat = os.stat
+    directory = output.stat()
     observations = 0
 
-    def stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+    def stat(
+        path: Any, *, dir_fd: int | None = None, follow_symlinks: bool = True
+    ) -> os.stat_result:
         nonlocal observations
-        if path == temporary:
-            observations += 1
-            if observations == 4:
-                temporary.unlink()
-        return original_stat(path, follow_symlinks=follow_symlinks)
+        if not isinstance(path, int):
+            name = Path(os.fsdecode(path))
+            targets_temporary = (
+                name == temporary
+                if dir_fd is None
+                else name == Path(temporary.name) and os.path.samestat(os.fstat(dir_fd), directory)
+            )
+            if targets_temporary:
+                observations += 1
+                if observations == 4:
+                    temporary.unlink()
+        return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
-    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(os, "stat", stat)
     result = await SubprocessBroker().run(
         request(
             tmp_path,
