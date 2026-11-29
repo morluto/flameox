@@ -339,11 +339,19 @@ class ReliabilityProvider:
             if not isinstance(kind, str):
                 raise ProviderFailure("DECODE_FAILURE", "Pytest event name must be text")
             if kind in ("test_collected", "collection_error", "test_phase", "subtest"):
-                worker = event.get("worker_id")
-                if not isinstance(event.get("nodeid"), str) or (
+                nodeid, worker = event.get("nodeid"), event.get("worker_id")
+                if not isinstance(nodeid, str) or (
                     worker is not None and not isinstance(worker, str)
                 ):
                     raise ProviderFailure("DECODE_FAILURE", "Pytest report identity is invalid")
+                try:
+                    nodeid.encode("utf-8")
+                    if worker is not None:
+                        worker.encode("utf-8")
+                except UnicodeEncodeError as error:
+                    raise ProviderFailure(
+                        "DECODE_FAILURE", "Pytest report identity is invalid"
+                    ) from error
             if kind == "subtest" and (
                 event.get("phase") != "call"
                 or event.get("outcome") not in ("passed", "failed", "skipped")

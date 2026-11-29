@@ -20,6 +20,7 @@ from flameox.workers.aiperf_contract import (
     AIPerfWorkerRequest,
     AIPerfWorkerResult,
 )
+from flameox.workers.input_file import open_verified_worker_input
 from flameox.workers.protocol import (
     WorkerApplication,
     WorkerFailureKind,
@@ -53,8 +54,10 @@ def _duration_ns(metric: MetricValue | None) -> int | None:
     factor = _TIME_FACTORS.get(metric.unit)
     if factor is None or value < 0:
         return None
-    scaled = value * factor
-    if not 0 <= scaled <= sys.float_info.max:
+    if not value <= sys.float_info.max:
+        raise ValueError("duration exceeds finite nanosecond bounds")
+    scaled = (Fraction(value) if isinstance(value, float) else value) * factor
+    if scaled > sys.float_info.max:
         raise ValueError("duration exceeds finite nanosecond bounds")
     return round(scaled)
 
@@ -155,7 +158,6 @@ def _handle(request: AIPerfWorkerRequest, job_root: Path) -> AIPerfWorkerResult:
             "extra with `uv sync --extra inference`.",
         ) from error
 
-    source = Path(request.artifact_path)
     output = job_root / "projection.jsonl"
     temporary = output.with_suffix(".tmp")
     digest = hashlib.sha256()
@@ -163,7 +165,10 @@ def _handle(request: AIPerfWorkerRequest, job_root: Path) -> AIPerfWorkerResult:
     row_count = 0
     truncated = False
     try:
-        with source.open("rb") as input_stream, temporary.open("xb") as output_stream:
+        with (
+            open_verified_worker_input(request.source) as input_stream,
+            temporary.open("xb") as output_stream,
+        ):
             line_index = 0
             while raw := input_stream.readline(request.max_line_bytes + 1):
                 if len(raw) > request.max_line_bytes:

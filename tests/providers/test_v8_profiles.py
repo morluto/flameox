@@ -179,53 +179,6 @@ def test_v8_profiles_accept_empty_sample_arrays(tmp_path: Path, profile_kind: st
 
 
 @pytest.mark.process
-def test_cpu_profile_uses_explicit_isolated_worker_without_repository(tmp_path: Path) -> None:
-    profile = tmp_path / "cpu.cpuprofile"
-    profile.write_text(
-        json.dumps(
-            {
-                "nodes": [
-                    {
-                        "id": 1,
-                        "callFrame": {
-                            "functionName": "main",
-                            "url": (tmp_path / "index.js").as_uri(),
-                            "scriptId": "1",
-                            "lineNumber": 1,
-                            "columnNumber": 0,
-                        },
-                        "hitCount": 2,
-                        "children": [],
-                    }
-                ],
-                "samples": [1, 1],
-                "startTime": 0,
-                "endTime": 100,
-            }
-        )
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "rank_cpu_hotspots",
-            [PathSource(path=str(profile), format="cpuprofile")],
-            {},
-        )
-    finally:
-        runtime.close()
-
-    assert result["provider"]["id"] == "v8-cpu-profile"
-    assert result["blocks"][0]["values"]["sample_count"] == 2
-    row = result["blocks"][1]["rows"][0]
-    assert row["function"] == "main"
-    assert row["file"] == (tmp_path / "index.js").as_uri()
-    assert (row["line"], row["column"]) == (1, 0)
-    assert row["symbolization"] == "complete"
-    assert row["self_value"] == 2
-    assert not (tmp_path / ".flameox").exists()
-
-
-@pytest.mark.process
 @pytest.mark.parametrize("profile_kind", ["cpu", "heap"])
 @given(
     coordinates=st.dictionaries(
@@ -252,23 +205,26 @@ def test_cpu_profile_uses_explicit_isolated_worker_without_repository(tmp_path: 
 def test_v8_hotspots_preserve_native_coordinates_and_reject_invalid_positions(
     profile_kind: str, coordinates: dict[str, object]
 ) -> None:
-    frame = {"functionName": "work", "url": "app.js", **coordinates}
-    if profile_kind == "cpu":
-        payload = {
-            "nodes": [{"id": 1, "callFrame": frame, "children": []}],
-            "samples": [1],
-        }
-        operation, format_name = "rank_cpu_hotspots", "cpuprofile"
-    else:
-        payload = {
-            "head": {"id": 1, "callFrame": frame, "selfSize": 64, "children": []},
-            "samples": [{"size": 64, "nodeId": 1}],
-        }
-        operation, format_name = "rank_allocation_hotspots", "heapprofile"
     with TemporaryDirectory() as directory:
-        profile = Path(directory) / f"profile.{format_name}"
+        root = Path(directory)
+        file_url = (root / "index.js").as_uri()
+        frame = {"functionName": "work", "url": file_url, **coordinates}
+        if profile_kind == "cpu":
+            payload = {
+                "nodes": [{"id": 1, "callFrame": frame, "children": []}],
+                "samples": [1, 1],
+            }
+            operation, format_name = "rank_cpu_hotspots", "cpuprofile"
+        else:
+            payload = {
+                "head": {"id": 1, "callFrame": frame, "selfSize": 64, "children": []},
+                "samples": [{"size": 64, "nodeId": 1}],
+            }
+            operation, format_name = "rank_allocation_hotspots", "heapprofile"
+        profile = root / f"profile.{format_name}"
         profile.write_text(json.dumps(payload))
-        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
         try:
             source = PathSource(path=str(profile), format=format_name)
             if any(type(value) is not int or value < -1 for value in coordinates.values()):
@@ -279,13 +235,18 @@ def test_v8_hotspots_preserve_native_coordinates_and_reject_invalid_positions(
             result = runtime.analyze(operation, [source], {})
         finally:
             runtime.close()
+        assert not store.exists()
     row = result["blocks"][1]["rows"][0]
     assert (row["line"], row["column"]) == (
         coordinates.get("lineNumber", -1),
         coordinates.get("columnNumber", -1),
     )
     assert row["function"] == "work"
-    assert row["file"] == "app.js"
+    assert row["file"] == file_url
+    assert row["symbolization"] == "complete"
+    if profile_kind == "cpu":
+        assert result["provider"]["id"] == "v8-cpu-profile"
+        assert result["blocks"][0]["values"]["sample_count"] == row["self_value"] == 2
 
 
 @pytest.mark.process

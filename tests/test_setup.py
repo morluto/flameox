@@ -650,24 +650,31 @@ def test_codex_remote_settings_never_become_a_mixed_stdio_registration(
 
 
 @pytest.mark.parametrize(
-    ("client", "remote"),
+    ("client", "field", "value", "nested"),
     [
-        (SetupClient.CLAUDE, {"type": "http", "url": "https://private.invalid/"}),
-        (SetupClient.CLAUDE, {"type": "sse", "url": "https://private.invalid/"}),
-        (SetupClient.GEMINI, {"url": "https://private.invalid/"}),
-        (SetupClient.GEMINI, {"httpUrl": "https://private.invalid/"}),
-        (SetupClient.GEMINI, {"type": "http", "url": "https://private.invalid/"}),
-        (SetupClient.GEMINI, {"type": "sse", "url": "https://private.invalid/"}),
+        (SetupClient.CLAUDE, "type", "http", False),
+        (SetupClient.CLAUDE, "type", "sse", False),
+        (SetupClient.GEMINI, "url", "https://private.invalid/", False),
+        (SetupClient.GEMINI, "httpUrl", "https://private.invalid/", False),
+        (SetupClient.GEMINI, "type", "http", False),
+        (SetupClient.GEMINI, "type", "sse", False),
+        (SetupClient.CURSOR, "url", "https://private.invalid/", False),
+        (SetupClient.ANTIGRAVITY, "url", "https://private.invalid/", False),
+        (SetupClient.ANTIGRAVITY, "serverUrl", "https://private.invalid/", False),
+        (SetupClient.OPENCODE, "type", "remote", False),
+        (SetupClient.OPENCODE, "type", "remote", True),
+        (SetupClient.OPENCODE, "url", "https://private.invalid/", True),
     ],
 )
 def test_native_remote_selection_is_checked_even_with_a_matching_local_pin(
-    tmp_path: Path, client: SetupClient, remote: dict[str, str]
+    tmp_path: Path, client: SetupClient, field: str, value: str, nested: bool
 ) -> None:
     (plan,) = plan_client_setup([client], [], home=tmp_path)
     local = json.loads(plan.content)[client.server_section]["flameox"]
     plan.path.parent.mkdir(exist_ok=True, parents=True)
-    for registration in (remote, local | remote):
-        source = json.dumps({client.server_section: {"flameox": registration}})
+    for registration in ({field: value}, local | {field: value}):
+        section = {"flameox": registration}
+        source = json.dumps({client.server_section: {"servers": section} if nested else section})
         plan.path.write_text(source)
         with pytest.raises(SetupFailure, match="transport") as setup:
             plan_client_setup([client], [], home=tmp_path)
@@ -686,3 +693,47 @@ def test_claude_stdio_registration_can_keep_unrelated_url_metadata(tmp_path: Pat
     plan.path.write_text(json.dumps(document))
     assert plan_client_setup([client], [], home=tmp_path)[0].action == "already_current"
     assert len(read_client_installations([client], home=tmp_path)) == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses native symlink and parent traversal")
+@pytest.mark.parametrize("entry_kind", ["symlink", "missing", "regular-file"])
+def test_client_override_follows_native_parent_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry_kind: str
+) -> None:
+    lexical, physical = tmp_path / "lexical", tmp_path / "physical"
+    lexical.mkdir()
+    child = physical / "child"
+    child.mkdir(parents=True)
+    entry = lexical / "entry"
+    if entry_kind == "symlink":
+        entry.symlink_to(child, target_is_directory=True)
+    elif entry_kind == "regular-file":
+        entry.write_text("not a directory")
+
+    expected = physical / "profile.jsonc"
+    expected.write_text('{ /* physical comment */ theme: "native" }')
+    lexical_peer = lexical / expected.name
+    lexical_bytes = b'{ /* lexical comment */ theme: "other" }'
+    lexical_peer.write_bytes(lexical_bytes)
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(entry / ".." / expected.name))
+    clients = [SetupClient.OPENCODE]
+
+    if entry_kind != "symlink":
+        with pytest.raises(SetupFailure, match="Could not inspect OpenCode configuration"):
+            plan_client_setup(clients, [], home=tmp_path)
+        with pytest.raises(SetupFailure, match="Could not inspect OpenCode configuration"):
+            read_client_installations(clients, home=tmp_path)
+        assert lexical_peer.read_bytes() == lexical_bytes
+        return
+
+    (plan,) = plan_client_setup(clients, [], home=tmp_path)
+    assert "physical comment" in plan.content
+    assert apply_client_setup([plan])[0].path.samefile(expected)
+    (installed,) = read_client_installations(clients, home=tmp_path)
+    apply_client_setup([installed.plan_update("9.1.2").setup])
+    document = json5.loads(expected.read_text())
+    assert document["theme"] == "native"
+    assert "physical comment" in expected.read_text()
+    assert "flameox==9.1.2" in document["mcp"]["flameox"]["command"]
+    assert lexical_peer.read_bytes() == lexical_bytes
