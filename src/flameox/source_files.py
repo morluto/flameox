@@ -8,7 +8,7 @@ import shutil
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, BinaryIO
 
 from flameox.filesystem import BoundedFileSystem
@@ -47,15 +47,12 @@ class NativeSource:
     format: str
     producer: str | None
     role: str
+    directory_file_count: int | None = None
     directory_members: tuple[NativeMember, ...] | None = None
 
     @property
-    def directory_file_count(self) -> int | None:
-        return None if self.directory_members is None else len(self.directory_members)
-
-    @property
     def is_directory(self) -> bool:
-        return self.directory_members is not None
+        return self.directory_file_count is not None or self.directory_members is not None
 
     def open_verified(self) -> AbstractContextManager[BinaryIO]:
         if self.is_directory:
@@ -79,9 +76,20 @@ class NativeSource:
         }
 
 
-def bundle_digest(members: Iterable[tuple[str, str]]) -> str:
+def bundle_digest(members: Iterable[tuple[str, str]], *, expected: str | None = None) -> str:
+    ordered = sorted(members, key=lambda item: PurePosixPath(item[0]))
+    digest = _ordered_digest(ordered)
+    if expected is not None and digest != expected:
+        # Format 4 originally used host Path ordering. Keep those Windows identities readable.
+        ordered.sort(key=lambda item: PureWindowsPath(item[0]))
+        if _ordered_digest(ordered) == expected:
+            return expected
+    return digest
+
+
+def _ordered_digest(members: Iterable[tuple[str, str]]) -> str:
     digest = hashlib.sha256()
-    for relative, sha256 in sorted(members, key=lambda item: Path(item[0])):
+    for relative, sha256 in members:
         digest.update(relative.encode() + bytes.fromhex(sha256))
     return digest.hexdigest()
 
@@ -165,13 +173,31 @@ def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
         raise RuntimeFailure(
             "INVALID_INPUT", "Could not enumerate the complete source directory"
         ) from error
-    return sorted(files)
+    return sorted(files, key=lambda member: PurePosixPath(member.relative_to(path).as_posix()))
 
 
 def hash_path(
-    path: Path, *, max_bytes: int | None = None, max_files: int | None = None
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+    max_files: int | None = None,
+    expected_sha256: str | None = None,
+) -> tuple[str, int, int | None]:
+    """Return the digest, size, and directory member count (None for a regular file)."""
+    digest, size, members = hash_path_members(
+        path, max_bytes=max_bytes, max_files=max_files, expected_sha256=expected_sha256
+    )
+    return digest, size, None if members is None else len(members)
+
+
+def hash_path_members(
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+    max_files: int | None = None,
+    expected_sha256: str | None = None,
 ) -> tuple[str, int, tuple[NativeMember, ...] | None]:
-    """Return the digest, size, and member identities (None for a regular file)."""
+    """Return the digest, size, and admitted member identities (None for a regular file)."""
     if path.is_file():
         if max_files is not None and max_files < 1:
             raise RuntimeFailure("LIMIT_EXCEEDED", "Input exceeds max_input_files")
@@ -188,5 +214,27 @@ def hash_path(
         )
         members.append(NativeMember(item.relative_to(path).as_posix(), digest, item_size))
         size += item_size
-    digest = bundle_digest((member.relative_path, member.sha256) for member in members)
+    digest = bundle_digest(
+        ((member.relative_path, member.sha256) for member in members),
+        expected=expected_sha256,
+    )
     return digest, size, tuple(members)
+
+
+def verify_source_identity(source: NativeSource) -> None:
+    """Recheck an admitted input within its original byte and member bounds."""
+    changed = f"Input changed during analysis: {source.path}"
+    member_limit = source.directory_file_count if source.directory_file_count is not None else 1
+    try:
+        current = hash_path(
+            source.path,
+            max_bytes=source.size_bytes,
+            max_files=member_limit,
+            expected_sha256=source.sha256,
+        )
+    except RuntimeFailure as error:
+        raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed) from error
+    except OSError as error:
+        raise RuntimeFailure("IO_FAILURE", "Could not verify the admitted input.") from error
+    if current != (source.sha256, source.size_bytes, source.directory_file_count):
+        raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed)
