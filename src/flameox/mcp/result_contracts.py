@@ -11,6 +11,7 @@ from flameox.evidence_models import CaptureExecution
 from flameox.providers.environment import ProviderActivation
 from flameox.runtime_contracts import (
     LOWERCASE_SHA256_PATTERN,
+    MAX_INPUTS,
     OPERATION_BY_NAME,
     AnalysisResult,
     Coverage,
@@ -193,7 +194,10 @@ class EvidenceInspectionEnvelope(StrictModel):
     status: Literal["complete"] = "complete"
     format_version: str
     evidence_id: str = Field(pattern=LOWERCASE_SHA256_PATTERN)
-    analysis_sources: list[EvidenceSource]
+    analysis_sources: list[EvidenceSource] = Field(
+        max_length=MAX_INPUTS,
+        description="Complete replay handoff, or empty for sets beyond the source limit.",
+    )
     logical_sources: list[dict[str, JsonValue]]
     body: dict[str, JsonValue]
 
