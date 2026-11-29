@@ -53,7 +53,7 @@ from flameox.execution import (
     SubprocessBroker,
 )
 from flameox.experiments import experiment_blocks
-from flameox.filesystem import open_binary
+from flameox.filesystem import open_binary, resolve_directory
 from flameox.pagination import analysis_continuation, analysis_offset
 from flameox.paths import default_data_directory
 from flameox.process_models import ProcessResult, process_exit_code, process_returncode
@@ -124,6 +124,7 @@ from flameox.source_files import (
     copy_verified_file,
     hash_path,
     sha256_file,
+    verify_source_identity,
 )
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
 
@@ -716,19 +717,7 @@ class AnalysisRuntime:
             }
             limitations = provider_analysis.limitations
         for source in resolved:
-            current_identity = hash_path(
-                source.path,
-                max_bytes=selected_limits.max_input_bytes,
-                max_files=selected_limits.max_input_files,
-            )
-            if current_identity != (
-                source.sha256,
-                source.size_bytes,
-                source.directory_file_count,
-            ):
-                raise RuntimeFailure(
-                    "MISSING_OR_CHANGED_INPUT", f"Input changed during analysis: {source.path}"
-                )
+            verify_source_identity(source)
         result: dict[str, Any] = {
             "analysis_id": analysis_id,
             "operation": operation,
@@ -1422,7 +1411,14 @@ class AnalysisRuntime:
             ("stdout", sink.stdout_path, sink.stdout_bytes),
             ("stderr", sink.stderr_path, sink.stderr_bytes),
         ):
-            digest, size = sha256_file(path)
+            try:
+                digest, size = sha256_file(path, max_bytes=expected_size)
+            except RuntimeFailure as error:
+                if error.code != "LIMIT_EXCEEDED":
+                    raise
+                raise RuntimeFailure(
+                    "MISSING_OR_CHANGED_INPUT", "Captured output changed after broker settlement."
+                ) from error
             if size != expected_size:
                 raise RuntimeFailure(
                     "MISSING_OR_CHANGED_INPUT", "Captured output changed after broker settlement."
@@ -2473,7 +2469,7 @@ class AnalysisRuntime:
             source_rows = (
                 iter_text_fragments(source.path, text_fragment_chars)
                 if text_fragment_chars is not None
-                else iter_preview_rows(source.path, source.format)
+                else iter_preview_rows(source)
             )
             for row in source_rows:
                 if observed >= offset and len(rows) < limit:
@@ -2578,7 +2574,7 @@ class AnalysisRuntime:
                 and operation == "summarize_inference"
             ):
                 return self.aiperf.analyze(
-                    sources[0].path,
+                    sources[0],
                     max_rows=max_rows,
                     timeout_seconds=limits.timeout_seconds,
                     maximum_rss_bytes=limits.max_memory_bytes,
@@ -2589,7 +2585,7 @@ class AnalysisRuntime:
             ):
                 analyses = [
                     self.aiperf.analyze(
-                        source.path,
+                        source,
                         max_rows=max_rows,
                         timeout_seconds=limits.timeout_seconds,
                         maximum_rss_bytes=limits.max_memory_bytes,
@@ -2678,8 +2674,8 @@ class AnalysisRuntime:
                 if error.code is ErrorCode.UNAVAILABLE_CAPABILITY
                 else "EXECUTION_FAILURE"
                 if isinstance(error, ProcessExecutionError)
-                else "LIMIT_EXCEEDED"
-                if error.code is ErrorCode.LIMIT_EXCEEDED
+                else error.code.value
+                if error.code in {ErrorCode.LIMIT_EXCEEDED, ErrorCode.MISSING_OR_CHANGED_INPUT}
                 else "DECODE_FAILURE"
             )
             raise RuntimeFailure(
@@ -2907,14 +2903,10 @@ class AnalysisRuntime:
 
     @staticmethod
     def _resolve_capture_cwd(value: str) -> Path:
-        candidate = Path(value)
         try:
-            resolved = candidate.resolve(strict=True)
+            return resolve_directory(Path(value))
         except (OSError, ValueError, RuntimeError) as exc:
             raise RuntimeFailure("INVALID_INPUT", "cwd must be an existing directory") from exc
-        if not resolved.is_dir():
-            raise RuntimeFailure("INVALID_INPUT", "cwd must be a directory")
-        return resolved
 
     def _scratch_commitment(self, *, consuming_root: Path | None = None) -> _ScratchCommitment:
         try:

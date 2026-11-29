@@ -1,17 +1,21 @@
 from __future__ import annotations
 
 import cProfile
+import hashlib
 import os
 import signal
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated, cast
 from uuid import uuid4
 
 import anyio
 import psutil
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from pydantic import Field, TypeAdapter
 
 from flameox.execution import ProcessCancelledError
@@ -25,6 +29,7 @@ from flameox.workers.protocol import (
     WorkerFailed,
     WorkerFailureKind,
     WorkerOperationId,
+    WorkerOutputFile,
     WorkerRequestEnvelope,
     WorkerSucceeded,
     run_typed_worker,
@@ -108,6 +113,85 @@ def test_harness_requires_one_result_for_a_worker_request(
             harness.run_typed_sync(worker_definition(), 1)
         assert failure.value.code is ErrorCode.DECODE_FAILURE
     assert not list((tmp_path / "artifact-workers").iterdir())
+
+
+@pytest.mark.parametrize("length", [1, 16_384])
+@pytest.mark.parametrize("size_delta", [-1, 0, 1, 100_000])
+def test_worker_file_verification_rejects_size_changes_after_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, length: int, size_delta: int
+) -> None:
+    path = tmp_path / "projection.jsonl"
+    path.write_bytes(b"x" * length)
+    changed_payload = b"x" * (length + size_delta)
+    # A digest for the actual bytes cannot authorize a different byte count.
+    receipt = WorkerOutputFile(
+        role="projection",
+        relative_path=path.name,
+        byte_length=length,
+        media_type="application/jsonl",
+        sha256="sha256:" + hashlib.sha256(changed_payload).hexdigest(),
+    )
+    native_read = os.read
+    bytes_read: list[int] = []
+
+    def mutate_during_read(descriptor: int, count: int) -> bytes:
+        if not bytes_read and size_delta:
+            path.write_bytes(changed_payload)
+        chunk = native_read(descriptor, count)
+        bytes_read.append(len(chunk))
+        return chunk
+
+    monkeypatch.setattr("flameox.workers.harness.os.read", mutate_during_read)
+    harness = IsolatedWorkerHarness(WorkerRuntimeConfig(tmp_path, tmp_path, tmp_path))
+    if size_delta:
+        with (
+            pytest.raises(DomainError) as failure,
+            harness.open_verified_outputs(tmp_path, (receipt,), max_bytes=length),
+        ):
+            pytest.fail("changed worker output reached the consumer")
+        assert failure.value.code is ErrorCode.MISSING_OR_CHANGED_INPUT
+    else:
+        with harness.open_verified_outputs(tmp_path, (receipt,), max_bytes=length) as files:
+            assert files[receipt.role].read() == changed_payload
+    assert sum(bytes_read) <= length + 1
+
+
+@pytest.mark.parametrize("fits", [True, False])
+@settings(max_examples=10, deadline=None)
+@given(left=st.binary(min_size=1, max_size=128), right=st.binary(min_size=1, max_size=128))
+def test_verified_worker_outputs_are_bounded_and_keep_the_admitted_bytes(
+    fits: bool, left: bytes, right: bytes
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        originals = {"left": left, "right": right}
+        receipts = []
+        for role, payload in originals.items():
+            (root / role).write_bytes(payload)
+            receipts.append(
+                WorkerOutputFile(
+                    role=role,
+                    relative_path=role,
+                    media_type="application/octet-stream",
+                    byte_length=len(payload),
+                    sha256="sha256:" + hashlib.sha256(payload).hexdigest(),
+                )
+            )
+        total = len(left) + len(right)
+        harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
+        if fits:
+            with harness.open_verified_outputs(root, receipts, max_bytes=total) as files:
+                for role, payload in originals.items():
+                    (root / role).write_bytes(payload + b"later write")
+                    assert files[role].read() == payload
+            assert all(file.closed for file in files.values())
+        else:
+            with (
+                pytest.raises(DomainError) as failure,
+                harness.open_verified_outputs(root, receipts, max_bytes=total - 1),
+            ):
+                pytest.fail("over-budget worker outputs reached the consumer")
+            assert failure.value.code is ErrorCode.LIMIT_EXCEEDED
 
 
 @pytest.mark.process
@@ -271,3 +355,65 @@ def test_worker_failure_identifies_the_rejected_stage(
     assert isinstance(result, WorkerFailed)
     assert result.request_id == envelope.request_id
     assert result.failure.kind == expected
+
+
+def _numeric_worker_definition() -> WorkerDefinition[int, dict[str, list[float]]]:
+    return WorkerDefinition(
+        operation=WorkerOperationId.PSTATS_PARSE,
+        module="lifecycle_worker",
+        request=TypeAdapter(int),
+        response=TypeAdapter(dict[str, list[float]]),
+        name="lifecycle",
+        implementation="test",
+    )
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("token", ["-2.5", "NaN", "Infinity", "-Infinity", "1e9999"])
+def test_harness_requires_finite_numbers_in_nested_worker_results(
+    tmp_path: Path, token: str
+) -> None:
+    (tmp_path / "lifecycle_worker.py").write_text(
+        "import json, pathlib, sys\n"
+        "response = json.loads(pathlib.Path(sys.argv[2]).read_text())\n"
+        "del response['payload']\n"
+        "response['kind'] = 'success'\n"
+        f"payload = {(',"payload":{"series":[' + token + ']}}')!r}\n"
+        "pathlib.Path(sys.argv[4]).write_text(json.dumps(response)[:-1] + payload)\n"
+    )
+    harness = IsolatedWorkerHarness(WorkerRuntimeConfig(tmp_path, tmp_path, tmp_path))
+    if token == "-2.5":
+        assert harness.run_typed_sync(_numeric_worker_definition(), 1) == {"series": [-2.5]}
+    else:
+        with pytest.raises(DomainError) as failure:
+            harness.run_typed_sync(_numeric_worker_definition(), 1)
+        assert failure.value.code is ErrorCode.DECODE_FAILURE
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_worker_cannot_serialize_nonfinite_handler_results_as_null(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: float
+) -> None:
+    definition = _numeric_worker_definition()
+    request, response = tmp_path / "request", tmp_path / "response"
+    envelope = WorkerRequestEnvelope(
+        request_id="b" * 32,
+        operation=definition.operation,
+        implementation=definition.implementation,
+        payload=1,
+    )
+    request.write_text(envelope.model_dump_json())
+    monkeypatch.setattr(
+        sys, "argv", ["worker", "--request", str(request), "--response", str(response)]
+    )
+    application = WorkerApplication(
+        definition=definition,
+        handler=lambda _value, _root: {"series": [value]},
+        invalid_failure=WorkerFailureKind.INPUT_MALFORMED,
+        invalid_message="Invalid test input",
+        caught=(),
+    )
+    assert run_typed_worker(application) == 1
+    emitted = TYPED_WORKER_RESPONSE.validate_json(response.read_bytes())
+    assert isinstance(emitted, WorkerFailed)
+    assert emitted.failure.kind is WorkerFailureKind.OUTPUT_INVALID
