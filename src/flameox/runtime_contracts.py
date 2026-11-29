@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -100,7 +101,9 @@ class EvidenceSource(StrictModel):
     )
     artifact_selector: str | None = Field(
         default=None,
-        description="Opaque artifact selector returned by inspect_evidence; pass unchanged.",
+        description=(
+            "Opaque selector from inspect_evidence. Omit to use the sole recorded analysis input."
+        ),
         pattern=LOWERCASE_SHA256_PATTERN,
     )
 
@@ -413,6 +416,13 @@ class RequestLimits(StrictModel):
         le=64 * 1024 * 1024,
     )
 
+    @classmethod
+    def startup_snapshot(cls, limits: RequestLimits | None) -> RequestLimits:
+        """Capture and validate every effective ceiling at the owner's startup boundary."""
+        return cls.model_validate(
+            limits.model_dump(exclude_unset=True) if limits is not None else {}
+        )
+
     def lowered_against(self, startup: RequestLimits) -> RequestLimits:
         ceilings = startup.model_dump()
         overrides = self.model_dump(exclude_unset=True)
@@ -615,7 +625,17 @@ class NsightComputeCaptureArguments(StrictModel):
     )
 
 
+def _rocprof_domain_schema(schema: dict[str, Any]) -> None:
+    domains = RocprofCaptureArguments.model_fields
+    schema["not"] = {
+        "required": [name for name, field in domains.items() if field.default is True],
+        "properties": {name: {"const": False} for name in domains},
+    }
+
+
 class RocprofCaptureArguments(StrictModel):
+    model_config = ConfigDict(json_schema_extra=_rocprof_domain_schema)
+
     hip_trace: bool = Field(default=False, description="Collect HIP API events.")
     kernel_trace: bool = Field(default=True, description="Collect kernel dispatch events.")
     memory_copy_trace: bool = Field(default=False, description="Collect memory-copy events.")
@@ -625,18 +645,13 @@ class RocprofCaptureArguments(StrictModel):
     scratch_memory_trace: bool = Field(default=False, description="Collect scratch-memory events.")
     marker_trace: bool = Field(default=False, description="Collect marker events.")
 
+    @property
+    def enabled_domains(self) -> tuple[str, ...]:
+        return tuple(name for name in RocprofCaptureArguments.model_fields if getattr(self, name))
+
     @model_validator(mode="after")
     def at_least_one_domain(self) -> RocprofCaptureArguments:
-        if not any(
-            (
-                self.hip_trace,
-                self.kernel_trace,
-                self.memory_copy_trace,
-                self.memory_allocation_trace,
-                self.scratch_memory_trace,
-                self.marker_trace,
-            )
-        ):
+        if not self.enabled_domains:
             raise ValueError("at least one ROCprof trace domain must be enabled")
         return self
 
@@ -654,7 +669,7 @@ def _default_torch_activities() -> list[Literal["cpu", "cuda", "cuda_if_availabl
 class TorchProfilerCaptureArguments(StrictModel):
     activities: list[Literal["cpu", "cuda", "cuda_if_available"]] = Field(
         default_factory=_default_torch_activities,
-        description="Profiler activities to record; cuda_if_available falls back without error.",
+        description="Profiler activities. cuda_if_available uses CPU when CUDA is unavailable.",
         min_length=1,
         max_length=2,
     )
@@ -706,13 +721,14 @@ class TorchBenchmarkRuntimeArguments(StrictModel):
         default=1, description="PyTorch intra-op threads used by the benchmark.", ge=1, le=256
     )
     cuda_event_timing: bool = Field(
-        default=False, description="Use synchronized CUDA events instead of host wall-clock timing."
+        default=False, description="Also record a separate synchronized CUDA-event series."
     )
 
 
 class BenchmarkSamplesCaptureArguments(StrictModel):
     torch_benchmark: TorchBenchmarkRuntimeArguments | None = Field(
-        default=None, description="Run the target through the torch.utils.benchmark timing harness."
+        default=None,
+        description="Configure calls to flameox.sdk.torch_benchmark() in the workload.",
     )
 
 
@@ -924,13 +940,12 @@ class ExperimentDesign(StrictModel):
     estimand: Literal["median_difference", "mean_difference"] = Field(
         description="Summary statistic of candidate-minus-baseline paired differences."
     )
-    practical_threshold: float = Field(
+    practical_threshold: int | float = Field(
         description=(
             "Absolute margin for describing the observed point estimate, in nanoseconds. "
             "Being within this margin does not establish statistical or semantic equivalence."
         ),
         ge=0,
-        allow_inf_nan=False,
     )
     semantic_oracle: Argv | None = Field(
         default=None,
@@ -944,6 +959,17 @@ class ExperimentDesign(StrictModel):
         ),
         max_length=256,
     )
+
+    @field_validator("practical_threshold")
+    @classmethod
+    def finite_threshold(cls, value: int | float) -> int | float:
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("experiment threshold must be finite")
+        return value
+
+    @field_serializer("practical_threshold", when_used="json")
+    def canonical_threshold(self, value: int | float) -> int | float | str:
+        return str(value) if isinstance(value, int) and value > MAX_SAFE_JSON_INTEGER else value
 
     @model_validator(mode="after")
     def case_names_are_unique(self) -> ExperimentDesign:
@@ -961,7 +987,7 @@ def _valid_environment(value: dict[str, str]) -> dict[str, str]:
         raise ValueError("environment overrides must be bounded names and values")
     blocked = blocked_environment_override(value)
     if blocked is not None:
-        raise ValueError(f"environment override {blocked!r} is blocked by policy")
+        raise ValueError("an environment override name is blocked by policy")
     return value
 
 

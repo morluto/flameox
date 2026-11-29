@@ -229,6 +229,7 @@ class StructuredWorkerProviders:
                 maximum_rss_bytes=maximum_rss_bytes,
                 maximum_writable_growth_bytes=maximum_output_bytes,
             )
+            population = sum(sanitizer_result.classifications.values())
             return ProviderAnalysis(
                 provider_id="compute-sanitizer",
                 provider_version=COMPUTE_SANITIZER_WORKER.implementation,
@@ -239,8 +240,9 @@ class StructuredWorkerProviders:
                         "rows": [dict(row) for row in sanitizer_result.records],
                     },
                 ],
-                rows_observed=len(sanitizer_result.records) + int(sanitizer_result.truncated),
-                complete=not sanitizer_result.truncated and not sanitizer_result.frames_truncated,
+                rows_observed=population,
+                complete=population == len(sanitizer_result.records)
+                and not sanitizer_result.frames_truncated,
                 limitations=[
                     *sanitizer_result.limitations,
                     "Counts cover saved XML records only. Producer print limits may omit "
