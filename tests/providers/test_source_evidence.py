@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
@@ -327,6 +328,38 @@ def test_sarif_candidate_coordinates_resolve_within_each_native_run(tmp_path: Pa
             assert row["message"] == result["message"]["text"]
     finally:
         runtime.close()
+
+
+@settings(max_examples=30, deadline=None)
+@given(st.integers(1, 10), st.integers(1, 10), st.sampled_from([None, 6, 7]), st.booleans())
+@example(4, 2, None, False)
+@example(1, 2, 7, True)
+def test_sarif_projects_only_decodable_paths_and_ordered_regions(
+    start: int, end: int, last_line: int | None, invalid_utf8: bool
+) -> None:
+    with TemporaryDirectory() as directory:
+        artifact = Path(directory) / "native.sarif"
+        region = {"startLine": 6, "startColumn": start, "endColumn": end}
+        if last_line is not None:
+            region["endLine"] = last_line
+        uri = "bad%ff.py" if invalid_utf8 else "caf%C3%A9.py"
+        entry = {"physicalLocation": {"artifactLocation": {"uri": uri}, "region": region}}
+        run = {
+            "tool": {"driver": {"name": "scanner"}},
+            "results": [{"message": {"text": "candidate"}, "locations": [entry]}],
+        }
+        artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            result = runtime.analyze(
+                "inspect_performance_candidates", [PathSource(path=str(artifact))], {}
+            )
+        finally:
+            runtime.close()
+    valid = not invalid_utf8 and (last_line == 7 or start <= end)
+    assert result["blocks"][0]["values"]["invalid_count"] == int(not valid)
+    rows = result["blocks"][1]["rows"]
+    assert [row["relative_path"] for row in rows] == (["café.py"] if valid else [])
 
 
 @pytest.mark.parametrize("number", ["1e3", "1e10000"])
