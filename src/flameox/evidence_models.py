@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, Literal
 
 from pydantic import (
@@ -208,12 +208,27 @@ class ArtifactRejection(EvidenceModel):
     message: Nonempty
 
 
+def _recorded_cwd(value: str) -> str:
+    if "\x00" in value or not (
+        PurePosixPath(value).is_absolute() or PureWindowsPath(value).is_absolute()
+    ):
+        raise ValueError("Recorded working directory must be absolute on the capture host")
+    return value
+
+
+class RecordedCaptureTarget(CaptureTarget):
+    @field_validator("cwd")
+    @classmethod
+    def absolute_cwd(cls, value: str) -> str:
+        return _recorded_cwd(value)
+
+
 class CaptureExecution(ExecutionConsole):
     case: str
     block: Annotated[int, Field(ge=1)]
     argv: Argv
     capture_argv: Argv
-    cwd: str
+    cwd: Annotated[str, AfterValidator(_recorded_cwd)]
     returncode: int | None
     status: Literal["succeeded", "failed"]
     failure_code: str | None
@@ -227,13 +242,6 @@ class CaptureExecution(ExecutionConsole):
     collector_executable_sha256: Digest
     workload_executable_sha256: Digest
     artifact_rejections: list[ArtifactRejection] = Field(default_factory=list)
-
-    @field_validator("cwd")
-    @classmethod
-    def absolute_cwd(cls, value: str) -> str:
-        if not Path(value).is_absolute():
-            raise ValueError("Capture cwd must be absolute")
-        return value
 
     @model_validator(mode="after")
     def attribution(self) -> CaptureExecution:
@@ -262,7 +270,7 @@ class CaptureExecution(ExecutionConsole):
 
 
 class CaptureRequest(EvidenceModel):
-    target: CaptureTarget
+    target: RecordedCaptureTarget
     mode: Literal["single", "experiment"]
     experiment: ExperimentDesign | None
     executions: list[CaptureExecution]

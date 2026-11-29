@@ -64,6 +64,9 @@ to a project path and is not mutable lifecycle state. The default follows the pl
 location. Empty or relative platform data directories fall back to the user profile.
 `FLAMEOX_DATA_DIR` overrides the platform default. Flameox never creates or edits project Git files.
 
+Stored capture working directories retain the recording host’s POSIX or Windows spelling.
+Reading and replaying preserved inputs does not require that directory to exist on the reader.
+
 ## Identities
 
 Artifact identity is the lowercase SHA-256 of native bytes. An artifact bundle
