@@ -18,28 +18,23 @@ class SourceEvidenceProvider:
     def __init__(self, harness: IsolatedWorkerHarness) -> None:
         self.harness = harness
 
-    def analyze(
+    def coverage(
         self,
-        operation: str,
         source: NativeSource,
-        arguments: Mapping[str, Any],
         *,
         max_rows: int,
         timeout_seconds: float,
         maximum_rss_bytes: int,
         maximum_output_bytes: int,
-    ) -> ProviderAnalysis | None:
-        if operation == "summarize_coverage" and source.format == "coverage":
-            result = self.harness.run_typed_sync(
-                COVERAGE_WORKER,
-                CoverageWorkerRequest(
-                    artifact_path=str(source.path),
-                    max_rows=max_rows,
-                ),
-                timeout_seconds=timeout_seconds,
-                maximum_rss_bytes=maximum_rss_bytes,
-                maximum_writable_growth_bytes=maximum_output_bytes,
-            )
+    ) -> ProviderAnalysis:
+        with self.harness.run_staged_input_session(
+            COVERAGE_WORKER,
+            CoverageWorkerRequest(max_rows=max_rows),
+            source,
+            timeout_seconds=timeout_seconds,
+            maximum_rss_bytes=maximum_rss_bytes,
+            maximum_writable_growth_bytes=maximum_output_bytes,
+        ) as (result, _job_root):
             observed = result.line_count + result.arc_count
             return ProviderAnalysis(
                 provider_id="coverage.py",
@@ -59,8 +54,11 @@ class SourceEvidenceProvider:
                 complete=not result.truncated,
                 limitations=list(result.limitations),
             )
-        if operation != "inspect_performance_candidates" or source.format != "sarif":
-            return None
+
+    @staticmethod
+    def sarif(
+        source: NativeSource, arguments: Mapping[str, Any], *, max_rows: int
+    ) -> ProviderAnalysis:
         try:
             source_root = Path(arguments["source_root"]).resolve()
         except (OSError, RuntimeError) as error:
