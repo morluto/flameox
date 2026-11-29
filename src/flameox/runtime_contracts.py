@@ -413,6 +413,13 @@ class RequestLimits(StrictModel):
         le=64 * 1024 * 1024,
     )
 
+    @classmethod
+    def startup_snapshot(cls, limits: RequestLimits | None) -> RequestLimits:
+        """Capture and validate every effective ceiling at the owner's startup boundary."""
+        return cls.model_validate(
+            limits.model_dump(exclude_unset=True) if limits is not None else {}
+        )
+
     def lowered_against(self, startup: RequestLimits) -> RequestLimits:
         ceilings = startup.model_dump()
         overrides = self.model_dump(exclude_unset=True)

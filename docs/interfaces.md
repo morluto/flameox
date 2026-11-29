@@ -371,7 +371,9 @@ budget without changing decoder protection. Unspecified analysis limits retain
 their defaults and hard contract
 maxima still apply. MCP tools accept `limits` to lower these ceilings and `page_size` to lower the
 row bound. A rejected request receives all exceeded ceilings in one `details.safe_retry` mapping.
-Raising a server ceiling requires restart or reconnect with new `--limits`.
+Raising a server ceiling requires restart or reconnect with new `--limits`. Embedded servers and
+runtimes capture their startup ceilings at construction. Python callers can edit the supplied
+`RequestLimits` or a copy read from `runtime.limits` for a new instance.
 No workspace configuration is created.
 Paginated `flameox evidence query` output also carries an executable `next_page.argv` with the
 original filters, page size, and snapshot-bound cursor.
