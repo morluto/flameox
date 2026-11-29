@@ -42,6 +42,7 @@ from flameox.setup import (
     CliVersionAdvisory,
     SetupClient,
     apply_client_setup,
+    client_configuration_writes,
     detect_setup_clients,
     parse_setup_clients,
     path_cli_version_advisory,
@@ -280,11 +281,13 @@ def update(
             )
             for installation in installations
         ]
+        setup_plans = [plan.setup for plan in plans]
+        client_configuration_writes(setup_plans)
         changed = [plan for plan in plans if plan.setup.action != "already_current"]
         preview = check or dry_run
         if not preview and changed:
             prepare_updated_releases(changed, timeout_seconds)
-            apply_client_setup([plan.setup for plan in plans])
+            apply_client_setup(setup_plans)
     except SetupFailure as error:
         raise typer.BadParameter(str(error)) from error
 
