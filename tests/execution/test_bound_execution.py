@@ -23,6 +23,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.process, pytest.mark.serial]
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("cwd_name", ["nested", f"left{os.pathsep}right"])
 @pytest.mark.parametrize(
     "token",
     [
@@ -36,22 +37,25 @@ pytestmark = [pytest.mark.integration, pytest.mark.process, pytest.mark.serial]
 async def test_broker_executes_the_bound_executable_without_repeating_path_search(
     tmp_path: Path,
     token: str,
+    cwd_name: str,
 ) -> None:
-    executable = tmp_path / "bin" / (f"{token}.exe" if os.name == "nt" else token)
+    cwd = tmp_path / cwd_name
+    cwd.mkdir()
+    executable = cwd / "bin" / (f"{token}.exe" if os.name == "nt" else token)
     executable.parent.mkdir()
     try:
         executable.symlink_to(sys.executable)
     except OSError:
         pytest.skip("creating an executable symlink is unavailable on this host")
     if os.name == "posix":
-        shadow = tmp_path / token
+        shadow = cwd / token
         shadow.write_text("#!/bin/sh\necho cwd executable\n")
         shadow.chmod(0o755)
     binding = ExecutableResolver().resolve(
         ExecutableResolutionRequest(
             token=token,
-            cwd=tmp_path,
-            environment={"PATH": "bin"},
+            cwd=cwd,
+            environment={"PATH": os.pathsep.join(("missing", "bin"))},
             policy=ExecutableTrustPolicy.TRUSTED_HOST_TOOL,
         )
     )
@@ -60,15 +64,16 @@ async def test_broker_executes_the_bound_executable_without_repeating_path_searc
         ExecutionRequest(
             argv=(token, "-c", "print('bound executable')"),
             executable_binding=binding,
-            cwd=tmp_path,
+            cwd=cwd,
             environment_allowlist=(),
             environment_overrides={"PATH": ""},
-            allowed_working_roots=(tmp_path,),
+            allowed_working_roots=(cwd,),
         )
     )
 
     assert outcome.stdout == b"bound executable\n"
     assert outcome.executable_binding == binding
+    assert binding.matched_path_entry == (cwd / "bin").resolve()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX executable and filesystem timestamps")

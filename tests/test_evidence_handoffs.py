@@ -506,26 +506,46 @@ def test_rescue_store_survives_session_cleanup(tmp_path: Path, alias: bool) -> N
     runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
     source = tmp_path / "rows.txt"
     source.write_text("one\ntwo\n")
-    safe = tmp_path / "durable"
+    parent = tmp_path / "selected"
+    child = parent / "child"
+    child.mkdir(parents=True)
+    safe = parent / "durable"
+    destination = safe
+    if alias:
+        link = tmp_path / "link"
+        link.symlink_to(child, target_is_directory=True)
+        destination = link / ".." / safe.name
     try:
         handle = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})[
             "analysis_id"
         ]
-        parent = runtime.scratch
+        scratch = runtime.scratch
         if alias:
-            parent = tmp_path / "scratch-link"
-            parent.symlink_to(runtime.scratch, target_is_directory=True)
-        ephemeral = str(parent / "rescue")
-        for operation in (
-            lambda: runtime.preflight_rescue_destination(ephemeral),
-            lambda: runtime.rescue_evidence(handle, ephemeral),
+            scratch = tmp_path / "scratch-link"
+            scratch.symlink_to(runtime.scratch, target_is_directory=True)
+        for operation, parent_error in (
+            (runtime.preflight_rescue_destination, "INVALID_INPUT"),
+            (
+                lambda destination: runtime.rescue_evidence(handle, destination),
+                "REPOSITORY_IO_FAILURE",
+            ),
         ):
-            with pytest.raises(RuntimeFailure) as failure:
-                operation()
-            assert failure.value.code == "INVALID_INPUT"
-        receipt = runtime.rescue_evidence(handle, str(safe))
-        safe.rename(tmp_path / "moved")
+            with pytest.raises(RuntimeFailure) as overlap:
+                operation(str(scratch / "rescue"))
+            assert overlap.value.code == "INVALID_INPUT"
+            if not alias:
+                for invalid_parent in (tmp_path / "missing", source):
+                    with pytest.raises(RuntimeFailure) as failure:
+                        operation(str(invalid_parent / ".." / "rescue"))
+                    assert failure.value.code == parent_error
+        assert not (tmp_path / "rescue").exists()
+        assert Path(runtime.preflight_rescue_destination(str(destination))) == safe.resolve()
+        receipt = runtime.rescue_evidence(handle, str(destination))
+        assert safe.is_dir()
+        assert not (tmp_path / safe.name).exists()
         assert runtime.rescue_evidence(handle, str(safe)) == receipt
+        safe.rename(tmp_path / "moved")
+        assert runtime.rescue_evidence(handle, str(destination)) == receipt
     finally:
         runtime.close()
     reopened = AnalysisRuntime(evidence_directory=safe)
