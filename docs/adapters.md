@@ -56,8 +56,8 @@ Artifact analysis and typed capture are separate contracts:
 
 | Evidence family | Explicit artifact analysis | Typed capture provider |
 | --- | --- | --- |
-| CPU profiles | Node/V8, cProfile pstats, py-spy Speedscope, perf collapsed stacks, perf data | `node-cpu-profile`, `py-spy`, `perf` |
-| CPU caller edges | cProfile pstats, py-spy Speedscope | `py-spy` |
+| CPU profiles | Node/V8, cProfile/profile pstats, py-spy Speedscope, perf collapsed stacks, perf data | `node-cpu-profile`, `py-spy`, `perf` |
+| CPU caller edges | cProfile/profile pstats, py-spy Speedscope | `py-spy` |
 | Memory profiles | Memray, Node/V8 sampling heap profiles | `memray`, `node-heap-profile` |
 | Benchmarks | pyperf, benchmark samples, PyTorch samples, NVBench | `pyperf`, `benchmark-samples`, `nvbench` |
 | Execution traces | Perfetto/Chrome, PyTorch, OTLP, ROCprof PFTrace, xctrace, Nsight Systems | `torch-profiler`, `rocprofv3`, `xctrace`, `nsight-systems` |
@@ -72,7 +72,10 @@ the format is unsupported. The offline inference readers omit prompts,
 generations, error text, endpoints, tools, payloads, and prefix-hash values.
 
 Pstats ranks integer call counts at native precision. On recursive cProfile edges, total calls
-include every invocation and primitive calls exclude recursive re-entry.
+include every invocation and primitive calls exclude recursive re-entry. The standard-library
+`profile` producer records only total calls for each caller edge. These edges report null
+primitive counts and timings and sort after edges with a measured cumulative time, including
+a measured zero. Function-level hotspot counts remain available from both producers.
 V8 CPU profiles must form a single connected call tree. The reader identifies its root from
 child references, so the node array can be reordered. For pstats function and cProfile edge
 measurements, primitive calls are a subset of total calls. An inconsistent pair invalidates the
