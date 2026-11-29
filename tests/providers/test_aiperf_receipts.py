@@ -6,8 +6,8 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import pytest
 from hypothesis import example, given, settings
@@ -20,7 +20,6 @@ from flameox.source_files import NativeSource, sha256_file
 from flameox.workers.aiperf_contract import AIPERF_WORKER, AIPerfWorkerRequest, AIPerfWorkerResult
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
 from flameox.workers.input_file import WorkerInputFile
-
 from flameox.workers.protocol import (
     TYPED_WORKER_RESPONSE,
     TypedWorkerResponse,
