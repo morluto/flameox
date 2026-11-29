@@ -4,9 +4,12 @@ import json
 import os
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import anyio
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 from mcp import Client, StdioServerParameters
 from mcp.client.session import ClientSession
 from mcp.client.stdio import stdio_client
@@ -54,6 +57,36 @@ def test_active_environment_requires_the_release_extra_and_matching_dependencies
         else ("ready" if dependency == "1.0" else "restart_required")
     )
     assert active_provider_status(["memray"]) == expected
+
+
+@given(
+    versions=st.lists(st.sampled_from([None, "", "bad", "0", "1"]), min_size=1, max_size=3),
+    constrained=st.booleans(),
+)
+@example(versions=[""], constrained=False)
+@example(versions=["bad"], constrained=False)
+@example(versions=["bad"], constrained=True)
+@example(versions=["bad", None], constrained=True)
+def test_active_dependencies_distinguish_invalid_metadata_from_a_known_mismatch(
+    versions: list[str | None], constrained: bool
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        fields = ["Provides-Extra: memory"]
+        for i, version in enumerate(versions):
+            name = f"flameox_audit_dep{i}"
+            fields.append(f"Requires-Dist: {name}{'>=1' if constrained else ''}; extra == 'memory'")
+            if version is not None:
+                _install_metadata(root, name, version or None, [])
+        _install_metadata(root, "flameox", __version__, fields)
+        patch.syspath_prepend(directory)
+        observed = active_provider_status(["memray"])
+    if None in versions or (constrained and "0" in versions):
+        assert observed is ProviderActivation.RESTART_REQUIRED
+    elif "" in versions or "bad" in versions:
+        assert observed is ProviderActivation.UNKNOWN
+    else:
+        assert observed is ProviderActivation.READY
 
 
 @pytest.mark.e2e
