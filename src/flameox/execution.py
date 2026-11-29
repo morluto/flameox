@@ -1362,7 +1362,7 @@ class SubprocessBroker:
             if is_dangerous_environment_name(name) and not is_safe_control_override(name, value):
                 raise DomainError(
                     ErrorCode.INVALID_INPUT,
-                    f"Environment override {name!r} is blocked by policy.",
+                    "An environment override name is blocked by policy.",
                 )
             if not is_valid_environment_entry(name, value):
                 raise DomainError(
