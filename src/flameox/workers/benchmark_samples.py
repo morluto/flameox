@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from pathlib import Path
 from statistics import mean
 from typing import Any, cast
@@ -35,12 +36,11 @@ def _row(
             dimensions["device.index"] = str(series.device.index)
         if series.device.stream is not None:
             dimensions["device.stream"] = series.device.stream
-    integer_unit = series.unit in {"ns", "bytes", "count"}
     return {
         "benchmark": series.name,
         "unit": series.unit,
-        "value_int": int(value) if integer_unit else None,
-        "value_float": float(value) if not integer_unit else None,
+        "value_int": value if isinstance(value, int) else None,
+        "value_float": value if isinstance(value, float) else None,
         "series_index": series_index,
         "value_index": value_index,
         "loop_count": series.loop_count,
@@ -57,6 +57,14 @@ def _row(
     }
 
 
+def _finite_sum(values: Sequence[int | float]) -> int | float | None:
+    try:
+        total = sum(values)
+    except OverflowError:
+        return None
+    return None if isinstance(total, float) and not math.isfinite(total) else total
+
+
 def _series_row(series: BenchmarkSeries, *, series_index: int) -> dict[str, Any]:
     row = _row(
         series,
@@ -68,13 +76,11 @@ def _series_row(series: BenchmarkSeries, *, series_index: int) -> dict[str, Any]
     row.pop("value_index")
     row["value_int"] = None
     row["value_float"] = None
-    row["sample_sum"] = sum(series.samples)
-    row["sample_sum_overflow"] = isinstance(row["sample_sum"], float) and not math.isfinite(
-        row["sample_sum"]
-    )
+    row["sample_sum"] = _finite_sum(series.samples)
+    row["sample_sum_overflow"] = row["sample_sum"] is None
     row["sample_count"] = len(series.samples)
     positive_samples = [value for value in series.samples if value > 0]
-    row["positive_sample_sum"] = sum(positive_samples)
+    row["positive_sample_sum"] = _finite_sum(positive_samples)
     row["positive_sample_count"] = len(positive_samples)
     try:
         row["positive_sample_mean"] = mean(positive_samples) if positive_samples else None
