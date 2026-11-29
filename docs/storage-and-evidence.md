@@ -177,7 +177,7 @@ Native payload bytes remain local; their digest and source selector are visible 
 Evidence references contain IDs rather than resource URIs.
 
 Agent projections expose an opaque `source` accepted unchanged by analysis tools for each artifact,
-plus `logical_sources` for directory bundles and ordered `analysis_sources` for the original
+plus `logical_sources` for explicit selection and ordered `analysis_sources` for the bounded original
 analysis. Selectors address immutable manifest positions, not hashes of private roles that could
 be checked against guessed filenames. File selectors always select exact members, even when a
 filename contains the directory-role delimiter. Manifests include `source_layout`: each source

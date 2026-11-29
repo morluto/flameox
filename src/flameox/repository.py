@@ -42,6 +42,7 @@ from flameox.filesystem import BoundedFileSystem
 from flameox.pagination import decode_page_token, encode_page_token, page_offset
 from flameox.runtime_contracts import (
     LOWERCASE_SHA256_PATTERN,
+    MAX_INPUTS,
     MAX_SAFE_JSON_INTEGER,
     RuntimeFailure,
 )
@@ -550,13 +551,15 @@ class EvidenceRepository:
             "offset": analysis.offset,
             "failure": {"code": analysis.failure.code} if analysis.failure is not None else None,
         }
+        indices = body.source_layout.analysis_sources
         return {
             "format_version": manifest.format_version,
             "evidence_id": manifest.evidence_id,
             "analysis_sources": [
-                evidence_source(evidence_id, "logical", index)
-                for index in body.source_layout.analysis_sources
-            ],
+                evidence_source(evidence_id, "logical", index) for index in indices
+            ]
+            if len(indices) <= MAX_INPUTS
+            else [],
             "logical_sources": [
                 {"sha256": item.sha256, "size_bytes": item.size_bytes, "format": item.format}
                 | {"source": evidence_source(evidence_id, "logical", index)}

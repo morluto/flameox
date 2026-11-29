@@ -803,7 +803,16 @@ def _cli_analysis_sources(
                 "--format applies to artifact paths; preserved evidence retains its format.",
             )
         projection = runtime.read_evidence_agent_projection(evidence_id)
-        return [EvidenceSource.model_validate(item) for item in projection["analysis_sources"]]
+        handoff = projection["analysis_sources"]
+        if not handoff:
+            raise RuntimeFailure(
+                "INVALID_INPUT",
+                "Evidence has no complete handoff for one analysis request.",
+                remediation=(
+                    "Call inspect_evidence and choose a bounded subset of logical_sources.",
+                ),
+            )
+        return [EvidenceSource.model_validate(item) for item in handoff]
     if not paths:
         raise RuntimeFailure("INVALID_INPUT", "Provide artifact paths or --evidence EVIDENCE_ID.")
     return [PathSource(path=str(path.absolute()), format=format_name) for path in paths]
