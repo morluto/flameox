@@ -81,6 +81,15 @@ def test_native_export_failure_discards_partial_files_and_retry_reuses_success(
                 "summarize_trace", [source], {}, limits=RequestLimits(max_output_bytes=1024)
             )
         assert constrained.value.code == "EXECUTION_FAILURE"
+        # Each change to an execution ceiling requires one new native export.
+        for limits in (
+            RequestLimits(timeout_seconds=60),
+            RequestLimits(max_memory_bytes=512 * 1024**2),
+        ):
+            for page_size in (1, 2):
+                request = limits.model_copy(update={"max_rows": page_size})
+                runtime.analyze("summarize_trace", [source], {}, limits=request)
+        assert calls.read_text().splitlines() == ["run"] * 5
     finally:
         runtime.close()
 
