@@ -8,9 +8,8 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from flameox.adapters.torch_benchmark import TorchBenchmarkOptions, parse_torch_benchmark_options
 from flameox.atomic import atomic_write_json
 from flameox.benchmark_samples import (
     BenchmarkDevice,
@@ -23,6 +22,10 @@ from flameox.observations import (
     bounded_observation_value,
     validate_observation_label,
 )
+
+if TYPE_CHECKING:
+    from flameox.runtime_contracts import TorchBenchmarkRuntimeArguments
+
 
 _PHASE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "flameox_phase",
@@ -165,13 +168,15 @@ def torch_benchmark(
     )
 
 
-def _torch_benchmark_config() -> TorchBenchmarkOptions:
+def _torch_benchmark_config() -> TorchBenchmarkRuntimeArguments:
+    from flameox.runtime_contracts import TorchBenchmarkRuntimeArguments
+
     raw = os.environ.get(_TORCH_BENCHMARK_CONFIG)
     if raw is None:
         raise RuntimeError("torch_benchmark() requires Flameox benchmark capture configuration")
     try:
-        return parse_torch_benchmark_options(json.loads(raw))
-    except (json.JSONDecodeError, ValueError) as exc:
+        return TorchBenchmarkRuntimeArguments.model_validate(json.loads(raw), strict=True)
+    except ValueError as exc:
         raise RuntimeError("Flameox torch.benchmark configuration is invalid") from exc
 
 

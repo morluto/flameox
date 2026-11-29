@@ -713,13 +713,14 @@ class TorchBenchmarkRuntimeArguments(StrictModel):
         default=1, description="PyTorch intra-op threads used by the benchmark.", ge=1, le=256
     )
     cuda_event_timing: bool = Field(
-        default=False, description="Use synchronized CUDA events instead of host wall-clock timing."
+        default=False, description="Also record a separate synchronized CUDA-event series."
     )
 
 
 class BenchmarkSamplesCaptureArguments(StrictModel):
     torch_benchmark: TorchBenchmarkRuntimeArguments | None = Field(
-        default=None, description="Run the target through the torch.utils.benchmark timing harness."
+        default=None,
+        description="Configure calls to flameox.sdk.torch_benchmark() in the workload.",
     )
 
 

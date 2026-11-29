@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from flameox.sdk import torch_benchmark
 
@@ -46,6 +51,37 @@ def test_invalid_benchmark_never_invokes_the_workload(
     with pytest.raises(expected_error, match=message):
         torch_benchmark(name, unexpected, dimensions=dimensions)
     assert not output.exists()
+
+
+@settings(max_examples=4, deadline=None)
+@given(samples=st.integers(1, 8), threads=st.integers(1, 3))
+@example(samples=2, threads=1)
+def test_sdk_applies_integral_json_benchmark_controls(samples: int, threads: int) -> None:
+    torch = pytest.importorskip("torch")
+    observed_threads: set[int] = set()
+
+    def workload() -> None:
+        observed_threads.add(torch.get_num_threads())
+
+    with TemporaryDirectory() as directory:
+        output = Path(directory) / "samples.json"
+        config = {
+            "min_run_time_seconds": 0.01,
+            "max_samples": float(samples),
+            "num_threads": float(threads),
+        }
+        with patch.dict(
+            os.environ,
+            {
+                "FLAMEOX_BENCHMARK_OUTPUT": str(output),
+                "FLAMEOX_TORCH_BENCHMARK_CONFIG": json.dumps(config),
+            },
+        ):
+            torch_benchmark("host", workload)
+        (host,) = json.loads(output.read_bytes())["benchmarks"]
+    assert observed_threads == {threads}
+    assert host["measurement_clock"] == "host_monotonic"
+    assert 1 <= len(host["samples"]) <= samples
 
 
 def test_torch_benchmark_records_distinct_host_and_cuda_event_series(
