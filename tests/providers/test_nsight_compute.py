@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,6 +13,7 @@ from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import CaptureTarget, EvidenceSource, PathSource, RuntimeFailure
+from flameox.source_files import copy_verified_file
 
 
 def test_capture_rejects_missing_vendor_interface_before_execution(
@@ -53,9 +55,12 @@ def test_capture_rejects_missing_vendor_interface_before_execution(
 
 @pytest.mark.process
 @pytest.mark.skipif(sys.platform == "win32", reason="Uses a local collector script")
-@pytest.mark.parametrize("reader_changed", [False, True])
+@pytest.mark.parametrize(
+    ("reader_changed", "staging_errno"),
+    [(False, None), (True, None), (False, errno.ENOSPC), (False, errno.EACCES)],
+)
 def test_capture_and_continuation_use_the_admitted_vendor_reader(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader_changed: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader_changed: bool, staging_errno: int | None
 ) -> None:
     from flameox.runtime_contracts import RequestLimits
 
@@ -89,10 +94,17 @@ def test_capture_and_continuation_use_the_admitted_vendor_reader(
     operation = "inspect_gpu_kernel_metrics"
     runtime = AnalysisRuntime(evidence_directory=store)
 
-    async def change_reader(completed: int, _total: int, message: str) -> None:
-        if reader_changed and completed == 1 and message.startswith("captured"):
+    def fail_staging(*_args: Any) -> None:
+        raise OSError(staging_errno, "Staging failed")
+
+    async def interrupt_analysis(completed: int, _total: int, message: str) -> None:
+        if completed != 1 or not message.startswith("captured"):
+            return
+        if reader_changed:
             interface = requested.parent / "extras" / "python" / "ncu_report.py"
             interface.write_text(interface.read_text().replace("admitted", "replaced"))
+        if staging_errno is not None:
+            monkeypatch.setattr("flameox.workers.harness.copy_verified_file", fail_staging)
 
     async def exercise() -> None:
         result = await runtime.capture_and_analyze(
@@ -105,15 +117,23 @@ def test_capture_and_continuation_use_the_admitted_vendor_reader(
             operation,
             limits=limits,
             preserve=True,
-            progress=change_reader,
+            progress=interrupt_analysis,
         )
-        if reader_changed:
+        if reader_changed or staging_errno is not None:
             assert result["capture"]["executions"][0]["status"] == "succeeded"
-            assert result["analysis_failure"]["code"] == "MISSING_OR_CHANGED_INPUT"
-            manifest = runtime.read_evidence(result["preserved"]["evidence_id"])
-            assert [entry["format"] for entry in manifest["body"]["artifacts"]] == [
-                "nsight-compute"
-            ]
+            expected_failure = "MISSING_OR_CHANGED_INPUT" if reader_changed else "IO_FAILURE"
+            assert result["analysis_failure"]["code"] == expected_failure
+            evidence = result["preserved"]["evidence_id"]
+            selection = runtime.repository.select_source(evidence, selector=None)
+            assert selection.members[0][1].path.read_bytes() == b"observed report"
+            monkeypatch.setattr("flameox.workers.harness.copy_verified_file", copy_verified_file)
+            replay = runtime.analyze(
+                operation,
+                [EvidenceSource(kind="evidence", evidence_id=evidence)],
+                {},
+                limits=limits,
+            )
+            assert replay["provider"]["version"] == "other"
             return
         assert result["analysis_failure"] is None
         assert result["provider"]["version"] == "admitted"

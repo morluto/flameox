@@ -829,14 +829,19 @@ class AnalysisRuntime:
         self._prune_scratch(
             reserved_bytes=source.size_bytes + worker_bytes, reserved_files=1 + worker_files
         )
-        return self.nsight_compute.analyze(
-            source,
-            reader=reader,
-            max_rows=MAX_ROWS + 1,
-            timeout_seconds=limits.timeout_seconds,
-            maximum_rss_bytes=limits.max_memory_bytes,
-            maximum_output_bytes=limits.max_output_bytes,
-        )
+        try:
+            return self.nsight_compute.analyze(
+                source,
+                reader=reader,
+                max_rows=MAX_ROWS + 1,
+                timeout_seconds=limits.timeout_seconds,
+                maximum_rss_bytes=limits.max_memory_bytes,
+                maximum_output_bytes=limits.max_output_bytes,
+            )
+        except OSError as error:
+            raise RuntimeFailure(
+                "IO_FAILURE", "Could not stage or read the admitted Nsight Compute report."
+            ) from error
 
     def _provider_projection(
         self,
