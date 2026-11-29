@@ -51,8 +51,12 @@ _SLICE_QUERY = """
         max(CASE WHEN a.key = 'args.line' THEN a.int_value END) AS line,
         max(CASE WHEN a.key IN ('args.Input Dims', 'args.Input Shapes')
             THEN a.string_value END) AS input_shapes,
-        sum(CASE WHEN a.key IN ('args.Bytes', 'args.Allocation Bytes')
-            THEN a.int_value END) AS allocation_bytes,
+        max(CASE WHEN a.flat_key IN ('args.Input Dims', 'args.Input Shapes')
+            AND a.key != a.flat_key THEN 1 ELSE 0 END) AS has_indexed_shapes,
+        min(CASE WHEN a.key IN ('args.Bytes', 'args.Allocation Bytes')
+            THEN a.int_value END) AS min_bytes,
+        max(CASE WHEN a.key IN ('args.Bytes', 'args.Allocation Bytes')
+            THEN a.int_value END) AS max_bytes,
         max(CASE WHEN a.key IN ('args.phase', 'args.Phase')
             THEN a.string_value END) AS phase,
         max(CASE WHEN a.key IN (
@@ -91,7 +95,12 @@ _CALL_GRAPH_QUERY = f"""
 """
 
 _SLICE_PAGE = f"""
-    SELECT *, count(*) OVER () AS total FROM ({_SLICE_QUERY})
+    SELECT *, count(*) OVER () AS total,
+        CASE WHEN min_bytes = max_bytes THEN min_bytes END AS allocation_bytes,
+        CASE WHEN input_shapes IS NOT NULL THEN 'text'
+             WHEN has_indexed_shapes THEN 'indexed_only'
+             ELSE 'unavailable' END AS input_shapes_status
+    FROM ({_SLICE_QUERY})
     {{selection}}
     ORDER BY ts, depth, id
     LIMIT {{limit:d}}
@@ -104,7 +113,8 @@ _PYTORCH_SELECTION = """
        OR name GLOB 'torch::*'
        OR name GLOB 'ProfilerStep#*'
        OR input_shapes IS NOT NULL
-       OR allocation_bytes IS NOT NULL
+       OR has_indexed_shapes
+       OR min_bytes IS NOT NULL
 """
 
 

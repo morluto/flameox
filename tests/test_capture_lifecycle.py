@@ -11,6 +11,7 @@ import psutil
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
+from pydantic import ValidationError
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
@@ -235,3 +236,82 @@ def test_evidence_materialization_cannot_consume_live_capture_reservation(
             runtime.close()
 
     anyio.run(exercise)
+
+
+@pytest.mark.process
+@settings(max_examples=3, deadline=None)
+@given(label=st.text(alphabet="abc ", min_size=1, max_size=5))
+@example(label="one")
+def test_capture_records_and_executes_the_request_as_admitted(label: str) -> None:
+    async def exercise(root: Path) -> None:
+        command = [
+            sys.executable,
+            "-c",
+            "import os, sys; print(sys.argv[1], os.environ['LABEL'])",
+            label,
+        ]
+        target = CaptureTarget(
+            argv=command, cwd=str(root), environment={"LABEL": label}, provider_id="direct"
+        )
+        oracle = [sys.executable, "-c", "pass"]
+        design = ExperimentDesign(
+            cases=[
+                ExperimentCase(name="inherit"),
+                ExperimentCase(name="override", argv=[*command[:-1], "override"]),
+            ],
+            blocks=1,
+            seed=1,
+            metric="wall_time_ns",
+            estimand="mean_difference",
+            practical_threshold=0,
+            semantic_oracle=oracle,
+        )
+        admitted_target = target.model_dump(mode="json")
+        admitted_design = design.model_dump(mode="json")
+
+        async def edit_request(current: int, total: int, message: str) -> None:
+            if current == 0:
+                target.argv[-1] = "changed"
+                target.environment["LABEL"] = "changed"
+                assert design.cases[1].argv is not None and design.semantic_oracle is not None
+                design.cases[1].argv[-1] = "changed"
+                design.semantic_oracle[-1] = "raise SystemExit(4)"
+
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = await runtime.capture_and_analyze(
+                target,
+                "preview_artifact",
+                experiment=design,
+                preserve=True,
+                progress=edit_request,
+            )
+            evidence_id = result["preserved"]["evidence_id"]
+            target.argv.clear()
+            with pytest.raises(ValidationError) as invalid:
+                await runtime.capture_and_analyze(target, "preview_artifact", experiment=design)
+            assert invalid.value.errors()[0]["loc"] == ("argv",)
+        finally:
+            runtime.close()
+        reopened = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            request = reopened.read_evidence(evidence_id)["body"]["capture_request"]
+            assert request["target"]["argv"] == admitted_target["argv"]
+            assert request["target"]["environment"] == admitted_target["environment"]
+            assert request["experiment"] == admitted_design
+            for execution in request["executions"]:
+                expected = (
+                    command if execution["case"] == "inherit" else [*command[:-1], "override"]
+                )
+                assert execution["argv"] == expected
+                assert execution["semantic_oracle"]["argv"] == oracle
+                assert execution["semantic_oracle"]["status"] == "passed"
+            assert {row["text"] for row in result["blocks"][1]["rows"]} == {
+                f"{label} {label}",
+                f"override {label}",
+            }
+        finally:
+            reopened.close()
+
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory))

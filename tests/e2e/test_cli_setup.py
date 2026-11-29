@@ -180,7 +180,19 @@ def test_setup_and_update_use_the_selected_client_profile(
     assert expected.read_text() == original
 
 
-@pytest.mark.parametrize("failure", [None, "missing", "version", "resolver", "output", "timeout"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        "missing",
+        "version",
+        "resolver",
+        "output",
+        "timeout",
+        "duplicate_version",
+        "duplicate_tools",
+    ],
+)
 @pytest.mark.parametrize("provider", [None, "memray"])
 def test_setup_verifies_release_before_publishing_and_settles_installer_children(
     tmp_path: Path, failure: str | None, provider: str | None
@@ -226,6 +238,12 @@ def test_setup_verifies_release_before_publishing_and_settles_installer_children
             "if failure == 'resolver':\n"
             "    print('resolver diagnostic', file=sys.stderr)\n"
             "    sys.exit(23)\n"
+            "if failure == 'duplicate_version' and sys.argv[-2] == '-c':\n"
+            f'    print(\'{{"version":"0","version":"{__version__}","extras":["memory"]}}\')\n'
+            "    sys.exit(0)\n"
+            "if failure == 'duplicate_tools' and sys.argv[-2] != '-c':\n"
+            '    print(\'{"tools":[],"tools":[{"name":"preview_artifact"}]}\')\n'
+            "    sys.exit(0)\n"
             "if sys.argv[-2] == '-c':\n"
             f"    version = '0.0.0' if failure == 'version' else {__version__!r}\n"
             "    print(json.dumps({'version': version, 'extras': ['memory']}))\n"
@@ -264,3 +282,56 @@ def test_setup_verifies_release_before_publishing_and_settles_installer_children
             release_child.touch()
             time.sleep(1)
             assert not child_finished.exists()
+
+
+@pytest.mark.parametrize("command", ["setup", "update"])
+def test_conflicting_client_writes_are_rejected_before_preparation(
+    tmp_path: Path, command: str
+) -> None:
+    shared = tmp_path / ".claude.json"
+    launcher = [
+        "uvx",
+        "--no-config",
+        "--no-sources",
+        "--python",
+        "3.12",
+        "--from",
+        "flameox==0.0.1",
+        "flameox",
+        "mcp",
+        "serve",
+    ]
+    original = json.dumps(
+        {
+            "mcpServers": {"flameox": {"command": launcher[0], "args": launcher[1:]}},
+            "mcp": {"flameox": {"type": "local", "enabled": True, "command": launcher}},
+        }
+    ).encode()
+    shared.write_bytes(original)
+    alternate = tmp_path / "subdir"
+    alternate.mkdir()
+    marker = tmp_path / "prepared"
+    uvx = tmp_path / "uvx"
+    uvx.write_text(f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\n")
+    uvx.chmod(0o755)
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "CLAUDE_CONFIG_DIR": str(tmp_path),
+        "OPENCODE_CONFIG": str(alternate / ".." / shared.name),
+        "PATH": str(tmp_path),
+    }
+    env.pop("OPENCODE_CONFIG_DIR", None)
+    cli = str(Path(sys.executable).with_name("flameox"))
+    options = ["--yes"] if command == "setup" else ["--version", __version__]
+    result = subprocess.run(
+        [cli, command, "--client", "claude", "--client", "opencode", *options],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 2
+    assert "distinct configuration files" in unstyle(result.stderr)
+    assert not marker.exists()
+    assert shared.read_bytes() == original

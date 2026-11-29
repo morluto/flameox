@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import stat
 from collections.abc import Iterator
+from enum import Enum, auto
 from pathlib import Path
 
 
@@ -27,13 +28,20 @@ def regular_file_sizes(root: Path, *, exclude: tuple[Path, ...] = ()) -> Iterato
                 yield path, metadata.st_size
 
 
-def bounded_tree_size(root: Path, *, max_files: int, exclude: tuple[Path, ...] = ()) -> int | None:
+class TreeScanFailure(Enum):
+    FILE_LIMIT = auto()
+    UNAVAILABLE = auto()
+
+
+def bounded_tree_size(
+    root: Path, *, max_files: int, exclude: tuple[Path, ...] = ()
+) -> int | TreeScanFailure:
     size = 0
     try:
         for count, (_, length) in enumerate(regular_file_sizes(root, exclude=exclude), 1):
             if count > max_files:
-                return None
+                return TreeScanFailure.FILE_LIMIT
             size += length
     except OSError:
-        return None
+        return TreeScanFailure.UNAVAILABLE
     return size
