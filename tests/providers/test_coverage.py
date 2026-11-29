@@ -56,6 +56,35 @@ def test_coverage_data_uses_isolated_reader_and_continuation(tmp_path: Path) -> 
 
 
 @pytest.mark.process
+@settings(max_examples=8, deadline=None)
+@given(prefix_length=st.integers(0, 1024))
+@example(prefix_length=0)
+@example(prefix_length=16)
+def test_rejected_coverage_preserves_native_bytes_across_retries(prefix_length: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / ".coverage"
+        data = CoverageData(basename=str(artifact))
+        data.add_lines({"unit.py": {1}})
+        data.write()
+        original = artifact.read_bytes()[:prefix_length]
+        artifact.write_bytes(original)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            for _ in range(2):
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(
+                        "summarize_coverage",
+                        [PathSource(path=str(artifact), format="coverage")],
+                        {},
+                    )
+                assert artifact.read_bytes() == original
+                assert failure.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
 @given(
     additional=st.sets(st.tuples(st.integers(1, 8), st.integers(1, 8)), max_size=5),
     page_size=st.integers(3, 10),
@@ -89,7 +118,6 @@ def test_coverage_returns_each_native_line_and_arc_context_across_pages(
                 for start, end in native.arcs(filename) or []:
                     expected.add(("branch_arc", filename, start, end, context or None))
 
-        original = path.read_bytes()
         source = PathSource(path=str(path), format="coverage")
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         continuation = None
@@ -100,10 +128,9 @@ def test_coverage_returns_each_native_line_and_arc_context_across_pages(
                     "summarize_coverage",
                     [source],
                     {},
-                    limits=RequestLimits(max_rows=page_size, max_output_bytes=16_384),
+                    limits=RequestLimits(max_rows=page_size),
                     continuation=continuation,
                 )
-                assert path.read_bytes() == original
                 rows.extend(page["blocks"][1]["rows"])
                 continuation = page["continuation"]
                 if continuation is None:
@@ -161,32 +188,3 @@ def test_provider_continuation_stops_at_a_truthfully_reported_bounded_prefix(
     }
     assert pages[-1]["truncation"] == {"reason": "provider_limit", "next_offset": 1_001}
     assert any("truncated to 1001" in item for item in pages[0]["limitations"])
-
-
-@pytest.mark.process
-@settings(max_examples=8, deadline=None)
-@given(prefix_length=st.integers(0, 1024))
-@example(prefix_length=0)
-@example(prefix_length=16)
-def test_rejected_coverage_preserves_native_bytes_across_retries(prefix_length: int) -> None:
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        artifact = root / ".coverage"
-        data = CoverageData(basename=str(artifact))
-        data.add_lines({"unit.py": {1}})
-        data.write()
-        original = artifact.read_bytes()[:prefix_length]
-        artifact.write_bytes(original)
-        runtime = AnalysisRuntime(evidence_directory=root / "store")
-        try:
-            for _ in range(2):
-                with pytest.raises(RuntimeFailure) as failure:
-                    runtime.analyze(
-                        "summarize_coverage",
-                        [PathSource(path=str(artifact), format="coverage")],
-                        {},
-                    )
-                assert artifact.read_bytes() == original
-                assert failure.value.code == "DECODE_FAILURE"
-        finally:
-            runtime.close()

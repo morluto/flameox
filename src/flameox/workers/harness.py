@@ -77,46 +77,6 @@ class IsolatedWorkerHarness:
             )
         )
 
-    @contextmanager
-    def run_typed_sync_session(
-        self,
-        definition: WorkerDefinition[RequestT, ResponseT],
-        request: RequestT,
-        *,
-        timeout_seconds: float | None = None,
-        maximum_rss_bytes: int | None = None,
-        maximum_writable_growth_bytes: int | None = None,
-    ) -> Iterator[tuple[ResponseT, Path]]:
-        """Run one closed typed protocol and retain staged outputs during consumption."""
-        with self._job_scope(definition.name) as job_root:
-            response = self._execute_typed(
-                definition,
-                request,
-                job_root,
-                timeout_seconds=timeout_seconds,
-                maximum_rss_bytes=maximum_rss_bytes,
-                maximum_writable_growth_bytes=maximum_writable_growth_bytes,
-            )
-            yield response, job_root
-
-    def run_typed_sync(
-        self,
-        definition: WorkerDefinition[RequestT, ResponseT],
-        request: RequestT,
-        *,
-        timeout_seconds: float | None = None,
-        maximum_rss_bytes: int | None = None,
-        maximum_writable_growth_bytes: int | None = None,
-    ) -> ResponseT:
-        with self.run_typed_sync_session(
-            definition,
-            request,
-            timeout_seconds=timeout_seconds,
-            maximum_rss_bytes=maximum_rss_bytes,
-            maximum_writable_growth_bytes=maximum_writable_growth_bytes,
-        ) as (response, _job_root):
-            return response
-
     def run_with_staged_input(
         self,
         definition: WorkerDefinition[RequestT, ResponseT],
@@ -204,6 +164,46 @@ class IsolatedWorkerHarness:
             definition=definition,
             request_id=request_id,
         )
+
+    @contextmanager
+    def run_typed_sync_session(
+        self,
+        definition: WorkerDefinition[RequestT, ResponseT],
+        request: RequestT,
+        *,
+        timeout_seconds: float | None = None,
+        maximum_rss_bytes: int | None = None,
+        maximum_writable_growth_bytes: int | None = None,
+    ) -> Iterator[tuple[ResponseT, Path]]:
+        """Run one closed typed protocol and retain staged outputs during consumption."""
+        with self._job_scope(definition.name) as job_root:
+            response = self._execute_typed(
+                definition,
+                request,
+                job_root,
+                timeout_seconds=timeout_seconds,
+                maximum_rss_bytes=maximum_rss_bytes,
+                maximum_writable_growth_bytes=maximum_writable_growth_bytes,
+            )
+            yield response, job_root
+
+    def run_typed_sync(
+        self,
+        definition: WorkerDefinition[RequestT, ResponseT],
+        request: RequestT,
+        *,
+        timeout_seconds: float | None = None,
+        maximum_rss_bytes: int | None = None,
+        maximum_writable_growth_bytes: int | None = None,
+    ) -> ResponseT:
+        with self.run_typed_sync_session(
+            definition,
+            request,
+            timeout_seconds=timeout_seconds,
+            maximum_rss_bytes=maximum_rss_bytes,
+            maximum_writable_growth_bytes=maximum_writable_growth_bytes,
+        ) as (response, _job_root):
+            return response
 
     def validate_output_file(self, job_root: Path, output: WorkerOutputFile) -> Path:
         """Open and identify one declared worker output through the trusted-root boundary."""
