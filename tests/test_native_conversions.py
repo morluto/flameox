@@ -9,7 +9,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.execution import ProcessExecutionError
@@ -105,30 +105,34 @@ def test_native_export_failure_discards_partial_files_and_retry_reuses_success(
 
 
 @pytest.mark.process
+@settings(max_examples=6, deadline=None)
+@given(samples=st.integers(100, 230), headroom=st.integers(1, 1024))
 def test_perf_decoder_budget_applies_after_an_unconstrained_conversion(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    samples: int, headroom: int
 ) -> None:
-    perf = tmp_path / "perf"
-    perf.write_text(f"#!{sys.executable}\nprint(' 1 leaf+0x0\\n' * 150)")
-    perf.chmod(0o755)
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    native = tmp_path / "perf.data"
-    native.write_bytes(b"native profile")
-    sources = [PathSource(path=str(native), format="perf-data")]
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        tight = RequestLimits(max_output_bytes=1024)
-        with pytest.raises(RuntimeFailure) as cold:
-            runtime.analyze("rank_cpu_hotspots", sources, {}, limits=tight)
-        full = runtime.analyze(
-            "rank_cpu_hotspots", sources, {}, limits=RequestLimits(max_output_bytes=4096)
-        )
-        assert full["blocks"][0]["values"]["sample_count"] == 150
-        with pytest.raises(RuntimeFailure) as warm:
-            runtime.analyze("rank_cpu_hotspots", sources, {}, limits=tight)
-        assert warm.value.code == cold.value.code
-    finally:
-        runtime.close()
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        perf = root / "perf"
+        line = " 1 leaf+0x0\n"
+        perf.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.write({line!r} * {samples})")
+        perf.chmod(0o755)
+        patch.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])
+        native = root / "perf.data"
+        native.write_bytes(b"native profile")
+        sources = [PathSource(path=str(native), format="perf-data")]
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            tight = RequestLimits(max_output_bytes=1024)
+            with pytest.raises(RuntimeFailure) as cold:
+                runtime.analyze("rank_cpu_hotspots", sources, {}, limits=tight)
+            enough = RequestLimits(max_output_bytes=len(line) * samples + headroom)
+            full = runtime.analyze("rank_cpu_hotspots", sources, {}, limits=enough)
+            assert full["blocks"][0]["values"]["sample_count"] == samples
+            with pytest.raises(RuntimeFailure) as warm:
+                runtime.analyze("rank_cpu_hotspots", sources, {}, limits=tight)
+            assert warm.value.code == cold.value.code
+        finally:
+            runtime.close()
 
 
 @pytest.mark.process
@@ -264,5 +268,80 @@ def test_nsight_parquet_projection_reads_the_admitted_members(value: int) -> Non
                 table.write_bytes(data)
                 result = runtime.analyze("summarize_trace", sources, {})
                 assert result["blocks"][1]["rows"][0]["value"] == expected
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Uses a local converter executable")
+@pytest.mark.parametrize(
+    ("converter", "format_name", "operation"),
+    [
+        ("perf", "perf-data", "rank_cpu_hotspots"),
+        ("nsys", "nsys-rep", "summarize_trace"),
+        ("xcrun", "xctrace", "summarize_trace"),
+    ],
+)
+@settings(max_examples=3, deadline=None)
+@given(native=st.text(alphabet="abcdef", min_size=1, max_size=8), remove=st.booleans())
+@example(native="a", remove=False)
+@example(native="b", remove=True)
+def test_warm_conversion_rebuilds_a_changed_output(
+    converter: str, format_name: str, operation: str, native: str, remove: bool
+) -> None:
+    def measured(result: dict[str, Any]) -> list[str]:
+        rows = result["blocks"][-1]["rows"]
+        if converter == "xcrun":
+            return [row["attributes"]["name"] for row in rows if row["element"] == "run"]
+        field = "function" if converter == "perf" else "name"
+        return [row[field] for row in rows]
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        original, revised = f"original-{native}", f"revision-{native}"
+        initial_table = root / "original.parquet"
+        calls = root / "calls"
+        pq.write_table(pa.table({"name": [original]}), initial_table)
+        executable = root / converter
+        executable.write_text(
+            f"#!{sys.executable}\n"
+            "import sys,shutil\n"
+            "from pathlib import Path\n"
+            f"with Path({str(calls)!r}).open('a') as stream: stream.write('run\\n')\n"
+            f"name={converter!r}\n"
+            f"if name=='perf': print(' 1 ' + {original!r} + '+0x0')\n"
+            "else:\n"
+            "    out = Path(sys.argv[sys.argv.index('--output')+1])\n"
+            "    if name=='xcrun':\n"
+            f"        out.write_text({f'<trace><run name="{original}"/></trace>'!r})\n"
+            "    else:\n"
+            "        out = out.with_suffix('.parquetdir')\n"
+            "        out.mkdir()\n"
+            f"        shutil.copyfile({str(initial_table)!r}, out/'CUDA_GPU_KERN_SUM.parquet')\n"
+        )
+        executable.chmod(0o755)
+        source = root / "native"
+        source.write_bytes(b"unchanged native input")
+        inputs = [PathSource(path=str(source), format=format_name)]
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])
+                initial = runtime.analyze(operation, inputs, {}, limits=RequestLimits(max_rows=1))
+                assert measured(initial) == [original]
+                conversions = runtime.scratch / "conversions"
+                pattern = {"perf": "perf-*", "xcrun": "toc.xml", "nsys": "*.parquet"}[converter]
+                artifact = next(conversions.rglob(pattern))
+                if remove:
+                    artifact.unlink()
+                elif converter == "nsys":
+                    pq.write_table(pa.table({"name": [revised]}), artifact)
+                else:
+                    artifact.write_text(artifact.read_text().replace(original, revised))
+                repaired = runtime.analyze(operation, inputs, {}, limits=RequestLimits(max_rows=2))
+            assert repaired["inputs"][0]["sha256"] == initial["inputs"][0]["sha256"]
+            assert measured(repaired) == [original]
+            assert calls.read_text().splitlines() == ["run", "run"]
+            assert not artifact.exists()
         finally:
             runtime.close()

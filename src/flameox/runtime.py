@@ -12,7 +12,7 @@ import tempfile
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
@@ -196,6 +196,15 @@ class _ScratchCommitment:
     writable_root_files: int
 
 
+@dataclass(frozen=True, slots=True)
+class _CachedConversion:
+    path: Path
+    output: NativeSource
+
+
+type _ScratchArtifact = NativeSource | _CachedConversion
+
+
 class _SessionState(Enum):
     ACTIVE = auto()
     CLOSING = auto()
@@ -255,7 +264,7 @@ class AnalysisRuntime:
         self.analyses: OrderedDict[str, CachedAnalysis] = OrderedDict()
         self.projections: OrderedDict[str, tuple[ProviderAnalysis, int]] = OrderedDict()
         self.rescues: OrderedDict[tuple[str, str], RescueReceipt] = OrderedDict()
-        self.scratch_artifacts: OrderedDict[tuple[str, str], Path] = OrderedDict()
+        self.scratch_artifacts: OrderedDict[tuple[str, str], _ScratchArtifact] = OrderedDict()
         self._protected_sources: set[Path] = set()
         self._capture_reservations: dict[Path, tuple[int, int]] = {}
         self._request_lock = anyio.Lock()
@@ -396,8 +405,8 @@ class AnalysisRuntime:
                 for path in self._protected_sources | self._capture_reservations.keys()
             ):
                 shutil.rmtree(root, ignore_errors=True)
-                for key, path in list(self.scratch_artifacts.items()):
-                    if path.is_relative_to(root):
+                for key, entry in list(self.scratch_artifacts.items()):
+                    if entry.path.is_relative_to(root):
                         del self.scratch_artifacts[key]
 
     def _analysis_retains_scratch(self, root: Path) -> bool:
@@ -410,13 +419,13 @@ class AnalysisRuntime:
 
     @staticmethod
     def _remove_scratch_artifact(path: Path) -> None:
-        if path.is_dir():
+        if path.is_dir() and not path.is_symlink():
             shutil.rmtree(path, ignore_errors=True)
         else:
             path.unlink(missing_ok=True)
 
-    def _cache_scratch_artifact(self, key: tuple[str, str], path: Path) -> None:
-        self.scratch_artifacts[key] = path
+    def _retain_conversion(self, key: tuple[str, str], path: Path, output: NativeSource) -> None:
+        self.scratch_artifacts[key] = _CachedConversion(path, output)
         self.scratch_artifacts.move_to_end(key)
         try:
             self._prune_scratch(protected_root=path)
@@ -456,8 +465,8 @@ class AnalysisRuntime:
             removable = next(
                 (
                     key
-                    for key, path in self.scratch_artifacts.items()
-                    if not any(self._scratch_paths_overlap(path, root) for root in protected)
+                    for key, entry in self.scratch_artifacts.items()
+                    if not any(self._scratch_paths_overlap(entry.path, root) for root in protected)
                 ),
                 None,
             )
@@ -465,7 +474,7 @@ class AnalysisRuntime:
                 raise RuntimeFailure(
                     "LIMIT_EXCEEDED", "Request exceeded the session scratch ceiling"
                 )
-            self._remove_scratch_artifact(self.scratch_artifacts.pop(removable))
+            self._remove_scratch_artifact(self.scratch_artifacts.pop(removable).path)
             usage = self._scratch_commitment()
 
     def analyze(
@@ -486,7 +495,7 @@ class AnalysisRuntime:
     def _analysis_scope(self) -> Iterator[None]:
         self._require_active_session()
         protected = self._protected_sources.copy()
-        retained_artifacts = set(self.scratch_artifacts)
+        retained_artifacts = dict(self.scratch_artifacts)
         try:
             yield
         except BaseException:
@@ -495,11 +504,12 @@ class AnalysisRuntime:
         finally:
             self._protected_sources = protected
 
-    def _discard_unretained_scratch(self, previous: set[tuple[str, str]]) -> None:
-        for key in self.scratch_artifacts.keys() - previous:
-            path = self.scratch_artifacts[key]
-            if not self._analysis_retains_scratch(path):
-                self._remove_scratch_artifact(self.scratch_artifacts.pop(key))
+    def _discard_unretained_scratch(
+        self, previous: Mapping[tuple[str, str], _ScratchArtifact]
+    ) -> None:
+        for key, entry in tuple(self.scratch_artifacts.items()):
+            if previous.get(key) != entry and not self._analysis_retains_scratch(entry.path):
+                self._remove_scratch_artifact(self.scratch_artifacts.pop(key).path)
 
     def _analyze(  # noqa: C901 - validation and bounded projection remain one transaction
         self,
@@ -1900,7 +1910,7 @@ class AnalysisRuntime:
         cached = self.analyses.get(analysis_id)
         alternate = EvidenceRepository(selected, f"{self.session_id}-rescue")
         protected = self._protected_sources.copy()
-        retained_artifacts = set(self.scratch_artifacts)
+        retained_artifacts = dict(self.scratch_artifacts)
         try:
             exists = os.path.lexists(selected)
             if previous_id is not None and exists:
@@ -2384,9 +2394,7 @@ class AnalysisRuntime:
             raise RuntimeFailure(
                 "IO_FAILURE", "Could not materialize the preserved directory in session scratch."
             ) from error
-        self.scratch_artifacts[key] = destination
-        self.scratch_artifacts.move_to_end(key)
-        return NativeSource(
+        materialized = NativeSource(
             destination,
             source.sha256,
             source.size_bytes,
@@ -2395,6 +2403,9 @@ class AnalysisRuntime:
             source.role,
             directory_members=members,
         )
+        self.scratch_artifacts[key] = materialized
+        self.scratch_artifacts.move_to_end(key)
+        return materialized
 
     def _stage_evidence_bundle(
         self, selection: EvidenceSelection, destination: Path
@@ -2689,12 +2700,7 @@ class AnalysisRuntime:
         exporter = TraceExport.for_projection(source.format, operation)
         if exporter is None:
             return None
-        path, provider_version = self._export_trace(exporter, source, limits)
-        if exporter is TraceExport.XCTRACE_TOC:
-            return self.xctrace.analyze(path, max_rows=max_rows, provider_version=provider_version)
-        return self.nsight_systems.analyze(
-            path, operation=operation, max_rows=max_rows, provider_version=provider_version
-        )
+        return self._export_trace(exporter, source, limits, operation=operation, max_rows=max_rows)
 
     def _cpu_profile(
         self,
@@ -2730,6 +2736,7 @@ class AnalysisRuntime:
         member_count = source.directory_file_count
         input_files = 1 if member_count is None else member_count
         self._prune_scratch(
+            protected_root=source.path,
             reserved_bytes=source.size_bytes + output_bytes,
             reserved_files=input_files + int(output_bytes > 0),
         )
@@ -2774,6 +2781,23 @@ class AnalysisRuntime:
             max_observed_files=file_budget,
         )
 
+    def _reuse_conversion(
+        self, key: tuple[str, str], project: Callable[[Path], ProviderAnalysis]
+    ) -> ProviderAnalysis | None:
+        cached = self.scratch_artifacts.get(key)
+        if not isinstance(cached, _CachedConversion):
+            return None
+        with ExitStack() as snapshots:
+            try:
+                staged = snapshots.enter_context(self._native_snapshot(cached.output, "converted"))
+            except RuntimeFailure as error:
+                if error.code != "MISSING_OR_CHANGED_INPUT":
+                    raise
+                self._remove_scratch_artifact(self.scratch_artifacts.pop(key).path)
+                return None
+            self.scratch_artifacts.move_to_end(key)
+            return project(staged)
+
     def _perf_data_hotspots(
         self, source: NativeSource, limits: RequestLimits, *, max_rows: int
     ) -> ProviderAnalysis:
@@ -2784,11 +2808,13 @@ class AnalysisRuntime:
         key = self._conversion_key(
             source, f"perf-script:{PERF_SCRIPT_FIELDS}:{provider_version}", limits
         )
-        cached = self.scratch_artifacts.get(key)
-        if cached is not None and cached.is_file():
-            self.scratch_artifacts.move_to_end(key)
-            with open_binary(cached) as stream:
+
+        def project(path: Path) -> ProviderAnalysis:
+            with open_binary(path) as stream:
                 return rank_script_output(stream, max_rows=max_rows, version=provider_version)
+
+        if reused := self._reuse_conversion(key, project):
+            return reused
         conversion_root = self.scratch / "conversions"
         conversion_root.mkdir(exist_ok=True)
         with (
@@ -2842,27 +2868,46 @@ class AnalysisRuntime:
         try:
             with os.fdopen(descriptor, "wb") as saved:
                 saved.write(outcome.stdout)
-            self._cache_scratch_artifact(key, output)
+            converted = NativeSource(
+                output,
+                hashlib.sha256(outcome.stdout).hexdigest(),
+                len(outcome.stdout),
+                "perf-script",
+                "perf",
+                "converted",
+            )
+            self._retain_conversion(key, output, converted)
         except BaseException:
             output.unlink(missing_ok=True)
             raise
         return result
 
     def _export_trace(
-        self, exporter: TraceExport, source: NativeSource, limits: RequestLimits
-    ) -> tuple[Path, str]:
+        self,
+        exporter: TraceExport,
+        source: NativeSource,
+        limits: RequestLimits,
+        *,
+        operation: str,
+        max_rows: int,
+    ) -> ProviderAnalysis:
         binding = ExecutableResolver().require_host_tool(
             exporter.value, cwd=source.path.parent, environment=dict(os.environ)
         )
         version = binding.identity.sha256
         key = self._conversion_key(source, f"{exporter.value}:{version}", limits)
-        cached = self.scratch_artifacts.get(key)
-        if cached is not None:
-            exported = exporter.output(cached)
-            if exported is not None:
-                self.scratch_artifacts.move_to_end(key)
-                return exported, version
-            self._remove_scratch_artifact(self.scratch_artifacts.pop(key))
+        project: Callable[[Path], ProviderAnalysis]
+        if exporter is TraceExport.XCTRACE_TOC:
+            project = partial(self.xctrace.analyze, max_rows=max_rows, provider_version=version)
+        else:
+            project = partial(
+                self.nsight_systems.analyze,
+                operation=operation,
+                max_rows=max_rows,
+                provider_version=version,
+            )
+        if reused := self._reuse_conversion(key, project):
+            return reused
 
         conversions = self.scratch / "conversions"
         conversions.mkdir(exist_ok=True)
@@ -2892,8 +2937,22 @@ class AnalysisRuntime:
                 raise RuntimeFailure(
                     "EXECUTION_FAILURE", f"{exporter.value} did not create its trace export"
                 )
-            self._cache_scratch_artifact(key, conversion_root)
-            return output, version
+            digest, size, members = hash_path(
+                output, max_bytes=limits.max_output_bytes, max_files=MAX_SESSION_SCRATCH_FILES
+            )
+            converted = NativeSource(
+                output,
+                digest,
+                size,
+                "trace-export",
+                exporter.value,
+                "converted",
+                directory_members=members,
+            )
+            with self._native_snapshot(converted, "converted") as snapshot:
+                result = project(snapshot)
+            self._retain_conversion(key, conversion_root, converted)
+            return result
         except BaseException:
             shutil.rmtree(conversion_root, ignore_errors=True)
             raise
