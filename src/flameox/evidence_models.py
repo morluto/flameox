@@ -25,6 +25,7 @@ from flameox.capture_outcome import (
 from flameox.paths import normalized_relative_path
 from flameox.runtime_contracts import (
     LOWERCASE_SHA256_PATTERN,
+    MAX_SAFE_JSON_INTEGER,
     Argv,
     CaptureTarget,
     ExperimentDesign,
@@ -234,6 +235,20 @@ class CaptureRequest(EvidenceModel):
     mode: Literal["single", "experiment"]
     experiment: ExperimentDesign | None
     executions: list[CaptureExecution]
+
+    @field_validator("experiment", mode="before")
+    @classmethod
+    def read_numeric_threshold(cls, value: object) -> object:
+        # Existing manifests stored thresholds as binary64. RFC 8785 can spell
+        # such a float as an integer token. New wide integers use decimal strings.
+        if isinstance(value, dict):
+            threshold = value.get("practical_threshold")
+            if isinstance(threshold, int) and threshold > MAX_SAFE_JSON_INTEGER:
+                try:
+                    return {**value, "practical_threshold": float(threshold)}
+                except OverflowError as error:
+                    raise ValueError("numeric threshold exceeds the binary64 range") from error
+        return value
 
     @model_validator(mode="after")
     def executions_cover_schedule(self) -> CaptureRequest:
