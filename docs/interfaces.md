@@ -452,7 +452,9 @@ stable release on PyPI. `--version` selects an exact published version, includin
 and intentional rollback. Automatic
 selection never downgrades a newer configured release. `--check` and `--dry-run` report paths,
 old versions, and planned requirements without preparing environments or writing configuration.
-No startup or MCP request performs a background update check.
+An interrupted release lookup exits before changing the selected configurations and suggests
+retrying or supplying an explicit `--version`. No startup or MCP request performs a background
+update check.
 
 Before changing any pin, update prepares each selected release and provider-extra environment
 through `uvx`, verifies its distribution version and advertised extras, and checks that its CLI
