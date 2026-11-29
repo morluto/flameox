@@ -235,21 +235,22 @@ def test_rescue_rejects_configured_or_nonempty_destination_without_losing_handle
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    "paths,valid",
+    "paths,layout",
     [
-        (["a", "b"], True),
-        (["A", "a"], True),
-        (["A", "a/b"], True),
-        (["A/x", "a/y"], True),
-        (["a", "a/b"], False),
-        (["a/b", "a"], False),
-        ([r"\foo", "b"], False),
-        (["C:foo", "b"], False),
-        ([r"a\..\outside", "b"], False),
+        (["a", "b"], "portable"),
+        (["A", "a"], "case-sensitive"),
+        (["A", "a/b"], "case-sensitive"),
+        (["A/x", "a/y"], "case-sensitive"),
+        pytest.param(["x" * 1024, "b"], "overlong", id="oversized-component"),
+        (["a", "a/b"], "invalid"),
+        (["a/b", "a"], "invalid"),
+        ([r"\foo", "b"], "invalid"),
+        (["C:foo", "b"], "invalid"),
+        ([r"a\..\outside", "b"], "invalid"),
     ],
 )
 def test_manifest_layout_is_contained_and_materializable(
-    tmp_path: Path, paths: list[str], valid: bool
+    tmp_path: Path, paths: list[str], layout: str
 ) -> None:
     projection = preserve_bundle(tmp_path)
     evidence_id = projection["evidence_id"]
@@ -276,12 +277,13 @@ def test_manifest_layout_is_contained_and_materializable(
     (destination / "manifest.json").write_bytes(canonical_bytes(manifest))
     runtime = AnalysisRuntime(evidence_directory=store)
     try:
-        if valid:
+        if layout != "invalid":
             selected = runtime.read_evidence_agent_projection(changed_id)
             sources = [EvidenceSource.model_validate(selected["analysis_sources"][0])]
             probe = runtime.scratch / "CaseProbe"
             probe.touch()
-            if paths[0].startswith("A") and (runtime.scratch / "caseprobe").exists():
+            case_collision = layout == "case-sensitive" and (runtime.scratch / "caseprobe").exists()
+            if case_collision or layout == "overlong":
                 for _ in range(2):
                     with pytest.raises(RuntimeFailure) as replay:
                         runtime.analyze("preview_artifact", sources, {})

@@ -2329,39 +2329,17 @@ class AnalysisRuntime:
         destination = self._evidence_destination(selection)
         key = (selection.evidence_id, f"evidence:{selection.source.role}")
         source = selection.source
-        if not destination.exists():
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            stage = Path(
-                tempfile.mkdtemp(prefix=f"{destination.name}.partial-", dir=destination.parent)
-            )
-            try:
-                for relative, artifact in selection.members:
-                    assert relative is not None
-                    target = stage / relative
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    try:
-                        copy_verified_file(artifact, target)
-                    except RuntimeFailure as error:
-                        raise self._repository_failure(
-                            RepositoryError("REPOSITORY_CORRUPTION", error.message)
-                        ) from error
-                # A volume can silently coalesce distinct directory names.
-                if not self._matches_bundle(stage, selection):
-                    raise RuntimeFailure(
-                        "IO_FAILURE", "Scratch cannot represent the preserved directory layout."
-                    )
-                stage.rename(destination)
-            except (FileExistsError, NotADirectoryError, IsADirectoryError) as error:
-                raise RuntimeFailure(
-                    "IO_FAILURE", "Scratch cannot represent the preserved directory layout."
-                ) from error
-            finally:
-                if stage.exists():
-                    shutil.rmtree(stage)
-        elif not self._matches_bundle(destination, selection):
-            raise self._repository_failure(
-                RepositoryError("REPOSITORY_CORRUPTION", "Evidence materialization is invalid.")
-            )
+        try:
+            if not destination.exists():
+                self._stage_evidence_bundle(selection, destination)
+            elif not self._matches_bundle(destination, selection):
+                raise self._repository_failure(
+                    RepositoryError("REPOSITORY_CORRUPTION", "Evidence materialization is invalid.")
+                )
+        except OSError as error:
+            raise RuntimeFailure(
+                "IO_FAILURE", "Could not materialize the preserved directory in session scratch."
+            ) from error
         self.scratch_artifacts[key] = destination
         self.scratch_artifacts.move_to_end(key)
         return NativeSource(
@@ -2373,13 +2351,36 @@ class AnalysisRuntime:
             source.role,
         )
 
+    def _stage_evidence_bundle(self, selection: EvidenceSelection, destination: Path) -> None:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(
+            prefix=f"{destination.name}.partial-", dir=destination.parent
+        ) as directory:
+            stage = Path(directory)
+            for relative, artifact in selection.members:
+                assert relative is not None
+                target = stage / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    copy_verified_file(artifact, target)
+                except RuntimeFailure as error:
+                    raise self._repository_failure(
+                        RepositoryError("REPOSITORY_CORRUPTION", error.message)
+                    ) from error
+            # A volume can silently coalesce distinct directory names.
+            if not self._matches_bundle(stage, selection):
+                raise RuntimeFailure(
+                    "IO_FAILURE", "Scratch cannot represent the preserved directory layout."
+                )
+            stage.rename(destination)
+
     def _matches_bundle(self, path: Path, selection: EvidenceSelection) -> bool:
         source = selection.source
         try:
             identity = hash_path(
                 path, max_bytes=source.size_bytes, max_files=len(selection.members)
             )
-        except (OSError, RuntimeFailure) as error:
+        except RuntimeFailure as error:
             raise self._repository_failure(
                 RepositoryError("REPOSITORY_CORRUPTION", "Evidence materialization is invalid.")
             ) from error
