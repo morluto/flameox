@@ -8,6 +8,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from flameox.canonical import unique_json_object
 from flameox.filesystem import open_binary
 from flameox.observations import (
     MAX_OBSERVATION_EVENT_BYTES,
@@ -361,6 +362,7 @@ class ReliabilityProvider:
                         continue
                     event = json.loads(
                         raw,
+                        object_pairs_hook=unique_json_object,
                         parse_float=_finite_float,
                         parse_constant=_finite_float,
                     )

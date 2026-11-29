@@ -11,6 +11,7 @@ from flameox.runtime_contracts import (
     EvidenceSource,
     PathSource,
     RequestLimits,
+    RuntimeFailure,
 )
 
 
@@ -451,3 +452,27 @@ def test_otlp_lifecycle_orders_boundary_events_in_native_order(
             ),
             ("span_ended", span.name),
         ]
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_otlp_json_rejects_duplicate_members(tmp_path: Path, duplicate: bool) -> None:
+    pytest.importorskip("opentelemetry.proto")
+    names = '"name":"declared","name":"override"' if duplicate else '"name":"declared"'
+    span = (
+        f'{{"traceId":"{"ab" * 16}","spanId":"{"cd" * 8}",{names},'
+        '"startTimeUnixNano":"1","endTimeUnixNano":"5"}'
+    )
+    path = tmp_path / "trace.json"
+    path.write_text(f'{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{span}]}}]}}]}}')
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        sources = [PathSource(path=str(path), format="otlp")]
+        if duplicate:
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze("summarize_trace_operations", sources, {})
+            assert failure.value.code == "DECODE_FAILURE"
+        else:
+            result = runtime.analyze("summarize_trace_operations", sources, {})
+            assert [row["operation"] for row in result["blocks"][1]["rows"]] == ["declared"]
+    finally:
+        runtime.close()

@@ -157,6 +157,12 @@ Memray attributes selected allocation records to their recorded Python frames. S
 without a Python stack contribute to native byte totals and mark frame attribution incomplete.
 The metrics report both the number of these records and their bytes for the requested ranking.
 
+The Speedscope, NVBench, kernel, inference-export and reliability readers reject duplicate JSON
+members. Streaming previews, SARIF and V8 CPU profiles check each object as its member names
+arrive. Across open objects, the streaming reader
+retains up to 65,536 names and object scopes and 1,048,576 characters of member names. Closing an
+object releases its names. A document that exceeds either bound returns `LIMIT_EXCEEDED`.
+
 ## Input and output ownership
 
 Handlers receive resolved paths, exact digests, explicit format/producer hints,
