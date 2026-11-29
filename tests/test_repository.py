@@ -340,7 +340,7 @@ def test_persisted_capture_records_bind_each_workload_and_oracle_to_its_design(l
         design = ExperimentDesign(
             cases=[ExperimentCase(name="default"), ExperimentCase(name="override", argv=override)],
             seed=0,
-            blocks=1,
+            blocks=2,
             estimand="mean_difference",
             metric="wall_time_ns",
             practical_threshold=0,
@@ -370,6 +370,7 @@ def test_persisted_capture_records_bind_each_workload_and_oracle_to_its_design(l
             for change in (
                 "default",
                 "override",
+                "interleave_blocks",
                 "drop_oracle",
                 "undeclared_oracle",
                 "wrong_oracle",
@@ -379,6 +380,9 @@ def test_persisted_capture_records_bind_each_workload_and_oracle_to_its_design(l
                 by_case = {e["case"]: e for e in request["executions"]}
                 if change in ("default", "override"):
                     by_case[change]["argv"] = override if change == "default" else argv
+                elif change == "interleave_blocks":
+                    executions = request["executions"]
+                    executions[1], executions[2] = executions[2], executions[1]
                 elif change == "drop_oracle":
                     by_case["default"]["semantic_oracle"] = None
                 elif change == "undeclared_oracle":
