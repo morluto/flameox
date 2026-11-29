@@ -21,8 +21,10 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import psutil
 from pydantic import BaseModel
 
+from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes, unique_json_object
 from flameox.evidence_models import (
     ANALYSIS_DATA_PATH,
@@ -93,14 +95,6 @@ class EvidenceSelection:
     evidence_id: str
     source: LogicalSource
     members: tuple[tuple[str | None, NativeSource], ...]
-
-
-def _fsync_directory(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
 
 
 # Children present during first-use initialization, before repository.json is published.
@@ -188,7 +182,7 @@ class EvidenceRepository:
             self._write_file(self.root / "repository.json", canonical_bytes(metadata))
         except FileExistsError:
             self._validate_repository()
-        _fsync_directory(self.root)
+        fsync_directory(self.root, missing_ok=False)
         self._validate_repository()
 
     def preserve(
@@ -215,7 +209,7 @@ class EvidenceRepository:
             try:
                 (stage / "data").mkdir()
                 self._write_file(stage / ANALYSIS_DATA_PATH, analysis_bytes)
-                _fsync_directory(stage / "data")
+                fsync_directory(stage / "data", missing_ok=False)
                 self._write_file(stage / "manifest.json", canonical_bytes(manifest))
                 self._validate_evidence(stage, expected=manifest)
                 self._publish_directory(stage, destination)
@@ -713,17 +707,25 @@ class EvidenceRepository:
         self._validate_repository()
         staging = self.root / ".staging"
         for owner in staging.iterdir():
-            if owner.name == self.session_id or not owner.is_dir():
+            if owner.name == self.session_id or owner.is_symlink() or not owner.is_dir():
                 continue
             pid_text = owner.name.split("-", 1)[0]
-            if not pid_text.isdigit():
+            if not pid_text.isascii() or not pid_text.isdecimal():
                 continue
             try:
-                os.kill(int(pid_text), 0)
-            except ProcessLookupError:
-                shutil.rmtree(owner)
-            except (PermissionError, OSError, ValueError, OverflowError):
+                pid = int(pid_text)
+                if pid == 0 or psutil.pid_exists(pid):
+                    continue
+            except (OSError, ValueError, OverflowError):
                 continue
+            # Claim the tree before traversing it. A later sweep can recover the
+            # claim under our PID if this process exits before deletion finishes.
+            claimed = staging / f"{self.session_id}-cleanup-{uuid4().hex}"
+            try:
+                owner.rename(claimed)
+            except FileNotFoundError:
+                continue
+            shutil.rmtree(claimed)
 
     def _publish_artifact(self, artifact: NativeSource) -> dict[str, Any]:
         if not artifact.path.is_file():
@@ -767,13 +769,13 @@ class EvidenceRepository:
         self._assert_no_symlink_path(destination.parent)
         destination.parent.mkdir(parents=True, exist_ok=True)
         self._assert_no_symlink_path(destination.parent)
-        _fsync_directory(stage)
+        fsync_directory(stage, missing_ok=False)
         try:
             stage.rename(destination)
         except OSError as error:
             if error.errno not in {errno.EEXIST, errno.ENOTEMPTY}:
                 raise
-        _fsync_directory(destination.parent)
+        fsync_directory(destination.parent, missing_ok=False)
 
     def _new_stage(self, kind: str) -> Path:
         root = self.root / ".staging" / self.session_id
@@ -994,7 +996,7 @@ class EvidenceRepository:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.link(temporary, path)
-            _fsync_directory(path.parent)
+            fsync_directory(path.parent, missing_ok=False)
         finally:
             temporary.unlink(missing_ok=True)
 

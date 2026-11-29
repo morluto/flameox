@@ -146,7 +146,8 @@ analysis revalidates the immutable bundle and returns the same evidence referenc
 Every bundle is independently valid and retained. There are no generations,
 HEAD refs, commits, mutable indexes, catalog locks, trash manifests, or general
 GC. Startup may remove another staging owner only when its recorded process ID
-is provably dead.
+is provably dead. Each cleaner claims the directory by renaming it under its own process ID
+before removing it. A later cleanup can reclaim this directory if the cleaner exits early.
 
 ## Queries and inspection
 
