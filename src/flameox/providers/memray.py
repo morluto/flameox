@@ -1,19 +1,19 @@
 from __future__ import annotations
 
-from pathlib import Path
+from collections.abc import Mapping
+from io import BytesIO
 from typing import Any, Literal
 
 import pyarrow.parquet as pq
 
-from flameox.filesystem import open_binary
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.source_files import NativeSource
 from flameox.workers.harness import IsolatedWorkerHarness
 from flameox.workers.memray_contract import (
     MEMRAY_WORKER,
     MemrayExtractionLimits,
     MemrayWorkerRequest,
-    MemrayWorkerResult,
 )
 
 _PROTOCOL_OVERHEAD_BYTES = 2 * 1024 * 1024
@@ -29,10 +29,15 @@ class MemrayProvider:
     def __init__(self, harness: IsolatedWorkerHarness) -> None:
         self.harness = harness
 
+    @staticmethod
+    def worker_scratch_budget(max_output_bytes: int) -> tuple[int, int]:
+        # The worker writes two Parquet tables and exchanges a request and a response.
+        return max_output_bytes + _PROTOCOL_OVERHEAD_BYTES, len(_EXPECTED_OUTPUTS) + 2
+
     def analyze(
         self,
         operation: str,
-        path: Path,
+        source: NativeSource,
         *,
         max_rows: int,
         max_input_bytes: int,
@@ -40,6 +45,8 @@ class MemrayProvider:
         timeout_seconds: float,
         maximum_rss_bytes: int,
     ) -> ProviderAnalysis:
+        if source.size_bytes > max_input_bytes:
+            raise ProviderFailure("LIMIT_EXCEEDED", "Memray capture exceeds the input-byte limit.")
         metric: Literal["memory.high_watermark", "memory.retained_end"] = (
             "memory.high_watermark"
             if operation == "rank_allocation_hotspots"
@@ -54,21 +61,28 @@ class MemrayProvider:
             max_aggregate_rows=aggregate_limit,
             max_output_bytes=max_output_bytes,
         )
-        request = MemrayWorkerRequest(
-            artifact_path=str(path),
-            metric=metric,
-            limits=limits,
-        )
+        request = MemrayWorkerRequest(metric=metric, limits=limits)
+        worker_bytes, _ = self.worker_scratch_budget(max_output_bytes)
         try:
-            with self.harness.run_typed_sync_session(
+            with self.harness.run_staged_input_session(
                 MEMRAY_WORKER,
                 request,
+                source,
                 timeout_seconds=timeout_seconds,
                 maximum_rss_bytes=maximum_rss_bytes,
-                maximum_writable_growth_bytes=max_output_bytes + _PROTOCOL_OVERHEAD_BYTES,
+                maximum_writable_growth_bytes=worker_bytes,
             ) as (result, job_root):
-                files = self._validated_files(result, job_root)
-                rows, observed = self._read_rows(files, metric, max_rows=max_rows)
+                declared = {
+                    item.role: item.relative_path
+                    for item in result.files
+                    if item.media_type == "application/vnd.apache.parquet"
+                }
+                if declared != _EXPECTED_OUTPUTS:
+                    raise ProviderFailure("DECODE_FAILURE", "Memray returned an invalid table set")
+                with self.harness.open_verified_outputs(
+                    job_root, result.files, max_bytes=max_output_bytes
+                ) as files:
+                    rows, observed = self._read_rows(files, metric, max_rows=max_rows)
         except DomainError as error:
             if error.code is ErrorCode.UNAVAILABLE_CAPABILITY:
                 raise ProviderFailure(
@@ -126,49 +140,32 @@ class MemrayProvider:
             limitations=limitations,
         )
 
-    def _validated_files(self, result: MemrayWorkerResult, job_root: Path) -> dict[str, Path]:
-        if len(result.files) != len(_EXPECTED_OUTPUTS):
-            raise ProviderFailure("DECODE_FAILURE", "Memray returned an incomplete table set")
-        files: dict[str, Path] = {}
-        for output in result.files:
-            if (
-                output.role not in _EXPECTED_OUTPUTS
-                or output.relative_path != _EXPECTED_OUTPUTS[output.role]
-                or output.media_type != "application/vnd.apache.parquet"
-                or output.role in files
-            ):
-                raise ProviderFailure("DECODE_FAILURE", "Memray returned an invalid table set")
-            files[output.role] = self.harness.validate_output_file(job_root, output)
-        return files
-
     @staticmethod
     def _read_rows(
-        files: dict[str, Path], metric: str, *, max_rows: int
+        files: Mapping[str, BytesIO], metric: str, *, max_rows: int
     ) -> tuple[list[dict[str, Any]], int]:
-        with open_binary(files["frames"]) as stream:
-            frames = {str(row["frame_id"]): row for row in pq.read_table(stream).to_pylist()}
+        frames = {str(row["frame_id"]): row for row in pq.read_table(files["frames"]).to_pylist()}
         selected: list[dict[str, Any]] = []
         observed = 0
-        with open_binary(files["frame_measurements"]) as stream:
-            parquet = pq.ParquetFile(stream)
-            for batch in parquet.iter_batches(batch_size=256):
-                for measurement in batch.to_pylist():
-                    if measurement.get("metric") != metric:
-                        continue
-                    observed += 1
-                    frame = frames.get(str(measurement.get("frame_id")), {})
-                    selected.append(
-                        {
-                            "rank": 0,
-                            "function": frame.get("function"),
-                            "file": frame.get("file"),
-                            "line": frame.get("line"),
-                            "self_bytes": measurement.get("self_value"),
-                            "inclusive_bytes": measurement.get("inclusive_value"),
-                            "allocation_count": measurement.get("sample_count"),
-                            "frame_id": measurement.get("frame_id"),
-                        }
-                    )
+        parquet = pq.ParquetFile(files["frame_measurements"])
+        for batch in parquet.iter_batches(batch_size=256):
+            for measurement in batch.to_pylist():
+                if measurement.get("metric") != metric:
+                    continue
+                observed += 1
+                frame = frames.get(str(measurement.get("frame_id")), {})
+                selected.append(
+                    {
+                        "rank": 0,
+                        "function": frame.get("function"),
+                        "file": frame.get("file"),
+                        "line": frame.get("line"),
+                        "self_bytes": measurement.get("self_value"),
+                        "inclusive_bytes": measurement.get("inclusive_value"),
+                        "allocation_count": measurement.get("sample_count"),
+                        "frame_id": measurement.get("frame_id"),
+                    }
+                )
         selected.sort(
             key=lambda row: (
                 -int(row["inclusive_bytes"] or 0),
