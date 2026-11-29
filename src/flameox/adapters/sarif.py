@@ -90,6 +90,7 @@ class _Results:
 
 @dataclass(slots=True)
 class _Run:
+    current_result: _Result | None = None
     result_count: int = 0
     name: str | None = None
     version: str | None = None
@@ -137,7 +138,6 @@ class _Document:
     runs_seen: bool = False
     current_run_index: int = -1
     current_run: _Run | None = None
-    current_result: _Result | None = None
     result_count: int = 0
     analyzers: list[SarifAnalyzer] = field(default_factory=list)
     analyzers_omitted_count: int = 0
@@ -212,13 +212,12 @@ def _stream_document(path: Path, normalization: _Normalization) -> tuple[_Docume
             for prefix, event, value in parse_json_events(stream):
                 if _consume_document_event(document, normalization, prefix, event, value):
                     continue
-                if document.current_result is not None:
-                    _consume_result_event(document.current_result, prefix, event, value)
+                run = document.current_run
+                if run is not None and run.current_result is not None:
+                    _consume_result_event(run.current_result, prefix, event, value)
                     if prefix == _RESULT_PREFIX and event == "end_map":
-                        run = document.current_run
-                        assert run is not None
-                        normalization.add(run, document.current_result)
-                        document.current_result = None
+                        normalization.add(run, run.current_result)
+                        run.current_result = None
             if not document.runs_seen:
                 raise ValueError("SARIF runs array is missing")
     except (IncompleteJSONError, JSONError, OSError, ValueError) as error:
@@ -272,8 +271,7 @@ def _consume_document_event(
         return True
     if prefix == _RESULT_PREFIX and event == "start_map":
         assert document.current_run is not None
-        document.result_count += 1
-        document.current_result = _Result(
+        document.current_run.current_result = _Result(
             run_index=document.current_run_index,
             result_index=document.current_run.result_count,
         )
@@ -300,7 +298,10 @@ def _finish_run(document: _Document, normalization: _Normalization) -> None:
     run = document.current_run
     if run is None:
         return
+    document.result_count += run.result_count
     results = normalization.results
+    if run.current_result is not None:
+        results.invalid_reasons["the result did not finish before parsing stopped"] += 1
     if run.name is not None:
         results.candidates.extend(run.results.candidates)
         results.invalid_reasons.update(run.results.invalid_reasons)
@@ -313,7 +314,7 @@ def _finish_run(document: _Document, normalization: _Normalization) -> None:
         if run.analyzer_field_truncated:
             document.analyzer_truncation_count += 1
     else:
-        completed = run.result_count - int(document.current_result is not None)
+        completed = run.result_count - int(run.current_result is not None)
         if completed:
             results.invalid_reasons["the run has no SARIF tool driver identity"] += completed
     document.current_run = None
@@ -348,8 +349,6 @@ def _normalize_document(
     elif document.root is not _RootPhase.CLOSED:
         limitations.append("SARIF parsing stopped before the document ended.")
     results = normalization.results
-    if document.current_result is not None:
-        results.invalid_reasons["the result did not finish before parsing stopped"] += 1
 
     for reason, count in sorted(results.invalid_reasons.items()):
         limitations.append(f"{count} SARIF result(s) were not normalized: {reason}.")

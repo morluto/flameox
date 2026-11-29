@@ -143,28 +143,22 @@ def test_sarif_candidates_are_scoped_to_project_paths(tmp_path: Path) -> None:
 
 
 @pytest.mark.golden
-def test_truncated_sarif_never_reports_complete_coverage(tmp_path: Path) -> None:
+@pytest.mark.parametrize("stop", ["after_run", "during_result", "before_driver"])
+def test_truncated_sarif_never_reports_complete_coverage(tmp_path: Path, stop: str) -> None:
     artifact = tmp_path / "truncated.sarif"
-    payload = json.dumps(
-        {
-            "version": "2.1.0",
-            "runs": [
-                {
-                    "tool": {"driver": {"name": "scanner"}},
-                    "results": [
-                        {
-                            "ruleId": "slow-loop",
-                            "message": {"text": "candidate"},
-                            "locations": [
-                                {"physicalLocation": {"artifactLocation": {"uri": "src/slow.py"}}}
-                            ],
-                        }
-                    ],
-                }
-            ],
-        }
+    finding = {
+        "message": {"text": "candidate"},
+        "locations": [{"physicalLocation": {"artifactLocation": {"uri": "src/slow.py"}}}],
+    }
+    findings = [finding] if stop == "after_run" else [finding, {"message": "unfinished"}]
+    driver = {"driver": {"name": "scanner"}}
+    run = (
+        {"results": findings, "tool": driver}
+        if stop == "before_driver"
+        else {"tool": driver, "results": findings}
     )
-    artifact.write_text(payload[:-1])
+    payload = json.dumps({"version": "2.1.0", "runs": [run]})
+    artifact.write_text(payload[:-1] if stop == "after_run" else payload.split('"unfinished"')[0])
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
         result = runtime.analyze(
@@ -175,7 +169,14 @@ def test_truncated_sarif_never_reports_complete_coverage(tmp_path: Path) -> None
     finally:
         runtime.close()
 
-    assert result["blocks"][1]["rows"]
+    metrics = result["blocks"][0]["values"]
+    assert metrics["result_count"] == (1 if stop == "after_run" else 2)
+    assert (
+        metrics["normalized_count"]
+        == len(result["blocks"][1]["rows"])
+        == int(stop != "before_driver")
+    )
+    assert metrics["invalid_count"] == metrics["result_count"] - metrics["normalized_count"]
     assert result["coverage"]["complete"] is False
     assert any("stopped before the document ended" in item for item in result["limitations"])
 
