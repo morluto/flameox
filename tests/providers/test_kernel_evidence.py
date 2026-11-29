@@ -107,6 +107,74 @@ def test_kernel_validation_summary_and_comparison_use_typed_rows(tmp_path: Path,
     assert not (tmp_path / ".flameox").exists()
 
 
+@given(
+    field=st.sampled_from(["seed", "device", "dimensions"]),
+    token=st.one_of(
+        st.sampled_from(["NaN", "Infinity", "-Infinity"]),
+        st.integers(309, 999).map(lambda n: f"1e{n}"),
+    ),
+)
+@settings(max_examples=10, deadline=None)
+def test_nonfinite_kernel_metadata_is_rejected_before_projection(field: str, token: str) -> None:
+    document: Any = _kernel_document(0)
+    document["cases"][0][field] = {"nested": ["TOKEN"]}
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "kernel.json"
+        path.write_text(json.dumps(document).replace('"TOKEN"', token))
+        source = PathSource(path=str(path), format="kernel-validation")
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        try:
+            for operation, sources in (
+                ("inspect_kernel_validation", [source]),
+                ("compare_kernel_validation", [source, source]),
+            ):
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, sources, {})
+                assert failure.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
+
+
+@pytest.mark.parametrize(
+    ("field", "maximum"),
+    [
+        ("cases", 100_000),
+        ("outputs", 128),
+        ("metrics", 32),
+        ("representative_failures", 32),
+        ("limitations", 100),
+    ],
+)
+def test_kernel_collection_shape_and_cardinality_have_distinct_errors(
+    tmp_path: Path, field: str, maximum: int
+) -> None:
+    document: Any = _kernel_document(0)
+    case = document["cases"][0]
+    owner = (
+        document
+        if field in {"cases", "limitations"}
+        else case
+        if field == "outputs"
+        else case["outputs"][0]
+    )
+    path = tmp_path / "kernel.json"
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        source = PathSource(path=str(path), format="kernel-validation")
+        for value, code in ((None, "DECODE_FAILURE"), ([None] * (maximum + 1), "LIMIT_EXCEEDED")):
+            owner[field] = value
+            path.write_text(json.dumps(document))
+            for operation, sources in (
+                ("inspect_kernel_validation", [source]),
+                ("compare_kernel_validation", [source, source]),
+            ):
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, sources, {})
+                assert failure.value.code == code
+    finally:
+        runtime.close()
+
+
 @settings(max_examples=30, deadline=None)
 @given(st.integers(-(2**100), 2**100), st.sampled_from([-1, 0, 1]), st.sampled_from(["<=", ">="]))
 @example(2**53, 1, "<=")
@@ -284,10 +352,6 @@ def test_kernel_validation_rejects_coerced_coverage_and_duplicate_metrics(
     invalid_comparator = _kernel_document(0.0)
     invalid_comparator["cases"][0]["outputs"][0]["metrics"][0]["comparator"] = []  # type: ignore[index]
     overflow = _kernel_document(10**400)
-    null_outputs = _kernel_document(0.0)
-    null_outputs["cases"][0]["outputs"] = None  # type: ignore[index]
-    null_metrics = _kernel_document(0.0)
-    null_metrics["cases"][0]["outputs"][0]["metrics"] = None  # type: ignore[index]
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
         for name, document, code in (
@@ -297,8 +361,6 @@ def test_kernel_validation_rejects_coerced_coverage_and_duplicate_metrics(
             ("case", invalid_case, "DECODE_FAILURE"),
             ("comparator", invalid_comparator, "DECODE_FAILURE"),
             ("overflow", overflow, "DECODE_FAILURE"),
-            ("null_outputs", null_outputs, "LIMIT_EXCEEDED"),
-            ("null_metrics", null_metrics, "LIMIT_EXCEEDED"),
         ):
             artifact = tmp_path / f"{name}.json"
             artifact.write_text(json.dumps(document))
