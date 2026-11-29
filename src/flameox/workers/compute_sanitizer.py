@@ -4,7 +4,7 @@ import re
 import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
-from typing import cast
+from typing import BinaryIO, cast
 
 from defusedxml.ElementTree import iterparse  # type: ignore[import-untyped]
 from pydantic import JsonValue
@@ -14,6 +14,7 @@ from flameox.workers.compute_sanitizer_contract import (
     ComputeSanitizerWorkerRequest,
     ComputeSanitizerWorkerResult,
 )
+from flameox.workers.input_file import open_verified_worker_input
 from flameox.workers.protocol import (
     WorkerApplication,
     WorkerFailureKind,
@@ -123,14 +124,19 @@ def _record(
     who = element.find("who")
     stack = element.find("hostStack")
     frames: list[dict[str, object]] = []
-    frame_elements = list(stack.findall("frame")) if stack is not None else []
-    for frame in frame_elements[:max_frames]:
+    stack_truncated = False
+    frame_elements = stack.iterfind("frame") if stack is not None else ()
+    for frame in frame_elements:
+        line = _integer(frame, "line")
+        if len(frames) == max_frames:
+            stack_truncated = True
+            continue
         frames.append(
             {
                 "function": _text(frame, "func"),
                 "module": _normalize_path(_text(frame, "module")),
                 "path": _normalize_path(_text(frame, "path")),
-                "line": _integer(frame, "line"),
+                "line": line,
                 "pc": _text(frame, "pc"),
             }
         )
@@ -139,7 +145,7 @@ def _record(
         for child in element
         if child.tag not in _KNOWN_RECORD_FIELDS
     ]
-    if len(frame_elements) > max_frames:
+    if stack_truncated:
         limitations.append(f"Host stack was truncated to {max_frames} frames.")
     access_address = _address(element, "accessAddress")
     if access_address is None:
@@ -175,19 +181,26 @@ def _record(
             "frames": frames,
         },
         tuple(limitations),
-        len(frame_elements) > max_frames,
+        stack_truncated,
     )
 
 
 def _handle(
     request: ComputeSanitizerWorkerRequest, _job_root: Path
 ) -> ComputeSanitizerWorkerResult:
+    with open_verified_worker_input(request.source) as stream:
+        return _parse_report(request, stream)
+
+
+def _parse_report(
+    request: ComputeSanitizerWorkerRequest, stream: BinaryIO
+) -> ComputeSanitizerWorkerResult:
     records: list[dict[str, object]] = []
     limitations: dict[str, None] = {}
     ancestors: list[ET.Element] = []
     classifications: Counter[str] = Counter()
     frames_truncated = False
-    for event, element in iterparse(request.artifact_path, events=("start", "end")):
+    for event, element in iterparse(stream, events=("start", "end")):
         if event == "start":
             if not ancestors and element.tag != "ComputeSanitizerOutput":
                 raise ValueError("root element is not ComputeSanitizerOutput")
@@ -195,21 +208,15 @@ def _handle(
             continue
         ancestors.pop()
         if len(ancestors) == 1 and element.tag == "record":
-            if len(records) >= request.max_records:
-                what = element.find("what")
-                classification = _classification(
-                    _text(element, "kind"), _text(what, "text"), _text(what, "error")
-                )
-            else:
-                record, record_limitations, stack_truncated = _record(
-                    element,
-                    max_frames=request.max_frames,
-                )
+            retain = len(records) < request.max_records
+            record, record_limitations, stack_truncated = _record(
+                element, max_frames=request.max_frames if retain else 0
+            )
+            classifications[str(record["classification"])] += 1
+            if retain:
                 frames_truncated |= stack_truncated
                 records.append(record)
-                classification = str(record["classification"])
                 limitations.update(dict.fromkeys(record_limitations))
-            classifications[classification] += 1
         elif element.tag == "record":
             limitations["Ignored a record outside the ComputeSanitizerOutput record list."] = None
         elif element.tag not in {

@@ -8,8 +8,10 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from flameox.providers.contracts import ProviderAnalysis
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import PathSource, RuntimeFailure
+from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.source_files import NativeSource, sha256_file
 
 
@@ -113,22 +115,7 @@ def test_sanitizer_histogram_counts_records_beyond_the_retained_witnesses(
             )
             + "</ComputeSanitizerOutput>"
         )
-        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
-        try:
-            digest, size = sha256_file(artifact)
-            source = NativeSource(artifact, digest, size, "compute-sanitizer", None, "report")
-            result = runtime.structured_workers.analyze(
-                "inspect_sanitizer_failures",
-                [source],
-                {},
-                max_rows=cap,
-                timeout_seconds=10,
-                maximum_rss_bytes=runtime.limits.max_memory_bytes,
-                maximum_output_bytes=runtime.limits.max_output_bytes,
-            )
-        finally:
-            runtime.close()
-    assert result is not None
+        result = _analyze_with_cap(artifact, cap)
     classes = [{"Precise": "memory_access", "Race": "race", "Api": "api_error"}[k] for k in kinds]
     assert result.blocks[0]["values"] == Counter(classes)
     assert [(r["message"], r["classification"]) for r in result.blocks[1]["rows"]] == [
@@ -136,6 +123,63 @@ def test_sanitizer_histogram_counts_records_beyond_the_retained_witnesses(
     ]
     assert result.rows_observed == len(kinds)
     assert result.complete is (len(kinds) <= cap)
+
+
+@pytest.mark.process
+@settings(max_examples=12, deadline=None)
+@given(
+    record_cap=st.integers(1, 5),
+    invalid_field=st.sampled_from(
+        [
+            "<accessSize>invalid</accessSize>",
+            "<what><address>-1</address></what>",
+            "<who><threadIdx><x>2147483648</x></threadIdx></who>",
+            "<where><line>invalid</line></where>",
+            "<hostStack><frame><line>0</line></frame><frame><line>invalid</line></frame></hostStack>",
+        ]
+    ),
+    omit_record=st.booleans(),
+)
+@example(record_cap=1, invalid_field="<accessSize>invalid</accessSize>", omit_record=True)
+@example(
+    record_cap=1,
+    invalid_field="<hostStack><frame/><frame><line>invalid</line></frame></hostStack>",
+    omit_record=False,
+)
+def test_sanitizer_numeric_validation_is_independent_of_retention(
+    record_cap: int, invalid_field: str, omit_record: bool
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "sanitizer.xml"
+        artifact.write_text(
+            "<ComputeSanitizerOutput>"
+            + "<record><kind>Race</kind></record>" * (record_cap if omit_record else 0)
+            + f"<record><kind>Precise</kind>{invalid_field}</record></ComputeSanitizerOutput>"
+        )
+        with pytest.raises(DomainError) as failure:
+            _analyze_with_cap(artifact, record_cap)
+        assert failure.value.code is ErrorCode.DECODE_FAILURE
+
+
+def _analyze_with_cap(artifact: Path, cap: int) -> ProviderAnalysis:
+    digest, size = sha256_file(artifact)
+    source = NativeSource(artifact, digest, size, "compute-sanitizer", None, "report")
+    runtime = AnalysisRuntime(evidence_directory=artifact.parent / "store")
+    try:
+        result = runtime.structured_workers.analyze(
+            "inspect_sanitizer_failures",
+            [source],
+            {},
+            max_rows=cap,
+            timeout_seconds=10,
+            maximum_rss_bytes=runtime.limits.max_memory_bytes,
+            maximum_output_bytes=runtime.limits.max_output_bytes,
+        )
+        assert result is not None
+        return result
+    finally:
+        runtime.close()
 
 
 @pytest.mark.process

@@ -22,6 +22,7 @@ from flameox.runtime_contracts import (
     PathSource,
     RequestLimits,
 )
+from flameox.source_files import NativeSource, sha256_file
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
 from flameox.workers.memray_contract import (
     MEMRAY_WORKER,
@@ -31,42 +32,80 @@ from flameox.workers.memray_contract import (
 
 
 @pytest.mark.integration
+@pytest.mark.process
 @pytest.mark.requires_memray
-def test_memray_native_profile_attributes_and_bounds_nested_allocations(tmp_path: Path) -> None:
-    memray = pytest.importorskip("memray")
-    capture = tmp_path / "nested-memory.bin"
+@pytest.mark.parametrize("operation", ["rank_allocation_hotspots", "rank_retained_memory"])
+@settings(max_examples=5, deadline=None)
+@given(depth=st.integers(2, 9), allocation_count=st.integers(2, 6))
+@example(depth=0, allocation_count=4)
+@example(depth=2, allocation_count=4)
+def test_memray_native_profile_attributes_and_bounds_nested_allocations(
+    operation: str, depth: int, allocation_count: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        memray = pytest.importorskip("memray")
+        capture = tmp_path / "nested-memory.bin"
 
-    def allocate_leaf() -> list[bytearray]:
-        return [bytearray(8_192) for _ in range(4)]
+        def allocate_leaf() -> list[bytearray]:
+            return [bytearray(8_192) for _ in range(allocation_count)]
 
-    def call_leaf() -> list[bytearray]:
-        return allocate_leaf()
+        def call_leaf(remaining: int) -> list[bytearray]:
+            if remaining:
+                return call_leaf(remaining - 1)
+            return allocate_leaf()
 
-    with memray.Tracker(str(capture)):
-        retained = call_leaf()
+        with memray.Tracker(str(capture)):
+            retained = call_leaf(depth)
 
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "rank_allocation_hotspots",
-            [PathSource(path=str(capture), format="memray", producer="memray")],
-            {},
-            limits=RequestLimits(max_rows=1),
-        )
-    finally:
-        runtime.close()
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+        try:
+            result = runtime.analyze(
+                operation,
+                [PathSource(path=str(capture), format="memray", producer="memray")],
+                {},
+                limits=RequestLimits(max_rows=100 if depth else 1),
+            )
+        finally:
+            runtime.close()
 
-    assert retained
-    assert result["blocks"][0]["values"]["total_allocated_bytes"] > 0
-    row = result["blocks"][1]["rows"][0]
-    assert row["function"] == "allocate_leaf"
-    assert row["inclusive_bytes"] >= row["self_bytes"]
-    assert row["allocation_count"] == 4
-    assert result["coverage"]["rows_returned"] == 1
-    assert result["coverage"]["rows_observed"] > 1
-    assert result["coverage"]["complete"] is False
-    assert result["truncation"]["reason"] == "row_limit"
-    assert any("bounded" in item for item in result["limitations"])
+        assert retained
+        assert result["blocks"][0]["values"]["total_allocated_bytes"] > 0
+        row = result["blocks"][1]["rows"][0]
+        assert row["function"] == "allocate_leaf"
+        assert row["inclusive_bytes"] >= row["self_bytes"]
+        assert row["allocation_count"] == allocation_count
+        if depth == 0:
+            assert result["coverage"]["rows_returned"] == 1
+            assert result["coverage"]["rows_observed"] > 1
+            assert result["coverage"]["complete"] is False
+            assert result["truncation"]["reason"] == "row_limit"
+            assert any("bounded" in item for item in result["limitations"])
+            return
+
+        with memray.FileReader(str(capture)) as reader:
+            population = (
+                reader.get_leaked_allocation_records()
+                if operation == "rank_retained_memory"
+                else reader.get_high_watermark_allocation_records()
+            )
+            records = [
+                (record.stack_trace(), record.size, record.n_allocations) for record in population
+            ]
+        recursive_locations = {
+            frame for stack, _, _ in records for frame in stack if stack.count(frame) > 1
+        }
+        assert recursive_locations
+        rows = {
+            (row["function"], row["file"], row["line"]): row for row in result["blocks"][1]["rows"]
+        }
+        for frame in recursive_locations:
+            assert rows[frame]["inclusive_bytes"] == sum(
+                size for stack, size, _ in records if frame in stack
+            )
+            assert rows[frame]["allocation_count"] == sum(
+                count for stack, _, count in records if frame in stack
+            )
 
 
 @pytest.mark.process
@@ -124,8 +163,9 @@ def test_memray_worker_emits_only_frames_referenced_by_bounded_measurements(
     with memray.Tracker(str(capture)):
         retained = [allocate() for allocate in allocators]
     assert len(retained) == 100
+    digest, size = sha256_file(capture)
+    source = NativeSource(capture, digest, size, "memray", None, "memory")
     request = MemrayWorkerRequest(
-        artifact_path=str(capture),
         metric="memory.high_watermark",
         limits=MemrayExtractionLimits(
             max_input_bytes=1 << 20,
@@ -137,13 +177,14 @@ def test_memray_worker_emits_only_frames_referenced_by_bounded_measurements(
         ),
     )
     harness = IsolatedWorkerHarness(WorkerRuntimeConfig(tmp_path, tmp_path, tmp_path))
-    with harness.run_typed_sync_session(MEMRAY_WORKER, request) as (result, job_root):
+    with harness.run_staged_input_session(MEMRAY_WORKER, request, source) as (result, job_root):
         frames = pq.read_table(job_root / "frames.parquet").to_pylist()
         measurements = pq.read_table(job_root / "frame_measurements.parquet").to_pylist()
         assert 0 < len(frames) <= frame_limit
         assert 0 < len(measurements) <= row_limit
         assert {row["frame_id"] for row in frames} == {row["frame_id"] for row in measurements}
         assert result.coverage.frame_contributions_dropped > 0
+    assert not job_root.exists()
 
 
 @pytest.mark.process

@@ -9,7 +9,6 @@ from flameox.workers.protocol import WorkerDefinition, WorkerOperationId
 
 
 class CoverageWorkerRequest(ContractModel):
-    artifact_path: str = Field(min_length=1, max_length=4_096)
     max_rows: Annotated[int, Field(gt=0, le=1_001)]
 
 
@@ -29,5 +28,5 @@ COVERAGE_WORKER = WorkerDefinition(
     request=TypeAdapter(CoverageWorkerRequest),
     response=TypeAdapter(CoverageWorkerResult),
     name="coverage.py",
-    implementation="flameox.workers.coverage/v1",
+    implementation="flameox.workers.coverage/v2",
 )
