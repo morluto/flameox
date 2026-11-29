@@ -15,6 +15,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -97,6 +98,11 @@ _INITIAL_DIRECTORIES: dict[str, tuple[str, ...] | None] = {
 }
 
 
+class _RepositoryState(Enum):
+    UNINITIALIZED = auto()
+    READY = auto()
+
+
 class EvidenceRepository:
     """Content-addressed repository with no mutable catalog or control plane."""
 
@@ -128,17 +134,18 @@ class EvidenceRepository:
                 return True
         return False
 
-    def _require_metadata_or_absent(self) -> bool:
-        if self.exists:
-            return True
-        if self._metadata_missing_is_corruption():
-            if self.exists:
-                return True
-            raise RepositoryError(
-                "REPOSITORY_CORRUPTION",
-                "repository.json is missing from an existing evidence repository.",
-            )
-        return False
+    def _inspect_state(self) -> _RepositoryState:
+        if not self.exists:
+            if not self._metadata_missing_is_corruption():
+                return _RepositoryState.UNINITIALIZED
+            # A concurrent initializer can publish metadata during the directory scan.
+            if not self.exists:
+                raise RepositoryError(
+                    "REPOSITORY_CORRUPTION",
+                    "repository.json is missing from an existing evidence repository.",
+                )
+        self._validate_repository()
+        return _RepositoryState.READY
 
     def initialize(self) -> None:
         directories = [self.root / relative for relative in _INITIAL_DIRECTORIES]
@@ -149,18 +156,8 @@ class EvidenceRepository:
                 raise RepositoryError(
                     "REPOSITORY_CORRUPTION", "Repository paths must be directories."
                 )
-        metadata_path = self.root / "repository.json"
-        if metadata_path.is_file():
-            self._validate_repository()
+        if self._inspect_state() is _RepositoryState.READY:
             return
-        if self._metadata_missing_is_corruption():
-            if metadata_path.is_file():
-                self._validate_repository()
-                return
-            raise RepositoryError(
-                "REPOSITORY_CORRUPTION",
-                "repository.json is missing from an existing evidence repository.",
-            )
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         for path in directories:
             self._assert_no_symlink_path(path)
@@ -171,7 +168,7 @@ class EvidenceRepository:
             "created_at": datetime.now(UTC).isoformat(),
         }
         try:
-            self._write_file(metadata_path, canonical_bytes(metadata))
+            self._write_file(self.root / "repository.json", canonical_bytes(metadata))
         except FileExistsError:
             self._validate_repository()
         _fsync_directory(self.root)
@@ -378,9 +375,8 @@ class EvidenceRepository:
 
     def _require_evidence_path(self, evidence_id: str) -> Path:
         self._validate_id(evidence_id)
-        if not self._require_metadata_or_absent():
+        if self._inspect_state() is _RepositoryState.UNINITIALIZED:
             raise RepositoryError("MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist.")
-        self._validate_repository()
         path = self._evidence_path(evidence_id)
         if not path.is_dir():
             raise RepositoryError("MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist.")
@@ -638,7 +634,7 @@ class EvidenceRepository:
             and created_after > created_before
         ):
             raise RepositoryError("INVALID_INPUT", "created_after must not exceed created_before")
-        if not self._require_metadata_or_absent():
+        if self._inspect_state() is _RepositoryState.UNINITIALIZED:
             if cursor is not None:
                 raise RepositoryError(
                     "INVALID_INPUT", "Repository query continuation has no inventory."
@@ -651,7 +647,6 @@ class EvidenceRepository:
                 "inventory_size": 0,
                 "match_status": "no_matches",
             }
-        self._validate_repository()
         evidence_root = self.root / "evidence" / "sha256"
         inventory = sorted(self._validate_inventory_layout(evidence_root))
         inventory_ids = [path.parent.name for path in inventory]

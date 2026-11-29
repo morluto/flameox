@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from collections.abc import Callable, Iterator
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -250,13 +251,23 @@ def test_repository_rejects_symlinked_evidence_data(tmp_path: Path, member: str)
         runtime.close()
 
 
-@pytest.mark.parametrize("existing", [None, ".", "artifacts/sha256", "evidence", ".staging/owner"])
+@pytest.mark.parametrize(
+    "existing",
+    [
+        (),
+        *product(
+            (".", "artifacts", "artifacts/sha256"),
+            (".", "evidence", "evidence/sha256"),
+            (".", ".staging", ".staging/owner"),
+        ),
+    ],
+)
 def test_valid_first_use_layout_stays_unmodified_until_preservation(
-    tmp_path: Path, existing: str | None
+    tmp_path: Path, existing: tuple[str, ...]
 ) -> None:
     store = tmp_path / "missing" / "parent" / "store"
-    if existing is not None:
-        (store / existing).mkdir(parents=True)
+    for relative in existing:
+        (store / relative).mkdir(parents=True, exist_ok=True)
     artifact = tmp_path / "native.txt"
     artifact.write_text("native evidence")
     runtime = AnalysisRuntime(evidence_directory=store)
