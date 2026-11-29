@@ -23,7 +23,18 @@ from flameox.workers.protocol import (
     run_typed_worker,
 )
 
-_SLICE_QUERY = """
+
+def _slice_identifier(*keys: str) -> str:
+    aliases = ", ".join(f"'args.{key}'" for key in keys)
+    value = (
+        f"CASE WHEN a.key IN ({aliases}) "
+        "THEN coalesce(a.string_value, cast(a.int_value AS TEXT)) END"
+    )
+    # Equal extrema mean every supplied spelling identifies the same native value.
+    return f"CASE WHEN min({value}) = max({value}) THEN min({value}) END"
+
+
+_SLICE_QUERY = f"""
     SELECT
         s.id,
         s.depth,
@@ -57,10 +68,8 @@ _SLICE_QUERY = """
             THEN a.int_value END) AS allocation_bytes,
         max(CASE WHEN a.key IN ('args.phase', 'args.Phase')
             THEN a.string_value END) AS phase,
-        max(CASE WHEN a.key IN (
-            'args.correlation', 'args.correlationId', 'args.Correlation ID',
-            'args.External id', 'args.external id'
-        ) THEN coalesce(a.string_value, cast(a.int_value AS TEXT)) END) AS correlation_id,
+        {_slice_identifier("correlation", "correlationId", "Correlation ID")} AS correlation_id,
+        {_slice_identifier("External id", "external id")} AS external_id,
         max(CASE WHEN a.key IN ('args.device', 'args.deviceId', 'args.Device')
             THEN coalesce(a.string_value, cast(a.int_value AS TEXT)) END) AS device,
         max(CASE WHEN a.key IN ('args.stream', 'args.streamId', 'args.Stream')

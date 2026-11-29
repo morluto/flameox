@@ -48,6 +48,7 @@ class PerfettoSliceRow(ContractModel):
     allocation_bytes: int | None
     phase: str | None
     correlation_id: str | None
+    external_id: str | None
     device: str | None
     stream: str | None
 
@@ -115,5 +116,5 @@ PERFETTO_WORKER: WorkerDefinition[PerfettoWorkerRequest, PerfettoWorkerResult] =
     request=TypeAdapter(PerfettoWorkerRequest),
     response=TypeAdapter(PerfettoWorkerResult),
     name="Perfetto",
-    implementation="flameox.workers.perfetto/v3",
+    implementation="flameox.workers.perfetto/v4",
 )
