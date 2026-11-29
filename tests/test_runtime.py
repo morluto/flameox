@@ -811,7 +811,12 @@ def test_projection_cache_and_continuations_bind_external_reader_identity(
     from flameox.providers.nsight_compute import NsightComputeProvider
     from flameox.providers.perfetto import PerfettoProvider
 
-    reader = tmp_path / ("trace_processor_shell" if provider == "perfetto" else "ncu_report.py")
+    if provider == "perfetto":
+        reader = tmp_path / "trace_processor_shell"
+    else:
+        reader = tmp_path / "extras" / "python" / "ncu_report.py"
+        reader.parent.mkdir(parents=True)
+        monkeypatch.setattr("flameox.providers.nsight_compute._INSTALL_ROOTS", (tmp_path,))
     reader.write_text("#!/bin/sh\n# first reader\nexit 0\n")
     reader.chmod(0o755)
     if symlink:
@@ -829,7 +834,6 @@ def test_projection_cache_and_continuations_bind_external_reader_identity(
         selected = runtime.perfetto
         operation, format_name = "summarize_trace", "chrome-trace"
     else:
-        runtime.nsight_compute.interface_path = reader
         selected = runtime.nsight_compute
         operation, format_name = "inspect_gpu_kernel_metrics", "nsight-compute"
     artifact = tmp_path / "input.json"
@@ -840,7 +844,7 @@ def test_projection_cache_and_continuations_bind_external_reader_identity(
     def project(*_args: Any, **_kwargs: Any) -> ProviderAnalysis:
         nonlocal calls
         calls += 1
-        identity = selected.projection_identity()
+        identity = reader.read_text()
         return ProviderAnalysis(
             provider_id=provider,
             provider_version=identity,

@@ -47,6 +47,91 @@ def test_capture_rejects_missing_vendor_interface_before_execution(
     assert not marker.exists()
 
 
+@pytest.mark.process
+@pytest.mark.skipif(sys.platform == "win32", reason="Uses a local collector script")
+@pytest.mark.parametrize("reader_changed", [False, True])
+def test_capture_and_continuation_use_the_admitted_vendor_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader_changed: bool
+) -> None:
+    from flameox.runtime_contracts import EvidenceSource, RequestLimits
+
+    def install(root: Path, version: str) -> Path:
+        executable = root / "bin" / "ncu"
+        executable.parent.mkdir(parents=True)
+        executable.write_text(
+            f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+            "Path(sys.argv[sys.argv.index('--export') + 1]).write_bytes(b'observed report')\n"
+        )
+        executable.chmod(0o755)
+        interface = root / "extras" / "python" / "ncu_report.py"
+        interface.parent.mkdir(parents=True)
+        interface.write_text(
+            "class Range:\n"
+            "    def num_actions(self): return 0\n"
+            "class Report:\n"
+            f"    def get_version(self): return {version!r}\n"
+            "    def num_ranges(self): return 2\n"
+            "    def range_by_idx(self, index): return Range()\n"
+            "def load_report(path): return Report()\n"
+        )
+        return executable.parent
+
+    requested = install(tmp_path / "requested", "admitted")
+    ambient = install(tmp_path / "ambient", "other")
+    monkeypatch.setattr("flameox.providers.nsight_compute._INSTALL_ROOTS", ())
+    monkeypatch.setenv("PATH", str(ambient))
+    store = tmp_path / "store"
+    limits = RequestLimits(max_rows=1)
+    operation = "inspect_gpu_kernel_metrics"
+    runtime = AnalysisRuntime(evidence_directory=store)
+
+    async def change_reader(completed: int, _total: int, message: str) -> None:
+        if reader_changed and completed == 1 and message.startswith("captured"):
+            interface = requested.parent / "extras" / "python" / "ncu_report.py"
+            interface.write_text(interface.read_text().replace("admitted", "replaced"))
+
+    async def exercise() -> None:
+        result = await runtime.capture_and_analyze(
+            CaptureTarget(
+                argv=[sys.executable, "-c", "pass"],
+                cwd=str(tmp_path),
+                provider_id="nsight-compute",
+                environment={"PATH": str(requested)},
+            ),
+            operation,
+            limits=limits,
+            preserve=True,
+            progress=change_reader,
+        )
+        if reader_changed:
+            assert result["capture"]["executions"][0]["status"] == "succeeded"
+            assert result["analysis_failure"]["code"] == "MISSING_OR_CHANGED_INPUT"
+            manifest = runtime.read_evidence(result["preserved"]["evidence_id"])
+            assert [entry["format"] for entry in manifest["body"]["artifacts"]] == [
+                "nsight-compute"
+            ]
+            return
+        assert result["analysis_failure"] is None
+        assert result["provider"]["version"] == "admitted"
+        assert result["continuation"]
+        handoff = runtime.next_analysis_request(result)
+        assert handoff is not None
+        sources = [EvidenceSource.model_validate(item) for item in handoff["sources"]]
+        page = runtime.analyze(
+            operation, sources, {}, limits=limits, continuation=result["continuation"]
+        )
+        assert page["provider"]["version"] == "admitted"
+        assert page["coverage"]["rows_observed"] == 2
+        assert page["continuation"] is None
+        offline = runtime.analyze(operation, sources, {}, limits=limits)
+        assert offline["provider"]["version"] == "other"
+
+    try:
+        anyio.run(exercise)
+    finally:
+        runtime.close()
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Symlink creation requires platform privileges")
 def test_vendor_reader_symlink_loop_has_a_typed_unavailable_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

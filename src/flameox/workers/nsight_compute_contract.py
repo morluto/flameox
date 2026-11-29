@@ -11,6 +11,8 @@ from flameox.workers.protocol import WorkerDefinition, WorkerOperationId
 class NsightComputeWorkerRequest(ContractModel):
     artifact_path: str = Field(min_length=1, max_length=4_096)
     interface_path: str = Field(min_length=1, max_length=4_096)
+    interface_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    interface_size: Annotated[int, Field(ge=0)]
     max_ranges: Annotated[int, Field(gt=0, le=1_000)]
     max_actions: Annotated[int, Field(gt=0, le=10_000)]
     max_metrics: Annotated[int, Field(gt=0, le=100_000_000)]
@@ -35,5 +37,5 @@ NSIGHT_COMPUTE_WORKER = WorkerDefinition(
     request=TypeAdapter(NsightComputeWorkerRequest),
     response=TypeAdapter(NsightComputeWorkerResult),
     name="Nsight Compute",
-    implementation="flameox.workers.nsight_compute/v2",
+    implementation="flameox.workers.nsight_compute/v3",
 )

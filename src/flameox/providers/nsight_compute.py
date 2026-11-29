@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ from packaging.version import InvalidVersion, Version
 from flameox.canonical import digest_model
 from flameox.filesystem import BoundedFileSystem
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
+from flameox.runtime_errors import DomainError
 from flameox.workers.harness import IsolatedWorkerHarness
 from flameox.workers.nsight_compute_contract import (
     NSIGHT_COMPUTE_WORKER,
@@ -54,66 +56,74 @@ def _interface_key(path: Path) -> tuple[Version, str]:
     return version, path.as_posix()
 
 
+@dataclass(frozen=True, slots=True)
+class NsightComputeReader:
+    interface_path: Path
+    interface_sha256: str
+    interface_size: int
+    identity: str
+
+
 class NsightComputeProvider:
     """Read an explicit native Nsight Compute report with NVIDIA's typed interface."""
 
-    def __init__(
-        self,
-        harness: IsolatedWorkerHarness,
-        *,
-        interface_path: Path | None = None,
-    ) -> None:
+    def __init__(self, harness: IsolatedWorkerHarness) -> None:
         self.harness = harness
-        self.interface_path = interface_path
 
-    def resolve_interface(self, executable: Path | None = None) -> Path | None:
-        """Resolve the vendor reader used by capture validation and analysis."""
-        return self.interface_path or find_report_interface(executable)
-
-    def _require_interface(self) -> Path:
-        executable_text = shutil.which("ncu")
-        interface = self.resolve_interface(Path(executable_text) if executable_text else None)
-        if interface is None:
+    @staticmethod
+    def bind_reader(executable: Path | None = None) -> NsightComputeReader:
+        if executable is None and (ambient := shutil.which("ncu")):
+            executable = Path(ambient)
+        try:
+            interface = find_report_interface(executable)
+            if interface is None:
+                raise FileNotFoundError
+            interface = interface.absolute()
+            canonical = interface.resolve(strict=True)
+            with (
+                BoundedFileSystem((canonical.parent,)).open_regular(canonical) as descriptor,
+                os.fdopen(descriptor, "rb", closefd=False) as stream,
+            ):
+                size = os.fstat(descriptor).st_size
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        except (DomainError, OSError, RuntimeError, ValueError) as error:
             raise ProviderFailure(
                 "UNAVAILABLE_CAPABILITY",
-                "The official ncu_report Python interface was not found.",
-                details={
-                    "remediation": (
-                        "Install Nsight Compute with its extras/python interface outside Flameox."
-                    )
-                },
-            )
-        return interface
-
-    def projection_identity(self) -> str:
-        interface = self._require_interface()
-        canonical = interface.resolve(strict=True)
-        with (
-            BoundedFileSystem((canonical.parent,)).open_regular(canonical) as descriptor,
-            os.fdopen(descriptor, "rb", closefd=False) as stream,
-        ):
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        return digest_model(
-            [str(interface), str(canonical), digest], projection="flameox.nsight-compute.reader/v1"
+                "The official Nsight Compute ncu_report.py interface is missing or unreadable.",
+                details={"provider_id": "nsight-compute"},
+                remediation=(
+                    "Install Nsight Compute with its extras/python interface outside Flameox.",
+                ),
+            ) from error
+        return NsightComputeReader(
+            interface,
+            digest,
+            size,
+            digest_model(
+                [str(interface), str(canonical), digest],
+                projection="flameox.nsight-compute.reader/v1",
+            ),
         )
 
     def analyze(
         self,
         path: Path,
         *,
+        reader: NsightComputeReader,
         max_rows: int,
         timeout_seconds: float,
         maximum_rss_bytes: int,
         maximum_output_bytes: int,
     ) -> ProviderAnalysis:
-        interface = self._require_interface()
         metric_limit = max(1, (max_rows + 1) // 2)
         observation_limit = max(1, max_rows - metric_limit)
         response = self.harness.run_typed_sync(
             NSIGHT_COMPUTE_WORKER,
             NsightComputeWorkerRequest(
                 artifact_path=str(path),
-                interface_path=str(interface),
+                interface_path=str(reader.interface_path),
+                interface_sha256=reader.interface_sha256,
+                interface_size=reader.interface_size,
                 max_ranges=min(1_000, observation_limit),
                 max_actions=min(10_000, observation_limit),
                 max_metrics=metric_limit,

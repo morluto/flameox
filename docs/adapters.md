@@ -301,7 +301,9 @@ System and vendor packages remain externally installed. Setup creates no
 project state and is not a prerequisite for explicit-path analysis.
 Nsight Compute capture requires both the `ncu` executable and NVIDIA's vendor-shipped
 `extras/python/ncu_report.py` reader. Flameox resolves both before workload execution and returns
-external setup guidance if the installation is incomplete.
+external setup guidance if the installation is incomplete. Capture uses the admitted reader for
+decoding and for its continuation while the session retains the capture. After restart, configure
+the same reader in the server environment to resume a preserved page.
 
 Provider ownership is explicit during capture. py-spy executes from a verified session binding
 prepared independently with `uvx --from py-spy==0.4.2`, or from beside the server interpreter.
