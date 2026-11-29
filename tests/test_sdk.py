@@ -439,48 +439,63 @@ def test_benchmark_publication_waits_for_a_paused_writer(tmp_path: Path) -> None
 @pytest.mark.optional
 @pytest.mark.requires_torch
 @pytest.mark.parametrize("interrupt", [False, True])
-def test_profiler_handle_expires_on_context_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt: bool
-) -> None:
-    from flameox.sdk import torch_profiler
+@settings(max_examples=6, deadline=None)
+@given(names=st.lists(st.text(alphabet="abc012", min_size=1, max_size=8), min_size=1, max_size=4))
+@example(names=["first", "second"])
+def test_profiler_handle_expires_across_later_sessions(names: list[str], interrupt: bool) -> None:
+    torch = pytest.importorskip("torch")
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        observations = root / "observations.jsonl"
+        config = TorchProfilerCaptureArguments(activities=["cpu"], warmup=0, active=len(names))
+        with patch.dict(
+            os.environ,
+            FLAMEOX_OBSERVATIONS_PATH=str(observations),
+            FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT=str(root / "first"),
+            FLAMEOX_TORCH_PROFILER_CONFIG=encode_config(config),
+        ):
+            with ExitStack() as workload:
+                if interrupt:
+                    workload.enter_context(pytest.raises(ArithmeticError))
+                with torch_profiler() as session:
+                    deferred = []
+                    for name in names:
+                        deferred.append(session.phase(f"deferred-{name}"))
+                        with session.phase(name):
+                            torch.ones(1)
+                        session.step()
+                    if interrupt:
+                        raise ArithmeticError("first workload interrupted")
 
-    observations = tmp_path / "observations.jsonl"
-    monkeypatch.setenv("FLAMEOX_OBSERVATIONS_PATH", str(observations))
-    monkeypatch.setenv("FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT", str(tmp_path))
-    monkeypatch.setenv(
-        "FLAMEOX_TORCH_PROFILER_CONFIG",
-        json.dumps(
-            {
-                "mode": "sdk",
-                "activities": ["cpu"],
-                "schedule": {"wait": 0, "warmup": 0, "active": 1, "repeat": 1, "skip_first": 0},
-                "record_shapes": False,
-                "profile_memory": False,
-                "with_stack": False,
-                "with_flops": False,
-                "with_modules": False,
-            }
-        ),
-    )
+            before = observations.read_bytes()
+            events = [json.loads(line) for line in before.splitlines()]
+            assert [(event["name"], event["phase"]) for event in events] == [
+                (f"flameox.phase.{boundary}", name)
+                for name in names
+                for boundary in ("start", "end")
+            ]
+            with pytest.raises(RuntimeError, match="session is closed"):
+                session.step()
 
-    with ExitStack() as workload:
-        if interrupt:
-            workload.enter_context(pytest.raises(ArithmeticError))
-        with torch_profiler() as session:
-            with session.phase("during"):
-                pass
-            late_phase = session.phase("after")
-            session.step()
-            if interrupt:
-                raise ArithmeticError
-
-    before = observations.read_bytes()
-    assert b"during" in before
-    with pytest.raises(RuntimeError, match="session is closed"), late_phase:
-        pass
-    with pytest.raises(RuntimeError, match="session is closed"):
-        session.step()
-    assert observations.read_bytes() == before
+            replacement_config = TorchProfilerCaptureArguments(activities=["cpu"], warmup=0)
+            with (
+                patch.dict(
+                    os.environ,
+                    FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT=str(root / "second"),
+                    FLAMEOX_TORCH_PROFILER_CONFIG=encode_config(replacement_config),
+                ),
+                torch_profiler() as replacement,
+            ):
+                for delayed in (*deferred, session.phase("created-after-close")):
+                    with pytest.raises(RuntimeError, match="session is closed"), delayed:
+                        pytest.fail("An expired profiler handle was reactivated.")
+                with pytest.raises(RuntimeError, match="session is closed"):
+                    session.step()
+                assert observations.read_bytes() == before
+                with replacement.phase("replacement"):
+                    torch.ones(1)
+                replacement.step()
+            assert b'"phase":"replacement"' in observations.read_bytes()
 
 
 @pytest.mark.integration
