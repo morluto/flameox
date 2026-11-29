@@ -89,6 +89,12 @@ The [converter continuation model](../tests/proofs/conversion_pagination.smt2) c
 that a cursor cannot admit a page with a different projection, including on a warm
 analysis-cache hit. Generated tests cover relocated native inputs and changed decoder dependencies.
 
+The [converter inventory model](../tests/proofs/converter_inventory_bound.smt2) checks
+that file admission uses the same member count as the verified copy. The model assumes
+that a successful copy materializes exactly the admitted inventory and checks the regular
+file and empty-directory cases. The Nsight property pages multi-table directories and
+verifies reused output from a generated exporter without running it again.
+
 The [converter workspace model](../tests/proofs/converter_workspace.smt2) checks the
 typed failure on allocation and the transfer of an allocated directory after verification.
 Generated faults exercise both the shared conversion root and the exporter job directory.
