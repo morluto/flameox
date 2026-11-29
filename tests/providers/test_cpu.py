@@ -534,7 +534,7 @@ def test_wrapped_capture_revalidates_workload_after_admission(
 
 @pytest.mark.process
 @settings(max_examples=8, deadline=None)
-@example(["hot", "hot", "fn+0x1", "fn (inlined)", "[unknown]"])
+@example(["hot", "hot", "[unknown]", "fn (inlined)", "fn+0x1"])
 @given(
     st.lists(
         st.sampled_from(
@@ -562,12 +562,18 @@ def test_perf_data_counts_native_leaf_symbols_without_aliasing(symbols: list[str
             f"#!{sys.executable}\nfrom pathlib import Path\nimport json, sys\n"
             "fields = (sys.argv[sys.argv.index('--fields') + 1].split(',')\n"
             "          if '--fields' in sys.argv else ['ip', 'sym', 'symoff', 'dso'])\n"
-            "for symbol, dso, inlined in json.loads(Path(sys.argv[-1]).read_text()):\n"
-            "    print('cycles:')\n"
+            "samples = json.loads(Path(sys.argv[-1]).read_text())\n"
+            "caller = 'caller+0x0' + (' (/app)' if 'dso' in fields else '')\n"
+            "for i, (symbol, dso, inlined) in enumerate(samples):\n"
             "    suffix = ' (inlined)' if inlined else f' ({dso})' if 'dso' in fields else ''\n"
-            "    print(f'    7f01 {symbol}{suffix}')\n"
-            "    print('    7f02 caller+0x0' + (' (/app)' if 'dso' in fields else ''))\n"
-            "    print()\n"
+            "    header = 'app cycles:' if '--fields' not in sys.argv else ''\n"
+            "    if i % 4 in (1, 2):\n"
+            "        print(f'{header} {0x7f01:16x} {symbol}{suffix}')\n"
+            "    else:\n"
+            "        print(header)\n"
+            "        print(f'\\t{0x7f01:16x} {symbol}{suffix}')\n"
+            "        print(f'\\t{0x7f02:16x} {caller}')\n"
+            "        print()\n"
         )
         decoder.chmod(0o755)
         patch.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])

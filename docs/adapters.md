@@ -218,8 +218,8 @@ Conversions are cached for the server session by input digest and provider
 version.
 
 Perf conversion accepts output only after `perf script` exits successfully. Native reports use
-the perf executable digest as the provider version. Flameox requests event names, instruction
-pointers, symbols, and offsets. Keeping library names out of the decoder output preserves exact
+the perf executable digest as the provider version. Flameox requests instruction pointers, symbols, and offsets.
+Each standalone instruction pointer or first callchain frame contributes one sample. Keeping library names out of the decoder output preserves exact
 demangled symbols when a library path contains parentheses. An explicit unknown leaf keeps its
 sample. Failed or ambiguous decoder output is never installed in the session
 conversion cache. A nonzero decoder exit reports at most 4 KiB of replacement-decoded stderr with
