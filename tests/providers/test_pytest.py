@@ -993,3 +993,56 @@ def test_pytest_completion_model_reaches_a_fixed_point() -> None:
             if node not in seen:
                 queue.append(node)
                 seen.add(node)
+
+
+@pytest.mark.parametrize("format_name", ["pytest", "observations"])
+@given(value=st.integers(2, 99))
+def test_reliability_reads_admitted_event_bytes(format_name: str, value: int) -> None:
+    def report(digit: int) -> bytes:
+        events: list[dict[str, object]]
+        if format_name == "pytest":
+            nodeid = f"native.py::test_{digit}"
+            events = [
+                {"event": "test_collected", "nodeid": nodeid},
+                {"event": "test_phase", "nodeid": nodeid, "phase": "call", "outcome": "failed"},
+                {"event": "run_finished"},
+            ]
+        else:
+            events = [
+                {"name": "work", "phase": None, "monotonic_ns": 0, "values": {"count": digit}}
+            ]
+        return ("\n".join(map(json.dumps, events)) + "\n").encode()
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "native.jsonl"
+        admitted, revised = report(value), report(value ^ 1)
+        assert len(admitted) == len(revised) and admitted != revised
+        artifact.write_bytes(admitted)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        source = [PathSource(path=str(artifact), format=format_name)]
+        analyze = runtime.reliability.analyze
+
+        def substitute(*args: Any, **kwargs: Any) -> Any:
+            artifact.write_bytes(revised)
+            try:
+                return analyze(*args, **kwargs)
+            finally:
+                artifact.write_bytes(admitted)
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime.reliability, "analyze", substitute)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("summarize_failures", source, {})
+                assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            for payload, expected in ((admitted, value), (revised, value ^ 1)):
+                artifact.write_bytes(payload)
+                result = runtime.analyze("summarize_failures", source, {})
+                [row] = result["blocks"][1]["rows"]
+                if format_name == "pytest":
+                    assert row["nodeid"] == f"native.py::test_{expected}"
+                else:
+                    assert row["values"]["count"] == expected
+        finally:
+            runtime.close()

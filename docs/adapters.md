@@ -184,6 +184,10 @@ native input. Small documents are decoded from verified byte snapshots. Streamin
 verified EOF before their results are accepted. Triton cache directory rows use member order
 from admission and verify each referenced cache against its member identity.
 
+Speedscope, collapsed perf stacks, pytest reports, observations, and SARIF also read verified
+native bytes. A partial SARIF projection can still retain usable rows when its native bytes
+match the admitted input.
+
 Handlers receive resolved paths, exact digests, explicit format/producer hints,
 provider arguments, and effective limits. They return typed observed/derived
 blocks, staged native outputs, coverage, truncation, and limitations. They never

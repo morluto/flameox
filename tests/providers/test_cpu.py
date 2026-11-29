@@ -793,24 +793,24 @@ def test_speedscope_preserves_exact_counts_and_rejects_overflowed_totals(
 
 
 @pytest.mark.parametrize(
-    ("operation", "weight_field"),
-    [("rank_cpu_hotspots", "self_weight"), ("inspect_cpu_callers", "weight")],
+    ("operation", "format_name", "weight_field"),
+    [
+        ("rank_cpu_hotspots", "py-spy", "self_weight"),
+        ("inspect_cpu_callers", "py-spy", "weight"),
+        ("rank_cpu_hotspots", "perf", "self_samples"),
+    ],
 )
-@pytest.mark.parametrize(
-    ("change", "error_code"),
-    [("remove", "DECODE_FAILURE"), ("replace", "MISSING_OR_CHANGED_INPUT")],
-)
-@given(weight=st.integers(1, 2**32))
+@pytest.mark.parametrize("change", ["remove", "restore"])
+@given(weight=st.integers(2, 2**32))
 @settings(max_examples=8, deadline=None)
 def test_cpu_analysis_rejects_input_changes_and_retries_from_the_admitted_bytes(
-    operation: str, weight_field: str, change: str, error_code: str, weight: int
+    operation: str, format_name: str, weight_field: str, change: str, weight: int
 ) -> None:
-    from collections.abc import Mapping
     from tempfile import TemporaryDirectory
 
-    from flameox.providers.contracts import ProviderAnalysis
-
     def profile(sample_weight: int) -> str:
+        if format_name == "perf":
+            return f"root;leaf {sample_weight}\n"
         return json.dumps(
             {
                 "shared": {"frames": [{"name": "root"}, {"name": "leaf"}]},
@@ -827,23 +827,21 @@ def test_cpu_analysis_rejects_input_changes_and_retries_from_the_admitted_bytes(
 
     with TemporaryDirectory() as directory:
         artifact = Path(directory) / "profile.json"
-        sources = [PathSource(path=str(artifact), format="py-spy")]
+        sources = [PathSource(path=str(artifact), format=format_name)]
         runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
         decode = runtime.cpu_profiles.analyze
 
-        def change_then_decode(
-            operation: str,
-            path: Path,
-            format_name: str,
-            arguments: Mapping[str, Any],
-            *,
-            max_rows: int,
-        ) -> ProviderAnalysis | None:
+        def change_then_decode(*args: Any, **kwargs: Any) -> Any:
             if change == "remove":
-                path.unlink()
-            else:
-                path.write_text(profile(weight + 1))
-            return decode(operation, path, format_name, arguments, max_rows=max_rows)
+                artifact.unlink()
+                return decode(*args, **kwargs)
+            revised = profile(weight ^ 1)
+            assert len(revised) == len(admitted) and revised != admitted
+            artifact.write_text(revised)
+            try:
+                return decode(*args, **kwargs)
+            finally:
+                artifact.write_text(admitted)
 
         try:
             artifact.write_text(profile(weight + 2))
@@ -854,7 +852,7 @@ def test_cpu_analysis_rejects_input_changes_and_retries_from_the_admitted_bytes(
                 patch.setattr(runtime.cpu_profiles, "analyze", change_then_decode)
                 with pytest.raises(RuntimeFailure) as failure:
                     runtime.analyze(operation, sources, {})
-            assert failure.value.code == error_code
+            assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
 
             artifact.write_text(admitted)
             retry = runtime.analyze(operation, sources, {})
@@ -885,6 +883,7 @@ def test_sampled_stack_weights_and_edges_conserve_attribution(
     from tempfile import TemporaryDirectory
 
     from flameox.providers.cpu import CpuProfileProvider
+    from flameox.source_files import NativeSource, sha256_file
 
     samples = [([0], 1), *samples]
     with TemporaryDirectory() as directory:
@@ -908,9 +907,11 @@ def test_sampled_stack_weights_and_edges_conserve_attribution(
             for i, (_, value) in enumerate(samples)
         ]
         path.write_text(document.replace('"WEIGHTS"', ",".join(weights)))
+        digest, size = sha256_file(path)
+        source = NativeSource(path, digest, size, "py-spy", None, "input")
         cpu = CpuProfileProvider()
-        ranks = cpu.analyze("rank_cpu_hotspots", path, "py-spy", {}, max_rows=4)
-        edges = cpu.analyze("inspect_cpu_callers", path, "py-spy", {}, max_rows=16)
+        ranks = cpu.analyze("rank_cpu_hotspots", source, {}, max_rows=4)
+        edges = cpu.analyze("inspect_cpu_callers", source, {}, max_rows=16)
     assert ranks is not None and edges is not None
     metrics = ranks.blocks[0]["values"]
     assert ranks.provider_id == "py-spy-speedscope"

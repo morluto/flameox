@@ -2508,8 +2508,7 @@ class AnalysisRuntime:
             if len(sources) == 1 and (
                 source_evidence := self.source_evidence.analyze(
                     operation,
-                    sources[0].path,
-                    sources[0].format,
+                    sources[0],
                     arguments,
                     max_rows=max_rows,
                     timeout_seconds=limits.timeout_seconds,
@@ -2529,9 +2528,7 @@ class AnalysisRuntime:
                     "inspect_performance_candidates",
                 }
             ):
-                return self.reliability.analyze(
-                    operation, sources[0].path, sources[0].format, max_rows=max_rows
-                )
+                return self.reliability.analyze(operation, sources[0], max_rows=max_rows)
             if (
                 len(sources) == 1
                 and sources[0].format == "otlp"
@@ -2710,9 +2707,7 @@ class AnalysisRuntime:
         source = sources[0]
         if source.format == "perf-data" and operation == "rank_cpu_hotspots":
             return self._perf_data_hotspots(source, limits, max_rows=max_rows)
-        return self.cpu_profiles.analyze(
-            operation, source.path, source.format, arguments, max_rows=max_rows
-        )
+        return self.cpu_profiles.analyze(operation, source, arguments, max_rows=max_rows)
 
     @staticmethod
     def _conversion_key(

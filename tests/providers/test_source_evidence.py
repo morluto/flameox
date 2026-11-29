@@ -507,14 +507,15 @@ def test_sarif_partitions_results_independently_of_field_order(
             run["tool"] = driver
         sibling = {"tool": driver, "results": [finding("sibling.py")]}
         artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run, sibling]}))
-        parsed = parse_sarif(
-            artifact,
-            source_root=tmp_path,
-            include_paths=(),
-            exclude_paths=("ignored",),
-            default_exclude_paths=(),
-            maximum_candidates=row_limit,
-        )
+        with artifact.open("rb") as stream:
+            parsed = parse_sarif(
+                stream,
+                source_root=tmp_path,
+                include_paths=(),
+                exclude_paths=("ignored",),
+                default_exclude_paths=(),
+                maximum_candidates=row_limit,
+            )
         assert parsed.complete
         identified = driver_order != "absent"
         allowed = ([uri for uri in order if uri.endswith(".py")] if identified else []) + [
@@ -631,3 +632,70 @@ def test_sarif_malformed_invocations_retain_findings_without_claiming_complete_c
     assert len(result["blocks"][1]["rows"]) == 2
     assert not result["coverage"]["complete"]
     assert result["blocks"][0]["values"]["exit_status"] is None
+
+
+@settings(max_examples=8, deadline=None)
+@given(line=st.integers(2, 99), partial=st.booleans())
+def test_sarif_checks_bytes_before_returning_complete_or_partial_rows(
+    line: int, partial: bool
+) -> None:
+    from typing import Any
+
+    def report(number: int) -> bytes:
+        document = {
+            "version": "2.1.0",
+            "runs": [
+                {
+                    "tool": {"driver": {"name": "scanner"}},
+                    "results": [
+                        {
+                            "ruleId": "PERF401",
+                            "message": {"text": "Use a list comprehension"},
+                            "locations": [
+                                {
+                                    "physicalLocation": {
+                                        "artifactLocation": {"uri": "src.py"},
+                                        "region": {"startLine": number},
+                                    }
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        payload = json.dumps(document).encode()
+        return payload[:-3] + b", {" if partial else payload
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        artifact = root / "native.sarif"
+        admitted, revised = report(line), report(line ^ 1)
+        assert len(admitted) == len(revised) and admitted != revised
+        artifact.write_bytes(admitted)
+        source = [PathSource(path=str(artifact), format="sarif")]
+        operation = "inspect_performance_candidates"
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        analyze = runtime._provider_analysis
+
+        def substitute(*args: Any, **kwargs: Any) -> Any:
+            artifact.write_bytes(revised)
+            try:
+                return analyze(*args, **kwargs)
+            finally:
+                artifact.write_bytes(admitted)
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime, "_provider_analysis", substitute)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, source, {})
+                assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            for payload, expected in ((admitted, line), (revised, line ^ 1)):
+                artifact.write_bytes(payload)
+                result = runtime.analyze(operation, source, {})
+                assert result["coverage"]["complete"] is not partial
+                [row] = result["blocks"][1]["rows"]
+                assert row["start_line"] == expected
+        finally:
+            runtime.close()

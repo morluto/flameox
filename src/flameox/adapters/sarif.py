@@ -8,12 +8,12 @@ from decimal import Decimal
 from enum import Enum, auto
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO
 from urllib.parse import unquote, urlsplit
 
 from ijson import IncompleteJSONError, JSONError
 
 from flameox.adapters.json_events import JsonLocation, parse_json_events
-from flameox.filesystem import open_binary
 
 DEFAULT_EXCLUDE_PATHS = (
     ".git",
@@ -182,7 +182,7 @@ class _Normalization:
 
 
 def parse_sarif(
-    path: Path,
+    stream: BinaryIO,
     *,
     source_root: Path,
     include_paths: tuple[str, ...],
@@ -203,7 +203,7 @@ def parse_sarif(
         default_exclude_paths=default_exclude_paths,
         maximum_candidates=maximum_candidates,
     )
-    document, parse_error = _stream_document(path, normalization)
+    document, parse_error = _stream_document(stream, normalization)
     return _normalize_document(
         document,
         normalization=normalization,
@@ -211,22 +211,23 @@ def parse_sarif(
     )
 
 
-def _stream_document(path: Path, normalization: _Normalization) -> tuple[_Document, str | None]:
+def _stream_document(
+    stream: BinaryIO, normalization: _Normalization
+) -> tuple[_Document, str | None]:
     document = _Document()
     parse_error: str | None = None
     try:
-        with open_binary(path) as stream:
-            for prefix, event, value in parse_json_events(stream):
-                if _consume_document_event(document, normalization, prefix, event, value):
-                    continue
-                run = document.current_run
-                if run is not None and run.current_result is not None:
-                    _consume_result_event(run.current_result, prefix, event, value)
-                    if prefix == _RESULT_PREFIX and event == "end_map":
-                        normalization.add(run, run.current_result)
-                        run.current_result = None
-            if not document.runs_seen:
-                raise ValueError("SARIF runs array is missing")
+        for prefix, event, value in parse_json_events(stream):
+            if _consume_document_event(document, normalization, prefix, event, value):
+                continue
+            run = document.current_run
+            if run is not None and run.current_result is not None:
+                _consume_result_event(run.current_result, prefix, event, value)
+                if prefix == _RESULT_PREFIX and event == "end_map":
+                    normalization.add(run, run.current_result)
+                    run.current_result = None
+        if not document.runs_seen:
+            raise ValueError("SARIF runs array is missing")
     except (IncompleteJSONError, JSONError, OSError, ValueError) as error:
         parse_error = str(error) or type(error).__name__
     _finish_run(document, normalization)
