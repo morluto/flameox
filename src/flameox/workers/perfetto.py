@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Generator
+from typing import Any, BinaryIO
 
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.workers.input_file import open_verified_worker_input
 from flameox.workers.perfetto_contract import (
     PERFETTO_WORKER,
     PerfettoCallGraphResult,
@@ -161,17 +163,28 @@ def _query(request: PerfettoWorkerRequest) -> PerfettoWorkerResult:
             "Perfetto's Python package is not installed.",
         ) from exc
 
+    def trace_chunks(stream: BinaryIO) -> Generator[bytes, None, None]:
+        try:
+            while chunk := stream.read(1024 * 1024):
+                yield chunk
+        except DomainError as error:
+            # The constructor closes its subprocess when parsing raises this type.
+            raise TraceProcessorException(error.message) from error
+
     processor: Any | None = None
     try:
-        processor = TraceProcessor(
-            trace=request.artifact_path,
-            config=TraceProcessorConfig(
-                bin_path=request.binary_path,
-                fetch_latest_trace_processor=False,
-                load_timeout=30,
-                unique_port=True,
-            ),
-        )
+        with open_verified_worker_input(
+            request.source, verify_on_error=(TraceProcessorException,)
+        ) as stream:
+            processor = TraceProcessor(
+                trace=trace_chunks(stream),
+                config=TraceProcessorConfig(
+                    bin_path=request.binary_path,
+                    fetch_latest_trace_processor=False,
+                    load_timeout=30,
+                    unique_port=True,
+                ),
+            )
         if isinstance(request, PerfettoExtractRequest):
             max_rows = request.max_rows
             if request.projection == "call_graph":
@@ -240,6 +253,8 @@ def _query(request: PerfettoWorkerRequest) -> PerfettoWorkerResult:
             )
         raise AssertionError("unreachable validated Perfetto operation")
     except (TraceProcessorException, OSError, ValueError, RuntimeError) as exc:
+        if isinstance(exc, TraceProcessorException) and isinstance(exc.__cause__, DomainError):
+            raise exc.__cause__ from None
         raise DomainError(
             ErrorCode.DECODE_FAILURE,
             f"Perfetto Trace Processor failed: {type(exc).__name__}",
