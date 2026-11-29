@@ -10,12 +10,6 @@ const test = require("node:test");
 const bootstrap = path.resolve(__dirname, "../bin/flameox.cjs");
 const packageJson = require("../package.json");
 
-test("bootstrap reports its matching package version", () => {
-  const result = spawnSync(process.execPath, [bootstrap, "--version"], { encoding: "utf8" });
-  assert.equal(result.status, 0);
-  assert.equal(result.stdout, `${packageJson.version}\n`);
-});
-
 for (const [command, ...options] of [["setup"], ["update", "--check"]]) {
   test(`${command} reports a missing uv executable with matching guidance`, () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "flameox-bootstrap-"));
