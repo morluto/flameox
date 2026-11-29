@@ -507,62 +507,89 @@ def test_wrapped_capture_revalidates_workload_after_admission(
 
 
 @pytest.mark.process
-def test_perf_analysis_rejects_failed_decoder_output(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    executable = tmp_path / "bin" / "perf"
-    executable.parent.mkdir()
-    executable.write_text(
-        f"#!{sys.executable}\n"
-        "import sys\n"
-        "print('app 1 [000] 1.000: cycles:')\n"
-        "print('        7f01 leaf+0x10 (/opt/app)')\n"
-        "print('decoder failed', file=sys.stderr)\n"
-        "raise SystemExit(7)\n"
+@settings(max_examples=8, deadline=None)
+@example(["a;b", "a:b", "[unknown]"])
+@given(
+    st.lists(
+        st.sampled_from(["a;b", "a:b", "ns::fn(int, int)", "[unknown]"]), min_size=1, max_size=12
     )
-    executable.chmod(0o755)
-    monkeypatch.setenv("PATH", str(executable.parent) + os.pathsep + os.environ["PATH"])
+)
+def test_perf_data_counts_native_leaf_symbols_without_aliasing(symbols: list[str]) -> None:
+    from collections import Counter
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        native = root / "perf.data"
+        native.write_text(
+            "".join(
+                f"app 1 [000] 1.000: cycles:\n   7f01 {leaf}+0x10 (/app)\n   7f02 caller (/app)\n\n"
+                for leaf in symbols
+            )
+        )
+        decoder = root / "perf"
+        decoder.write_text(
+            f"#!{sys.executable}\nfrom pathlib import Path\nimport sys\n"
+            "sys.stdout.buffer.write(Path(sys.argv[-1]).read_bytes())\n"
+        )
+        decoder.chmod(0o755)
+        patch.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "rank_cpu_hotspots", [PathSource(path=str(native), format="perf-data")], {}
+            )
+        finally:
+            runtime.close()
+    assert result["blocks"][0]["values"]["sample_count"] == len(symbols)
+    assert {row["function"]: row["self_samples"] for row in result["blocks"][1]["rows"]} == Counter(
+        symbols
+    )
+
+
+@pytest.mark.process
+@pytest.mark.parametrize(
+    ("terminate", "expected_termination"),
+    [
+        ("raise SystemExit(7)", {"kind": "exited", "exit_code": 7}),
+        ("os.kill(os.getpid(), signal.SIGTERM)", {"kind": "signalled", "signal": signal.SIGTERM}),
+    ],
+    ids=["nonzero-exit", "signalled"],
+)
+def test_perf_decoder_failure_retains_diagnostics_and_discards_samples(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    terminate: str,
+    expected_termination: dict[str, object],
+) -> None:
+    decoder = tmp_path / "perf"
+    decoder.write_text(
+        f"#!{sys.executable}\n"
+        "import os, signal, sys\n"
+        "print('app 1 [000] 1.000: cycles:')\n"
+        "print('        7f01 leaf+0x10 (/opt/app)', flush=True)\n"
+        "print('decoder failed', file=sys.stderr, flush=True)\n"
+        f"{terminate}\n"
+    )
+    decoder.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     native = tmp_path / "perf.data"
     native.write_bytes(b"native")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
     try:
         with pytest.raises(RuntimeFailure) as failure:
             runtime.analyze(
                 "rank_cpu_hotspots", [PathSource(path=str(native), format="perf-data")], {}
             )
         assert failure.value.code == "DECODE_FAILURE"
-        assert failure.value.details["decoder_exit_code"] == 7
-        assert failure.value.details["decoder_stderr"] == "decoder failed\n"
-        assert failure.value.details["decoder_stderr_retained_bytes"] == 15
-        assert failure.value.details["decoder_stderr_omitted_bytes"] == 0
-    finally:
-        runtime.close()
-
-
-@pytest.mark.process
-def test_perf_conversion_reports_signalled_decoder_termination(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    executable = tmp_path / "bin" / "perf"
-    executable.parent.mkdir()
-    executable.write_text(
-        f"#!{sys.executable}\nimport os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n"
-    )
-    executable.chmod(0o755)
-    monkeypatch.setenv("PATH", str(executable.parent) + os.pathsep + os.environ["PATH"])
-    native = tmp_path / "perf.data"
-    native.write_bytes(b"native")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(
-                "rank_cpu_hotspots", [PathSource(path=str(native), format="perf-data")], {}
-            )
-        assert failure.value.details["decoder_exit_code"] is None
-        assert failure.value.details["decoder_termination"] == {
-            "kind": "signalled",
-            "signal": signal.SIGTERM,
-        }
+        details = failure.value.details
+        assert details["decoder_exit_code"] == expected_termination.get("exit_code")
+        assert details["decoder_termination"] == expected_termination
+        assert details["stdout_bytes"] > 0
+        assert details["decoder_stderr"] == "decoder failed\n"
+        assert details["decoder_stderr_retained_bytes"] == 15
+        assert details["decoder_stderr_omitted_bytes"] == 0
+        assert not list((runtime.scratch / "conversions").iterdir())
     finally:
         runtime.close()
 

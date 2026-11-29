@@ -7,7 +7,6 @@ import csv
 import hashlib
 import json
 import os
-import re
 import secrets
 import shutil
 import sys
@@ -21,6 +20,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum, auto
 from functools import partial
+from io import BytesIO
 from pathlib import Path
 from typing import Any, cast
 
@@ -76,6 +76,7 @@ from flameox.providers.nsight_compute import NsightComputeProvider
 from flameox.providers.nsight_systems import NsightSystemsParquetProvider
 from flameox.providers.nvbench import NvbenchProvider
 from flameox.providers.otlp import OtlpProvider
+from flameox.providers.perf import rank_script_output
 from flameox.providers.perfetto import PerfettoProvider
 from flameox.providers.preparation import ProviderDependencies
 from flameox.providers.reliability import ReliabilityProvider
@@ -2562,22 +2563,7 @@ class AnalysisRuntime:
         limits: RequestLimits,
     ) -> ProviderAnalysis | None:
         try:
-            if (
-                operation in {"rank_cpu_hotspots", "inspect_cpu_callers"}
-                and len(sources) == 1
-                and (
-                    cpu_profile := self.cpu_profiles.analyze(
-                        operation,
-                        *(
-                            self._perf_collapsed(sources[0], limits)
-                            if sources[0].format == "perf-data"
-                            else (sources[0].path, sources[0].format)
-                        ),
-                        arguments,
-                        max_rows=max_rows,
-                    )
-                )
-            ):
+            if cpu_profile := self._cpu_profile(operation, sources, arguments, limits, max_rows):
                 return cpu_profile
             if kernel_evidence := self.kernel_evidence.analyze(
                 operation,
@@ -2799,7 +2785,26 @@ class AnalysisRuntime:
             path, operation=operation, max_rows=max_rows, provider_version=provider_version
         )
 
-    def _perf_collapsed(self, source: NativeSource, limits: RequestLimits) -> tuple[Path, str]:
+    def _cpu_profile(
+        self,
+        operation: str,
+        sources: list[NativeSource],
+        arguments: Mapping[str, Any],
+        limits: RequestLimits,
+        max_rows: int,
+    ) -> ProviderAnalysis | None:
+        if len(sources) != 1 or operation not in {"rank_cpu_hotspots", "inspect_cpu_callers"}:
+            return None
+        source = sources[0]
+        if source.format == "perf-data" and operation == "rank_cpu_hotspots":
+            return self._perf_data_hotspots(source, limits, max_rows=max_rows)
+        return self.cpu_profiles.analyze(
+            operation, source.path, source.format, arguments, max_rows=max_rows
+        )
+
+    def _perf_data_hotspots(
+        self, source: NativeSource, limits: RequestLimits, *, max_rows: int
+    ) -> ProviderAnalysis:
         binding = ExecutableResolver().require_host_tool(
             "perf", cwd=source.path.parent, environment=dict(os.environ)
         )
@@ -2808,10 +2813,10 @@ class AnalysisRuntime:
         cached = self.scratch_artifacts.get(key)
         if cached is not None and cached.is_file():
             self.scratch_artifacts.move_to_end(key)
-            return cached, "perf"
+            with open_binary(cached) as stream:
+                return rank_script_output(stream, max_rows=max_rows, version=provider_version)
         conversion_root = self.scratch / "conversions"
         conversion_root.mkdir(exist_ok=True)
-        output = conversion_root / f"perf-{source.sha256[:20]}-{provider_version[:12]}.folded"
         request = ExecutionRequest(
             argv=(str(binding.invocation_path), "script", "--input", str(source.path)),
             executable_binding=binding,
@@ -2848,57 +2853,20 @@ class AnalysisRuntime:
                     "decoder_stderr_omitted_bytes": len(outcome.stderr) - len(retained_stderr),
                 },
             )
+        result = rank_script_output(
+            BytesIO(outcome.stdout), max_rows=max_rows, version=provider_version
+        )
+        # Only validated decoder output may become a reusable session artifact.
+        descriptor, name = tempfile.mkstemp(dir=conversion_root, prefix="perf-")
+        output = Path(name)
         try:
-            self._write_collapsed_perf_script(outcome.stdout, output)
+            with os.fdopen(descriptor, "wb") as saved:
+                saved.write(outcome.stdout)
+            self._cache_scratch_artifact(key, output)
         except BaseException:
             output.unlink(missing_ok=True)
             raise
-        self._cache_scratch_artifact(key, output)
-        return output, "perf"
-
-    @staticmethod
-    def _write_collapsed_perf_script(payload: bytes, output: Path) -> None:
-        stacks: dict[tuple[str, ...], int] = {}
-        frames: list[str] = []
-
-        def finish() -> None:
-            if frames:
-                stack = tuple(reversed(frames))
-                stacks[stack] = stacks.get(stack, 0) + 1
-                frames.clear()
-
-        try:
-            for raw_line in payload.decode("utf-8").splitlines():
-                if not raw_line.strip():
-                    finish()
-                    continue
-                if not raw_line[0].isspace():
-                    finish()
-                    continue
-                frame = raw_line.strip()
-                address_and_symbol, separator, dso = frame.rpartition(" (")
-                address, separator_after_address, symbol = address_and_symbol.partition(" ")
-                if (
-                    not separator
-                    or not dso.endswith(")")
-                    or not separator_after_address
-                    or re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", address) is None
-                ):
-                    raise RuntimeFailure(
-                        "DECODE_FAILURE", "perf script returned an unsupported callchain frame"
-                    )
-                symbol = re.sub(r"\+0x[0-9a-fA-F]+(?:/0x[0-9a-fA-F]+)?$", "", symbol)
-                if not symbol or symbol == "[unknown]":
-                    symbol = "[unknown]"
-                frames.append(symbol.replace(";", ":"))
-        except UnicodeDecodeError as error:
-            raise RuntimeFailure("DECODE_FAILURE", "perf script output is not UTF-8") from error
-        finish()
-        if not stacks:
-            raise RuntimeFailure("DECODE_FAILURE", "perf script returned no stack samples")
-        output.write_text(
-            "".join(f"{';'.join(stack)} {count}\n" for stack, count in sorted(stacks.items()))
-        )
+        return result
 
     def _export_trace(
         self, exporter: TraceExport, source: NativeSource, limits: RequestLimits
