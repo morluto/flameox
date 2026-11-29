@@ -640,17 +640,18 @@ async def test_writable_baseline_controls_process_admission(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("final_staging", [False, True], ids=["live-growth", "final-staging"])
+@pytest.mark.parametrize("stage", ["baseline", "live-growth", "final-staging"])
 @settings(max_examples=3, deadline=None)
 @given(size=st.integers(1, 32))
-async def test_broker_storage_samples_allow_other_loop_work(final_staging: bool, size: int) -> None:
+async def test_broker_storage_samples_allow_other_loop_work(stage: str, size: int) -> None:
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
         root = Path(directory).resolve()
         staging = root / "staging"
         writable = staging / "writable"
         writable.mkdir(parents=True)
         (writable / "existing").write_bytes(b"a" * size)
-        selected = staging if final_staging else writable
+        selected = staging if stage == "final-staging" else writable
+        target_sample = 1 if stage == "baseline" else 2
         loop = asyncio.get_running_loop()
         sample_started = asyncio.Event()
         other_request_ran = threading.Event()
@@ -663,7 +664,7 @@ async def test_broker_storage_samples_allow_other_loop_work(final_staging: bool,
             nonlocal scans
             if path == selected:
                 scans += 1
-                if scans == 2:
+                if scans == target_sample:
                     loop.call_soon_threadsafe(sample_started.set)
                     progress.append(other_request_ran.wait(1.0))
             return bounded_tree_size(path, max_files=max_files, exclude=exclude)
