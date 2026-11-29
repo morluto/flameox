@@ -19,5 +19,9 @@ class WorkerInputFile(ContractModel):
 def open_verified_worker_input(source: WorkerInputFile) -> AbstractContextManager[BinaryIO]:
     path = Path(source.path)
     return open_verified_file(
-        path, root=path.parent, size_bytes=source.byte_length, sha256=source.sha256
+        path,
+        root=path.parent,
+        size_bytes=source.byte_length,
+        sha256=source.sha256,
+        subject="worker input",
     )
