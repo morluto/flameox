@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from statistics import mean
 from typing import Any, cast
@@ -10,6 +12,7 @@ from typing import Any, cast
 from flameox.canonical import canonical_identity_bytes, content_id
 from flameox.filesystem import open_binary, read_regular_bytes
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
+from flameox.providers.kernel_verdicts import KernelContradictions
 from flameox.source_files import directory_files
 
 _MAX_LINE_BYTES = 64 * 1024
@@ -21,6 +24,13 @@ _MAX_METRICS_PER_OUTPUT = 32
 _MAX_FAILURES_PER_OUTPUT = 32
 _MAX_TRITON_EVENTS = 100_000
 _MAX_TRITON_CANDIDATES = 64
+
+
+@dataclass(frozen=True, slots=True)
+class _KernelMeasurement:
+    identity: dict[str, Any]
+    value: int | float
+    status: str
 
 
 class KernelEvidenceProvider:
@@ -85,7 +95,10 @@ class KernelEvidenceProvider:
         return document
 
     @staticmethod
-    def _kernel_rows(document: Mapping[str, Any]) -> list[dict[str, Any]]:
+    def _kernel_rows(
+        document: Mapping[str, Any],
+    ) -> tuple[list[dict[str, Any]], KernelContradictions]:
+        contradictions = KernelContradictions()
         rows: list[dict[str, Any]] = []
 
         def append(row: dict[str, Any]) -> None:
@@ -94,13 +107,17 @@ class KernelEvidenceProvider:
             rows.append(row)
 
         seen_cases: set[str] = set()
-        for case_value in cast(list[object], document["cases"]):
+        for case_index, case_value in enumerate(cast(list[object], document["cases"])):
             case = _object(case_value, "kernel validation case")
             case_id = _text(case.get("case_id"), "case_id")
             if case_id in seen_cases:
                 raise ProviderFailure("DECODE_FAILURE", "Kernel validation repeats a case_id")
             seen_cases.add(case_id)
             status = _status(case.get("status"), "case status")
+            case_path = f"cases[{case_index}]"
+            contradictions.check_child(
+                f"{case_path}.status", document["status"], status, "document_pass"
+            )
             outputs = case.get("outputs")
             if not isinstance(outputs, list) or len(outputs) > _MAX_OUTPUTS_PER_CASE:
                 raise ProviderFailure("LIMIT_EXCEEDED", "Kernel validation output count is invalid")
@@ -116,10 +133,14 @@ class KernelEvidenceProvider:
                     }
                 )
             seen_outputs: set[bytes] = set()
-            for output_value in outputs:
+            for output_index, output_value in enumerate(outputs):
                 output = _object(output_value, "kernel validation output")
                 output_name = _text(output.get("name"), "output name")
                 output_status = _status(output.get("status"), "output status")
+                output_path = f"{case_path}.outputs[{output_index}]"
+                contradictions.check_child(
+                    f"{output_path}.status", status, output_status, "case_pass"
+                )
                 output_dtype = _text(output.get("dtype"), "output dtype")
                 shape = output.get("shape")
                 if (
@@ -161,7 +182,7 @@ class KernelEvidenceProvider:
                 if not metrics and not failures:
                     append({"evidence_kind": "output", **base})
                 seen_metrics: set[bytes] = set()
-                for metric_value in metrics:
+                for metric_index, metric_value in enumerate(metrics):
                     metric = _object(metric_value, "kernel metric")
                     metric_status = _status(metric.get("status"), "metric status")
                     metric_name = _text(metric.get("name"), "metric name")
@@ -175,11 +196,18 @@ class KernelEvidenceProvider:
                     threshold = _finite_or_none(metric.get("threshold"), "threshold")
                     unit = _text(metric.get("unit"), "metric unit")
                     value = _metric_value(metric.get("value"))
+                    status_path = f"{output_path}.metrics[{metric_index}].status"
+                    contradictions.check_child(
+                        status_path, output_status, metric_status, "output_pass"
+                    )
+                    contradictions.check_metric(
+                        status_path, metric_status, value, comparator, threshold
+                    )
                     metric_identity = canonical_identity_bytes(
                         {
                             "name": metric_name,
                             "comparator": comparator,
-                            "threshold": threshold,
+                            "threshold": _threshold_identity(threshold),
                             "unit": unit,
                         }
                     )
@@ -211,13 +239,12 @@ class KernelEvidenceProvider:
                             "witness": failure,
                         }
                     )
-        return rows
+        return rows, contradictions
 
     def _summarize_kernel(self, document: Mapping[str, Any], *, max_rows: int) -> ProviderAnalysis:
-        rows = self._kernel_rows(document)
+        rows, contradictions = self._kernel_rows(document)
         limitations = _string_list(document.get("limitations", []), "limitations", maximum=100)
-        consistency_failures = _kernel_consistency_failures(document)
-        if consistency_failures:
+        if contradictions.count:
             limitations = [
                 *limitations,
                 "Producer verdicts contradict retained kernel-validation evidence; "
@@ -230,14 +257,14 @@ class KernelEvidenceProvider:
                 {
                     "type": "metrics",
                     "values": {
-                        "status": "inconclusive" if consistency_failures else document["status"],
+                        "status": "inconclusive" if contradictions.count else document["status"],
                         "producer_status": document["status"],
                         "coverage_complete": document["coverage_complete"],
                         "case_count": len(cast(list[object], document["cases"])),
                         "producer": document.get("producer"),
                         "producer_version": document.get("producer_version"),
-                        "consistency_failure_count": len(consistency_failures),
-                        "consistency_failures": consistency_failures[:20],
+                        "consistency_failure_count": contradictions.count,
+                        "consistency_failures": contradictions.examples,
                     },
                 },
                 {"type": "table", "rows": rows[:max_rows]},
@@ -262,19 +289,12 @@ class KernelEvidenceProvider:
         if baseline_index >= len(documents):
             raise ProviderFailure("INVALID_INPUT", "baseline_index does not select an input")
         requested_metric = arguments.get("metric")
-        consistency_failures: list[dict[str, Any]] = []
-        series: list[dict[bytes, float]] = []
-        identities: list[dict[bytes, dict[str, Any]]] = []
-        statuses: list[dict[bytes, str]] = []
+        contradictions = KernelContradictions()
+        series: list[dict[bytes, _KernelMeasurement]] = []
         for input_index, document in enumerate(documents):
-            validated_rows = self._kernel_rows(document)
-            consistency_failures.extend(
-                {"input_index": input_index, **failure}
-                for failure in _kernel_consistency_failures(document)
-            )
-            values: dict[bytes, float] = {}
-            members: dict[bytes, dict[str, Any]] = {}
-            state: dict[bytes, str] = {}
+            validated_rows, failures = self._kernel_rows(document)
+            contradictions.include(input_index, failures)
+            values: dict[bytes, _KernelMeasurement] = {}
             for row in validated_rows:
                 if row["evidence_kind"] != "measurement":
                     continue
@@ -295,13 +315,11 @@ class KernelEvidenceProvider:
                     continue
                 value = row["value"]
                 if isinstance(value, int | float) and not isinstance(value, bool):
-                    key = canonical_identity_bytes(identity)
-                    values[key] = float(value)
-                    members[key] = identity
-                    state[key] = str(row["metric_status"])
+                    key = canonical_identity_bytes(
+                        {**identity, "threshold": _threshold_identity(row["threshold"])}
+                    )
+                    values[key] = _KernelMeasurement(identity, value, row["metric_status"])
             series.append(values)
-            identities.append(members)
-            statuses.append(state)
         common = set(series[baseline_index])
         for values in series:
             common.intersection_update(values)
@@ -314,25 +332,36 @@ class KernelEvidenceProvider:
                 if input_index == baseline_index:
                     continue
                 candidate = values[key]
-                delta = candidate - baseline
-                ratio = candidate / baseline if baseline else None
-                if not math.isfinite(delta) or (ratio is not None and not math.isfinite(ratio)):
+                # Mixed arithmetic coerces the integer before subtraction. Compute from
+                # the native values and round only the final floating-point projection.
+                try:
+                    if isinstance(candidate.value, int) and isinstance(baseline.value, int):
+                        delta: int | float = candidate.value - baseline.value
+                        ratio = candidate.value / baseline.value if baseline.value else None
+                    else:
+                        left, right = Fraction(candidate.value), Fraction(baseline.value)
+                        delta = float(left - right)
+                        ratio = float(left / right) if right else None
+                except OverflowError as error:
                     raise ProviderFailure(
                         "LIMIT_EXCEEDED", "Kernel comparison exceeds finite numeric bounds"
-                    )
+                    ) from error
+                if len(rows) >= max_rows:
+                    continue
                 rows.append(
                     {
-                        **identities[baseline_index][key],
+                        **baseline.identity,
                         "baseline_index": baseline_index,
                         "candidate_index": input_index,
-                        "baseline_value": baseline,
-                        "candidate_value": candidate,
+                        "baseline_value": baseline.value,
+                        "candidate_value": candidate.value,
                         "delta": delta,
                         "ratio": ratio,
-                        "baseline_status": statuses[baseline_index][key],
-                        "candidate_status": statuses[input_index][key],
+                        "baseline_status": baseline.status,
+                        "candidate_status": candidate.status,
                     }
                 )
+        observed = len(common) * (len(series) - 1)
         return ProviderAnalysis(
             provider_id="kernel-validation",
             provider_version="flameox.kernel-validation.v2",
@@ -340,18 +369,18 @@ class KernelEvidenceProvider:
                 {
                     "type": "metrics",
                     "values": {
-                        "status": "inconclusive" if consistency_failures else "consistent",
+                        "status": "inconclusive" if contradictions.count else "consistent",
                         "input_count": len(documents),
                         "compatible_metric_count": len(common),
                         "unmatched_identity_count": len(unmatched),
-                        "consistency_failure_count": len(consistency_failures),
-                        "consistency_failures": consistency_failures[:20],
+                        "consistency_failure_count": contradictions.count,
+                        "consistency_failures": contradictions.examples,
                     },
                 },
-                {"type": "table", "rows": rows[:max_rows]},
+                {"type": "table", "rows": rows},
             ],
-            rows_observed=len(rows),
-            complete=len(rows) <= max_rows,
+            rows_observed=observed,
+            complete=observed <= max_rows,
             limitations=[
                 "Metric deltas compare declared validation outputs; they do not establish "
                 "performance.",
@@ -365,7 +394,7 @@ class KernelEvidenceProvider:
                         "One or more producer verdicts contradict retained numerical evidence; "
                         "declared comparison statuses remain visible."
                     ]
-                    if consistency_failures
+                    if contradictions.count
                     else []
                 ),
             ],
@@ -583,7 +612,7 @@ def _triton_row(event: Mapping[str, Any]) -> dict[str, Any]:
         timings = candidate.get("timings_ms")
         if not isinstance(timings, list) or not timings or len(timings) > 32:
             raise ProviderFailure("DECODE_FAILURE", "Triton candidate timings are invalid")
-        finite_timings = [_finite(value, "Triton timing") for value in timings]
+        finite_timings = [float(_finite(value, "Triton timing")) for value in timings]
         mean_ms = float(mean(finite_timings))
         normalized_candidates.append(
             {
@@ -612,63 +641,6 @@ def _triton_row(event: Mapping[str, Any]) -> dict[str, Any]:
         "candidate_count": len(candidates),
         "candidates": normalized_candidates,
     }
-
-
-def _kernel_consistency_failures(document: Mapping[str, Any]) -> list[dict[str, Any]]:
-    failures: list[dict[str, Any]] = []
-
-    def record(path: str, declared: str, derived: str, rule: str) -> None:
-        failures.append({"path": path, "declared": declared, "derived": derived, "rule": rule})
-
-    cases = cast(list[object], document["cases"])
-    for case_index, case_value in enumerate(cases):
-        case = _object(case_value, "kernel validation case")
-        case_status = _status(case.get("status"), "case status")
-        if document["status"] == "pass" and case_status != "pass":
-            record(f"cases[{case_index}].status", "pass", case_status, "document_pass")
-        outputs = cast(list[object], case.get("outputs", []))
-        for output_index, output_value in enumerate(outputs):
-            output = _object(output_value, "kernel validation output")
-            output_status = _status(output.get("status"), "output status")
-            if case_status == "pass" and output_status != "pass":
-                record(
-                    f"cases[{case_index}].outputs[{output_index}].status",
-                    "pass",
-                    output_status,
-                    "case_pass",
-                )
-            metrics = cast(list[object], output.get("metrics", []))
-            for metric_index, metric_value in enumerate(metrics):
-                metric = _object(metric_value, "kernel metric")
-                metric_status = _status(metric.get("status"), "metric status")
-                path = f"cases[{case_index}].outputs[{output_index}].metrics[{metric_index}]"
-                if output_status == "pass" and metric_status != "pass":
-                    record(f"{path}.status", "pass", metric_status, "output_pass")
-                comparator = metric.get("comparator")
-                threshold = _finite_or_none(metric.get("threshold"), "threshold")
-                value = _metric_value(metric.get("value"))
-                if value == "positive_infinity":
-                    value = math.inf
-                if (
-                    isinstance(comparator, str)
-                    and comparator in {"<=", ">="}
-                    and threshold is not None
-                    and isinstance(value, int | float)
-                    and not isinstance(value, bool)
-                ):
-                    numerical_status = (
-                        "pass"
-                        if (value <= threshold if comparator == "<=" else value >= threshold)
-                        else "fail"
-                    )
-                    if metric_status in {"pass", "fail"} and metric_status != numerical_status:
-                        record(
-                            f"{path}.status",
-                            metric_status,
-                            numerical_status,
-                            "numeric_comparator",
-                        )
-    return failures
 
 
 def _object(value: object, subject: str) -> dict[str, Any]:
@@ -706,7 +678,7 @@ def _status(value: object, subject: str) -> str:
     return value
 
 
-def _finite(value: object, subject: str) -> float:
+def _finite(value: object, subject: str) -> int | float:
     if not isinstance(value, int | float) or isinstance(value, bool):
         raise ProviderFailure("DECODE_FAILURE", f"{subject} must be finite")
     try:
@@ -715,14 +687,19 @@ def _finite(value: object, subject: str) -> float:
         raise ProviderFailure("DECODE_FAILURE", f"{subject} must be finite") from error
     if not math.isfinite(result):
         raise ProviderFailure("DECODE_FAILURE", f"{subject} must be finite")
-    return result
+    return value
 
 
-def _finite_or_none(value: object, subject: str) -> float | None:
+def _threshold_identity(value: int | float | None) -> int | float | None:
+    # Equal bounds written in exponential and integer notation match even beyond 2**53.
+    return int(value) if isinstance(value, float) and value.is_integer() else value
+
+
+def _finite_or_none(value: object, subject: str) -> int | float | None:
     return None if value is None else _finite(value, subject)
 
 
-def _metric_value(value: object) -> float | str | None:
+def _metric_value(value: object) -> int | float | str | None:
     if value is None:
         return None
     payload = _object(value, "kernel metric value")

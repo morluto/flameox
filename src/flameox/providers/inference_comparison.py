@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
-from statistics import mean as arithmetic_mean
+from fractions import Fraction
 from typing import Any, Literal
 
 from flameox.canonical import canonical_bytes, digest_model
@@ -73,17 +72,22 @@ def assess_comparison(
 
 
 def mean_ratios(
-    series: Sequence[Sequence[float]], baseline_index: int
-) -> list[tuple[float, float | None]]:
-    """Compare arithmetic means while rejecting unrepresentable derived values."""
-    means = [float(arithmetic_mean(values)) for values in series]
+    series: Sequence[Sequence[int | float]], baseline_index: int
+) -> list[tuple[int | float, float | None]]:
+    """Round only the final projections so a small nonzero mean remains a valid divisor."""
+    means = [sum(map(Fraction, values), Fraction()) / len(values) for values in series]
     baseline = means[baseline_index]
-    comparisons = [(mean, mean / baseline if baseline else None) for mean in means]
-    if any(
-        not math.isfinite(mean) or (ratio is not None and not math.isfinite(ratio))
-        for mean, ratio in comparisons
-    ):
+    try:
+        return [
+            (
+                mean.numerator
+                if mean.denominator == 1 and all(isinstance(value, int) for value in values)
+                else float(mean),
+                float(mean / baseline) if baseline else None,
+            )
+            for mean, values in zip(means, series, strict=True)
+        ]
+    except OverflowError as error:
         raise ProviderFailure(
             "LIMIT_EXCEEDED", "Inference comparison exceeds the finite numeric range"
-        )
-    return comparisons
+        ) from error
