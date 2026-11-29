@@ -155,7 +155,8 @@ operation/provider pairs before execution.
 `inspect_evidence` accepts an exact `evidence_id` and returns a validated, redacted projection of
 its canonical manifest inline. It includes ordered `analysis_sources`, logical source selectors,
 artifact identities, coverage, and capture/analysis status. Pass `analysis_sources` unchanged to a
-named analysis tool to replay native artifacts. The projection omits argv, environment values,
+named analysis tool to replay native artifacts. If the original input set exceeds the request limit,
+`analysis_sources` is empty. Choose a bounded subset from `logical_sources`. The projection omits argv, environment values,
 working directories, and host paths. The local CLI `evidence show` command is the explicit
 full-provenance view. Missing or corrupt evidence uses the ordinary structured tool-failure contract.
 
@@ -415,12 +416,15 @@ Setup, detection, and update follow nonempty `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, 
 overrides. OpenCode follows `OPENCODE_CONFIG_DIR`, then `OPENCODE_CONFIG`, then the global directory
 under `XDG_CONFIG_HOME` (default `~/.config`). Within a selected directory, an existing
 `opencode.jsonc` wins over `opencode.json`; the global directory also admits `config.json`.
-Relative override paths are relative to the setup/update working directory. These commands edit
+Relative override paths are relative to the setup/update working directory. Parent traversal follows
+the native filesystem when choosing the configuration. These commands edit
 the selected user configuration; they do not establish whether project or administrator policy
 overrides that registration in a running client.
 Setup and update check the transport of the active Flameox registration for all supported
 clients. Move or remove a remote registration before configuring a local launcher under the same
 name. The check recognizes the client-specific transport fields and both OpenCode layouts.
+Setup and update use the client's document grammar when editing individual keys and values.
+Strict JSON clients accept literal Unicode line and paragraph separators inside strings.
 OpenCode JSON/JSONC files retain their comments and unrelated settings while setup creates or
 updates the active registration. Setup and update recognize both `mcp.flameox` (V1) and
 `mcp.servers.flameox` (V2). Fresh profiles use the V1-compatible form. A profile with both

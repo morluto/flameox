@@ -33,7 +33,12 @@ from flameox.adapters.artifact_preview import iter_preview_rows
 from flameox.adapters.text_preview import iter_text_fragments
 from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
-from flameox.capture_outcome import CaptureSucceeded, assess_capture, oracle_status
+from flameox.capture_outcome import (
+    CaptureProcessAttempt,
+    CaptureSucceeded,
+    assess_capture,
+    oracle_status,
+)
 from flameox.capture_plan import plan_capture
 from flameox.capture_provenance import artifact_rejection, limit_receipt, terminal_metadata_envelope
 from flameox.command_binding import ExecutableResolver
@@ -53,10 +58,10 @@ from flameox.execution import (
     SubprocessBroker,
 )
 from flameox.experiments import experiment_blocks
-from flameox.filesystem import open_binary
+from flameox.filesystem import open_binary, resolve_directory
 from flameox.pagination import analysis_continuation, analysis_offset
 from flameox.paths import default_data_directory
-from flameox.process_models import ProcessResult, process_exit_code, process_returncode
+from flameox.process_models import ProcessResult, process_exit_code
 from flameox.providers.aiperf import AIPerfProvider
 from flameox.providers.availability import (
     SYSTEM_PROVIDER_GUIDANCE,
@@ -124,6 +129,7 @@ from flameox.source_files import (
     copy_verified_file,
     hash_path,
     sha256_file,
+    verify_source_identity,
 )
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
 
@@ -185,6 +191,12 @@ class BoundCapture:
             ),
             "returncode_scope": self.invocation.returncode_scope,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class AdmittedCapture:
+    executions: tuple[BoundCapture, ...]
+    diagnostic_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -716,19 +728,7 @@ class AnalysisRuntime:
             }
             limitations = provider_analysis.limitations
         for source in resolved:
-            current_identity = hash_path(
-                source.path,
-                max_bytes=selected_limits.max_input_bytes,
-                max_files=selected_limits.max_input_files,
-            )
-            if current_identity != (
-                source.sha256,
-                source.size_bytes,
-                source.directory_file_count,
-            ):
-                raise RuntimeFailure(
-                    "MISSING_OR_CHANGED_INPUT", f"Input changed during analysis: {source.path}"
-                )
+            verify_source_identity(source)
         result: dict[str, Any] = {
             "analysis_id": analysis_id,
             "operation": operation,
@@ -824,6 +824,10 @@ class AnalysisRuntime:
         self, operation: str, sources: Sequence[NativeSource]
     ) -> dict[str, str]:
         identity = {"flameox": __version__}
+        if operation in {"preview_artifact", "inspect_triton_autotune"} and any(
+            source.is_directory for source in sources
+        ):
+            identity["directory_order"] = "posix-parts-v1"
         if operation == "inspect_trace_window" and any(
             source.format == "otlp" for source in sources
         ):
@@ -951,12 +955,10 @@ class AnalysisRuntime:
             target.console_output == "full" or target.provider_id == "direct" or has_oracle
         )
         full_oracle_output = target.console_output == "full"
-        diagnostic_bytes = 0
         cwd = self._resolve_capture_cwd(target.cwd)
         async with self._capture_scope() as request_scratch:
 
-            def admit() -> list[BoundCapture]:
-                nonlocal diagnostic_bytes
+            def admit() -> AdmittedCapture:
                 bound_captures: list[BoundCapture] = []
                 probed_workloads: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
                 for sequence_number, block, case in sequence:
@@ -1062,13 +1064,13 @@ class AnalysisRuntime:
                 for item in bound_captures:
                     item.directory.mkdir()
                     item.invocation.prepare_support()
-                return bound_captures
+                return AdmittedCapture(tuple(bound_captures), diagnostic_bytes)
 
-            bound_captures = await self.run_in_request(admit)
+            admitted = await self.run_in_request(admit)
             captured: list[NativeSource] = []
             analysis_sources: list[NativeSource] = []
             executions: list[dict[str, Any]] = []
-            for item in bound_captures:
+            for item in admitted.executions:
                 sequence_number, block, case = item.sequence_number, item.block, item.case
                 role_prefix = capture_role_prefix(sequence_number)
                 if progress:
@@ -1076,10 +1078,6 @@ class AnalysisRuntime:
                 environment, directory = item.environment, item.directory
                 invocation = item.invocation
                 binding = item.collector_binding
-                failure_code: str | None = None
-                receipt: ExecutionOutcome | ProcessExecutionError | None = None
-                process = None
-                containment = "broker"
                 try:
                     self._revalidate_executable(item.workload_binding)
                     request = ExecutionRequest(
@@ -1091,7 +1089,7 @@ class AnalysisRuntime:
                         allowed_working_roots=(cwd,),
                         timeout_seconds=target.budget.timeout_seconds,
                         max_output_bytes=selected_limits.max_output_bytes,
-                        diagnostic_bytes=None if full_output else diagnostic_bytes,
+                        diagnostic_bytes=None if full_output else admitted.diagnostic_bytes,
                         output_directory=request_scratch / f"console-{sequence_number:04d}"
                         if full_output
                         else None,
@@ -1105,22 +1103,16 @@ class AnalysisRuntime:
                             )
                         ),
                     )
-                    outcome = await self.broker.run(request)
-                    receipt = outcome
-                    process = outcome.process
-                    containment = outcome.containment.value
+                    attempt = CaptureProcessAttempt(await self.broker.run(request))
                 except ProcessExecutionError as error:
-                    receipt = error
-                    process = error.process
-                    containment = "broker"
-                    failure_code = error.code.value
+                    attempt = CaptureProcessAttempt(error)
                 except (DomainError, RuntimeFailure) as error:
                     if not executions:
                         raise
-                    failure_code = str(error.code)
+                    attempt = CaptureProcessAttempt(error)
                 output_sources: list[NativeSource] = []
                 console_metadata: dict[str, Any] = {}
-                if receipt is not None:
+                if (receipt := attempt.receipt) is not None:
                     output_sources, console_metadata = await self.run_in_request(
                         partial(
                             self._capture_console_output,
@@ -1171,10 +1163,11 @@ class AnalysisRuntime:
                         captured_native = replace(native, role=role_prefix + native.role)
                         captured.append(captured_native)
                         analysis_sources.append(captured_native)
-                returncode = process_returncode(process.termination) if process else None
+                process = attempt.process
+                returncode = attempt.returncode
                 verdict = assess_capture(
                     returncode,
-                    failure_code,
+                    attempt.failure_code,
                     missing_artifacts=bool(missing_artifact_roles),
                     rejected_artifacts=bool(artifact_rejections),
                 )
@@ -1185,16 +1178,18 @@ class AnalysisRuntime:
                     and experiment.semantic_oracle is not None
                 ):
                     oracle_argv = experiment.semantic_oracle
+                    sink = receipt.output_sink if receipt is not None else None
+                    if sink is None:
+                        raise RuntimeFailure(
+                            "EXECUTION_FAILURE", "Semantic oracle requires disk-backed output."
+                        )
                     oracle_environment = {
                         **environment,
-                        SEMANTIC_ORACLE_STDOUT_ENV: str(output_sources[0].path),
-                        SEMANTIC_ORACLE_STDERR_ENV: str(output_sources[1].path),
+                        SEMANTIC_ORACLE_STDOUT_ENV: str(sink.stdout_path),
+                        SEMANTIC_ORACLE_STDERR_ENV: str(sink.stderr_path),
                     }
                     oracle_binding = item.oracle_binding
                     assert oracle_binding is not None
-                    oracle_process = None
-                    oracle_receipt: ExecutionOutcome | ProcessExecutionError | None = None
-                    oracle_failure_code: str | None = None
                     try:
                         oracle_request = ExecutionRequest(
                             argv=tuple(oracle_argv),
@@ -1205,7 +1200,9 @@ class AnalysisRuntime:
                             allowed_working_roots=(cwd,),
                             timeout_seconds=target.budget.timeout_seconds,
                             max_output_bytes=selected_limits.max_output_bytes,
-                            diagnostic_bytes=None if full_oracle_output else diagnostic_bytes,
+                            diagnostic_bytes=None
+                            if full_oracle_output
+                            else admitted.diagnostic_bytes,
                             output_directory=request_scratch
                             / f"oracle-console-{sequence_number:04d}"
                             if full_oracle_output
@@ -1220,19 +1217,13 @@ class AnalysisRuntime:
                                 )
                             ),
                         )
-                        oracle_outcome = await self.broker.run(oracle_request)
-                        oracle_receipt = oracle_outcome
-                        oracle_process = oracle_outcome.process
-                    except ProcessExecutionError as error:
-                        oracle_receipt = error
-                        oracle_process = error.process
-                        oracle_failure_code = error.code.value
-                    except (DomainError, RuntimeFailure) as error:
-                        oracle_failure_code = (
-                            error.code.value if isinstance(error, DomainError) else error.code
+                        oracle_attempt = CaptureProcessAttempt(
+                            await self.broker.run(oracle_request)
                         )
+                    except (DomainError, RuntimeFailure) as error:
+                        oracle_attempt = CaptureProcessAttempt(error)
                     oracle_metadata: dict[str, Any] = {}
-                    if oracle_receipt is not None:
+                    if (oracle_receipt := oracle_attempt.receipt) is not None:
                         oracle_sources, oracle_metadata = await self.run_in_request(
                             partial(
                                 self._capture_console_output,
@@ -1242,18 +1233,15 @@ class AnalysisRuntime:
                             )
                         )
                         captured.extend(oracle_sources)
-                    oracle_returncode = (
-                        process_returncode(oracle_process.termination)
-                        if oracle_process is not None
-                        else None
-                    )
-                    oracle_verdict = oracle_status(oracle_returncode, oracle_failure_code)
+                    oracle_process = oracle_attempt.process
+                    oracle_returncode = oracle_attempt.returncode
+                    oracle_verdict = oracle_status(oracle_returncode, oracle_attempt.failure_code)
                     verdict = verdict.after_oracle(oracle_verdict)
                     oracle = {
                         "argv": oracle_argv,
                         "returncode": oracle_returncode,
                         "status": oracle_verdict,
-                        "failure_code": oracle_failure_code,
+                        "failure_code": oracle_attempt.failure_code,
                         "limit": self._terminated_limit(
                             oracle_process, selected_limits, target.budget
                         )
@@ -1278,7 +1266,7 @@ class AnalysisRuntime:
                         "artifact_rejections": artifact_rejections,
                         "semantic_oracle": oracle,
                         "wall_time_ns": process.wall_time_ns if process else None,
-                        "containment": containment,
+                        "containment": attempt.containment,
                         "limit": self._terminated_limit(process, selected_limits, target.budget)
                         if process
                         else None,
@@ -1422,7 +1410,14 @@ class AnalysisRuntime:
             ("stdout", sink.stdout_path, sink.stdout_bytes),
             ("stderr", sink.stderr_path, sink.stderr_bytes),
         ):
-            digest, size = sha256_file(path)
+            try:
+                digest, size = sha256_file(path, max_bytes=expected_size)
+            except RuntimeFailure as error:
+                if error.code != "LIMIT_EXCEEDED":
+                    raise
+                raise RuntimeFailure(
+                    "MISSING_OR_CHANGED_INPUT", "Captured output changed after broker settlement."
+                ) from error
             if size != expected_size:
                 raise RuntimeFailure(
                     "MISSING_OR_CHANGED_INPUT", "Captured output changed after broker settlement."
@@ -2302,6 +2297,7 @@ class AnalysisRuntime:
                     ) from exc
                 digest, size, directory_count = hash_path(
                     path,
+                    expected_sha256=source.expected_sha256,
                     max_bytes=limits.max_input_bytes - total_size,
                     max_files=limits.max_input_files - total_files,
                 )
@@ -2451,7 +2447,10 @@ class AnalysisRuntime:
         source = selection.source
         try:
             identity = hash_path(
-                path, max_bytes=source.size_bytes, max_files=len(selection.members)
+                path,
+                max_bytes=source.size_bytes,
+                max_files=len(selection.members),
+                expected_sha256=source.sha256,
             )
         except RuntimeFailure as error:
             raise self._repository_failure(
@@ -2473,7 +2472,7 @@ class AnalysisRuntime:
             source_rows = (
                 iter_text_fragments(source.path, text_fragment_chars)
                 if text_fragment_chars is not None
-                else iter_preview_rows(source.path, source.format)
+                else iter_preview_rows(source)
             )
             for row in source_rows:
                 if observed >= offset and len(rows) < limit:
@@ -2561,7 +2560,7 @@ class AnalysisRuntime:
                 }
             ):
                 return self.otlp.analyze(
-                    sources[0].path,
+                    sources[0],
                     operation,
                     arguments,
                     max_rows=max_rows,
@@ -2575,7 +2574,7 @@ class AnalysisRuntime:
                 and operation == "summarize_inference"
             ):
                 return self.aiperf.analyze(
-                    sources[0].path,
+                    sources[0],
                     max_rows=max_rows,
                     timeout_seconds=limits.timeout_seconds,
                     maximum_rss_bytes=limits.max_memory_bytes,
@@ -2586,7 +2585,7 @@ class AnalysisRuntime:
             ):
                 analyses = [
                     self.aiperf.analyze(
-                        source.path,
+                        source,
                         max_rows=max_rows,
                         timeout_seconds=limits.timeout_seconds,
                         maximum_rss_bytes=limits.max_memory_bytes,
@@ -2657,7 +2656,7 @@ class AnalysisRuntime:
                 return None
             return self.perfetto.analyze(
                 operation,
-                sources[0].path,
+                sources[0],
                 arguments,
                 max_rows=max_rows,
                 timeout_seconds=limits.timeout_seconds,
@@ -2903,14 +2902,10 @@ class AnalysisRuntime:
 
     @staticmethod
     def _resolve_capture_cwd(value: str) -> Path:
-        candidate = Path(value)
         try:
-            resolved = candidate.resolve(strict=True)
+            return resolve_directory(Path(value))
         except (OSError, ValueError, RuntimeError) as exc:
             raise RuntimeFailure("INVALID_INPUT", "cwd must be an existing directory") from exc
-        if not resolved.is_dir():
-            raise RuntimeFailure("INVALID_INPUT", "cwd must be a directory")
-        return resolved
 
     def _scratch_commitment(self, *, consuming_root: Path | None = None) -> _ScratchCommitment:
         try:
