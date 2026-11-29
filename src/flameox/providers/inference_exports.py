@@ -6,9 +6,17 @@ import math
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from flameox.canonical import digest_model, sha256_id
 from flameox.filesystem import open_binary, read_regular_bytes
@@ -24,29 +32,41 @@ class _Model(BaseModel):
     model_config = ConfigDict(extra="ignore", strict=True)
 
 
+def _preserve_vllm_number(value: int | float) -> int | float:
+    # Keep the existing float representation, including time-scale identities,
+    # whenever it can represent the native measurement exactly.
+    projected = float(value)
+    return projected if projected == value else value
+
+
+type _VllmMeasurement = Annotated[
+    int | float, Field(ge=0, le=sys.float_info.max), AfterValidator(_preserve_vllm_number)
+]
+
+
 class _VllmMetrics(_Model):
     completed: int = Field(ge=0)
     total_input: int = Field(ge=0)
     total_output: int = Field(ge=0)
-    request_throughput: float = Field(ge=0)
-    request_goodput: float | None = Field(default=None, ge=0)
-    output_throughput: float = Field(ge=0)
-    total_token_throughput: float = Field(ge=0)
-    mean_ttft_ms: float = Field(ge=0)
-    median_ttft_ms: float = Field(ge=0)
-    std_ttft_ms: float = Field(ge=0)
+    request_throughput: _VllmMeasurement
+    request_goodput: _VllmMeasurement | None = None
+    output_throughput: _VllmMeasurement
+    total_token_throughput: _VllmMeasurement
+    mean_ttft_ms: _VllmMeasurement
+    median_ttft_ms: _VllmMeasurement
+    std_ttft_ms: _VllmMeasurement
     percentiles_ttft_ms: list[list[int | float]] = Field(default_factory=list)
-    mean_tpot_ms: float = Field(ge=0)
-    median_tpot_ms: float = Field(ge=0)
-    std_tpot_ms: float = Field(ge=0)
+    mean_tpot_ms: _VllmMeasurement
+    median_tpot_ms: _VllmMeasurement
+    std_tpot_ms: _VllmMeasurement
     percentiles_tpot_ms: list[list[int | float]] = Field(default_factory=list)
-    mean_itl_ms: float = Field(ge=0)
-    median_itl_ms: float = Field(ge=0)
-    std_itl_ms: float = Field(ge=0)
+    mean_itl_ms: _VllmMeasurement
+    median_itl_ms: _VllmMeasurement
+    std_itl_ms: _VllmMeasurement
     percentiles_itl_ms: list[list[int | float]] = Field(default_factory=list)
-    mean_e2el_ms: float = Field(ge=0)
-    median_e2el_ms: float = Field(ge=0)
-    std_e2el_ms: float = Field(ge=0)
+    mean_e2el_ms: _VllmMeasurement
+    median_e2el_ms: _VllmMeasurement
+    std_e2el_ms: _VllmMeasurement
     percentiles_e2el_ms: list[list[int | float]] = Field(default_factory=list)
 
     @field_validator(
@@ -62,21 +82,14 @@ class _VllmMetrics(_Model):
                 raise ValueError("a percentile rank has conflicting values for the same metric")
         return list(by_rank.values())
 
-    @model_validator(mode="after")
-    def numbers_are_finite(self) -> _VllmMetrics:
-        for name, value in self:
-            if isinstance(value, float) and not math.isfinite(value):
-                raise ValueError(f"{name} must contain only finite numbers")
-        return self
-
 
 class _VllmDocument(_Model):
     metrics: _VllmMetrics
     successful_requests: int = Field(ge=0)
     failed_requests: int = Field(ge=0)
     total_requests: int = Field(ge=0)
-    actual_duration: float = Field(ge=0)
-    time_scale: float = Field(default=1.0, gt=0)
+    actual_duration: _VllmMeasurement
+    time_scale: _VllmMeasurement = Field(default=1.0, gt=0)
 
     @model_validator(mode="after")
     def counts_match(self) -> _VllmDocument:
@@ -84,8 +97,6 @@ class _VllmDocument(_Model):
             raise ValueError("successful and failed request counts do not match total_requests")
         if self.successful_requests != self.metrics.completed:
             raise ValueError("successful_requests does not match metrics.completed")
-        if not math.isfinite(self.actual_duration) or not math.isfinite(self.time_scale):
-            raise ValueError("duration and time scale must be finite")
         return self
 
 
