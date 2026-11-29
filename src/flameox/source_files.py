@@ -58,11 +58,17 @@ class NativeSource:
     def is_directory(self) -> bool:
         return self.directory_file_count is not None or self.directory_members is not None
 
-    def open_verified(self) -> AbstractContextManager[BinaryIO]:
+    def open_verified(
+        self, *, verify_on_error: tuple[type[Exception], ...] = ()
+    ) -> AbstractContextManager[BinaryIO]:
         if self.is_directory:
             raise DomainError(ErrorCode.DECODE_FAILURE, "The reader requires a native file.")
         return open_verified_file(
-            self.path, root=self.path.parent, size_bytes=self.size_bytes, sha256=self.sha256
+            self.path,
+            root=self.path.parent,
+            size_bytes=self.size_bytes,
+            sha256=self.sha256,
+            verify_on_error=verify_on_error,
         )
 
     def read_verified(self) -> bytes:
