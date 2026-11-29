@@ -61,7 +61,8 @@ The first explicit preservation creates exactly:
 
 `repository.json` contains only `format_version` and `created_at`. It does not bind the repository
 to a project path and is not mutable lifecycle state. The default follows the platform user-data
-location; `FLAMEOX_DATA_DIR` overrides it. Flameox never creates or edits project Git files.
+location. Empty or relative platform data directories fall back to the user profile.
+`FLAMEOX_DATA_DIR` overrides the platform default. Flameox never creates or edits project Git files.
 
 ## Identities
 
