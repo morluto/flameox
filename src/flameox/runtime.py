@@ -344,13 +344,7 @@ class AnalysisRuntime:
             elif len(relative.parts) >= 2 and relative.parts[0] == "evidence-sources":
                 capture_roots.add(self.scratch / relative.parts[0] / relative.parts[1])
         for root in capture_roots:
-            retained = any(
-                self._scratch_paths_overlap(source.path, root)
-                for analysis in self.analyses.values()
-                if analysis is not cached and analysis.preserved is None
-                for source in analysis.sources
-            )
-            if not retained and not any(
+            if not self._analysis_retains_scratch(root) and not any(
                 self._scratch_paths_overlap(path, root)
                 for path in self._protected_sources | self._capture_reservations.keys()
             ):
@@ -358,6 +352,14 @@ class AnalysisRuntime:
                 for key, path in list(self.scratch_artifacts.items()):
                     if path.is_relative_to(root):
                         del self.scratch_artifacts[key]
+
+    def _analysis_retains_scratch(self, root: Path) -> bool:
+        return any(
+            self._scratch_paths_overlap(source.path, root)
+            for cached in self.analyses.values()
+            if cached.preserved is None
+            for source in cached.sources
+        )
 
     @staticmethod
     def _remove_scratch_artifact(path: Path) -> None:
@@ -444,17 +446,16 @@ class AnalysisRuntime:
         try:
             yield
         except BaseException:
-            for key in self.scratch_artifacts.keys() - retained_artifacts:
-                path = self.scratch_artifacts[key]
-                if not any(
-                    source.path.is_relative_to(path)
-                    for cached in self.analyses.values()
-                    for source in cached.sources
-                ):
-                    self._remove_scratch_artifact(self.scratch_artifacts.pop(key))
+            self._discard_unretained_scratch(retained_artifacts)
             raise
         finally:
             self._protected_sources = protected
+
+    def _discard_unretained_scratch(self, previous: set[tuple[str, str]]) -> None:
+        for key in self.scratch_artifacts.keys() - previous:
+            path = self.scratch_artifacts[key]
+            if not self._analysis_retains_scratch(path):
+                self._remove_scratch_artifact(self.scratch_artifacts.pop(key))
 
     def _analyze(  # noqa: C901 - validation and bounded projection remain one transaction
         self,
@@ -2005,6 +2006,7 @@ class AnalysisRuntime:
         cached = self.analyses.get(analysis_id)
         alternate = EvidenceRepository(selected, f"{self.session_id}-rescue")
         protected = self._protected_sources.copy()
+        retained_artifacts = set(self.scratch_artifacts)
         try:
             exists = os.path.lexists(selected)
             if previous_id is not None and exists:
@@ -2020,19 +2022,23 @@ class AnalysisRuntime:
                     raise RuntimeFailure(
                         "INVALID_INPUT", "Rescue destination must be a new path that does not exist"
                     )
-                if cached.preserved is not None:
-                    self._protected_sources.update(source.path for source in cached.sources)
-                    cached = replace(cached, sources=self._preserved_rescue_sources(cached))
                 durable = self._durable_analysis(cached.result)
                 if exists:
-                    evidence_id = alternate.expected_evidence_id(
-                        manifest_body=cached.manifest_body,
-                        sources=cached.sources,
-                        analysis_source_indices=cached.analysis_source_indices,
-                        analysis=durable,
+                    evidence_id = (
+                        str(cached.preserved["evidence_id"])
+                        if cached.preserved is not None
+                        else alternate.expected_evidence_id(
+                            manifest_body=cached.manifest_body,
+                            sources=cached.sources,
+                            analysis_source_indices=cached.analysis_source_indices,
+                            analysis=durable,
+                        )
                     )
                     result = self._verified_rescue(alternate, evidence_id)
                 else:
+                    if cached.preserved is not None:
+                        self._protected_sources.update(source.path for source in cached.sources)
+                        cached = replace(cached, sources=self._preserved_rescue_sources(cached))
                     result = self._publish_rescue_stage(
                         selected=selected,
                         cached=cached,
@@ -2051,6 +2057,7 @@ class AnalysisRuntime:
             ) from exc
         finally:
             self._protected_sources = protected
+            self._discard_unretained_scratch(retained_artifacts)
         if cached is not None:
             self.analyses.move_to_end(analysis_id)
         rescues[rescue_key] = result["evidence_id"]
@@ -3047,10 +3054,5 @@ class AnalysisRuntime:
                 if any(self._scratch_paths_overlap(source.path, root) for source in cached.sources):
                     del self.analyses[analysis_id]
         self._capture_reservations.pop(root, None)
-        if not any(
-            self._scratch_paths_overlap(source.path, root)
-            for cached in self.analyses.values()
-            if cached.preserved is None
-            for source in cached.sources
-        ):
+        if not self._analysis_retains_scratch(root):
             shutil.rmtree(root, ignore_errors=True)
