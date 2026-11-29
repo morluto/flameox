@@ -75,10 +75,10 @@ It finds counterexamples for tree-only sampling and summing overlapping populati
 Generated workloads allocate memory after reparenting to exercise the process budget.
 
 The [writable-tree model](../tests/proofs/writable_tree.smt2) checks identity
-selection after a pathname change. POSIX tests replace queued or opened directories,
-exercise deep trees under a descriptor limit, and distinguish a symlink target's unreadable
-metadata from a failure inside an admitted directory. They verify descriptor closure at the
-file ceiling and after a metadata error.
+selection after a pathname change. POSIX tests replace queued or opened directories, resume
+queued work after a rename, and check the number of opens in deep trees under a descriptor
+limit. They distinguish a symlink target's unreadable metadata from a failure inside an
+admitted directory and verify descriptor closure at the file ceiling and after a metadata error.
 The model assumes the operating system binds directory-relative reads to the opened handle.
 Windows concurrent traversal awaits a matching host check.
 
