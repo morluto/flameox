@@ -922,6 +922,54 @@ def test_cpu_analysis_rejects_input_changes_and_retries_from_the_admitted_bytes(
             runtime.close()
 
 
+@given(weight=st.integers(2, 2**32))
+@settings(max_examples=8, deadline=None)
+def test_collapsed_perf_verifies_bytes_before_returning_a_malformed_decode_error(
+    weight: int,
+) -> None:
+    from tempfile import TemporaryDirectory
+
+    def profile(sample_weight: int) -> str:
+        return f"root;leaf {sample_weight}\n"
+
+    admitted = profile(weight)
+    count = str(weight)
+    malformed = f"root;leaf {'x' * len(count)}\n"
+    revised = profile(weight ^ 1)
+    assert len(admitted) == len(malformed) == len(revised)
+    assert admitted != malformed and admitted != revised
+
+    with TemporaryDirectory() as directory:
+        artifact = Path(directory) / "profile.folded"
+        sources = [PathSource(path=str(artifact), format="perf")]
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        decode = runtime.cpu_profiles.analyze
+
+        def change_then_decode(*args: Any, **kwargs: Any) -> Any:
+            artifact.write_text(malformed)
+            try:
+                return decode(*args, **kwargs)
+            finally:
+                artifact.write_text(admitted)
+
+        try:
+            artifact.write_text(admitted)
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime.cpu_profiles, "analyze", change_then_decode)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("rank_cpu_hotspots", sources, {})
+                assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            artifact.write_text(malformed)
+            with pytest.raises(RuntimeFailure) as invalid:
+                runtime.analyze("rank_cpu_hotspots", sources, {})
+            assert invalid.value.code == "DECODE_FAILURE"
+            artifact.write_text(revised)
+            result = runtime.analyze("rank_cpu_hotspots", sources, {})
+            assert result["blocks"][1]["rows"][0]["self_samples"] == (weight ^ 1)
+        finally:
+            runtime.close()
+
+
 @given(
     unit=st.sampled_from(("none", "seconds", "milliseconds")),
     samples=st.lists(
