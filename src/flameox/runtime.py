@@ -89,6 +89,7 @@ from flameox.repository import (
     EvidenceRepository,
     EvidenceSelection,
     RepositoryError,
+    evidence_source,
 )
 from flameox.runtime_contracts import (
     MAX_INPUTS,
@@ -133,6 +134,12 @@ _EXPIRED_ANALYSIS_REMEDIATION = (
     "analysis or capture from its source artifacts. The analysis_id alone cannot recover "
     "expired session data.",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class RescueReceipt:
+    evidence_id: str
+    continuation: str | None
 
 
 @dataclass(slots=True)
@@ -233,7 +240,7 @@ class AnalysisRuntime:
         )
         self.analyses: OrderedDict[str, CachedAnalysis] = OrderedDict()
         self.projections: OrderedDict[str, tuple[ProviderAnalysis, int]] = OrderedDict()
-        self.rescues: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self.rescues: OrderedDict[tuple[str, str], RescueReceipt] = OrderedDict()
         self.scratch_artifacts: OrderedDict[tuple[str, str], Path] = OrderedDict()
         self._protected_sources: set[Path] = set()
         self._capture_reservations: dict[Path, tuple[int, int]] = {}
@@ -1822,13 +1829,19 @@ class AnalysisRuntime:
             sources = projection["analysis_sources"]
         else:
             sources = cached.replay_sources
-        analysis_request = cached.manifest_body["analysis_request"]
-        return self._copy_result(
+        return self._page_request(cached.manifest_body, sources, continuation)
+
+    @staticmethod
+    def _page_request(
+        body: Mapping[str, Any], sources: list[dict[str, Any]], continuation: str
+    ) -> dict[str, Any]:
+        request = body["analysis_request"]
+        return deepcopy(
             {
-                "operation": cached.manifest_body["operation"],
+                "operation": body["operation"],
                 "sources": sources,
-                "options": analysis_request["arguments"],
-                "limits": analysis_request["limits"],
+                "options": request["arguments"],
+                "limits": request["limits"],
                 "continuation": continuation,
             }
         )
@@ -1853,11 +1866,18 @@ class AnalysisRuntime:
         return str(selected)
 
     def rescue_evidence(self, analysis_id: str, destination: str) -> dict[str, Any]:
+        rescued, _ = self.rescue_evidence_page(analysis_id, destination)
+        return rescued
+
+    def rescue_evidence_page(
+        self, analysis_id: str, destination: str
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         self._require_active_session()
         selected = self._rescue_destination(destination)
         rescue_key = (analysis_id, str(selected))
         rescues = self.rescues
-        previous_id = rescues.get(rescue_key)
+        previous = rescues.get(rescue_key)
+        previous_id = previous.evidence_id if previous else None
         cached = self.analyses.get(analysis_id)
         alternate = EvidenceRepository(selected, f"{self.session_id}-rescue")
         protected = self._protected_sources.copy()
@@ -1865,7 +1885,7 @@ class AnalysisRuntime:
         try:
             exists = os.path.lexists(selected)
             if previous_id is not None and exists:
-                result = self._verified_rescue(alternate, previous_id)
+                result, body = self._verified_rescue(alternate, previous_id)
             elif cached is None:
                 raise RuntimeFailure(
                     "EXPIRED_SESSION_ANALYSIS",
@@ -1889,12 +1909,12 @@ class AnalysisRuntime:
                             analysis=durable,
                         )
                     )
-                    result = self._verified_rescue(alternate, evidence_id)
+                    result, body = self._verified_rescue(alternate, evidence_id)
                 else:
                     if cached.preserved is not None:
                         self._protected_sources.update(source.path for source in cached.sources)
                         cached = replace(cached, sources=self._preserved_rescue_sources(cached))
-                    result = self._publish_rescue_stage(
+                    result, body = self._publish_rescue_stage(
                         selected=selected,
                         cached=cached,
                         durable=durable,
@@ -1913,13 +1933,24 @@ class AnalysisRuntime:
         finally:
             self._protected_sources = protected
             self._discard_unretained_scratch(retained_artifacts)
+        evidence_id = result["evidence_id"]
         if cached is not None:
             self.analyses.move_to_end(analysis_id)
-        rescues[rescue_key] = result["evidence_id"]
+            receipt = RescueReceipt(evidence_id, cached.result.get("continuation"))
+        else:
+            assert previous is not None  # Only a verified retry can outlive its analysis.
+            receipt = previous
+        rescues[rescue_key] = receipt
         rescues.move_to_end(rescue_key)
         while len(rescues) > MAX_SESSION_RESCUES:
             rescues.popitem(last=False)
-        return result
+        if receipt.continuation is None:
+            return result, None
+        sources = [
+            evidence_source(evidence_id, "logical", i)
+            for i in body["source_layout"]["analysis_sources"]
+        ]
+        return result, self._page_request(body, sources, receipt.continuation)
 
     def _preserved_rescue_sources(self, cached: CachedAnalysis) -> list[NativeSource]:
         """Recover publication sources without imposing analysis-reader cardinality or limits."""
@@ -1946,21 +1977,6 @@ class AnalysisRuntime:
             ]
         except RepositoryError as exc:
             raise self._repository_failure(exc) from exc
-
-    def rescue_evidence_page(
-        self, analysis_id: str, destination: str
-    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-        """Rescue an analysis and return a handoff for the restarted repository."""
-
-        rescued = self.rescue_evidence(analysis_id, destination)
-        cached = self.analyses.get(analysis_id)
-        if cached is None:
-            return rescued, None
-        alternate = EvidenceRepository(Path(rescued["rescue_destination"]), self.session_id)
-        projection = alternate.read_agent_projection(str(rescued["evidence_id"]))
-        return rescued, self.next_analysis_request(
-            cached.result, preserved_sources=projection["analysis_sources"]
-        )
 
     def _rescue_destination(self, destination: str) -> Path:
         supplied = Path(destination)
@@ -2010,7 +2026,7 @@ class AnalysisRuntime:
         cached: CachedAnalysis,
         durable: Mapping[str, Any],
         previous_id: str | None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         stage_name = f".flameox-rescue-{secrets.token_hex(12)}"
         stage = selected.parent / stage_name
         stage.mkdir(mode=0o700)
@@ -2035,7 +2051,9 @@ class AnalysisRuntime:
             shutil.rmtree(stage, ignore_errors=True)
 
     @staticmethod
-    def _verified_rescue(repository: EvidenceRepository, evidence_id: str) -> dict[str, Any]:
+    def _verified_rescue(
+        repository: EvidenceRepository, evidence_id: str
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         manifest = repository.read(evidence_id)
         destination = repository.root
         return {
@@ -2050,7 +2068,7 @@ class AnalysisRuntime:
                     "destination, then read the returned evidence_id."
                 ),
             },
-        }
+        }, manifest["body"]
 
     @staticmethod
     def _terminated_limit(
