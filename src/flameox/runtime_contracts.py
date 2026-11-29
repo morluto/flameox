@@ -22,6 +22,7 @@ from pydantic import (
 from flameox.environment_policy import blocked_environment_override, is_valid_environment_entry
 
 MAX_INPUTS = 32
+MAX_CAPTURE_ENVIRONMENT_ENTRIES = 32
 MAX_ROWS = 1_000
 MAX_SAFE_JSON_INTEGER = 2**53 - 1
 LOWERCASE_SHA256_PATTERN = r"^[0-9a-f]{64}$"
@@ -475,6 +476,25 @@ class WorkloadBudget(StrictModel):
     )
 
 
+def _valid_environment(value: dict[str, str]) -> dict[str, str]:
+    if any(
+        len(key) > 256 or len(item) > 8192 or not is_valid_environment_entry(key, item)
+        for key, item in value.items()
+    ):
+        raise ValueError("environment overrides must be bounded UTF-8 names and values")
+    blocked = blocked_environment_override(value)
+    if blocked is not None:
+        raise ValueError("an environment override name is blocked by policy")
+    return value
+
+
+_CaptureEnvironment = Annotated[
+    dict[str, str],
+    Field(max_length=MAX_CAPTURE_ENVIRONMENT_ENTRIES),
+    AfterValidator(_valid_environment),
+]
+
+
 class DirectTarget(StrictModel):
     budget: WorkloadBudget = Field(
         default_factory=WorkloadBudget,
@@ -498,13 +518,12 @@ class DirectTarget(StrictModel):
         max_length=4_096,
         pattern=r"^[^\x00]*$",
     )
-    environment: dict[str, str] = Field(
+    environment: _CaptureEnvironment = Field(
         default_factory=dict,
         description=(
             "Variables added to Flameox's minimal allowlisted environment (normally PATH); "
             "credential names and sensitive loader overrides are rejected."
         ),
-        max_length=32,
     )
 
     @field_validator("cwd")
@@ -513,11 +532,6 @@ class DirectTarget(StrictModel):
         if not Path(value).is_absolute():
             raise ValueError("cwd must be an absolute path")
         return value
-
-    @field_validator("environment")
-    @classmethod
-    def valid_environment(cls, value: dict[str, str]) -> dict[str, str]:
-        return _valid_environment(value)
 
 
 class CaptureTarget(DirectTarget):
@@ -922,16 +936,10 @@ class ExperimentCase(StrictModel):
         description="Case-specific executable and arguments; omit to inherit target.argv.",
         max_length=256,
     )
-    environment: dict[str, str] = Field(
+    environment: _CaptureEnvironment = Field(
         default_factory=dict,
         description="Case variables merged over target.environment.",
-        max_length=32,
     )
-
-    @field_validator("environment")
-    @classmethod
-    def valid_environment(cls, value: dict[str, str]) -> dict[str, str]:
-        return _valid_environment(value)
 
 
 class ExperimentDesign(StrictModel):
@@ -994,18 +1002,6 @@ class ExperimentDesign(StrictModel):
         if len(names) != len(set(names)):
             raise ValueError("experiment case names must be unique")
         return self
-
-
-def _valid_environment(value: dict[str, str]) -> dict[str, str]:
-    if any(
-        not is_valid_environment_entry(key, item) or len(key) > 256 or len(item) > 8192
-        for key, item in value.items()
-    ):
-        raise ValueError("environment overrides must be bounded names and values")
-    blocked = blocked_environment_override(value)
-    if blocked is not None:
-        raise ValueError("an environment override name is blocked by policy")
-    return value
 
 
 class InputIdentity(StrictModel):
