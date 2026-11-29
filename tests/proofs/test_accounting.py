@@ -23,6 +23,7 @@ import pytest
         ("perfetto_duration", ["unsat"] * 2),
         ("sanitizer_population", ["unsat"] * 2),
         ("client_config_creation", ["sat", "unsat", "unsat", "unsat", "sat"]),
+        ("client_config_selection", ["sat", "unsat", "unsat"]),
     ],
 )
 def test_model_verdicts_match(problem: str, verdicts: list[str]) -> None:
