@@ -571,7 +571,8 @@ class AnalysisRuntime:
             else {
                 "kind": "path",
                 "path": str(item.path),
-                "format": item.format,
+                # Generic previews can infer a native reader outside the public format enum.
+                "format": item.format if item.format in spec.formats else None,
                 "producer": item.producer,
                 "expected_sha256": item.sha256,
             }
