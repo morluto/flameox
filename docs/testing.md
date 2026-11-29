@@ -64,6 +64,10 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The Memray proof checks first-visit attribution for an arbitrary source location, record weight
+and bounded stack prefix. Native recursive profiles check both byte and allocation-count weights
+against Memray’s high-watermark and retained records.
+
 ## Evidence and limits
 
 Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with

@@ -32,26 +32,32 @@ from flameox.workers.memray_contract import (
 
 @pytest.mark.integration
 @pytest.mark.requires_memray
-def test_memray_native_profile_attributes_and_bounds_nested_allocations(tmp_path: Path) -> None:
+@pytest.mark.parametrize("depth", [0, 2, 5])
+def test_memray_native_profile_attributes_and_bounds_nested_allocations(
+    tmp_path: Path, depth: int
+) -> None:
     memray = pytest.importorskip("memray")
     capture = tmp_path / "nested-memory.bin"
 
     def allocate_leaf() -> list[bytearray]:
         return [bytearray(8_192) for _ in range(4)]
 
-    def call_leaf() -> list[bytearray]:
+    def call_leaf(remaining: int) -> list[bytearray]:
+        if remaining:
+            return call_leaf(remaining - 1)
         return allocate_leaf()
 
     with memray.Tracker(str(capture)):
-        retained = call_leaf()
+        retained = call_leaf(depth)
 
+    operation = "rank_retained_memory" if depth == 5 else "rank_allocation_hotspots"
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
         result = runtime.analyze(
-            "rank_allocation_hotspots",
+            operation,
             [PathSource(path=str(capture), format="memray", producer="memray")],
             {},
-            limits=RequestLimits(max_rows=1),
+            limits=RequestLimits(max_rows=100 if depth else 1),
         )
     finally:
         runtime.close()
@@ -62,11 +68,35 @@ def test_memray_native_profile_attributes_and_bounds_nested_allocations(tmp_path
     assert row["function"] == "allocate_leaf"
     assert row["inclusive_bytes"] >= row["self_bytes"]
     assert row["allocation_count"] == 4
-    assert result["coverage"]["rows_returned"] == 1
-    assert result["coverage"]["rows_observed"] > 1
-    assert result["coverage"]["complete"] is False
-    assert result["truncation"]["reason"] == "row_limit"
-    assert any("bounded" in item for item in result["limitations"])
+    if depth == 0:
+        assert result["coverage"]["rows_returned"] == 1
+        assert result["coverage"]["rows_observed"] > 1
+        assert result["coverage"]["complete"] is False
+        assert result["truncation"]["reason"] == "row_limit"
+        assert any("bounded" in item for item in result["limitations"])
+        return
+
+    with memray.FileReader(str(capture)) as reader:
+        population = (
+            reader.get_leaked_allocation_records()
+            if operation == "rank_retained_memory"
+            else reader.get_high_watermark_allocation_records()
+        )
+        records = [
+            (record.stack_trace(), record.size, record.n_allocations) for record in population
+        ]
+    recursive_locations = {
+        frame for stack, _, _ in records for frame in stack if stack.count(frame) > 1
+    }
+    assert recursive_locations
+    rows = {(row["function"], row["file"], row["line"]): row for row in result["blocks"][1]["rows"]}
+    for frame in recursive_locations:
+        assert rows[frame]["inclusive_bytes"] == sum(
+            size for stack, size, _ in records if frame in stack
+        )
+        assert rows[frame]["allocation_count"] == sum(
+            count for stack, _, count in records if frame in stack
+        )
 
 
 @pytest.mark.process
