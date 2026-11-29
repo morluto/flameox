@@ -205,16 +205,6 @@ class _CaptureSettled:
     """The root stays pinned while finalization reads its captured artifacts."""
 
 
-@dataclass(frozen=True, slots=True)
-class _CachedConversion:
-    path: Path
-    output: NativeSource
-
-
-type _ScratchKey = tuple[str, str] | ConversionKey
-type _ScratchArtifact = NativeSource | _CachedConversion
-
-
 class _SessionState(Enum):
     ACTIVE = auto()
     CLOSING = auto()
