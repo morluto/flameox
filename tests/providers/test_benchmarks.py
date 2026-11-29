@@ -685,6 +685,38 @@ def test_benchmark_scaling_excludes_nonpositive_samples_from_series_aggregates(
 
 
 @pytest.mark.process
+@settings(max_examples=4, deadline=None)
+@given(power=st.integers(1, 3), order=st.permutations((2, 4, 8)))
+def test_pyperf_scaling_uses_the_selected_run_metadata_before_pooling(
+    power: int, order: list[int]
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "native.json"
+        runs = [
+            pyperf.Run(
+                [size**power],
+                metadata={"name": "work", "unit": "integer", "loops": 1, "elements": size},
+                collect_metadata=False,
+            )
+            for size in order
+        ]
+        pyperf.BenchmarkSuite([pyperf.Benchmark(runs)]).dump(str(artifact))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "analyze_benchmark_scaling",
+                [PathSource(path=str(artifact), format="pyperf")],
+                {"input_dimension": "elements"},
+            )
+        finally:
+            runtime.close()
+    (row,) = result["blocks"][1]["rows"]
+    assert (row["point_count"], row["input_min"], row["input_max"]) == (3, 2, 8)
+    assert row["exponent"] == pytest.approx(power)
+
+
+@pytest.mark.process
 def test_benchmark_scaling_reports_inconclusive_without_declared_dimension_values(
     tmp_path: Path,
 ) -> None:
