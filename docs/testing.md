@@ -53,7 +53,7 @@ finite state checks, native examples and retired workflows. These tests run with
 pytest suite. Hypothesis prints a minimized counterexample when it finds a failure. To replay a
 seeded run use `pytest --hypothesis-seed=<seed>` with the same test selection.
 With Z3 on `PATH`, `uv run pytest -o addopts='' tests/proofs` checks the integer arithmetic
-proofs. The full optional suite includes that check.
+proofs. The architecture CI job installs Z3 when needed and runs those proofs on pull requests.
 
 ## Evidence and limits
 
