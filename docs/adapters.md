@@ -349,6 +349,10 @@ The PyTorch profiler SDK validates its environment before creating the output di
 entering the workload. Schedule bounds, activities and recording flags use the capture
 provider's request contract.
 
+The xctrace table-of-contents projection includes element text before the first nested element.
+When non-whitespace text after a nested element is omitted, coverage is incomplete and the
+result identifies the omission.
+
 Benchmark sample and pyperf workers verify the admitted native bytes before returning results.
 The pyperf reader recognizes plain JSON and gzip suites from their bytes, including after
 preservation removes the original filename. The reader validates warmup values across the whole
