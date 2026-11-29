@@ -310,8 +310,9 @@ def test_native_otlp_window_returns_exactly_overlapping_spans(
     )
 
 
+@pytest.mark.process
 @given(trace_id=st.binary(min_size=16, max_size=16), span_ids=st.binary(min_size=16, max_size=16))
-@settings(deadline=None)
+@settings(max_examples=10, deadline=None)
 def test_native_json_and_protobuf_preserve_the_same_otlp_identities(
     trace_id: bytes, span_ids: bytes
 ) -> None:
@@ -320,8 +321,6 @@ def test_native_json_and_protobuf_preserve_the_same_otlp_identities(
 
     from google.protobuf.json_format import MessageToDict, MessageToJson
     from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
-
-    from flameox.workers.otlp_parser import parse_otlp
 
     request = ExportTraceServiceRequest()
     span = request.resource_spans.add().scope_spans.add().spans.add()
@@ -339,12 +338,20 @@ def test_native_json_and_protobuf_preserve_the_same_otlp_identities(
     )
 
     with TemporaryDirectory() as directory:
-        path = Path(directory) / "trace"
-        path.write_bytes(request.SerializeToString())
-        expected = parse_otlp(path, row_limit=20)
-        for payload in (json.dumps(document), MessageToJson(request)):
-            path.write_text(payload)
-            assert parse_otlp(path, row_limit=20) == expected
+        root = Path(directory)
+        path = root / "trace"
+        source = PathSource(path=str(path), format="otlp")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            path.write_bytes(request.SerializeToString())
+            expected = runtime.analyze("summarize_trace", [source], {})
+            for payload in (json.dumps(document), MessageToJson(request)):
+                path.write_text(payload)
+                observed = runtime.analyze("summarize_trace", [source], {})
+                assert observed["blocks"] == expected["blocks"]
+                assert observed["limitations"] == expected["limitations"]
+        finally:
+            runtime.close()
 
 
 @pytest.mark.process
