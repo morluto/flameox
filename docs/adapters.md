@@ -169,7 +169,8 @@ The metrics report both the number of these records and their bytes for the requ
 For coverage.py, `line_count` and `arc_count` count distinct line and branch-arc observations
 per file and measurement context. An arc executed under two contexts produces two rows carrying
 their native context names. Rows from the default unnamed context use `null`. The counts cover
-the full input when only a page of rows is returned.
+the full input when only a page of rows is returned. The reader opens a verified private copy
+and the harness checks that the bytes are unchanged before admitting successful results.
 The Speedscope, NVBench, kernel, inference-export and reliability readers reject duplicate JSON
 members. Streaming previews, SARIF and V8 CPU profiles check each object as its member names
 arrive. These readers reject unpaired UTF-16 surrogate escapes in JSON keys and values.

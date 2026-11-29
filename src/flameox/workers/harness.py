@@ -23,9 +23,12 @@ from flameox.executable_models import (
 from flameox.execution import ExecutionRequest, ResourcePolicy, SubprocessBroker
 from flameox.filesystem import BoundedFileSystem
 from flameox.process_models import process_exit_code
+from flameox.runtime_contracts import RuntimeFailure
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.source_files import NativeSource, copy_verified_file, sha256_file
 from flameox.workers.protocol import (
     TYPED_WORKER_RESPONSE,
+    WORKER_NATIVE_INPUT,
     WorkerDefinition,
     WorkerFailed,
     WorkerOutputFile,
@@ -85,35 +88,16 @@ class IsolatedWorkerHarness:
         maximum_writable_growth_bytes: int | None = None,
     ) -> Iterator[tuple[ResponseT, Path]]:
         """Run one closed typed protocol and retain staged outputs during consumption."""
-        job_root = self._job_root(definition.name)
-        job_root.mkdir(parents=True, exist_ok=False)
-        try:
-            request_path, response_path, request_id = self._prepare_request(
-                definition, request, job_root
-            )
-            outcome = self.broker.run_sync(
-                self._execution_request(
-                    definition.module,
-                    request_path,
-                    response_path,
-                    job_root,
-                    timeout_seconds=(
-                        definition.timeout_seconds if timeout_seconds is None else timeout_seconds
-                    ),
-                    maximum_rss_bytes=maximum_rss_bytes,
-                    maximum_writable_growth_bytes=maximum_writable_growth_bytes,
-                )
-            )
-            response = self._load_typed_response(
-                process_exit_code(outcome.process.termination),
-                outcome.stderr,
-                response_path,
-                definition=definition,
-                request_id=request_id,
+        with self._job_scope(definition.name) as job_root:
+            response = self._execute_typed(
+                definition,
+                request,
+                job_root,
+                timeout_seconds=timeout_seconds,
+                maximum_rss_bytes=maximum_rss_bytes,
+                maximum_writable_growth_bytes=maximum_writable_growth_bytes,
             )
             yield response, job_root
-        finally:
-            shutil.rmtree(job_root, ignore_errors=True)
 
     def run_typed_sync(
         self,
@@ -132,6 +116,94 @@ class IsolatedWorkerHarness:
             maximum_writable_growth_bytes=maximum_writable_growth_bytes,
         ) as (response, _job_root):
             return response
+
+    def run_with_staged_input(
+        self,
+        definition: WorkerDefinition[RequestT, ResponseT],
+        request: RequestT,
+        source: NativeSource,
+        *,
+        timeout_seconds: float | None = None,
+        maximum_rss_bytes: int | None = None,
+        maximum_writable_growth_bytes: int | None = None,
+    ) -> ResponseT:
+        """Run a path-based reader against a private verified copy of its input."""
+        if source.is_directory:
+            raise DomainError(ErrorCode.INVALID_INPUT, "The worker requires a native file.")
+        with self._job_scope(definition.name) as job_root:
+            if (
+                shutil.disk_usage(job_root).free - source.size_bytes
+                < self.runtime.minimum_free_bytes
+            ):
+                raise DomainError(
+                    ErrorCode.LIMIT_EXCEEDED, "Insufficient space to stage native input."
+                )
+            staged = job_root / WORKER_NATIVE_INPUT
+            copy_verified_file(source, staged)
+            if os.name == "posix":
+                staged.chmod(0o400)
+            response = self._execute_typed(
+                definition,
+                request,
+                job_root,
+                timeout_seconds=timeout_seconds,
+                maximum_rss_bytes=maximum_rss_bytes,
+                maximum_writable_growth_bytes=maximum_writable_growth_bytes,
+            )
+            try:
+                observed = sha256_file(staged, max_bytes=source.size_bytes)
+            except (OSError, RuntimeFailure) as error:
+                raise DomainError(
+                    ErrorCode.DECODE_FAILURE, "Reader modified its private native input."
+                ) from error
+            if observed != (source.sha256, source.size_bytes):
+                raise DomainError(
+                    ErrorCode.DECODE_FAILURE, "Reader modified its private native input."
+                )
+            return response
+
+    @contextmanager
+    def _job_scope(self, name: str) -> Iterator[Path]:
+        job_root = self._job_root(name)
+        job_root.mkdir(parents=True, exist_ok=False)
+        try:
+            yield job_root
+        finally:
+            shutil.rmtree(job_root, ignore_errors=True)
+
+    def _execute_typed(
+        self,
+        definition: WorkerDefinition[RequestT, ResponseT],
+        request: RequestT,
+        job_root: Path,
+        *,
+        timeout_seconds: float | None,
+        maximum_rss_bytes: int | None,
+        maximum_writable_growth_bytes: int | None,
+    ) -> ResponseT:
+        request_path, response_path, request_id = self._prepare_request(
+            definition, request, job_root
+        )
+        outcome = self.broker.run_sync(
+            self._execution_request(
+                definition.module,
+                request_path,
+                response_path,
+                job_root,
+                timeout_seconds=(
+                    definition.timeout_seconds if timeout_seconds is None else timeout_seconds
+                ),
+                maximum_rss_bytes=maximum_rss_bytes,
+                maximum_writable_growth_bytes=maximum_writable_growth_bytes,
+            )
+        )
+        return self._load_typed_response(
+            process_exit_code(outcome.process.termination),
+            outcome.stderr,
+            response_path,
+            definition=definition,
+            request_id=request_id,
+        )
 
     def validate_output_file(self, job_root: Path, output: WorkerOutputFile) -> Path:
         """Open and identify one declared worker output through the trusted-root boundary."""

@@ -6,20 +6,25 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated, cast
 from uuid import uuid4
 
 import anyio
 import psutil
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from pydantic import Field, TypeAdapter
 
 from flameox.execution import ProcessCancelledError
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.source_files import NativeSource, sha256_file
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
 from flameox.workers.protocol import (
     TYPED_WORKER_RESPONSE,
+    WORKER_NATIVE_INPUT,
     WorkerApplication,
     WorkerDefinition,
     WorkerFailed,
@@ -271,3 +276,44 @@ def test_worker_failure_identifies_the_rejected_stage(
     assert isinstance(result, WorkerFailed)
     assert result.request_id == envelope.request_id
     assert result.failure.kind == expected
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("revision", ["unchanged", "same-length", "grown", "removed"])
+@settings(max_examples=4, deadline=None)
+@given(original=st.binary(min_size=1, max_size=64))
+def test_worker_success_requires_the_staged_input_to_remain_identical(
+    revision: str, original: bytes
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        path = root / "caller-input"
+        path.write_bytes(original)
+        digest, size = sha256_file(path)
+        source = NativeSource(path, digest, size, "coverage", None, "input")
+        edit = {
+            "unchanged": "pass",
+            "same-length": f"staged.write_bytes({bytes([original[0] ^ 1]) + original[1:]!r})",
+            "grown": f"staged.write_bytes({original + bytes(1)!r})",
+            "removed": "staged.unlink()",
+        }[revision]
+        (root / "lifecycle_worker.py").write_text(
+            "import json, pathlib, sys\n"
+            "request = pathlib.Path(sys.argv[2])\n"
+            f"staged = request.parent / {WORKER_NATIVE_INPUT!r}\n"
+            f"assert staged.read_bytes() == {original!r}\n"
+            "staged.chmod(0o600)\n"
+            f"{edit}\n"
+            "response = json.loads(request.read_text())\n"
+            "response['kind'] = 'success'\n"
+            "pathlib.Path(sys.argv[4]).write_text(json.dumps(response))\n"
+        )
+        harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
+        if revision == "unchanged":
+            assert harness.run_with_staged_input(worker_definition(), 1, source) == 1
+        else:
+            with pytest.raises(DomainError) as failure:
+                harness.run_with_staged_input(worker_definition(), 1, source)
+            assert failure.value.code is ErrorCode.DECODE_FAILURE
+        assert path.read_bytes() == original
+        assert not list((root / "artifact-workers").iterdir())
