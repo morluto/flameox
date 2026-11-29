@@ -286,6 +286,8 @@ With the PyTorch profiler SDK, call `session.step()` after each scheduled worklo
 Closing the context early can flush a partial native trace. Flameox retains that trace for
 inspection and reports an incomplete schedule as a workload failure. Selecting only
 `cuda_if_available` records CPU activity when CUDA is unavailable.
+The PyTorch SDK session is active inside the `torch_profiler()` context. After exit,
+`step()` and entering a session phase raise `RuntimeError`, including after a workload exception.
 
 Pyperf command capture preserves multiline typed argv through a metadata-safe launcher because
 pyperf rejects newline characters in its display metadata. The launcher executes the original argv
