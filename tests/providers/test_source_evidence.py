@@ -331,17 +331,32 @@ def test_sarif_candidate_coordinates_resolve_within_each_native_run(tmp_path: Pa
 
 
 @settings(max_examples=30, deadline=None)
-@given(st.integers(1, 10), st.integers(1, 10), st.sampled_from([None, 6, 7]), st.booleans())
-@example(4, 2, None, False)
-@example(1, 2, 7, True)
+@given(
+    st.sampled_from([None, 6]),
+    st.one_of(st.none(), st.integers(1, 10)),
+    st.one_of(st.none(), st.integers(1, 10)),
+    st.sampled_from([None, 5, 6, 7]),
+    st.booleans(),
+)
+@example(6, 4, 2, None, False)
+@example(6, 1, 2, 7, True)
+@example(None, 9, 3, None, False)
+@example(None, None, None, None, False)
 def test_sarif_projects_only_decodable_paths_and_ordered_regions(
-    start: int, end: int, last_line: int | None, invalid_utf8: bool
+    line: int | None, start: int | None, end: int | None, last_line: int | None, invalid_utf8: bool
 ) -> None:
     with TemporaryDirectory() as directory:
         artifact = Path(directory) / "native.sarif"
-        region = {"startLine": 6, "startColumn": start, "endColumn": end}
-        if last_line is not None:
-            region["endLine"] = last_line
+        region = {
+            key: value
+            for key, value in (
+                ("startLine", line),
+                ("startColumn", start),
+                ("endColumn", end),
+                ("endLine", last_line),
+            )
+            if value is not None
+        }
         uri = "bad%ff.py" if invalid_utf8 else "caf%C3%A9.py"
         entry = {"physicalLocation": {"artifactLocation": {"uri": uri}, "region": region}}
         run = {
@@ -369,7 +384,11 @@ def test_sarif_projects_only_decodable_paths_and_ordered_regions(
             )
         finally:
             runtime.close()
-    valid = not invalid_utf8 and (last_line == 7 or start <= end)
+    if line is None:
+        ordered = not region
+    else:
+        ordered = (line, start or 1) <= (last_line or line, end or float("inf"))
+    valid = not invalid_utf8 and ordered
     assert result["blocks"][0]["values"]["invalid_count"] == int(not valid)
     rows = result["blocks"][1]["rows"]
     assert result["blocks"][0]["values"]["result_count"] == 2

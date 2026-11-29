@@ -571,14 +571,15 @@ def _normalize_result(
         return path_error
     if _is_excluded(relative_path, include_paths, exclude_paths, default_exclude_paths):
         return _Excluded.BY_PATH
-    if raw.end_line is not None and raw.start_line is not None and raw.end_line < raw.start_line:
+    if raw.start_line is None:
+        if any(value is not None for value in (raw.end_line, raw.start_column, raw.end_column)):
+            return "line and column coordinates require a start line"
+    elif raw.end_line is not None and raw.end_line < raw.start_line:
         return "end line precedes start line"
-    if (
-        raw.start_line is not None
-        and raw.end_line in {None, raw.start_line}
-        and raw.start_column is not None
+    elif (
+        raw.end_line in {None, raw.start_line}
         and raw.end_column is not None
-        and raw.end_column < raw.start_column
+        and raw.end_column < (raw.start_column or 1)
     ):
         return "end column precedes start column on the same line"
     return SarifCandidate(
