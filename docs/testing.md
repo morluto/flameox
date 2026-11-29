@@ -80,6 +80,12 @@ requested count. Filesystem tests exercise size changes between the descriptor c
 read, and verify that later writes leave the consumer's byte snapshot unchanged. The snapshot
 accounting checks that all retained bytes fit the admitted bundle total.
 
+The [converter inventory model](../tests/proofs/converter_inventory_bound.smt2) checks
+that file admission uses the same member count as the verified copy. The model assumes
+that a successful copy materializes exactly the admitted inventory and checks the regular
+file and empty-directory cases. The Nsight property pages multi-table directories and
+verifies reused output from a generated exporter without running it again.
+
 ## Evidence and limits
 
 Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with
