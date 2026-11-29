@@ -49,7 +49,7 @@ from flameox.execution import (
 from flameox.experiments import capture_sequence, experiment_blocks
 from flameox.filesystem import open_binary
 from flameox.paths import default_data_directory
-from flameox.process_models import ProcessResult, process_exit_code
+from flameox.process_models import ProcessResult, process_exit_code, process_returncode
 from flameox.providers.aiperf import AIPerfProvider
 from flameox.providers.availability import (
     SYSTEM_PROVIDER_GUIDANCE,
@@ -1206,9 +1206,9 @@ class AnalysisRuntime:
                         )
                         captured.append(captured_native)
                         analysis_sources.append(captured_native)
-                exit_code = process_exit_code(process.termination) if process else None
+                returncode = process_returncode(process.termination) if process else None
                 verdict = assess_capture(
-                    exit_code,
+                    returncode,
                     failure_code,
                     missing_artifacts=bool(missing_artifact_roles),
                     rejected_artifacts=bool(artifact_rejections),
@@ -1277,16 +1277,16 @@ class AnalysisRuntime:
                             )
                         )
                         captured.extend(oracle_sources)
-                    oracle_exit_code = (
-                        process_exit_code(oracle_process.termination)
+                    oracle_returncode = (
+                        process_returncode(oracle_process.termination)
                         if oracle_process is not None
                         else None
                     )
-                    oracle_verdict = oracle_status(oracle_exit_code, oracle_failure_code)
+                    oracle_verdict = oracle_status(oracle_returncode, oracle_failure_code)
                     verdict = verdict.after_oracle(oracle_verdict)
                     oracle = {
                         "argv": oracle_argv,
-                        "returncode": oracle_exit_code,
+                        "returncode": oracle_returncode,
                         "status": oracle_verdict,
                         "failure_code": oracle_failure_code,
                         "limit": self._terminated_limit(
@@ -1306,7 +1306,7 @@ class AnalysisRuntime:
                         "argv": argv,
                         "capture_argv": list(invocation.argv),
                         "cwd": str(cwd),
-                        "returncode": exit_code,
+                        "returncode": returncode,
                         "collector_executable_sha256": (
                             binding.identity.sha256.removeprefix("sha256:")
                         ),
@@ -1314,7 +1314,7 @@ class AnalysisRuntime:
                             item.workload_binding.identity.sha256.removeprefix("sha256:")
                         ),
                         "returncode_scope": invocation.returncode_scope,
-                        "workload_returncode": exit_code
+                        "workload_returncode": returncode
                         if invocation.returncode_scope == "workload"
                         else None,
                         "status": verdict.status,

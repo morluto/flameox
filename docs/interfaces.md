@@ -313,8 +313,9 @@ the structured result. Each execution identifies whether `returncode` belongs to
 collector, retains separate collector and workload executable SHA-256 identities, and leaves
 `workload_returncode` null for wrapped captures. Exit ownership is declared by each invocation
 builder: self-reporting workloads retain their observed exit even when they use a provider other
-than `direct`. A usable profile does not
-prove workload success. When retained, preserved stdout, stderr, and profiles
+than `direct`. Capture and oracle return codes preserve normal exit statuses and negative POSIX
+signal numbers. A null return code means the broker had no termination status to report.
+A usable profile does not prove workload success. When retained, preserved stdout, stderr, and profiles
 are individually selectable from `inspect_evidence`.
 The first declared case is the baseline. A case inherits the target argv when it omits `argv`, and
 its environment overrides the target environment. Each block randomizes case order from the

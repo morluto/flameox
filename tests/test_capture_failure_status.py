@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import os
+import signal
 import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import anyio
 import psutil
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from flameox.execution import ExecutionOutcome, ExecutionRequest, SubprocessBroker
 from flameox.runtime import AnalysisRuntime
@@ -102,6 +107,57 @@ def test_zero_exit_output_limit_is_preserved_as_failed_capture(
             reopened.close()
 
     anyio.run(exercise)
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signal return codes")
+@settings(deadline=None)
+@given(signal_name=st.sampled_from(("SIGTERM", "SIGUSR1", "SIGUSR2")))
+def test_capture_preserves_observed_signal_returncodes(signal_name: str) -> None:
+    interrupt = [sys.executable, "-c", f"import signal; signal.raise_signal(signal.{signal_name})"]
+    expected_returncode = -int(getattr(signal, signal_name))
+
+    async def exercise(root: Path) -> None:
+        runtime = AnalysisRuntime(evidence_directory=root / "evidence")
+        try:
+            result = await runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=[sys.executable, "-c", "pass"], cwd=str(root), provider_id="direct"
+                ),
+                "preview_artifact",
+                preserve=True,
+                experiment=ExperimentDesign(
+                    cases=[
+                        ExperimentCase(name="interrupted", argv=interrupt),
+                        ExperimentCase(name="completed"),
+                    ],
+                    blocks=1,
+                    seed=1,
+                    metric="wall_time_ns",
+                    estimand="mean_difference",
+                    practical_threshold=0,
+                    semantic_oracle=interrupt,
+                ),
+            )
+        finally:
+            runtime.close()
+        executions = result["capture"]["executions"]
+        records = {entry["case"]: entry for entry in executions}
+        assert records["interrupted"]["returncode"] == expected_returncode
+        assert records["interrupted"]["workload_returncode"] == expected_returncode
+        assert records["interrupted"]["semantic_oracle"] is None
+        assert records["completed"]["workload_returncode"] == 0
+        assert records["completed"]["semantic_oracle"]["returncode"] == expected_returncode
+        assert result["capture"]["outcome"]["failed_count"] == 2
+        reopened = AnalysisRuntime(evidence_directory=root / "evidence")
+        try:
+            manifest = reopened.read_evidence(result["preserved"]["evidence_id"])
+            assert manifest["body"]["capture_request"]["executions"] == executions
+        finally:
+            reopened.close()
+
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory))
 
 
 def test_only_consistent_terminal_verdicts_can_be_published() -> None:
