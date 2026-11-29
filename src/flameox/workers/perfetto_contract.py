@@ -5,12 +5,13 @@ from typing import Annotated, Literal, Self
 from pydantic import Field, TypeAdapter, model_validator
 
 from flameox.models import ContractModel
+from flameox.workers.input_file import WorkerInputFile
 from flameox.workers.protocol import WorkerDefinition, WorkerOperationId
 
 
 class PerfettoExtractRequest(ContractModel):
     operation: Literal["extract"]
-    artifact_path: str = Field(min_length=1, max_length=4_096)
+    source: WorkerInputFile
     binary_path: str = Field(min_length=1, max_length=4_096)
     max_rows: Annotated[int, Field(gt=0, le=100_000_000)]
     projection: Literal["slices", "call_graph", "pytorch"] = "slices"
@@ -18,7 +19,7 @@ class PerfettoExtractRequest(ContractModel):
 
 class PerfettoWindowRequest(ContractModel):
     operation: Literal["window"]
-    artifact_path: str = Field(min_length=1, max_length=4_096)
+    source: WorkerInputFile
     binary_path: str = Field(min_length=1, max_length=4_096)
     start_ns: int
     end_ns: int
@@ -56,8 +57,8 @@ class PerfettoSliceRow(ContractModel):
 class PerfettoCallGraphRow(ContractModel):
     parent: str
     child: str
-    sample_count: int
-    inclusive_duration_ns: int
+    sample_count: Annotated[int, Field(gt=0)]
+    inclusive_duration_ns: Annotated[int, Field(gt=0)]
 
 
 class PerfettoWindowRow(ContractModel):
@@ -116,5 +117,5 @@ PERFETTO_WORKER: WorkerDefinition[PerfettoWorkerRequest, PerfettoWorkerResult] =
     request=TypeAdapter(PerfettoWorkerRequest),
     response=TypeAdapter(PerfettoWorkerResult),
     name="Perfetto",
-    implementation="flameox.workers.perfetto/v4",
+    implementation="flameox.workers.perfetto/v5",
 )
