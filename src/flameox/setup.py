@@ -180,7 +180,12 @@ class ClientInstallation:
         document = deepcopy(self.document)
         entry = document[self.client.server_section]["flameox"]
         extras = f"[{','.join(sorted(self.requirement.extras))}]" if self.requirement.extras else ""
-        requirement = f"flameox{extras}=={Version(version)}"
+        target = Version(version)
+        requirement = (
+            self.command_line[6]
+            if Version(self.version) == target
+            else f"flameox{extras}=={target}"
+        )
         updated = [*self.command_line]
         updated[6] = requirement
         action: Literal["update", "already_current"] = (
