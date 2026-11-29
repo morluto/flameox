@@ -21,6 +21,8 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from flameox import repository as repository_module
+from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
 from flameox.filesystem import BoundedFileSystem
 from flameox.runtime import AnalysisRuntime
@@ -34,6 +36,71 @@ from flameox.runtime_contracts import (
     RuntimeFailure,
 )
 from flameox.source_files import NativeSource
+
+
+@pytest.mark.parametrize("component", ["metadata", "artifact", "evidence"])
+@settings(max_examples=8, deadline=None)
+@given(
+    content=st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=24),
+    error_number=st.sampled_from([errno.EIO, errno.EACCES]),
+)
+def test_preservation_retries_sync_for_already_visible_components(
+    component: str, content: str, error_number: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        source, store = root / "source.txt", root / "store"
+        source.write_text(content + "\n")
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            analysis = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+            analysis_id = analysis["analysis_id"]
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            artifact = store / "artifacts" / "sha256" / digest[:2] / digest
+            failed_paths = []
+
+            def unavailable(path: Path, *, missing_ok: bool = True) -> None:
+                if (
+                    (component == "metadata" and path == store)
+                    or (component == "artifact" and path == artifact.parent)
+                    or (component == "evidence" and path.parent == store / "evidence" / "sha256")
+                ):
+                    failed_paths.append(path)
+                    raise OSError(error_number, "directory sync unavailable", str(path))
+                fsync_directory(path, missing_ok=missing_ok)
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(repository_module, "fsync_directory", unavailable)
+                for _ in range(2):
+                    with pytest.raises(RuntimeFailure) as failure:
+                        runtime.preserve_evidence(analysis_id)
+                    assert failure.value.code == "REPOSITORY_IO_FAILURE"
+                    assert (store / "repository.json").is_file()
+                    if component in {"artifact", "evidence"}:
+                        assert (artifact / "payload").read_bytes() == source.read_bytes()
+                    if component == "evidence":
+                        assert len(list(failed_paths[0].glob("*/manifest.json"))) == 1
+                assert failed_paths == [failed_paths[0]] * 2
+
+            preserved = runtime.preserve_evidence(analysis_id)
+            if component == "evidence":
+                assert (failed_paths[0] / preserved["evidence_id"] / "manifest.json").is_file()
+        finally:
+            runtime.close()
+
+        source.unlink()
+        reopened = AnalysisRuntime(evidence_directory=store)
+        try:
+            manifest = reopened.read_evidence(preserved["evidence_id"])
+            assert manifest["body"]["artifacts"][0]["sha256"] == digest
+            replayed = reopened.analyze(
+                "preview_artifact",
+                [EvidenceSource(kind="evidence", evidence_id=preserved["evidence_id"])],
+                {},
+            )
+            assert replayed["blocks"][1]["rows"][0]["text"] == content
+        finally:
+            reopened.close()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Uses literal backslash and colon in filenames")
