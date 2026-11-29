@@ -313,8 +313,18 @@ def test_release_check_rejects_invalid_pypi_metadata(
 
 @pytest.mark.parametrize(
     "wire",
-    [b"", b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n{"info":'],
-    ids=["closed-before-headers", "closed-during-chunk"],
+    [
+        pytest.param(b"", id="closed-before-headers"),
+        pytest.param(
+            b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n{"info":',
+            id="closed-during-chunk",
+        ),
+        pytest.param(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"
+            b'{"info":{"name":"flameox","version":"1.2.3"}}',
+            id="valid-json-before-declared-end",
+        ),
+    ],
 )
 def test_update_reports_interrupted_release_lookup_before_changing_configuration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wire: bytes
@@ -323,6 +333,10 @@ def test_update_reports_interrupted_release_lookup_before_changing_configuration
     monkeypatch.setenv("no_proxy", "127.0.0.1")
     (config,) = apply_client_setup(plan_client_setup([SetupClient.CURSOR], []))
     original = config.path.read_bytes()
+    monkeypatch.setattr(
+        "flameox.cli.prepare_updated_releases",
+        lambda *_args: pytest.fail("interrupted response reached release preparation"),
+    )
 
     class InterruptedResponse(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
