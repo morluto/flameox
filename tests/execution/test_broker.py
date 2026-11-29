@@ -824,19 +824,27 @@ sys.exit(7)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX process groups and reparenting")
+@pytest.mark.parametrize("within_budget", [False, True], ids=["over-budget", "within-budget"])
 @settings(max_examples=4, deadline=None)
 @example(mebibytes=112)
 @given(mebibytes=st.integers(112, 144))
-def test_memory_budget_counts_reparented_group_members(mebibytes: int) -> None:
+def test_memory_budget_counts_reparented_group_members(mebibytes: int, within_budget: bool) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         (root / "launch").touch()
         pid_path = root / "reparented.pid"
-        budget = 80 * 1024**2
+        budget = (240 if within_budget else 80) * 1024**2
         allocate = f"""
 retained = bytearray({mebibytes} * 1024**2)
 for index in range(0, len(retained), 4096):
     retained[index] = 1
+Path('allocated').touch()
+"""
+        exit_after_sample = """
+while not Path('allocated').exists():
+    time.sleep(.005)
+time.sleep(.15)
+sys.exit(0)
 """
         execution = request(
             root,
@@ -844,6 +852,7 @@ for index in range(0, len(retained), 4096):
             _REPARENTED_GROUP_PROGRAM,
             "",
             allocate,
+            exit_after_sample,
             timeout_seconds=4,
             resource_policy=ResourcePolicy(
                 filesystem_path=root,
@@ -853,15 +862,22 @@ for index in range(0, len(retained), 4096):
             ),
         )
         try:
-            with pytest.raises(ProcessExecutionError) as stopped:
-                SubprocessBroker().run_sync(execution)
-            assert pid_path.exists()
-            assert stopped.value.code is ErrorCode.LIMIT_EXCEEDED
-            process = stopped.value.process
-            assert process.cancellation_cause is ProcessCancellationCause.MEMORY_LIMIT_EXCEEDED
+            if within_budget:
+                process = SubprocessBroker().run_sync(execution).process
+                assert process.termination == ExitedProcessTermination(exit_code=0)
+            else:
+                with pytest.raises(ProcessExecutionError) as stopped:
+                    SubprocessBroker().run_sync(execution)
+                assert stopped.value.code is ErrorCode.LIMIT_EXCEEDED
+                process = stopped.value.process
+                assert process.cancellation_cause is ProcessCancellationCause.MEMORY_LIMIT_EXCEEDED
             assert process.resources is not None
-            assert process.resources.peak_rss_bytes is not None
-            assert process.resources.peak_rss_bytes > budget
+            peak = process.resources.peak_rss_bytes
+            assert peak is not None
+            if within_budget:
+                assert mebibytes * 1024**2 <= peak <= budget
+            else:
+                assert peak > budget
             assert process.cleanup_complete
             assert not process_is_alive(int(pid_path.read_text()))
         finally:
