@@ -245,6 +245,24 @@ class CaptureRequest(EvidenceModel):
     experiment: ExperimentDesign | None
     executions: list[CaptureExecution]
 
+    @model_validator(mode="after")
+    def execution_commands_match_design(self) -> CaptureRequest:
+        workloads = (
+            {case.name: case.argv or self.target.argv for case in self.experiment.cases}
+            if self.experiment is not None
+            else {"single": self.target.argv}
+        )
+        oracle = self.experiment.semantic_oracle if self.experiment is not None else None
+        for execution in self.executions:
+            if execution.argv != workloads.get(execution.case):
+                raise ValueError("Recorded workload command differs from its declared case")
+            if execution.semantic_oracle is not None:
+                if execution.semantic_oracle.argv != oracle:
+                    raise ValueError("Recorded oracle command differs from the experiment design")
+            elif execution.status == "succeeded" and oracle is not None:
+                raise ValueError("A successful execution requires its declared oracle result")
+        return self
+
 
 class AnalysisInput(EvidenceModel):
     sha256: Digest
