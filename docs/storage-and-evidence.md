@@ -100,7 +100,9 @@ returned row counts cannot exceed observed counts. Successful analyses inventory
 analysis inputs. Failed capture analyses inventory every retained source, including console files
 that were outside the requested analysis.
 
-Published capture executions carry terminal verdicts. Capture and oracle verdicts must agree
+Published capture executions carry terminal verdicts. A recorded exit includes elapsed wall
+time. Workload and oracle limit receipts distinguish an observed value, including zero, from an
+unavailable measurement. Capture and oracle verdicts must agree
 with their process outcomes, required artifacts and retained failure reasons. Each workload argv
 must match the case override or the target default. An oracle receipt must identify the declared
 oracle command, and every successful execution with a declared oracle must have its receipt.

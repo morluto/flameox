@@ -116,6 +116,12 @@ class ExecutionLimit(EvidenceModel):
     observation_available: bool
     recovery: str
 
+    @model_validator(mode="after")
+    def observation_matches_availability(self) -> ExecutionLimit:
+        if self.observation_available != (self.observed is not None):
+            raise ValueError("Limit observation availability contradicts the recorded value")
+        return self
+
 
 class OutputStreams(EvidenceModel):
     stdout_bytes: int = Field(ge=0)
@@ -220,6 +226,8 @@ class CaptureExecution(ExecutionConsole):
             self.returncode_scope == "workload" and self.workload_returncode != self.returncode
         ):
             raise ValueError("Invalid capture exit attribution")
+        if self.returncode is not None and self.wall_time_ns is None:
+            raise ValueError("A recorded capture exit requires elapsed wall time")
         process_failure = None if self.failure_code in CaptureFailureReason else self.failure_code
         if self.limit is not None and process_failure is None:
             raise ValueError("A process terminated by a limit requires a failure code")

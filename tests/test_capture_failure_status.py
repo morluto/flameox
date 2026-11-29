@@ -208,10 +208,29 @@ def test_zero_exit_output_limit_is_preserved_as_failed_capture(
             )
             stored = request["executions"]
             assert stored == result["capture"]["executions"]
+            projected = reopened.read_evidence_agent_projection(evidence_id)["body"][
+                "capture_request"
+            ]["executions"]
+            raw, safe = stored[0], projected[0]
+            failed = raw["semantic_oracle"] if noisy_oracle else raw
+            safe_failed = safe["semantic_oracle"] if noisy_oracle else safe
+            assert safe_failed["limit"] == failed["limit"]
+            for observed, available in ((0, False), (None, True)):
+                changed = failed | {
+                    "limit": failed["limit"]
+                    | {"observed": observed, "observation_available": available}
+                }
+                changed_execution = raw | {"semantic_oracle": changed} if noisy_oracle else changed
+                with pytest.raises(ValidationError):
+                    CaptureRequest.model_validate(
+                        request | {"executions": [changed_execution, *stored[1:]]}
+                    )
+
             assert CaptureRequest.model_validate(request | {"executions": stored[::-1]})
             for mutation in (
                 {"experiment": None},
                 {"mode": "single"},
+                {"executions": [stored[0] | {"wall_time_ns": None}, *stored[1:]]},
                 {"executions": stored[:-1]},
                 {"executions": [*stored, stored[0]]},
                 {"executions": [stored[0], stored[0]]},
