@@ -5,6 +5,7 @@ import json
 import marshal
 import os
 import profile as python_profile
+import pstats
 import signal
 import sys
 from pathlib import Path
@@ -72,7 +73,7 @@ def test_pstats_caller_projection_filters_direction_without_losing_edge_metrics(
     try:
         result = runtime.analyze(
             "inspect_cpu_callers",
-            [PathSource(path=str(profile), format="pstats", producer="cProfile")],
+            [PathSource(path=str(profile), format="pstats", producer=profiler_kind)],
             {"function": "leaf", "direction": "callers"},
         )
     finally:
@@ -199,28 +200,45 @@ def test_pstats_ranks_exact_counts(base: int, metric: str) -> None:
 def test_pstats_distinguishes_recursive_edge_counts(depth: int) -> None:
     from tempfile import TemporaryDirectory
 
-    def recur(n: int) -> None:
+    def a_counted_recur(n: int) -> None:
         if n:
-            recur(n - 1)
+            a_counted_recur(n - 1)
+
+    def z_timed_recur(n: int) -> None:
+        if n:
+            z_timed_recur(n - 1)
 
     with TemporaryDirectory() as directory:
         root = Path(directory)
-        path = root / "profile.pstats"
-        profiler = cProfile.Profile()
-        profiler.runcall(recur, depth)
-        profiler.dump_stats(path)
-        source = PathSource(path=str(path), format="pstats")
+        counted, timed, merged = (root / name for name in ("counted", "timed", "merged"))
+        native = python_profile.Profile()
+        native.runcall(a_counted_recur, depth)
+        native.dump_stats(counted)
+        instrumented = cProfile.Profile(timer=lambda: 0.0)
+        instrumented.runcall(z_timed_recur, depth)
+        instrumented.dump_stats(timed)
+        pstats.Stats(str(counted)).add(str(timed)).dump_stats(merged)
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
-            edges = runtime.analyze("inspect_cpu_callers", [source], {"function": "recur"})
-            edge = next(
-                r
-                for r in edges["blocks"][1]["rows"]
-                if r["caller_function"] == r["callee_function"] == "recur"
+            edges = runtime.analyze(
+                "inspect_cpu_callers",
+                [PathSource(path=str(merged), format="pstats")],
+                {"function": "_recur"},
             )
-            assert (edge["total_calls"], edge["primitive_calls"]) == (depth, 1)
         finally:
             runtime.close()
+    recursive = [
+        (
+            row["callee_function"],
+            row["total_calls"],
+            row["primitive_calls"],
+            row["cumulative_time_seconds"],
+        )
+        for row in edges["blocks"][1]["rows"]
+        if row["caller_function"] == row["callee_function"]
+    ]
+    assert recursive == [("z_timed_recur", depth, 1, 0.0), ("a_counted_recur", depth, None, None)]
+    assert any("count-only" in message.lower() for message in edges["limitations"])
 
 
 @pytest.mark.parametrize(
