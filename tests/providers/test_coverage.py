@@ -110,6 +110,7 @@ def test_rejected_coverage_preserves_native_bytes_across_retries(prefix_length: 
         finally:
             runtime.close()
 
+
 @pytest.mark.process
 @given(
     additional=st.sets(st.tuples(st.integers(1, 8), st.integers(1, 8)), max_size=5),
