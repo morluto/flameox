@@ -229,11 +229,3 @@ def open_text(
         io.TextIOWrapper(stream, encoding=encoding, errors=errors, newline=newline) as text,
     ):
         yield text
-
-
-def read_regular_bytes(path: Path, *, max_bytes: int) -> bytes:
-    """Read a bounded native regular file, preserving parser I/O failure handling."""
-    try:
-        return BoundedFileSystem((path.parent,)).read_bytes(path, max_bytes=max_bytes)
-    except DomainError as error:
-        raise OSError("Native input is missing, changed, or is no longer a regular file") from error

@@ -372,6 +372,8 @@ Nsight Compute capture requires both the `ncu` executable and NVIDIA's vendor-sh
 external setup guidance if the installation is incomplete. Capture uses the admitted reader for
 decoding and for its continuation while the session retains the capture. After restart, configure
 the same reader in the server environment to resume a preserved page.
+Revalidation and worker loading check the admitted reader length and digest. If the reader is
+unreadable, they report `IO_FAILURE`. A missing or changed reader reports `MISSING_OR_CHANGED_INPUT`.
 Both capture and direct analysis give the reader a verified private copy of the admitted report.
 The worker path carries the vendor extension inferred from the report bytes, including when a
 preserved artifact's storage path has no extension.

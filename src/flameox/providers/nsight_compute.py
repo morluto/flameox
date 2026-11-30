@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import hashlib
-import os
 import re
 import shutil
 from dataclasses import dataclass
@@ -11,10 +9,14 @@ from typing import Any
 from packaging.version import InvalidVersion, Version
 
 from flameox.canonical import digest_model
-from flameox.filesystem import BoundedFileSystem
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.runtime_errors import DomainError
-from flameox.source_files import NativeSource
+from flameox.source_files import (
+    NativeSource,
+    NativeSourceIOError,
+    resolve_native_source,
+    sha256_file,
+)
 from flameox.workers.harness import IsolatedWorkerHarness
 from flameox.workers.nsight_compute_contract import (
     NSIGHT_COMPRESSED_REPORT_SUFFIX,
@@ -85,15 +87,12 @@ class NsightComputeProvider:
         self.harness = harness
 
     @staticmethod
-    def _reader_from_interface(interface: Path) -> NsightComputeReader:
+    def _reader_from_interface(
+        interface: Path, *, max_bytes: int | None = None
+    ) -> NsightComputeReader:
         interface = interface.absolute()
-        canonical = interface.resolve(strict=True)
-        with (
-            BoundedFileSystem((canonical.parent,)).open_regular(canonical) as descriptor,
-            os.fdopen(descriptor, "rb", closefd=False) as stream,
-        ):
-            size = os.fstat(descriptor).st_size
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        canonical = resolve_native_source(interface)
+        digest, size = sha256_file(canonical, max_bytes=max_bytes)
         return NsightComputeReader(
             interface,
             digest,
@@ -127,11 +126,19 @@ class NsightComputeProvider:
     def revalidate_reader(reader: NsightComputeReader) -> NsightComputeReader:
         """Reject a previously admitted reader when its interface bytes have changed."""
         try:
-            current = NsightComputeProvider._reader_from_interface(reader.interface_path)
-        except (DomainError, OSError, RuntimeError, ValueError) as error:
+            current = NsightComputeProvider._reader_from_interface(
+                reader.interface_path, max_bytes=reader.interface_size
+            )
+        except (NativeSourceIOError, OSError) as error:
+            raise ProviderFailure(
+                "IO_FAILURE",
+                "Could not read the admitted Nsight Compute reader.",
+                details={"provider_id": "nsight-compute"},
+            ) from error
+        except (DomainError, RuntimeError, ValueError) as error:
             raise ProviderFailure(
                 "MISSING_OR_CHANGED_INPUT",
-                "The admitted Nsight Compute reader is missing or unreadable.",
+                "The admitted Nsight Compute reader is missing or changed.",
                 details={"provider_id": "nsight-compute"},
             ) from error
         if (
