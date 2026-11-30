@@ -221,10 +221,10 @@ inputs remain available, so an analysis of explicit paths can resume in a later 
 `flameox analyze OPERATION --evidence EVIDENCE_ID` loads a preserved record's ordered analysis sources
 directly. Tokens bind ordered content digests, formats,
 producer identities, arguments, and limits, independently of storage paths and publication roles.
-Native converters, Nsight Compute, and Perfetto also bind the ordered projection to the
-continuation. If replay produces different rows or metadata from the same native bytes, the
-continuation returns `MISSING_OR_CHANGED_INPUT`. Older tokens that lack a required projection
-digest return `INVALID_INPUT`. Start a fresh analysis to obtain a new page sequence.
+Provider analyses also bind the ordered projection to the continuation. If replay produces
+different rows or metadata from the same native bytes, the continuation returns
+`MISSING_OR_CHANGED_INPUT`. Older provider tokens that lack a required projection digest return
+`INVALID_INPUT`. Start a fresh analysis to obtain a new page sequence.
 Paginated CLI analysis returns an executable `next_page.argv` for its explicit paths or evidence
 record. After preserving a CLI capture, execute the same field. A rescued handoff also includes
 the exact `next_page.environment` needed to open its alternate evidence store. An unpreserved CLI capture
