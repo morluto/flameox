@@ -80,6 +80,9 @@ bound applies while looking for rows to project. The worker checks each encoded 
 the projection's byte budget before writing it.
 AIPerf verifies the streamed projection before publishing it into an absent output path.
 Projection storage failures report `IO_FAILURE`.
+AIPerf and Memray require one valid installed reader version before loading the decoder.
+Missing or invalid version metadata reports `UNAVAILABLE_CAPABILITY`. Storage errors while
+reading that metadata report `IO_FAILURE`.
 
 Pstats ranks integer call counts at native precision. On recursive cProfile edges, total calls
 include every invocation and primitive calls exclude recursive re-entry. The standard-library
