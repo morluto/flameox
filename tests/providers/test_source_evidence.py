@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 from contextlib import ExitStack
@@ -464,6 +465,57 @@ def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
             fresh = resume(active, None)
             expected = f"src/renamed/{first_name}" if change == "renamed" else f"src/{second_name}"
             assert fresh["blocks"][1]["rows"][0]["relative_path"] == expected
+
+
+@settings(max_examples=5, deadline=None)
+@given(tag=st.integers(1, 1_000))
+def test_sarif_refreshes_diagnostics_even_when_rows_and_counts_match(tag: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        project = root / "workspace"
+        project.mkdir()
+        outside = root / f"outside-{tag}.py"
+        outside.touch()
+        artifact = root / "native.sarif"
+        run = {
+            "tool": {"driver": {"name": "fixture"}},
+            "results": [
+                {
+                    "message": {"text": "candidate"},
+                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
+                }
+                for uri in (f"inside-{tag}.py", outside.as_uri())
+            ],
+        }
+        artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
+        source = PathSource(path=str(artifact))
+        operation = "inspect_performance_candidates"
+        arguments = {"source_root": str(project)}
+        original_resolve = Path.resolve
+
+        def refuse_resolution(path: Path, strict: bool = False) -> Path:
+            if path == outside:
+                raise OSError(errno.EIO, "fixture path lookup failed")
+            return original_resolve(path, strict=strict)
+
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            first = runtime.analyze(operation, [source], arguments)
+            assert any("outside the declared source root" in item for item in first["limitations"])
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(Path, "resolve", refuse_resolution)
+                fresh = runtime.analyze(operation, [source], arguments)
+            assert fresh["blocks"] == first["blocks"]
+            assert fresh["coverage"] == first["coverage"]
+            assert fresh["analysis_id"] != first["analysis_id"]
+            assert any("cannot be resolved" in item for item in fresh["limitations"])
+            stored = runtime.preserve_evidence(fresh["analysis_id"])
+            assert (
+                runtime.read_evidence(stored["evidence_id"])["body"]["limitations"]
+                == fresh["limitations"]
+            )
+        finally:
+            runtime.close()
 
 
 def test_sarif_candidate_coordinates_resolve_within_each_native_run(tmp_path: Path) -> None:

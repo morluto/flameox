@@ -51,7 +51,7 @@ artifact's analysis directory remains the default; use an explicit root for repl
 paths and file URIs accept percent escapes for literal percent signs, question marks, and number
 signs in filenames. Malformed escapes and query or fragment delimiters invalidate that candidate.
 Each page resolves candidate paths against the current workspace. A continuation is rejected if a
-change to the workspace changes the candidate population.
+change to the workspace changes the candidate rows, coverage, or diagnostics.
 
 ROCprof capture enables kernel dispatch tracing by default. Disabling it requires enabling another trace domain.
 
