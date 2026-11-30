@@ -21,6 +21,7 @@ import pytest
         ("native_output_receipt", ["sat", "unsat", "unsat", "unsat"]),
         ("native_input", ["unsat"] * 4),
         ("native_source_lookup", ["sat", "unsat", "unsat", "unsat"]),
+        ("native_source_inventory", ["sat", "unsat", "unsat", "unsat"]),
         ("converter_inventory_bound", ["sat", "unsat", "unsat"]),
         ("trace_window", ["unsat"] * 2),
         ("int96_range", ["unsat"]),

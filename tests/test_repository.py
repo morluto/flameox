@@ -220,45 +220,67 @@ def test_source_revalidation_does_not_read_bytes_beyond_admission(
         runtime.close()
 
 
-def test_directory_preview_rejects_members_added_after_admission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@settings(max_examples=8, deadline=None)
+@given(members=st.lists(st.binary(max_size=16), max_size=5), growth=st.integers(1, 3))
+@example(members=[], growth=1)
+@example(members=[b""], growth=1)
+def test_directory_preview_rejects_growth_before_hashing_new_members(
+    members: list[bytes], growth: int
 ) -> None:
-    source = tmp_path / "bundle"
-    source.mkdir()
-    (source / "original").write_bytes(b"")
-    rows: list[dict[str, Any]] = []
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        bundle = root / "bundle"
+        bundle.mkdir()
+        for index, data in enumerate(members):
+            (bundle / f"original-{index}").write_bytes(data)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        preview_rows = runtime._preview_rows
+        open_regular = BoundedFileSystem.open_regular
+        rows: list[dict[str, Any]] = []
+        revalidation_reads: list[Path] = []
+        grown = False
 
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    preview_rows = runtime._preview_rows
+        @contextmanager
+        def grows_before_preview(
+            admitted: NativeSource, *, text_fragment_chars: int | None
+        ) -> Iterator[Iterator[dict[str, Any]]]:
+            nonlocal grown
+            for index in range(growth):
+                (bundle / f"new-{index}").write_bytes(b"")
+            grown = True
+            with preview_rows(admitted, text_fragment_chars=text_fragment_chars) as items:
 
-    @contextmanager
-    def grows_before_preview(
-        admitted: NativeSource, *, text_fragment_chars: int | None
-    ) -> Iterator[Iterator[dict[str, Any]]]:
-        (admitted.path / "new").write_bytes(b"")
-        with preview_rows(admitted, text_fragment_chars=text_fragment_chars) as items:
+                def record() -> Iterator[dict[str, Any]]:
+                    for row in items:
+                        rows.append(row)
+                        yield row
 
-            def recorded() -> Iterator[dict[str, Any]]:
-                for row in items:
-                    rows.append(row)
-                    yield row
+                yield record()
 
-            yield recorded()
+        def observe_open(fs: BoundedFileSystem, path: Path, **options: Any) -> Any:
+            if grown and path.is_relative_to(bundle):
+                revalidation_reads.append(path)
+            return open_regular(fs, path, **options)
 
-    monkeypatch.setattr(runtime, "_preview_rows", grows_before_preview)
-    try:
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(
-                "preview_artifact",
-                [PathSource(path=str(source), format="text")],
-                {},
-                limits=RequestLimits(max_input_files=1),
-            )
-        assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
-        # Preview emits the admitted inventory; revalidation rejects the extra member.
-        assert rows == [{"path": "original", "size_bytes": 0}]
-    finally:
-        runtime.close()
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime, "_preview_rows", grows_before_preview)
+                patch.setattr(BoundedFileSystem, "open_regular", observe_open)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(
+                        "preview_artifact",
+                        [PathSource(path=str(bundle), format="text")],
+                        {},
+                        limits=RequestLimits(max_input_files=max(1, len(members))),
+                    )
+            assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            assert rows == [
+                {"path": f"original-{index}", "size_bytes": len(data)}
+                for index, data in enumerate(members)
+            ]
+            assert revalidation_reads == []
+        finally:
+            runtime.close()
 
 
 def test_interrupted_evidence_publication_never_exposes_partial_manifest(

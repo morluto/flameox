@@ -304,10 +304,10 @@ class EvidenceRepository:
             raise RepositoryError(
                 "MISSING_OR_CHANGED_INPUT", "Input kind changed before preservation."
             )
-        if source.directory_file_count is None:
+        if not source.is_directory:
             return [source.path]
         try:
-            return directory_files(source.path, max_files=source.directory_file_count)
+            return directory_files(source.path, max_files=source.file_count)
         except InvalidDirectoryMember as error:
             raise RepositoryError(
                 "MISSING_OR_CHANGED_INPUT", "Directory membership changed before preservation."
