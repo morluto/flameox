@@ -67,8 +67,9 @@ cancel the work and close again. A failed filesystem cleanup can also be retried
 - `runtime.py` owns bounded analysis, capture orchestration, scratch, and the session cache.
 - `capture_plan.py` validates capture arguments, selects the request limits, and derives the
   execution schedule from the declared experiment.
-- `providers/capture.py` owns provider-specific command construction and expected native outputs;
-  `providers/availability.py` owns installation and workload requirements.
+- `providers/capture.py` owns provider commands and native output collection. Each invocation
+  declares at most one output root. Collection settles that root as captured, missing, or rejected.
+- `providers/availability.py` owns installation and workload requirements.
 - `providers/trace_export.py` owns native trace export selection, arguments, and accepted output layouts.
   The runtime stages an export in a fresh directory and admits it to the session cache after validation.
 - `repository.py` owns lazy repository creation, validation, publication,

@@ -359,14 +359,20 @@ def test_rejected_native_symlink_does_not_delete_external_target(tmp_path: Path)
 
 @pytest.mark.process
 @pytest.mark.parametrize(
-    "lookup_error",
-    [None, errno.EIO, errno.EACCES, errno.ESTALE],
-    ids=["absent", "io", "permission", "stale"],
+    ("output_state", "lookup_error"),
+    [
+        ("missing", None),
+        ("collected", None),
+        ("rejected", errno.EIO),
+        ("rejected", errno.EACCES),
+        ("rejected", errno.ESTALE),
+    ],
+    ids=["absent", "collected", "io", "permission", "stale"],
 )
 @settings(max_examples=3, deadline=None)
 @given(label=st.text(alphabet="abc012", min_size=1, max_size=12))
-def test_capture_distinguishes_missing_native_output_from_lookup_failure(
-    lookup_error: int | None, label: str
+def test_capture_preserves_the_settled_native_output_state(
+    output_state: str, lookup_error: int | None, label: str
 ) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory)
@@ -379,7 +385,7 @@ def test_capture_distinguishes_missing_native_output_from_lookup_failure(
             result = await broker_run(request)
             if lookup_error is not None:
                 output_path = request.environment_overrides["FLAMEOX_OBSERVATIONS_PATH"]
-                assert Path(output_path).read_text() == label
+                assert json.loads(Path(output_path).read_text())["name"] == label
                 output = output_path
             return result
 
@@ -397,12 +403,11 @@ def test_capture_distinguishes_missing_native_output_from_lookup_failure(
                     argv=[
                         sys.executable,
                         "-c",
-                        "from pathlib import Path; import os, sys; "
+                        "import sys; from flameox.sdk import observe; "
                         "print(sys.argv[1]); "
-                        "sys.argv[2] == 'create' and "
-                        "Path(os.environ['FLAMEOX_OBSERVATIONS_PATH']).write_text(sys.argv[1])",
+                        "sys.argv[2] == 'create' and observe(sys.argv[1])",
                         label,
-                        "create" if lookup_error is not None else "omit",
+                        "omit" if output_state == "missing" else "create",
                     ],
                     cwd=str(root),
                     provider_id="observations",
@@ -421,8 +426,15 @@ def test_capture_distinguishes_missing_native_output_from_lookup_failure(
             evidence = runtime.read_evidence(result["preserved"]["evidence_id"])
             execution = evidence["body"]["capture_request"]["executions"][0]
             assert execution["returncode"] == 0
-            assert execution["status"] == "failed"
-            if lookup_error is None:
+            assert execution["status"] == ("succeeded" if output_state == "collected" else "failed")
+            roles = {"capture-0001/stdout", "capture-0001/stderr"}
+            if output_state == "collected":
+                assert execution["failure_code"] is None
+                assert execution["missing_artifact_roles"] == []
+                assert execution["artifact_rejections"] == []
+                assert [item["name"] for item in result["blocks"][1]["rows"]] == [label]
+                roles.add("capture-0001/observations")
+            elif output_state == "missing":
                 assert execution["failure_code"] == "CAPTURE_ARTIFACT_MISSING"
                 assert execution["missing_artifact_roles"] == ["observations"]
                 assert execution["artifact_rejections"] == []
@@ -432,9 +444,6 @@ def test_capture_distinguishes_missing_native_output_from_lookup_failure(
                 assert [
                     (item["role"], item["code"]) for item in execution["artifact_rejections"]
                 ] == [("observations", "ARTIFACT_IO_FAILURE")]
-            assert {item["role"] for item in evidence["body"]["artifacts"]} == {
-                "capture-0001/stdout",
-                "capture-0001/stderr",
-            }
+            assert {item["role"] for item in evidence["body"]["artifacts"]} == roles
         finally:
             runtime.close()
