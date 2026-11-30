@@ -273,8 +273,8 @@ def handle(value, job):
                 original_sync(descriptor)
                 if not Path({str(prior_reply)!r}).exists():
                     current = os.fstat(descriptor)
-                    temporary, = (path for path in job.iterdir()
-                                  if os.path.samestat(path.stat(), current))
+                    temporary, = (path for path in job.rglob('*')
+                                  if path.is_file() and os.path.samestat(path.stat(), current))
                     temporary.rename(Path({str(prior_reply)!r}))
                     temporary.write_bytes(b'changed worker reply')
             os.fsync = interrupt_sync

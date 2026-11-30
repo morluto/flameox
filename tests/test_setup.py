@@ -26,6 +26,15 @@ from flameox.setup import (
 )
 
 
+def _sync_was_for_stage(descriptor: int, destination: Path) -> bool:
+    identity = os.fstat(descriptor)
+    for stage in destination.parent.glob(f".{destination.name}.*.tmp"):
+        files = stage.iterdir() if stage.is_dir() else (stage,)
+        if any(os.path.samestat(path.stat(), identity) for path in files):
+            return True
+    return False
+
+
 @pytest.mark.process
 @pytest.mark.parametrize("shared_directory", [False, True], ids=["independent", "contended"])
 @settings(max_examples=3, deadline=None)
@@ -210,10 +219,7 @@ def test_setup_rejects_edits_to_an_existing_configuration_during_staging(
         def edit_after_staging(descriptor: int) -> None:
             nonlocal edited
             synced(descriptor)
-            staging = destination.parent.glob(f".{destination.name}.*.tmp")
-            if not edited and any(
-                os.path.samestat(path.stat(), os.fstat(descriptor)) for path in staging
-            ):
+            if not edited and _sync_was_for_stage(descriptor, destination):
                 destination.write_text(edit)
                 edited = True
 
@@ -256,10 +262,7 @@ def test_publication_keeps_its_stage_in_the_locked_directory(
 
             def sync_staged_file(descriptor: int) -> None:
                 fsync(descriptor)
-                if not displaced.exists() and any(
-                    os.path.samestat(path.stat(), os.fstat(descriptor))
-                    for path in profile.glob(f".{destination.name}.*.tmp")
-                ):
+                if not displaced.exists() and _sync_was_for_stage(descriptor, destination):
                     displace_profile()
 
             patch.setattr(os, "fsync", sync_staged_file)
@@ -347,8 +350,7 @@ def test_publication_rechecks_the_active_client_configuration_selection(
 
             def prefer_new_file(descriptor: int) -> None:
                 fsync(descriptor)
-                staging = selected.parent.glob(f".{selected.name}.*.tmp")
-                if any(os.path.samestat(path.stat(), os.fstat(descriptor)) for path in staging):
+                if _sync_was_for_stage(descriptor, selected):
                     if creates_file:
                         retarget()
                     else:

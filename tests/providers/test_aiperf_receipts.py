@@ -368,9 +368,16 @@ def fail():
 
 def open_path(path, flags, *args, **kwargs):
     global projection_stage
-    if flags & os.O_CREAT and flags & os.O_EXCL and Path(path).is_relative_to(job):
-        if projection_stage is None:
-            projection_stage = Path(path)
+    if projection_stage is None and flags & os.O_CREAT and flags & os.O_EXCL:
+        directory = kwargs.get("dir_fd")
+        if directory is None:
+            in_job = Path(path).is_relative_to(job)
+        else:
+            identity = os.fstat(directory)
+            in_job = any(entry.is_dir() and os.path.samestat(entry.stat(), identity)
+                         for entry in job.iterdir())
+        if in_job:
+            projection_stage = (Path(path), directory)
             if stage == "open":
                 fail()
     return original_open(path, flags, *args, **kwargs)
@@ -381,7 +388,7 @@ def commit_path(source, target, **kwargs):
     return original_commit(source, target, **kwargs)
 
 def unlink_path(path, **kwargs):
-    if projection_stage is not None and Path(path) == projection_stage:
+    if (Path(path), kwargs.get("dir_fd")) == projection_stage:
         fail()
     return original_unlink(path, **kwargs)
 

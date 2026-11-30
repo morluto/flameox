@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -255,32 +256,43 @@ def atomic_write_stream(
     elif publication.path != path.parent:
         raise ValueError("The publication directory must be the destination's parent")
     directory_fd = publication.descriptor if publication is not None else None
-    descriptor, temporary_path = _open_staged_file(path, directory_fd)
-    stage = None
-    try:
-        with owned_descriptor(descriptor):
-            stage = _PublicationStage(temporary_path, directory_fd, os.fstat(descriptor))
-            if os.name != "nt":
-                os.fchmod(descriptor, 0o600)
-            with os.fdopen(descriptor, "wb", closefd=False) as stream:
-                writer = AtomicWriter(stream, maximum_bytes)
-                yield writer
-                stream.flush()
-                os.fsync(descriptor)
-        if publication is not None:
-            publication.require_current()
-        if before_publish is not None:
-            before_publish()
-        stage.verify(writer, mode)
-        if publication is not None:
-            publication.require_current()
-        _publish_staged_file(temporary_path, path, directory_fd, replace_existing=replace_existing)
-    except BaseException:
-        if stage is not None:
+    with _staging_location(path, directory_fd) as (temporary_path, stage_fd):
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        descriptor = os.open(temporary_path, flags, 0o600, dir_fd=stage_fd)
+        stage = None
+        try:
+            with owned_descriptor(descriptor):
+                stage = _PublicationStage(temporary_path, stage_fd, os.fstat(descriptor))
+                if os.name != "nt":
+                    os.fchmod(descriptor, 0o600)
+                with os.fdopen(descriptor, "wb", closefd=False) as stream:
+                    writer = AtomicWriter(stream, maximum_bytes)
+                    yield writer
+                    stream.flush()
+                    os.fsync(descriptor)
+            if publication is not None:
+                publication.require_current()
+            if before_publish is not None:
+                before_publish()
+            stage.verify(writer, mode)
+            if publication is not None:
+                publication.require_current()
+            _publish_staged_file(stage, path, directory_fd, replace_existing=replace_existing)
+        except BaseException:
             with suppress(OSError):
-                stage.discard()
-        raise
-    stage.discard()
+                if stage is None:
+                    # The failed descriptor belongs to the private staging namespace.
+                    os.unlink(temporary_path, dir_fd=stage_fd)
+                else:
+                    stage.discard()
+            raise
+        stage.discard()
     if directory_fd is None:
         fsync_directory(path.parent)
     else:
@@ -348,30 +360,66 @@ class _PublicationStage:
                 os.unlink(self.name, dir_fd=self.directory_fd)
 
 
-def _open_staged_file(path: Path, directory_fd: int | None) -> tuple[int, str]:
+def _create_staging_directory(path: Path, directory_fd: int | None) -> str:
     prefix = f".{path.name}."
     if directory_fd is None:
-        return tempfile.mkstemp(dir=path.parent, prefix=prefix, suffix=".tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        return tempfile.mkdtemp(dir=path.parent, prefix=prefix, suffix=".tmp")
     for _ in range(tempfile.TMP_MAX):
         name = f"{prefix}{secrets.token_hex(8)}.tmp"
         try:
-            return os.open(name, flags, 0o600, dir_fd=directory_fd), name
+            os.mkdir(name, 0o700, dir_fd=directory_fd)
         except FileExistsError:
             continue
-    raise FileExistsError("Could not allocate a temporary sibling for publication")
+        return name
+    raise FileExistsError("Could not allocate a private staging directory")
+
+
+def _discard_staging_directory(
+    name: str, directory_fd: int | None, identity: os.stat_result
+) -> None:
+    try:
+        current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if os.path.samestat(current, identity):
+            os.rmdir(name, dir_fd=directory_fd)
+    except OSError as error:
+        if error.errno not in {errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST}:
+            raise
+
+
+@contextmanager
+def _staging_location(path: Path, directory_fd: int | None) -> Iterator[tuple[str, int | None]]:
+    name = _create_staging_directory(path, directory_fd)
+    identity = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    try:
+        if os.name != "nt" and stat.S_IMODE(identity.st_mode) != 0o700:
+            os.chmod(name, 0o700, dir_fd=directory_fd)
+        if os.name == "nt":
+            yield str(Path(name) / "payload"), None
+        else:
+            descriptor = os.open(
+                name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory_fd
+            )
+            with owned_descriptor(descriptor):
+                if not os.path.samestat(os.fstat(descriptor), identity):
+                    raise PublicationStagingChanged("The private staging directory changed")
+                yield "payload", descriptor
+    except BaseException:
+        with suppress(OSError):
+            _discard_staging_directory(name, directory_fd, identity)
+        raise
+    _discard_staging_directory(name, directory_fd, identity)
 
 
 def _publish_staged_file(
-    temporary_path: str, path: Path, directory_fd: int | None, *, replace_existing: bool
+    stage: _PublicationStage, path: Path, directory_fd: int | None, *, replace_existing: bool
 ) -> None:
     target = path if directory_fd is None else path.name
     if replace_existing:
-        os.replace(temporary_path, target, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        os.replace(stage.name, target, src_dir_fd=stage.directory_fd, dst_dir_fd=directory_fd)
     elif os.name == "nt":
-        os.rename(temporary_path, path)
+        os.rename(stage.name, path)
     else:
-        os.link(temporary_path, target, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        os.link(stage.name, target, src_dir_fd=stage.directory_fd, dst_dir_fd=directory_fd)
 
 
 def atomic_write_bytes(

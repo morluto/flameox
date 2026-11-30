@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import os
+import stat
 from contextlib import nullcontext, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,32 +23,50 @@ from flameox.atomic import (
 
 
 @settings(max_examples=8, deadline=None)
+@pytest.mark.parametrize("locked", [False, True])
+@pytest.mark.parametrize("fault", ["identity", "stream"])
 @given(previous=st.binary(max_size=32), revision=st.binary(max_size=32))
-def test_atomic_publication_releases_staged_descriptor_when_stream_creation_fails(
-    previous: bytes, revision: bytes
+def test_atomic_publication_cleans_failed_staging_acquisition(
+    locked: bool, fault: str, previous: bytes, revision: bytes
 ) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory)
         destination = root / "config"
         destination.write_bytes(previous)
         descriptors: list[int] = []
+        fstat = os.fstat
 
-        def reject_stream(descriptor: int, *_args: object, **_kwargs: object) -> None:
+        def reject(descriptor: int, *_args: object, **_kwargs: object) -> None:
             descriptors.append(descriptor)
-            raise OSError(errno.EIO, "Cannot wrap the staged configuration")
+            raise OSError(errno.EIO, "Cannot admit the staged configuration")
+
+        def fail_identity(descriptor: int) -> os.stat_result:
+            metadata = fstat(descriptor)
+            if stat.S_ISREG(metadata.st_mode):
+                reject(descriptor)
+            return metadata
 
         try:
-            with pytest.MonkeyPatch.context() as patch:
-                patch.setattr(os, "fdopen", reject_stream)
-                with pytest.raises(OSError, match="Cannot wrap the staged configuration"):
-                    atomic_write_bytes(destination, revision)
+            with (
+                lock_publication_directory(root) if locked else nullcontext(None) as publication,
+                pytest.MonkeyPatch.context() as patch,
+            ):
+                if fault == "identity":
+                    patch.setattr(os, "fstat", fail_identity)
+                else:
+                    patch.setattr(os, "fdopen", reject)
+                with pytest.raises(OSError, match="Cannot admit the staged configuration"):
+                    atomic_write_bytes(destination, revision, publication=publication)
             (descriptor,) = descriptors
             with pytest.raises(OSError) as closed:
                 os.fstat(descriptor)
             assert closed.value.errno == errno.EBADF
-            assert list(root.iterdir()) == [destination]
+            assert [entry for entry in root.iterdir() if entry != publication_lock_path(root)] == [
+                destination
+            ]
             assert destination.read_bytes() == previous
-            atomic_write_bytes(destination, revision)
+            with lock_publication_directory(root) if locked else nullcontext(None) as publication:
+                atomic_write_bytes(destination, revision, publication=publication)
             assert destination.read_bytes() == revision
         finally:
             for descriptor in descriptors:

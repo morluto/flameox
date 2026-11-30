@@ -144,6 +144,11 @@ verifies reused output from a generated exporter without running it again.
 
 ## Evidence and limits
 
+Setup publication properties exercise replacement and rewriting before the commit check. The
+final identity check and filesystem commit are separate operations. A failed initial payload
+metadata read cleans up the file within the owned staging directory. An unavailable directory
+identity can leave an empty staging directory. Windows staged publication needs a host check.
+
 Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with
 a simulated executable. Native recording and symbol resolution require a Linux perf host.
 
