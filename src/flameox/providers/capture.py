@@ -13,6 +13,7 @@ from typing import Literal, cast
 import tomlkit
 
 from flameox.adapters import torch_profiler
+from flameox.benchmark_samples import BENCHMARK_SAMPLES_FILENAME
 from flameox.runtime_contracts import (
     BenchmarkSamplesCaptureArguments,
     CaptureArguments,
@@ -201,7 +202,7 @@ def _benchmark_samples(request: CaptureBuildRequest, _: ManagedExecutable) -> Ca
         BenchmarkSamplesCaptureArguments,
         _arguments(request, BenchmarkSamplesCaptureArguments),
     )
-    output = request.directory / "benchmark-samples.json"
+    output = request.directory / BENCHMARK_SAMPLES_FILENAME
     environment = {**request.environment, "FLAMEOX_BENCHMARK_OUTPUT": str(output)}
     if arguments.torch_benchmark is not None:
         environment["FLAMEOX_TORCH_BENCHMARK_CONFIG"] = json.dumps(

@@ -18,6 +18,8 @@ from flameox.canonical import unique_json_object
 from flameox.models import ContractModel
 from flameox.sample_sum import SampleSum
 
+BENCHMARK_SAMPLES_FILENAME = "benchmark-samples.json"
+
 BenchmarkSampleSum = SampleSum
 
 MetricName = Annotated[

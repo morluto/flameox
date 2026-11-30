@@ -367,7 +367,7 @@ def test_benchmark_append_preserves_changes_made_after_reading(
 
     with TemporaryDirectory() as directory:
         root = Path(directory)
-        output, independent = root / "samples.json", root / "independent.json"
+        output, independent = root / "benchmark-samples.json", root / "independent.json"
         lock = output.with_name(f".{output.name}.lock")
         if change != "create-output":
             _append_series(str(output), "original", None, None)
@@ -640,13 +640,49 @@ def test_nested_observations_restore_the_enclosing_phase(
     ]
 
 
+@pytest.mark.skipif(not hasattr(os, "pathconf"), reason="Requires a native filename limit")
+@settings(max_examples=6, deadline=None)
+@given(slack=st.integers(min_value=0, max_value=4), sample=st.integers(0, 1024))
+def test_benchmark_append_accepts_a_native_limit_output_name(slack: int, sample: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        limit = os.pathconf(root, "PC_NAME_MAX")
+        if limit < 10:
+            pytest.skip("Requires a finite native filename limit")
+        output = root / ("n" * (limit - slack))
+        output.touch()
+        output.unlink()
+
+        _append_series(str(output), "first", None, None, sample=sample)
+        _append_series(str(output), "second", None, None, sample=sample + 1)
+
+        document = json.loads(output.read_bytes())
+        assert [(series["name"], series["samples"]) for series in document["benchmarks"]] == [
+            ("first", [sample]),
+            ("second", [sample + 1]),
+        ]
+
+
 @pytest.mark.process
-def test_benchmark_publication_waits_for_a_paused_writer(tmp_path: Path) -> None:
-    output = tmp_path / "samples.json"
+@pytest.mark.parametrize("long_name", [False, True], ids=["ordinary-name", "native-limit"])
+def test_benchmark_publication_waits_for_a_paused_writer(tmp_path: Path, long_name: bool) -> None:
+    if long_name and not hasattr(os, "pathconf"):
+        pytest.skip("Requires a native filename limit")
+    name = "samples.json"
+    if long_name:
+        limit = os.pathconf(tmp_path, "PC_NAME_MAX")
+        if limit < len(name):
+            pytest.skip("Requires a finite native filename limit")
+        name = "n" * (limit - len(".json")) + ".json"
+    output = tmp_path / name
+    marker = tmp_path / "case-probe"
+    marker.touch()
+    second_output = tmp_path / name.upper() if marker.with_name("CASE-PROBE").exists() else output
+    marker.unlink()
     context = multiprocessing.get_context("spawn")
     paused, release = context.Event(), context.Event()
     first = context.Process(target=_append_series, args=(str(output), "first", paused, release))
-    second = context.Process(target=_append_series, args=(str(output), "second", None, None))
+    second = context.Process(target=_append_series, args=(str(second_output), "second", None, None))
     try:
         first.start()
         assert paused.wait(timeout=30)
