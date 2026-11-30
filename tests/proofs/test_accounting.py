@@ -17,6 +17,7 @@ import pytest
         ("request_limits", ["unsat"]),
         ("query_pagination", ["unsat"] * 2),
         ("scratch_files", ["unsat"]),
+        ("capture_output_lookup", ["sat", "unsat", "unsat", "unsat"]),
         ("native_input", ["unsat"] * 4),
         ("converter_inventory_bound", ["sat", "unsat", "unsat"]),
         ("trace_window", ["unsat"] * 2),
