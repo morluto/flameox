@@ -41,6 +41,7 @@ from flameox.evidence_models import (
 )
 from flameox.evidence_query import EvidenceQueryFilters, creation_bounds_reversed
 from flameox.filesystem import BoundedFileSystem
+from flameox.native_input import NativeInputOrigin
 from flameox.pagination import decode_page_token, encode_page_token, page_offset
 from flameox.paths import resolve_parent_traversal
 from flameox.runtime_contracts import (
@@ -520,6 +521,7 @@ class EvidenceRepository:
                         item.format,
                         item.producer,
                         item.role,
+                        origin=NativeInputOrigin.EVIDENCE,
                     ),
                 )
             )

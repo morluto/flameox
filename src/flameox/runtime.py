@@ -2529,13 +2529,9 @@ class AnalysisRuntime:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 try:
                     copy_verified_file(artifact, target)
-                except NativeSourceIOError as error:
-                    raise self._repository_failure(
-                        RepositoryError("REPOSITORY_IO_FAILURE", error.message)
-                    ) from error
                 except RuntimeFailure as error:
                     raise self._repository_failure(
-                        RepositoryError("REPOSITORY_CORRUPTION", error.message)
+                        RepositoryError(error.code, error.message)
                     ) from error
             # A volume can silently coalesce distinct directory names.
             members = self._matching_bundle_members(stage, selection)
@@ -2790,6 +2786,8 @@ class AnalysisRuntime:
                     ErrorCode.LIMIT_EXCEEDED,
                     ErrorCode.MISSING_OR_CHANGED_INPUT,
                     ErrorCode.IO_FAILURE,
+                    ErrorCode.REPOSITORY_IO_FAILURE,
+                    ErrorCode.REPOSITORY_CORRUPTION,
                 }
                 else "DECODE_FAILURE"
             )

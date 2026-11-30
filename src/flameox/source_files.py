@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, BinaryIO, Never
 
 from flameox.filesystem import BoundedFileSystem, UnavailablePath
-from flameox.native_input import open_verified_file
+from flameox.native_input import NativeInputOrigin, open_verified_file
 from flameox.paths import normalized_relative_path
 from flameox.runtime_contracts import RuntimeFailure
 from flameox.runtime_errors import DomainError, ErrorCode
@@ -57,6 +57,7 @@ class NativeSource:
     producer: str | None
     role: str
     directory_members: tuple[NativeMember, ...] | None = None
+    origin: NativeInputOrigin = NativeInputOrigin.REQUEST
 
     @property
     def is_directory(self) -> bool:
@@ -77,6 +78,7 @@ class NativeSource:
             root=self.path.parent,
             size_bytes=self.size_bytes,
             sha256=self.sha256,
+            origin=self.origin,
             verify_on_error=verify_on_error,
         )
 
@@ -163,6 +165,8 @@ def _copy_admitted_input(opened: AbstractContextManager[BinaryIO], target: Path)
     except DomainError as error:
         if error.code is ErrorCode.IO_FAILURE:
             raise NativeSourceIOError(error.message) from error
+        if error.code in {ErrorCode.REPOSITORY_IO_FAILURE, ErrorCode.REPOSITORY_CORRUPTION}:
+            raise RuntimeFailure(error.code.value, error.message) from error
         if error.code is not ErrorCode.MISSING_OR_CHANGED_INPUT:
             raise
         raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", "Input changed during copying") from error
@@ -265,7 +269,12 @@ def hash_path_members(
 
 def verify_source_identity(source: NativeSource, *, path: Path | None = None) -> None:
     """Recheck an admitted input within its original byte and member bounds."""
-    changed = f"Input changed during analysis: {source.path}"
+    origin = source.origin if path is None else NativeInputOrigin.REQUEST
+    changed = (
+        "Preserved native input changed during analysis."
+        if origin is NativeInputOrigin.EVIDENCE
+        else f"Input changed during analysis: {source.path}"
+    )
     try:
         digest, size, members = hash_path_members(
             source.path if path is None else path,
@@ -273,9 +282,11 @@ def verify_source_identity(source: NativeSource, *, path: Path | None = None) ->
             max_files=source.file_count,
             expected_sha256=source.sha256,
         )
-    except NativeSourceIOError:
+    except NativeSourceIOError as error:
+        if origin is NativeInputOrigin.EVIDENCE:
+            raise RuntimeFailure(origin.unreadable_code.value, error.message) from error
         raise
     except RuntimeFailure as error:
-        raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed) from error
+        raise RuntimeFailure(origin.changed_code.value, changed) from error
     if (digest, size, members) != (source.sha256, source.size_bytes, source.directory_members):
-        raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed)
+        raise RuntimeFailure(origin.changed_code.value, changed)
