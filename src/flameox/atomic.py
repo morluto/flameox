@@ -253,7 +253,8 @@ def atomic_write_stream(
 ) -> Iterator[AtomicWriter]:
     """Publish the written stream after a normal exit and bounded readback.
 
-    Check caller-owned state after readback and verify the staged file again before commit.
+    A before_publish guard validates external state and may run more than once.
+    Recheck both stage bytes and external state after the first guard returns.
     An explicit staging parent must already exist on the destination filesystem.
     """
     with (
@@ -290,6 +291,10 @@ def atomic_write_stream(
             owner.require_current()
             verified = stage.verify(writer, mode)
             if before_publish is not None:
+                before_publish()
+                owner.require_current()
+                # Metadata alone can miss a rewrite when filesystem timestamps are coarse.
+                verified = stage.verify(writer, mode)
                 before_publish()
             if staging is not owner:
                 staging.require_current()
