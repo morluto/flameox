@@ -4,6 +4,7 @@ import asyncio
 import os
 import shutil
 import signal
+import stat
 import threading
 import time
 from collections import deque
@@ -18,7 +19,7 @@ from typing import Any
 
 import anyio
 import psutil
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, PrivateAttr, field_validator, model_validator
 
 from flameox.command_binding import ExecutableResolver
 from flameox.console_output import (
@@ -46,6 +47,7 @@ from flameox.environment_policy import (
 from flameox.executable_models import ResolvedExecutable
 from flameox.filesystem import resolve_directory
 from flameox.models import ContractModel
+from flameox.paths import resolve_allowing_missing
 from flameox.process_models import (
     ProcessCancellationCause,
     ProcessResult,
@@ -113,6 +115,12 @@ class ResourcePolicy(ContractModel):
     maximum_writable_growth_bytes: int | None = Field(default=None, gt=0)
 
 
+@dataclass(frozen=True, slots=True)
+class _OutputPaths:
+    root: Path
+    directory: Path
+
+
 class ExecutionRequest(ContractModel):
     argv: tuple[str, ...]
     executable_binding: ResolvedExecutable
@@ -141,6 +149,7 @@ class ExecutionRequest(ContractModel):
         description="Internal owner root containing output_directory.",
     )
     resource_policy: ResourcePolicy | None = None
+    _output_paths: _OutputPaths | None = PrivateAttr(default=None)
 
     @field_validator("argv")
     @classmethod
@@ -168,21 +177,43 @@ class ExecutionRequest(ContractModel):
     def validate_output_directory(self) -> ExecutionRequest:
         if self.diagnostic_bytes is not None and self.output_directory is not None:
             raise ValueError("diagnostic_bytes cannot be combined with output_directory")
-        if self.output_directory is None:
-            return self
-        if not self.output_directory.is_absolute() or "\x00" in str(self.output_directory):
-            raise ValueError("output_directory must be an absolute path without NUL")
-        output_directory = self.output_directory.resolve(strict=False)
-        if self.output_root is None or not self.output_root.is_absolute():
-            raise ValueError("output_root is required and must be absolute with output_directory")
-        output_root = self.output_root.resolve(strict=False)
-        if self.output_root.exists() and self.output_root.is_symlink():
-            raise ValueError("output_root cannot be a symlink")
-        if self.output_directory.exists() and self.output_directory.is_symlink():
-            raise ValueError("output_directory cannot be a symlink")
-        if not (output_directory == output_root or output_directory.is_relative_to(output_root)):
-            raise ValueError("output_directory must be beneath output_root")
+        if self.output_directory is not None:
+            self._output_paths = self._resolve_output_paths()
         return self
+
+    def _resolve_output_paths(self) -> _OutputPaths:
+        directory = self.output_directory
+        root = self.output_root
+        if directory is None or not directory.is_absolute() or "\x00" in str(directory):
+            raise ValueError("output_directory must be an absolute path without NUL")
+        if root is None or not root.is_absolute() or "\x00" in str(root):
+            raise ValueError(
+                "output_root must be an absolute path without NUL with output_directory"
+            )
+        try:
+            for name, path in (("output_root", root), ("output_directory", directory)):
+                try:
+                    mode = path.lstat().st_mode
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(mode):
+                    raise ValueError(f"{name} cannot be a symlink")
+                if not stat.S_ISDIR(mode):
+                    raise ValueError(f"{name} must be a directory")
+            paths = _OutputPaths(
+                resolve_allowing_missing(root), resolve_allowing_missing(directory)
+            )
+        except (OSError, RuntimeError) as error:
+            raise ValueError("Could not resolve the request-owned output paths") from error
+        if not paths.directory.is_relative_to(paths.root):
+            raise ValueError("output_directory must be beneath output_root")
+        return paths
+
+    def _output_sink_directory(self) -> Path:
+        current = self._resolve_output_paths()
+        if current != self._output_paths:
+            raise ValueError("The output location changed after admission")
+        return current.directory
 
 
 class _ExecutionConsole:
@@ -540,8 +571,8 @@ class SubprocessBroker:
                     await anyio.lowlevel.checkpoint_if_cancelled()
                 if request.output_directory is not None:
                     try:
-                        retention = AsyncOutputSink(request.output_directory)
-                    except OSError as error:
+                        retention = AsyncOutputSink(request._output_sink_directory())
+                    except (OSError, ValueError) as error:
                         raise ProcessExecutionError(
                             ErrorCode.EXECUTION_FAILURE,
                             "Could not open the request-owned output sink.",

@@ -59,6 +59,72 @@ def request(tmp_path: Path, *arguments: str, **overrides: object) -> ExecutionRe
     return ExecutionRequest.model_validate(values)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Uses native dangling symlinks")
+@pytest.mark.parametrize("terminal", ["owner", "destination"])
+def test_console_admission_requires_a_directory_or_a_missing_entry(
+    tmp_path: Path, terminal: str
+) -> None:
+    owner = tmp_path / "owner"
+    destination = owner / "console"
+    selected = owner if terminal == "owner" else destination
+    if terminal == "destination":
+        owner.mkdir()
+    valid = request(tmp_path, "-c", "pass", output_directory=destination, output_root=owner)
+    assert valid.output_directory == destination
+    selected.symlink_to(tmp_path / "not-created", target_is_directory=True)
+    with pytest.raises(ValueError, match="cannot be a symlink"):
+        request(tmp_path, "-c", "pass", output_directory=destination, output_root=owner)
+    selected.unlink()
+    selected.write_text("regular file")
+    with pytest.raises(ValueError, match="must be a directory"):
+        request(tmp_path, "-c", "pass", output_directory=destination, output_root=owner)
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="Uses native directory symlinks")
+@pytest.mark.parametrize("replacement_within_owner", [False, True])
+@settings(max_examples=3, deadline=None)
+@given(tag=st.integers(1, 1_000))
+async def test_console_acquisition_rechecks_the_admitted_output_location(
+    replacement_within_owner: bool, tag: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        owner = root / "owner"
+        admitted = owner / f"admitted-{tag}"
+        admitted.mkdir(parents=True)
+        replacement = (owner if replacement_within_owner else root) / f"revised-{tag}"
+        replacement.mkdir()
+        alias = owner / "current"
+        alias.symlink_to(admitted, target_is_directory=True)
+        launched = root / "launched"
+        execution = request(
+            root,
+            "-c",
+            "from pathlib import Path; Path('launched').touch(); print('bound output')",
+            output_directory=alias / "console",
+            output_root=owner,
+        )
+        alias.unlink()
+        alias.symlink_to(replacement, target_is_directory=True)
+        broker = SubprocessBroker()
+        with pytest.raises(ProcessExecutionError) as failure:
+            await broker.run(execution)
+        assert failure.value.code is ErrorCode.EXECUTION_FAILURE
+        assert failure.value.process.cancellation_cause is ProcessCancellationCause.IO_FAILURE
+        assert failure.value.output_sink is None
+        assert not launched.exists()
+        assert list(admitted.iterdir()) == list(replacement.iterdir()) == []
+
+        alias.unlink()
+        alias.symlink_to(admitted, target_is_directory=True)
+        retry = await broker.run(execution)
+        assert launched.exists()
+        assert retry.stdout == b"bound output\n"
+        assert (admitted / "console" / "stdout").read_bytes() == b"bound output\n"
+        assert not list(replacement.iterdir())
+
+
 @pytest.mark.anyio
 async def test_sync_worker_bridge_cancellation_settles_child_and_retains_receipt(
     tmp_path: Path,
