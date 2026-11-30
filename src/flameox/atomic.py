@@ -483,7 +483,15 @@ def atomic_write_text(
     )
 
 
-def atomic_write_json(path: Path, value: Any, *, mode: int = 0o600) -> None:
+def atomic_write_json(
+    path: Path,
+    value: Any,
+    *,
+    mode: int = 0o600,
+    replace_existing: bool = True,
+    before_publish: Callable[[], None] | None = None,
+    publication: PublicationDirectory | None = None,
+) -> None:
     payload = json.dumps(
         value,
         allow_nan=False,
@@ -491,4 +499,11 @@ def atomic_write_json(path: Path, value: Any, *, mode: int = 0o600) -> None:
         indent=2,
         sort_keys=True,
     )
-    atomic_write_text(path, f"{payload}\n", mode=mode)
+    atomic_write_text(
+        path,
+        f"{payload}\n",
+        mode=mode,
+        replace_existing=replace_existing,
+        before_publish=before_publish,
+        publication=publication,
+    )
