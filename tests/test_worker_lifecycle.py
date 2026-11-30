@@ -188,15 +188,15 @@ def test_pstats_worker_failure_tracks_the_file_it_could_not_access(
 
         observed = root / "worker-fault"
         (root / "sitecustomize.py").write_text(
-            f"""from pathlib import Path
+            f"""import os
+from pathlib import Path
 from flameox.filesystem import BoundedFileSystem
-from flameox.workers import protocol
 
 fault = {fault!r}
 marker = Path({str(observed)!r})
 target = Path({str(target)!r})
 open_beneath = BoundedFileSystem._open_beneath
-write_response = protocol._write_typed_response
+sync = os.fsync
 
 def open_input(parent, relative):
     if fault is not None and parent / relative == target and not marker.exists():
@@ -204,14 +204,14 @@ def open_input(parent, relative):
         raise OSError(fault, "fixture input error")
     return open_beneath(parent, relative)
 
-def publish(path, payload):
+def sync_reply(descriptor):
     if fault is None and not marker.exists():
         marker.touch()
         raise OSError({errno.EIO!r}, "fixture reply error")
-    return write_response(path, payload)
+    return sync(descriptor)
 
 BoundedFileSystem._open_beneath = staticmethod(open_input)
-protocol._write_typed_response = publish
+os.fsync = sync_reply
 """
         )
         launcher = root / "python-launcher"
