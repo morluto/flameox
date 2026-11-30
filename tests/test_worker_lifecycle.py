@@ -215,7 +215,21 @@ def test_harness_requires_one_result_for_a_worker_request(
 
 
 @pytest.mark.process
-@pytest.mark.parametrize("stage", ["directory", "request", "reply-stage", "reply-commit"])
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "directory",
+        "request",
+        "reply-stage",
+        "reply-commit",
+        "reply-exists",
+        "reply-parent",
+        pytest.param(
+            "reply-changed",
+            marks=pytest.mark.skipif(os.name != "posix", reason="Moves an open staged file"),
+        ),
+    ],
+)
 @settings(max_examples=3, deadline=None)
 @given(value=st.integers(1, 100), rejected=st.booleans())
 @example(value=5, rejected=True)
@@ -227,10 +241,14 @@ def test_worker_protocol_reports_request_and_reply_publication_failures(
         job_parent = root / "artifact-workers"
         job_parent.mkdir()
         occupied = job_parent / "occupied"
-        pending, handled = root / "pending", root / "handled"
+        pending, handled, prior_reply = (
+            root / name for name in ("pending", "handled", "prior-reply")
+        )
         (root / "lifecycle_worker.py").write_text(
-            f"""from pathlib import Path
+            f"""import errno
+import os
 import sys
+from pathlib import Path
 from pydantic import TypeAdapter
 from flameox.workers.protocol import (
     WorkerApplication, WorkerDefinition, WorkerFailureKind, WorkerOperationId, run_typed_worker,
@@ -242,8 +260,24 @@ def handle(value, job):
     if pending.exists():
         pending.unlink()
         response = Path(sys.argv[sys.argv.index("--response") + 1])
-        blocked = response.with_suffix(".tmp") if {stage == "reply-stage"!r} else response
-        blocked.mkdir()
+        stage = {stage!r}
+        if stage == 'reply-commit':
+            response.mkdir()
+        elif stage == 'reply-exists':
+            response.write_bytes(b'earlier reply')
+        elif stage in ('reply-stage', 'reply-changed'):
+            original_sync = os.fsync
+            def interrupt_sync(descriptor):
+                if stage == 'reply-stage':
+                    raise OSError(errno.ENOSPC, 'fixture reply stage is full')
+                original_sync(descriptor)
+                if not Path({str(prior_reply)!r}).exists():
+                    current = os.fstat(descriptor)
+                    temporary, = (path for path in job.iterdir()
+                                  if os.path.samestat(path.stat(), current))
+                    temporary.rename(Path({str(prior_reply)!r}))
+                    temporary.write_bytes(b'changed worker reply')
+            os.fsync = interrupt_sync
         if {rejected!r}:
             raise ValueError("fixture decoder failure")
     return value + 1
@@ -252,27 +286,35 @@ definition = WorkerDefinition(
     WorkerOperationId.PSTATS_PARSE, "lifecycle_worker", TypeAdapter(int), TypeAdapter(int),
     "lifecycle", "test",
 )
-raise SystemExit(run_typed_worker(WorkerApplication(
+status = run_typed_worker(WorkerApplication(
     definition, handle, WorkerFailureKind.INPUT_MALFORMED, "Fixture decode failure", (ValueError,),
-)))
+))
+response = Path(sys.argv[sys.argv.index("--response") + 1])
+if {stage == "reply-exists"!r} and response.is_file() and Path({str(handled)!r}).exists():
+    Path({str(prior_reply)!r}).write_bytes(response.read_bytes())
+if {stage == "reply-parent"!r} and not response.parent.exists():
+    Path({str(prior_reply)!r}).touch()
+raise SystemExit(status)
 """
         )
         harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
         prepare = harness._prepare_request
 
-        def block_request(
+        def obstruct_publication(
             definition: WorkerDefinition[int, int], request: int, job_root: Path
         ) -> tuple[Path, Path, str]:
-            (job_root / "request.json").mkdir()
-            return prepare(definition, request, job_root)
+            if stage == "request":
+                (job_root / "request.json").mkdir()
+            request_path, response_path, request_id = prepare(definition, request, job_root)
+            return request_path, job_root / "missing" / response_path.name, request_id
 
         with pytest.MonkeyPatch.context() as fault:
             if stage == "directory":
                 occupied.mkdir()
                 (occupied / "marker").touch()
                 fault.setattr(harness, "_job_root", lambda _name: occupied)
-            elif stage == "request":
-                fault.setattr(harness, "_prepare_request", block_request)
+            elif stage in {"request", "reply-parent"}:
+                fault.setattr(harness, "_prepare_request", obstruct_publication)
             else:
                 pending.touch()
 
@@ -281,6 +323,10 @@ raise SystemExit(run_typed_worker(WorkerApplication(
             assert failure.value.code is ErrorCode.IO_FAILURE
             assert handled.exists() == stage.startswith("reply-")
             assert not pending.exists()
+            if stage == "reply-exists":
+                assert prior_reply.read_bytes() == b"earlier reply"
+            if stage in {"reply-changed", "reply-parent"}:
+                assert prior_reply.is_file()
 
         remaining = [occupied] if stage == "directory" else []
         assert list(job_parent.iterdir()) == remaining
