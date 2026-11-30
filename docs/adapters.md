@@ -78,7 +78,8 @@ verifies the complete native byte stream before returning a projection. After fi
 budget, it scans remaining bytes for nonblank input in fixed-size chunks. The native line size
 bound applies while looking for rows to project. The worker checks each encoded row against
 the projection's byte budget before writing it.
-AIPerf projection storage failures report `IO_FAILURE`.
+AIPerf verifies the streamed projection before publishing it into an absent output path.
+Projection storage failures report `IO_FAILURE`.
 
 Pstats ranks integer call counts at native precision. On recursive cProfile edges, total calls
 include every invocation and primitive calls exclude recursive re-entry. The standard-library

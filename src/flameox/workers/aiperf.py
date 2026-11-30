@@ -1,16 +1,14 @@
 from __future__ import annotations
 
-import hashlib
 import importlib.metadata
 import json
 import math
-import os
 import sys
-from contextlib import suppress
 from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, cast
 
+from flameox.atomic import atomic_write_stream
 from flameox.canonical import sha256_id, unique_json_object
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.workers.aiperf_contract import (
@@ -167,16 +165,13 @@ def _handle(request: AIPerfWorkerRequest, job_root: Path) -> AIPerfWorkerResult:
         ) from error
 
     output = job_root / "projection.jsonl"
-    temporary = output.with_suffix(".tmp")
-    digest = hashlib.sha256()
-    byte_count = 0
     row_count = 0
     try:
         with (
+            atomic_write_stream(output, replace_existing=False, create_parent=False) as writer,
             open_verified_worker_input(
                 request.source, verify_on_error=(ValueError, DomainError)
             ) as input_stream,
-            temporary.open("xb") as output_stream,
         ):
             line_index = 0
             while row_count < request.max_rows and (
@@ -191,33 +186,25 @@ def _handle(request: AIPerfWorkerRequest, job_root: Path) -> AIPerfWorkerResult:
                 json.loads(raw, object_pairs_hook=unique_json_object)
                 record = MetricRecordInfo.model_validate_json(raw)
                 encoded = _projection(record, line_index).model_dump_json().encode() + b"\n"
-                next_byte_count = byte_count + len(encoded)
-                if next_byte_count > request.max_projection_bytes:
+                if writer.byte_length + len(encoded) > request.max_projection_bytes:
                     raise DomainError(
                         ErrorCode.LIMIT_EXCEEDED, "AIPerf projection exceeds its byte budget."
                     )
-                output_stream.write(encoded)
-                digest.update(encoded)
-                byte_count = next_byte_count
+                writer.write(encoded)
                 row_count += 1
                 line_index += 1
             truncated = row_count == request.max_rows and _has_unprojected_records(input_stream)
-        os.replace(temporary, output)
     except OSError as error:
         raise DomainError(
             ErrorCode.IO_FAILURE, "Could not publish the AIPerf projection."
         ) from error
-    finally:
-        # The harness owns final job cleanup. Keep the operation's original failure.
-        with suppress(OSError):
-            temporary.unlink(missing_ok=True)
     result = AIPerfWorkerResult(
         output=WorkerOutputFile(
             role="request_projection",
-            relative_path="projection.jsonl",
+            relative_path=output.name,
             media_type="application/x-ndjson",
-            byte_length=byte_count,
-            sha256=sha256_id(digest.hexdigest()),
+            byte_length=writer.byte_length,
+            sha256=sha256_id(writer.sha256),
         ),
         row_count=row_count,
         truncated=truncated,
