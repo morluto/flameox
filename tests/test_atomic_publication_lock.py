@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 
 from flameox.atomic import (
     PublicationBusy,
+    PublicationDirectoryChanged,
     PublicationStagingChanged,
     atomic_write_bytes,
     lock_publication_directory,
@@ -127,6 +128,62 @@ def test_publication_rejects_changed_staged_payload(
         with lock_publication_directory(root) if locked else nullcontext(None) as publication:
             atomic_write_bytes(destination, intended, publication=publication)
         assert destination.read_bytes() == intended
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses native directory aliases and rename")
+@pytest.mark.parametrize("change", ["retarget", "replace-directory"])
+@settings(max_examples=5, deadline=None)
+@given(payload=st.binary(max_size=32), replaces_existing=st.booleans())
+def test_unlocked_publication_keeps_the_admitted_destination_directory(
+    change: str, payload: bytes, replaces_existing: bool
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        selected, prior, alternative = (
+            root / name for name in ("selected", "prior", "alternative")
+        )
+        if change == "retarget":
+            prior.mkdir()
+            alternative.mkdir()
+            selected.symlink_to(prior, target_is_directory=True)
+        else:
+            selected.mkdir()
+        destination = selected / "settings"
+        previous = b"prior:" + payload
+        unrelated = b"unrelated:" + payload
+        if replaces_existing:
+            destination.write_bytes(previous)
+
+        def change_parent() -> None:
+            if change == "retarget":
+                selected.unlink()
+                selected.symlink_to(alternative, target_is_directory=True)
+            else:
+                selected.rename(prior)
+                selected.mkdir()
+            if replaces_existing:
+                destination.write_bytes(unrelated)
+
+        with pytest.raises(PublicationDirectoryChanged):
+            atomic_write_bytes(
+                destination,
+                payload,
+                replace_existing=replaces_existing,
+                before_publish=change_parent,
+            )
+        original = prior / destination.name
+        if replaces_existing:
+            assert original.read_bytes() == previous
+            assert destination.read_bytes() == unrelated
+        else:
+            assert not original.exists() and not destination.exists()
+        assert not list(prior.glob(".*.tmp")) and not list(selected.glob(".*.tmp"))
+        atomic_write_bytes(destination, payload, replace_existing=replaces_existing)
+        assert destination.read_bytes() == payload
+        if replaces_existing:
+            assert original.read_bytes() == previous
+        else:
+            assert not original.exists()
 
 
 def test_windows_publication_lock_path_stays_inside_the_directory(tmp_path: Path) -> None:

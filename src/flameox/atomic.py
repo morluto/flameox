@@ -40,7 +40,7 @@ class PublicationBusy(OSError):
 
 
 class PublicationDirectoryChanged(OSError):
-    """The destination path no longer names the locked directory."""
+    """The destination path no longer names the admitted directory."""
 
 
 class PublicationStagingChanged(OSError):
@@ -56,10 +56,11 @@ class PublicationDirectory:
     path: Path
     metadata: os.stat_result
     descriptor: int | None = None
+    follow_symlinks: bool = False
 
     def require_current(self) -> None:
         try:
-            current = self.path.lstat()
+            current = self.path.stat(follow_symlinks=self.follow_symlinks)
         except (FileNotFoundError, NotADirectoryError) as error:
             raise PublicationDirectoryChanged(self.path) from error
         if not os.path.samestat(current, self.metadata):
@@ -250,13 +251,10 @@ def atomic_write_stream(
     publication: PublicationDirectory | None = None,
 ) -> Iterator[AtomicWriter]:
     """Publish the written stream after a normal exit and bounded readback."""
-    if publication is None:
-        if create_parent:
-            path.parent.mkdir(parents=True, exist_ok=True)
-    elif publication.path != path.parent:
-        raise ValueError("The publication directory must be the destination's parent")
-    directory_fd = publication.descriptor if publication is not None else None
-    with _staging_location(path, directory_fd) as (temporary_path, stage_fd):
+    with (
+        _admit_publication_directory(path.parent, publication, create_parent) as owner,
+        _staging_location(path, owner.descriptor) as (temporary_path, stage_fd),
+    ):
         flags = (
             os.O_WRONLY
             | os.O_CREAT
@@ -276,14 +274,12 @@ def atomic_write_stream(
                     yield writer
                     stream.flush()
                     os.fsync(descriptor)
-            if publication is not None:
-                publication.require_current()
+            owner.require_current()
             if before_publish is not None:
                 before_publish()
             stage.verify(writer, mode)
-            if publication is not None:
-                publication.require_current()
-            _publish_staged_file(stage, path, directory_fd, replace_existing=replace_existing)
+            owner.require_current()
+            _publish_staged_file(stage, path, owner.descriptor, replace_existing=replace_existing)
         except BaseException:
             with suppress(OSError):
                 if stage is None:
@@ -293,10 +289,35 @@ def atomic_write_stream(
                     stage.discard()
             raise
         stage.discard()
-    if directory_fd is None:
-        fsync_directory(path.parent)
-    else:
-        os.fsync(directory_fd)
+
+
+@contextmanager
+def _admit_publication_directory(
+    parent: Path, publication: PublicationDirectory | None, create_parent: bool
+) -> Iterator[PublicationDirectory]:
+    if publication is not None:
+        if publication.path != parent:
+            raise ValueError("The publication directory must be the destination's parent")
+        publication.require_current()
+        yield publication
+        if publication.descriptor is None:
+            fsync_directory(parent)
+        else:
+            os.fsync(publication.descriptor)
+        return
+
+    if create_parent:
+        parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        yield PublicationDirectory(parent, parent.stat(), follow_symlinks=True)
+        return
+
+    descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    with owned_descriptor(descriptor):
+        owner = PublicationDirectory(parent, os.fstat(descriptor), descriptor, follow_symlinks=True)
+        owner.require_current()
+        yield owner
+        os.fsync(descriptor)
 
 
 @dataclass(frozen=True, slots=True)
