@@ -50,6 +50,8 @@ traversal, remote URIs and unsupported URI bases remain rejected. If omitted, th
 artifact's analysis directory remains the default; use an explicit root for replay. Relative
 paths and file URIs accept percent escapes for literal percent signs, question marks, and number
 signs in filenames. Malformed escapes and query or fragment delimiters invalidate that candidate.
+Source files may be absent. Symlink cycles and other path-resolution failures invalidate the
+candidate or the declared root.
 Each page resolves candidate paths against the current workspace. A continuation is rejected if a
 change to the workspace changes the candidate rows, coverage, or diagnostics.
 

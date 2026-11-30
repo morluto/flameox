@@ -17,16 +17,24 @@ from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import EvidenceSource, PathSource, RequestLimits, RuntimeFailure
 
 
-@pytest.mark.parametrize("loop", [False, True])
+@pytest.mark.parametrize("path_kind", ["outside", "cycle", "dangling"])
+@pytest.mark.parametrize("fallback", [False, True])
+@settings(max_examples=4, deadline=None)
+@given(stem=st.text("abc123", min_size=1, max_size=6))
 def test_sarif_export_uses_explicit_source_root_and_preserves_containment(
-    tmp_path: Path, loop: bool
+    tmp_path_factory: pytest.TempPathFactory, path_kind: str, fallback: bool, stem: str
 ) -> None:
+    tmp_path = tmp_path_factory.mktemp("sarif-root")
     root = tmp_path / "project"
     root.mkdir()
     bad_path = tmp_path / "outside.py"
-    if loop:
-        bad_path = root / "loop.py"
-        bad_path.symlink_to("loop.py")
+    if path_kind == "cycle":
+        bad_path = root / f"cycle-{stem}.py"
+        bad_path.symlink_to(bad_path.name)
+    elif path_kind == "dangling":
+        bad_path = root / f"dangling-{stem}.py"
+        bad_path.symlink_to(tmp_path / "absent" / "outside.py")
+    missing = root / f"src-{stem}" / "work.py"
     report = tmp_path / "export.sarif"
     report.write_text(
         json.dumps(
@@ -48,7 +56,7 @@ def test_sarif_export_uses_explicit_source_root_and_preserves_containment(
                                     }
                                 ],
                             }
-                            for path in (root / "work.py", bad_path)
+                            for path in (missing, bad_path)
                         ],
                     }
                 ],
@@ -57,26 +65,29 @@ def test_sarif_export_uses_explicit_source_root_and_preserves_containment(
     )
     runtime = AnalysisRuntime(evidence_directory=tmp_path / "evidence")
     try:
-        result = runtime.analyze(
-            "inspect_performance_candidates",
-            [PathSource(path=str(report), format="sarif")],
-            {"source_root": str(root)},
-        )
-        if loop:
-            with pytest.raises(RuntimeFailure) as failure:
-                runtime.analyze(
-                    "inspect_performance_candidates",
-                    [PathSource(path=str(report))],
-                    {"source_root": str(bad_path)},
-                )
-            assert failure.value.code == "INVALID_INPUT"
+        with pytest.MonkeyPatch.context() as patch:
+            if fallback:
+                patch.setattr("flameox.paths._ALLOW_MISSING", None)
+            result = runtime.analyze(
+                "inspect_performance_candidates",
+                [PathSource(path=str(report), format="sarif")],
+                {"source_root": str(root)},
+            )
+            if path_kind == "cycle":
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(
+                        "inspect_performance_candidates",
+                        [PathSource(path=str(report))],
+                        {"source_root": str(bad_path)},
+                    )
+                assert failure.value.code == "INVALID_INPUT"
     finally:
         runtime.close()
     metrics = result["blocks"][0]["values"]
     assert metrics["normalized_count"] == 1
     assert metrics["invalid_count"] == 1
-    assert result["blocks"][1]["rows"][0]["relative_path"] == "work.py"
-    assert not (root / "work.py").exists()
+    assert result["blocks"][1]["rows"][0]["relative_path"] == missing.relative_to(root).as_posix()
+    assert not missing.exists()
 
 
 @given(
@@ -491,19 +502,19 @@ def test_sarif_refreshes_diagnostics_even_when_rows_and_counts_match(tag: int) -
         source = PathSource(path=str(artifact))
         operation = "inspect_performance_candidates"
         arguments = {"source_root": str(project)}
-        original_resolve = Path.resolve
+        original_resolve = os.path.realpath
 
-        def refuse_resolution(path: Path, strict: bool = False) -> Path:
-            if path == outside:
+        def refuse_resolution(path: str | os.PathLike[str], **kwargs: Any) -> str:
+            if Path(path) == outside:
                 raise OSError(errno.EIO, "fixture path lookup failed")
-            return original_resolve(path, strict=strict)
+            return original_resolve(path, **kwargs)
 
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
             first = runtime.analyze(operation, [source], arguments)
             assert any("outside the declared source root" in item for item in first["limitations"])
             with pytest.MonkeyPatch.context() as patch:
-                patch.setattr(Path, "resolve", refuse_resolution)
+                patch.setattr(os.path, "realpath", refuse_resolution)
                 fresh = runtime.analyze(operation, [source], arguments)
             assert fresh["blocks"] == first["blocks"]
             assert fresh["coverage"] == first["coverage"]
