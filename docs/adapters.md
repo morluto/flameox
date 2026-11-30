@@ -238,6 +238,7 @@ checks the admitted executable before launch and again before accepting query re
 On POSIX the decoder joins the broker's process group. The worker connects to the
 loopback listener opened by the decoder process family. It keeps using Perfetto's
 Python API for parsing and queries.
+On POSIX, an operating system failure to start the admitted decoder reports `EXECUTION_FAILURE`.
 Perfetto, AIPerf, and collapsed perf stacks finish checking the admitted bytes when a decoder rejects a prefix.
 A size or digest mismatch reports changed input. A decoder error on verified bytes
 reports a decode failure.
