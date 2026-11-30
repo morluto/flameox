@@ -357,7 +357,8 @@ Nsight Systems prefers `parquetdir` export. Flameox does not read or create a
 Nsight SQLite export. Memray aggregation streams bounded records or uses
 session-local in-memory DuckDB; it does not create a temporary SQLite database.
 Its worker returns only frame identities and frame measurements consumed by the
-provider. Filesystem errors while writing or verifying these tables report `IO_FAILURE`.
+provider. Table writes share the extraction byte budget. The worker verifies the staged bytes
+before publishing into an absent table path. Filesystem errors report `IO_FAILURE`.
 Scalar metrics travel in the typed worker result; native captures stay
 authoritative. Timeout and RSS enforcement remain at the worker harness boundary.
 
