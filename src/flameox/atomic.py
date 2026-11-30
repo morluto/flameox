@@ -8,7 +8,7 @@ import secrets
 import stat
 import tempfile
 from collections.abc import Buffer, Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -249,14 +249,25 @@ def atomic_write_stream(
     maximum_bytes: int | None = None,
     before_publish: Callable[[], None] | None = None,
     publication: PublicationDirectory | None = None,
+    staging_parent: Path | None = None,
 ) -> Iterator[AtomicWriter]:
     """Publish the written stream after a normal exit and bounded readback.
 
-    Check caller-owned state after readback and verify the staged file again before commit.
+    A before_publish guard validates external state and may run more than once.
+    Recheck both stage bytes and external state after the first guard returns.
+    An explicit staging parent must already exist on the destination filesystem.
     """
     with (
         _admit_publication_directory(path.parent, publication, create_parent) as owner,
-        _staging_location(path, owner.descriptor) as (temporary_path, stage_fd),
+        (
+            nullcontext(owner)
+            if staging_parent is None
+            else _admit_publication_directory(staging_parent, None, False)
+        ) as staging,
+        _staging_location(staging.path / path.name, staging.descriptor) as (
+            temporary_path,
+            stage_fd,
+        ),
     ):
         flags = (
             os.O_WRONLY
@@ -281,6 +292,12 @@ def atomic_write_stream(
             verified = stage.verify(writer, mode)
             if before_publish is not None:
                 before_publish()
+                owner.require_current()
+                # Metadata alone can miss a rewrite when filesystem timestamps are coarse.
+                verified = stage.verify(writer, mode)
+                before_publish()
+            if staging is not owner:
+                staging.require_current()
             owner.require_current()
             stage.require_unchanged(verified)
             _publish_staged_file(stage, path, owner.descriptor, replace_existing=replace_existing)
@@ -479,6 +496,7 @@ def atomic_write_bytes(
     create_parent: bool = True,
     before_publish: Callable[[], None] | None = None,
     publication: PublicationDirectory | None = None,
+    staging_parent: Path | None = None,
 ) -> None:
     with atomic_write_stream(
         path,
@@ -487,6 +505,7 @@ def atomic_write_bytes(
         create_parent=create_parent,
         before_publish=before_publish,
         publication=publication,
+        staging_parent=staging_parent,
     ) as writer:
         writer.write(payload)
 

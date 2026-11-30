@@ -6,6 +6,7 @@ import stat
 from contextlib import nullcontext, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import pytest
 from hypothesis import given, settings
@@ -130,7 +131,7 @@ def test_atomic_publication_cleans_failed_staging_acquisition(
 def test_publication_rejects_changed_staged_payload(
     locked: bool, change: str, payload: bytes, replaces_existing: bool
 ) -> None:
-    with TemporaryDirectory() as directory:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
         root = Path(directory)
         destination = root / "settings"
         previous, intended = b"previous:" + payload, b"intended:" + payload
@@ -140,9 +141,17 @@ def test_publication_rejects_changed_staged_payload(
         detached = root / "detached"
         replacement: Path | None = None
         interrupted = False
+        coarse_metadata: os.stat_result | None = None
+        native_stat = os.stat
+
+        def reported_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            current = native_stat(path, *args, **kwargs)
+            if coarse_metadata is not None and os.path.samestat(current, coarse_metadata):
+                return coarse_metadata
+            return current
 
         def interfere_after_write() -> None:
-            nonlocal interrupted, replacement
+            nonlocal interrupted, replacement, coarse_metadata
             (stage,) = (
                 entry
                 for entry in root.rglob("*")
@@ -153,9 +162,13 @@ def test_publication_rejects_changed_staged_payload(
             if change == "replace-entry":
                 stage.rename(detached)
                 replacement = stage
+            else:
+                # This file can keep the same metadata on a filesystem with coarse timestamps.
+                coarse_metadata = stage.stat()
             stage.write_bytes(changed)
             interrupted = True
 
+        patch.setattr(os, "stat", reported_stat)
         lock = lock_publication_directory(root) if locked else nullcontext(None)
         with lock as publication, pytest.raises(PublicationStagingChanged):
             atomic_write_bytes(
@@ -166,6 +179,7 @@ def test_publication_rejects_changed_staged_payload(
                 publication=publication,
             )
         assert interrupted
+        coarse_metadata = None
         if replaces_existing:
             assert destination.read_bytes() == previous
         else:
