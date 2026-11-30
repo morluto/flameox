@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
 from multiprocessing.synchronize import Event
@@ -708,6 +709,64 @@ def test_benchmark_publication_waits_for_a_paused_writer(tmp_path: Path, long_na
                 writer.join()
     names = [item["name"] for item in json.loads(output.read_bytes())["benchmarks"]]
     assert names == ["first", "second"]
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Exercises the previous POSIX lock protocol")
+def test_managed_benchmark_waits_for_the_previous_sdk_lock(tmp_path: Path) -> None:
+    import fcntl
+
+    output = tmp_path / "benchmark-samples.json"
+    record = tmp_path / ".benchmark-samples.json.lock"
+    attempted = tmp_path / "attempted"
+    program = """
+import fcntl
+import os
+import sys
+from pathlib import Path
+from flameox.benchmark_output import append_torch_benchmark_document
+from flameox.benchmark_samples import BenchmarkSeries
+
+output, record, attempted = map(Path, sys.argv[1:])
+identity = record.stat()
+native_lock = fcntl.flock
+def observe_lock(descriptor, mode):
+    if os.path.samestat(os.fstat(descriptor), identity):
+        attempted.touch()
+    return native_lock(descriptor, mode)
+fcntl.flock = observe_lock
+append_torch_benchmark_document(output, producer_version="test", benchmarks=(
+    BenchmarkSeries(name="retained", unit="ns", measurement_clock="host_monotonic",
+                    synchronization="not_required", samples=(1,)),
+))
+"""
+    with record.open("xb") as previous:
+        fcntl.flock(previous.fileno(), fcntl.LOCK_EX)
+        with subprocess.Popen(
+            [sys.executable, "-c", program, str(output), str(record), str(attempted)],
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as current:
+            try:
+                expires = time.monotonic() + 8
+                while (
+                    current.poll() is None and not attempted.exists() and time.monotonic() < expires
+                ):
+                    time.sleep(0.01)
+                assert attempted.exists(), "the current SDK did not open the previous lock"
+                assert current.poll() is None and not output.exists()
+            finally:
+                fcntl.flock(previous.fileno(), fcntl.LOCK_UN)
+                try:
+                    _, stderr = current.communicate(timeout=8)
+                except subprocess.TimeoutExpired:
+                    current.kill()
+                    current.communicate()
+                    raise
+            assert current.returncode == 0, stderr
+    assert [series["name"] for series in json.loads(output.read_bytes())["benchmarks"]] == [
+        "retained"
+    ]
 
 
 @pytest.mark.process
