@@ -845,9 +845,10 @@ class EvidenceRepository:
         self._assert_no_symlink_path(destination.parent)
         destination.parent.mkdir(parents=True, exist_ok=True)
         self._assert_no_symlink_path(destination.parent)
+        parent_identity = destination.parent.lstat()
         fsync_directory(stage, missing_ok=False)
         try:
-            rename_exclusive(stage, destination)
+            rename_exclusive(stage, destination, expected_destination_parent=parent_identity)
         except OSError as error:
             if error.errno not in {errno.EEXIST, errno.ENOTEMPTY}:
                 raise

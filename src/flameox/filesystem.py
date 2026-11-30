@@ -22,17 +22,57 @@ def resolve_directory(path: Path) -> Path:
 
 _LINUX_AT_FDCWD = -100
 _LINUX_RENAME_NOREPLACE = 1
+_DARWIN_AT_FDCWD = -2
 _DARWIN_RENAME_EXCL = 4
 
 
-def rename_exclusive(source: Path, destination: Path) -> None:
-    """Atomically rename an entry into an unoccupied destination."""
-    if os.name == "nt":
-        os.rename(source, destination)
-        return
-    if sys.platform not in {"darwin", "linux"}:
+def rename_exclusive(
+    source: Path,
+    destination: Path,
+    *,
+    expected_destination_parent: os.stat_result | None = None,
+) -> None:
+    """Atomically rename into an unoccupied destination, optionally binding its parent."""
+    if os.name != "nt" and sys.platform not in {"darwin", "linux"}:
         raise OSError(errno.ENOTSUP, "Atomic rename without replacement is unavailable")
+    with _exclusive_destination(destination, expected_destination_parent) as (target, parent_fd):
+        if os.name == "nt":
+            os.rename(source, target)
+        else:
+            _rename_posix_exclusive(source, target, parent_fd)
 
+
+@contextmanager
+def _exclusive_destination(
+    destination: Path, expected_parent: os.stat_result | None
+) -> Iterator[tuple[Path, int | None]]:
+    if expected_parent is None:
+        yield destination, None
+        return
+
+    parent = destination.parent
+
+    def require_parent(metadata: os.stat_result) -> None:
+        if not stat.S_ISDIR(metadata.st_mode) or not os.path.samestat(metadata, expected_parent):
+            raise OSError(errno.EBUSY, "The publication destination directory changed")
+
+    parent_fd = None
+    try:
+        if os.name == "nt":
+            require_parent(parent.lstat())
+        else:
+            parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            require_parent(os.fstat(parent_fd))
+        try:
+            yield (destination if parent_fd is None else Path(destination.name)), parent_fd
+        finally:
+            require_parent(parent.lstat())
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
+def _rename_posix_exclusive(source: Path, destination: Path, parent_fd: int | None) -> None:
     import ctypes
 
     before, after = os.fsencode(source), os.fsencode(destination)
@@ -41,25 +81,16 @@ def rename_exclusive(source: Path, destination: Path) -> None:
     libc = ctypes.CDLL(None, use_errno=True)
     try:
         if sys.platform == "darwin":
-            rename = libc.renamex_np
-            rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+            rename = libc.renameatx_np
+            cwd, flag = _DARWIN_AT_FDCWD, _DARWIN_RENAME_EXCL
         else:
             rename = libc.renameat2
-            rename.argtypes = [
-                ctypes.c_int,
-                ctypes.c_char_p,
-                ctypes.c_int,
-                ctypes.c_char_p,
-                ctypes.c_uint,
-            ]
+            cwd, flag = _LINUX_AT_FDCWD, _LINUX_RENAME_NOREPLACE
     except AttributeError as error:
         raise OSError(errno.ENOTSUP, "Atomic rename without replacement is unavailable") from error
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     rename.restype = ctypes.c_int
-    if sys.platform == "darwin":
-        result = rename(before, after, _DARWIN_RENAME_EXCL)
-    else:
-        result = rename(_LINUX_AT_FDCWD, before, _LINUX_AT_FDCWD, after, _LINUX_RENAME_NOREPLACE)
-    if result != 0:
+    if rename(cwd, before, cwd if parent_fd is None else parent_fd, after, flag) != 0:
         error_number = ctypes.get_errno()
         raise OSError(error_number, os.strerror(error_number), source, None, destination)
 
