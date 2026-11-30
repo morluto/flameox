@@ -167,8 +167,8 @@ contain 1–200 characters, values nest at most eight levels, and each collectio
 entries. Timestamps are integers, excluding booleans. Text must be valid Unicode encodable as UTF-8,
 including labels and object keys. Non-finite values, invalid Unicode, excessive nesting, and
 oversized records produce `DECODE_FAILURE`; they do not become successful evidence or CLI tracebacks.
-The SDK appends only to a regular observation file. It raises an I/O error for a terminal symlink,
-FIFO, or file replacement detected while opening the stream.
+The SDK and pytest recorder append only to regular files. They raise an I/O error for a terminal
+symlink, FIFO, file replacement detected while opening the stream, or incomplete event write.
 
 Support is honest rather than substitutive. A missing Trace Processor does not
 turn a Perfetto request into a JSON preview; a missing `ncu` does not become an
