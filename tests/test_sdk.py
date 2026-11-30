@@ -494,7 +494,7 @@ def test_observation_writer_and_reader_enforce_collection_bounds(
 
 @pytest.mark.process
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Requires POSIX FIFO and symlink support")
-@pytest.mark.parametrize("occupant", ["fifo", "symlink"])
+@pytest.mark.parametrize("occupant", ["fifo", "symlink", "fifo-during-open"])
 def test_observation_writer_rejects_nonregular_sinks_and_can_recover(
     tmp_path: Path, occupant: str
 ) -> None:
@@ -503,24 +503,36 @@ def test_observation_writer_rejects_nonregular_sinks_and_can_recover(
     unrelated.write_bytes(b"existing native bytes\n")
     if occupant == "fifo":
         os.mkfifo(destination)
-    else:
+    elif occupant == "symlink":
         destination.symlink_to(unrelated)
+    else:
+        destination.write_bytes(b"regular sink\n")
     script = (
+        "import os\n"
         "from pathlib import Path\n"
         "from sys import argv\n"
+        "from unittest.mock import patch\n"
         "from flameox.sdk import observe\n"
+        "destination = Path(argv[1])\n"
+        "native_open = os.open\n"
+        "def swap_before_open(path, flags, *args, **kwargs):\n"
+        "    if path == destination and argv[2] == 'fifo-during-open':\n"
+        "        destination.unlink()\n"
+        "        os.mkfifo(destination)\n"
+        "    return native_open(path, flags, *args, **kwargs)\n"
         "try:\n"
-        "    observe('rejected')\n"
+        "    with patch.object(os, 'open', swap_before_open):\n"
+        "        observe('rejected')\n"
         "except OSError:\n"
         "    pass\n"
         "else:\n"
         "    raise AssertionError('observe accepted a nonregular sink')\n"
-        "Path(argv[1]).unlink()\n"
+        "destination.unlink()\n"
         "observe('recovered', count=1)\n"
     )
 
     result = subprocess.run(
-        [sys.executable, "-c", script, str(destination)],
+        [sys.executable, "-c", script, str(destination), occupant],
         env={**os.environ, "FLAMEOX_OBSERVATIONS_PATH": str(destination)},
         capture_output=True,
         text=True,
