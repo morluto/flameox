@@ -19,8 +19,10 @@ binding, selected output ceiling,
 explicit workload timeout,
 resource observation, process-group cleanup, and descendant cleanup behavior. The target remains a
 trusted local process with the operating-system permissions of Flameox; `cwd` is context, not a
-sandbox. Executable bindings retain the filesystem's signed modification time in nanoseconds,
-including dates before the Unix epoch. Changing that time invalidates the binding.
+sandbox. Executable bindings take metadata and digest from the same open file. They verify
+that its identity and metadata still agree with the named file after hashing. Bindings retain
+the filesystem's signed modification time in nanoseconds, including dates before the Unix epoch.
+Changing that time invalidates the binding.
 
 ## Request-owned work
 
