@@ -12,7 +12,7 @@ from typing import Annotated, Literal, cast
 from pydantic import AfterValidator, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
 from flameox.canonical import finite_json_float, unique_json_object
-from flameox.filesystem import read_regular_bytes
+from flameox.filesystem import BoundedFileSystem
 from flameox.models import ContractModel
 from flameox.paths import normalized_relative_path
 from flameox.runtime_errors import DomainError, ErrorCode
@@ -27,6 +27,7 @@ class WorkerExitCode(IntEnum):
     FAILURE = 1
     REJECTED_REQUEST = 2
     RESPONSE_IO_FAILURE = 3
+    REQUEST_IO_FAILURE = 4
 
 
 class WorkerOperationId(StrEnum):
@@ -176,9 +177,16 @@ def run_typed_worker[RequestT, ResponseT](
     parser.add_argument("--response", type=Path, required=True)
     arguments = parser.parse_args()
     try:
-        raw = read_regular_bytes(arguments.request, max_bytes=_MAX_REQUEST_BYTES)
+        raw = BoundedFileSystem((arguments.request.parent,)).read_bytes(
+            arguments.request, max_bytes=_MAX_REQUEST_BYTES
+        )
+    except OSError:
+        return WorkerExitCode.REQUEST_IO_FAILURE
+    except DomainError:
+        return WorkerExitCode.REJECTED_REQUEST
+    try:
         envelope = decode_worker_envelope(raw, WorkerRequestEnvelope.model_validate_json)
-    except (OSError, ValueError, RecursionError):
+    except (ValueError, RecursionError):
         return WorkerExitCode.REJECTED_REQUEST
     if envelope.operation is not application.definition.operation:
         return WorkerExitCode.REJECTED_REQUEST

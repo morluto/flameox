@@ -304,11 +304,14 @@ def test_harness_requires_one_result_for_a_worker_request(
 
 
 @pytest.mark.process
-@pytest.mark.parametrize("stage", ["directory", "request", "reply-stage", "reply-commit"])
+@pytest.mark.parametrize(
+    "stage",
+    ["directory", "request-write", "request-open", "request-read", "reply-stage", "reply-commit"],
+)
 @settings(max_examples=3, deadline=None)
 @given(value=st.integers(1, 100), rejected=st.booleans())
 @example(value=5, rejected=True)
-def test_worker_protocol_reports_request_and_reply_publication_failures(
+def test_worker_protocol_reports_request_and_reply_io_failures(
     stage: str, value: int, rejected: bool
 ) -> None:
     with TemporaryDirectory() as directory:
@@ -319,15 +322,42 @@ def test_worker_protocol_reports_request_and_reply_publication_failures(
         pending, handled = root / "pending", root / "handled"
         (root / "lifecycle_worker.py").write_text(
             f"""from pathlib import Path
+import errno
+import os
 import sys
 from pydantic import TypeAdapter
+from flameox.filesystem import BoundedFileSystem
 from flameox.workers.protocol import (
     WorkerApplication, WorkerDefinition, WorkerFailureKind, WorkerOperationId, run_typed_worker,
 )
 
+stage = {stage!r}
+pending = Path({str(pending)!r})
+request = Path(sys.argv[sys.argv.index("--request") + 1])
+if stage == "request-open":
+    open_beneath = BoundedFileSystem._open_beneath
+
+    def open_request(parent, relative):
+        if parent / relative == request and pending.exists():
+            pending.unlink()
+            raise OSError(errno.EACCES, "fixture request open failed")
+        return open_beneath(parent, relative)
+
+    BoundedFileSystem._open_beneath = staticmethod(open_request)
+elif stage == "request-read":
+    identity = request.stat()
+    read_descriptor = os.read
+
+    def read_request(descriptor, count):
+        if os.path.samestat(os.fstat(descriptor), identity) and pending.exists():
+            pending.unlink()
+            raise OSError(errno.EIO, "fixture request read failed")
+        return read_descriptor(descriptor, count)
+
+    os.read = read_request
+
 def handle(value, job):
     Path({str(handled)!r}).touch()
-    pending = Path({str(pending)!r})
     if pending.exists():
         pending.unlink()
         response = Path(sys.argv[sys.argv.index("--response") + 1])
@@ -360,7 +390,7 @@ raise SystemExit(run_typed_worker(WorkerApplication(
                 occupied.mkdir()
                 (occupied / "marker").touch()
                 fault.setattr(harness, "_job_root", lambda _name: occupied)
-            elif stage == "request":
+            elif stage == "request-write":
                 fault.setattr(harness, "_prepare_request", block_request)
             else:
                 pending.touch()
