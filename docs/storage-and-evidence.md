@@ -140,8 +140,9 @@ Preservation and rescue retain the file count measured for each native directory
 If a directory gains enough files to exceed that count, publication reports
 `MISSING_OR_CHANGED_INPUT` before hashing its members.
 
-Artifact and evidence directories are assembled beneath the same-filesystem
-`.staging` tree. Files are flushed and fsynced, the complete staged bundle is
+Repository metadata is staged beneath the session's `.staging` directory and created
+exclusively at the repository root. Artifact and evidence directories are assembled beneath
+the same-filesystem `.staging` tree. Files are flushed and fsynced, the complete staged bundle is
 validated, then its directory is renamed into its content-addressed destination.
 The manifest therefore becomes visible only with complete data.
 Renaming our validated stage does not require hashing it again. If a concurrent publisher wins
