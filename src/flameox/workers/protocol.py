@@ -49,6 +49,8 @@ class WorkerFailureKind(StrEnum):
     INPUT_FORMAT_UNSUPPORTED = "input_format_unsupported"
     INPUT_MALFORMED = "input_malformed"
     IO_FAILURE = "io_failure"
+    REPOSITORY_IO_FAILURE = "repository_io_failure"
+    REPOSITORY_CORRUPTION = "repository_corruption"
     ROW_OR_OUTPUT_LIMIT = "row_or_output_limit"
     PROVIDER_UNAVAILABLE = "provider_unavailable"
     PROVIDER_INCOMPATIBLE = "provider_incompatible"
@@ -62,6 +64,8 @@ _FAILURE_ERROR_CODES = {
     WorkerFailureKind.INPUT_FORMAT_UNSUPPORTED: ErrorCode.UNSUPPORTED_FORMAT,
     WorkerFailureKind.INPUT_MALFORMED: ErrorCode.DECODE_FAILURE,
     WorkerFailureKind.IO_FAILURE: ErrorCode.IO_FAILURE,
+    WorkerFailureKind.REPOSITORY_IO_FAILURE: ErrorCode.REPOSITORY_IO_FAILURE,
+    WorkerFailureKind.REPOSITORY_CORRUPTION: ErrorCode.REPOSITORY_CORRUPTION,
     WorkerFailureKind.ROW_OR_OUTPUT_LIMIT: ErrorCode.LIMIT_EXCEEDED,
     WorkerFailureKind.PROVIDER_UNAVAILABLE: ErrorCode.UNAVAILABLE_CAPABILITY,
     WorkerFailureKind.PROVIDER_INCOMPATIBLE: ErrorCode.UNSUPPORTED_FORMAT,

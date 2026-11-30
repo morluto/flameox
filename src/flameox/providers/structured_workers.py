@@ -121,7 +121,7 @@ class StructuredWorkerProviders:
         maximum_rss_bytes: int,
         maximum_output_bytes: int,
     ) -> ProviderAnalysis | None:
-        path, format_name = source.path, source.format
+        format_name = source.format
         if operation in {"rank_cpu_hotspots", "inspect_cpu_callers"} and format_name == "pstats":
             metric = str(arguments.get("metric") or "self_time_seconds")
             pstats_result = self.harness.run_typed_sync(
@@ -135,9 +135,7 @@ class StructuredWorkerProviders:
                         else None
                     ),
                     direction=cast(Any, arguments.get("direction", "both")),
-                    source=WorkerInputFile(
-                        path=str(path), sha256=source.sha256, byte_length=source.size_bytes
-                    ),
+                    source=WorkerInputFile.from_native_source(source),
                     max_rows=max_rows,
                 ),
                 timeout_seconds=timeout_seconds,
@@ -181,9 +179,7 @@ class StructuredWorkerProviders:
                 V8_PROFILE_WORKER,
                 V8ProfileRequest(
                     profile_kind=profile_kind,
-                    source=WorkerInputFile(
-                        path=str(path), sha256=source.sha256, byte_length=source.size_bytes
-                    ),
+                    source=WorkerInputFile.from_native_source(source),
                     max_nodes=_V8_MAX_NODES,
                     max_samples=_V8_MAX_SAMPLES,
                     max_rows=max_rows,
@@ -219,9 +215,7 @@ class StructuredWorkerProviders:
             sanitizer_result = self.harness.run_typed_sync(
                 COMPUTE_SANITIZER_WORKER,
                 ComputeSanitizerWorkerRequest(
-                    source=WorkerInputFile(
-                        path=str(path), sha256=source.sha256, byte_length=source.size_bytes
-                    ),
+                    source=WorkerInputFile.from_native_source(source),
                     max_records=max_rows,
                     max_frames=max_rows,
                 ),

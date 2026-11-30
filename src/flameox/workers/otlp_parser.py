@@ -19,6 +19,8 @@ def read_otlp(source: OtlpWorkerInput) -> Any:
         with open_verified_worker_input(source) as stream:
             payload = stream.read()
     except DomainError as error:
+        if error.code not in {ErrorCode.MISSING_OR_CHANGED_INPUT, ErrorCode.REPOSITORY_CORRUPTION}:
+            raise
         raise DomainError(
             error.code, "The OTLP artifact changed after source admission."
         ) from error

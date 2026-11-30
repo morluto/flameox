@@ -4,6 +4,7 @@ import cProfile
 import errno
 import hashlib
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from pydantic import Field, TypeAdapter
 
 from flameox.execution import ProcessCancelledError
 from flameox.runtime import AnalysisRuntime
+from flameox.runtime_contracts import EvidenceSource, PathSource, RuntimeFailure
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.source_files import NativeSource, sha256_file
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
@@ -145,6 +147,93 @@ def test_pstats_worker_requires_unambiguous_request_members(
     else:
         assert child.returncode == 2
         assert not response.exists()
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Uses a POSIX interpreter launcher")
+@pytest.mark.parametrize(
+    ("preserved", "fault", "expected"),
+    [
+        (False, errno.EIO, "IO_FAILURE"),
+        (False, errno.ENOENT, "MISSING_OR_CHANGED_INPUT"),
+        (True, errno.EIO, "REPOSITORY_IO_FAILURE"),
+        (True, errno.ENOENT, "REPOSITORY_CORRUPTION"),
+        (True, None, "IO_FAILURE"),
+    ],
+)
+@settings(max_examples=3, deadline=None)
+@given(elements=st.integers(min_value=1, max_value=50))
+def test_pstats_worker_failure_tracks_the_file_it_could_not_access(
+    preserved: bool, fault: int | None, expected: str, elements: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        profile = root / "native.pstats"
+        profiler = cProfile.Profile()
+        profiler.runcall(sum, range(elements))
+        profiler.dump_stats(profile)
+        store = root / "store"
+        source: EvidenceSource | PathSource = PathSource(path=str(profile))
+        target = profile
+        seed = AnalysisRuntime(evidence_directory=store)
+        try:
+            baseline = seed.analyze("rank_cpu_hotspots", [source], {})
+            if preserved:
+                evidence_id = seed.preserve_evidence(baseline["analysis_id"])["evidence_id"]
+                source = EvidenceSource(kind="evidence", evidence_id=evidence_id)
+                digest = sha256(profile.read_bytes()).hexdigest()
+                target = store / "artifacts" / "sha256" / digest[:2] / digest / "payload"
+        finally:
+            seed.close()
+
+        observed = root / "worker-fault"
+        (root / "sitecustomize.py").write_text(
+            f"""from pathlib import Path
+from flameox.filesystem import BoundedFileSystem
+from flameox.workers import protocol
+
+fault = {fault!r}
+marker = Path({str(observed)!r})
+target = Path({str(target)!r})
+open_beneath = BoundedFileSystem._open_beneath
+write_response = protocol._write_typed_response
+
+def open_input(parent, relative):
+    if fault is not None and parent / relative == target and not marker.exists():
+        marker.touch()
+        raise OSError(fault, "fixture input error")
+    return open_beneath(parent, relative)
+
+def publish(path, payload):
+    if fault is None and not marker.exists():
+        marker.touch()
+        raise OSError({errno.EIO!r}, "fixture reply error")
+    return write_response(path, payload)
+
+BoundedFileSystem._open_beneath = staticmethod(open_input)
+protocol._write_typed_response = publish
+"""
+        )
+        launcher = root / "python-launcher"
+        launcher.write_text(
+            f"#!/bin/sh\nexport PYTHONPATH={shlex.quote(str(root))}\n"
+            f'exec {shlex.quote(sys.executable)} "$@"\n'
+        )
+        launcher.chmod(0o700)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(sys, "executable", str(launcher))
+            runtime = AnalysisRuntime(evidence_directory=store)
+            try:
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("rank_cpu_hotspots", [source], {})
+                assert observed.exists()
+                assert failure.value.code == expected
+                assert str(root) not in failure.value.message
+                assert target.read_bytes() == profile.read_bytes()
+                retry = runtime.analyze("rank_cpu_hotspots", [source], {})
+                assert retry["blocks"] == baseline["blocks"]
+            finally:
+                runtime.close()
 
 
 @pytest.mark.process

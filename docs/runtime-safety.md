@@ -174,6 +174,9 @@ was not modified. Filesystem failures while preparing or verifying a private
 converter input report `IO_FAILURE`.
 Each V8 profile pass verifies the length and digest of the bytes it reads. The pstats and
 Compute Sanitizer workers also verify the admitted input before returning a successful result.
+Workers that open original inputs receive the admitted file origin in their request. Their replies
+preserve `REPOSITORY_IO_FAILURE` and `REPOSITORY_CORRUPTION` for saved payloads. I/O failures
+publishing worker replies or reading them from scratch report `IO_FAILURE`.
 
 Capture performs compatibility, invocation binding, executable, aggregate scratch, and provenance
 admission before allocating request scratch or executing workload and oracle processes. These

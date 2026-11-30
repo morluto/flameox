@@ -5,7 +5,7 @@ import hashlib
 import io
 from collections.abc import Buffer, Iterator
 from contextlib import ExitStack, contextmanager
-from enum import Enum, auto
+from enum import Enum, StrEnum, auto
 from pathlib import Path
 from typing import BinaryIO, Never
 
@@ -15,13 +15,21 @@ from flameox.runtime_errors import DomainError, ErrorCode
 _MISSING_OR_CHANGED_ERRNOS = {errno.ENOENT, errno.ENOTDIR, errno.EISDIR}
 
 
-class NativeInputOrigin(Enum):
-    REQUEST = (ErrorCode.MISSING_OR_CHANGED_INPUT, ErrorCode.IO_FAILURE)
-    EVIDENCE = (ErrorCode.REPOSITORY_CORRUPTION, ErrorCode.REPOSITORY_IO_FAILURE)
+class NativeInputOrigin(StrEnum):
+    REQUEST = "request"
+    EVIDENCE = "evidence"
 
-    def __init__(self, changed_code: ErrorCode, unreadable_code: ErrorCode) -> None:
-        self.changed_code = changed_code
-        self.unreadable_code = unreadable_code
+    @property
+    def changed_code(self) -> ErrorCode:
+        if self is NativeInputOrigin.EVIDENCE:
+            return ErrorCode.REPOSITORY_CORRUPTION
+        return ErrorCode.MISSING_OR_CHANGED_INPUT
+
+    @property
+    def unreadable_code(self) -> ErrorCode:
+        if self is NativeInputOrigin.EVIDENCE:
+            return ErrorCode.REPOSITORY_IO_FAILURE
+        return ErrorCode.IO_FAILURE
 
 
 def _input_changed(subject: str, origin: NativeInputOrigin) -> DomainError:
