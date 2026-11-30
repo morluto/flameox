@@ -59,25 +59,51 @@ def request(tmp_path: Path, *arguments: str, **overrides: object) -> ExecutionRe
     return ExecutionRequest.model_validate(values)
 
 
+@pytest.mark.anyio
 @pytest.mark.skipif(os.name != "posix", reason="Uses native dangling symlinks")
 @pytest.mark.parametrize("terminal", ["owner", "destination"])
-def test_console_admission_requires_a_directory_or_a_missing_entry(
-    tmp_path: Path, terminal: str
+@pytest.mark.parametrize("obstruction", ["symlink", "file"])
+@settings(max_examples=3, deadline=None)
+@given(payload=st.binary(max_size=24))
+async def test_failed_console_admission_settles_without_launch_and_allows_a_new_request(
+    terminal: str, obstruction: str, payload: bytes
 ) -> None:
-    owner = tmp_path / "owner"
-    destination = owner / "console"
-    selected = owner if terminal == "owner" else destination
-    if terminal == "destination":
-        owner.mkdir()
-    valid = request(tmp_path, "-c", "pass", output_directory=destination, output_root=owner)
-    assert valid.output_directory == destination
-    selected.symlink_to(tmp_path / "not-created", target_is_directory=True)
-    with pytest.raises(ValueError, match="cannot be a symlink"):
-        request(tmp_path, "-c", "pass", output_directory=destination, output_root=owner)
-    selected.unlink()
-    selected.write_text("regular file")
-    with pytest.raises(ValueError, match="must be a directory"):
-        request(tmp_path, "-c", "pass", output_directory=destination, output_root=owner)
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        owner, missing = root / "owner", root / "missing"
+        destination = owner / "console"
+        selected = owner if terminal == "owner" else destination
+        if terminal == "destination":
+            owner.mkdir()
+        if obstruction == "symlink":
+            selected.symlink_to(missing, target_is_directory=True)
+        else:
+            selected.write_bytes(payload)
+        launched = root / "launched"
+        program = "from pathlib import Path; Path('launched').touch(); print('captured')"
+        execution = request(root, "-c", program, output_directory=destination, output_root=owner)
+        broker = SubprocessBroker()
+        with pytest.raises(ProcessExecutionError) as failed:
+            await broker.run(execution)
+        assert failed.value.code is ErrorCode.EXECUTION_FAILURE
+        assert failed.value.process.cancellation_cause is ProcessCancellationCause.IO_FAILURE
+        assert failed.value.process.cleanup_complete is True
+        assert failed.value.output_sink is None
+        assert not launched.exists()
+        if obstruction == "symlink":
+            assert selected.readlink() == missing
+            assert not missing.exists()
+        else:
+            assert selected.read_bytes() == payload
+
+        selected.unlink()
+        with pytest.raises(ProcessExecutionError):
+            await broker.run(execution)
+        assert not launched.exists()
+        retry = request(root, "-c", program, output_directory=destination, output_root=owner)
+        outcome = await broker.run(retry)
+        assert outcome.stdout == b"captured\n"
+        assert launched.exists()
 
 
 @pytest.mark.anyio

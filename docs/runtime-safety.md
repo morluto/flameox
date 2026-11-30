@@ -76,8 +76,9 @@ the capture records a failed attempt with an unreported return code and incomple
 If the output sink cannot open, the attempt never starts and has no console receipt. Earlier
 cases retain their native output. A failed oracle records its own launch error alongside the
 workload’s observed exit code.
-The broker rechecks the admitted output root and destination before opening console streams.
-It opens the resolved destination after this check.
+The broker reports a rejected output root or destination as an unstarted attempt. A new request
+can retry admission after the filesystem is corrected. The broker rechecks an admitted output
+root and opens the resolved destination after this check.
 Capture records the launch scope for any acquired process, including a timeout or an output
 limit failure. Unacquired attempts report broker scope.
 

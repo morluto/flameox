@@ -121,6 +121,11 @@ class _OutputPaths:
     directory: Path
 
 
+@dataclass(frozen=True, slots=True)
+class _OutputRejection:
+    reason: str
+
+
 class ExecutionRequest(ContractModel):
     argv: tuple[str, ...]
     executable_binding: ResolvedExecutable
@@ -149,7 +154,7 @@ class ExecutionRequest(ContractModel):
         description="Internal owner root containing output_directory.",
     )
     resource_policy: ResourcePolicy | None = None
-    _output_paths: _OutputPaths | None = PrivateAttr(default=None)
+    _output_paths: _OutputPaths | _OutputRejection | None = PrivateAttr(default=None)
 
     @field_validator("argv")
     @classmethod
@@ -178,7 +183,10 @@ class ExecutionRequest(ContractModel):
         if self.diagnostic_bytes is not None and self.output_directory is not None:
             raise ValueError("diagnostic_bytes cannot be combined with output_directory")
         if self.output_directory is not None:
-            self._output_paths = self._resolve_output_paths()
+            try:
+                self._output_paths = self._resolve_output_paths()
+            except OSError as error:
+                self._output_paths = _OutputRejection(str(error))
         return self
 
     def _resolve_output_paths(self) -> _OutputPaths:
@@ -190,26 +198,28 @@ class ExecutionRequest(ContractModel):
             raise ValueError(
                 "output_root must be an absolute path without NUL with output_directory"
             )
+        for name, path in (("output_root", root), ("output_directory", directory)):
+            try:
+                mode = path.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(mode):
+                raise OSError(f"{name} cannot be a symlink")
+            if not stat.S_ISDIR(mode):
+                raise OSError(f"{name} must be a directory")
         try:
-            for name, path in (("output_root", root), ("output_directory", directory)):
-                try:
-                    mode = path.lstat().st_mode
-                except FileNotFoundError:
-                    continue
-                if stat.S_ISLNK(mode):
-                    raise ValueError(f"{name} cannot be a symlink")
-                if not stat.S_ISDIR(mode):
-                    raise ValueError(f"{name} must be a directory")
             paths = _OutputPaths(
                 resolve_allowing_missing(root), resolve_allowing_missing(directory)
             )
         except (OSError, RuntimeError) as error:
-            raise ValueError("Could not resolve the request-owned output paths") from error
+            raise OSError("Could not resolve the request-owned output paths") from error
         if not paths.directory.is_relative_to(paths.root):
-            raise ValueError("output_directory must be beneath output_root")
+            raise OSError("output_directory must be beneath output_root")
         return paths
 
     def _output_sink_directory(self) -> Path:
+        if isinstance(self._output_paths, _OutputRejection):
+            raise OSError(self._output_paths.reason)
         current = self._resolve_output_paths()
         if current != self._output_paths:
             raise ValueError("The output location changed after admission")
