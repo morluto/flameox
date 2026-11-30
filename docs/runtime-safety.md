@@ -54,6 +54,9 @@ The worker harness has one synchronous session boundary; asynchronous requests
 enter it through the runtime's request-owned worker thread. Worker request preparation,
 response publication, response reads, and reads of declared worker outputs report storage errors
 as `IO_FAILURE`.
+Native source lookup, directory reads, and hashing report storage failures as `IO_FAILURE`
+during analysis and verification. Capture records these failures as `ARTIFACT_IO_FAILURE`
+on the rejected native output receipt.
 For worker-produced data files,
 the harness verifies bounded byte snapshots before exposing them to the provider. The provider
 reads those snapshots even if the original worker files change. Their combined declared bytes

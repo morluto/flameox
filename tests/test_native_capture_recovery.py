@@ -361,20 +361,21 @@ def test_rejected_native_symlink_does_not_delete_external_target(tmp_path: Path)
 
 @pytest.mark.process
 @pytest.mark.parametrize(
-    ("output_state", "lookup_error"),
+    ("output_state", "lookup_error", "after_lstat"),
     [
-        ("missing", None),
-        ("collected", None),
-        ("rejected", errno.EIO),
-        ("rejected", errno.EACCES),
-        ("rejected", errno.ESTALE),
+        ("missing", None, False),
+        ("collected", None, False),
+        ("rejected", errno.EIO, False),
+        ("rejected", errno.EACCES, False),
+        ("rejected", errno.ESTALE, False),
+        ("rejected", errno.EIO, True),
     ],
-    ids=["absent", "collected", "io", "permission", "stale"],
+    ids=["absent", "collected", "io", "permission", "stale", "io-during-hashing"],
 )
 @settings(max_examples=3, deadline=None)
 @given(label=st.text(alphabet="abc012", min_size=1, max_size=12))
 def test_capture_preserves_the_settled_native_output_state(
-    output_state: str, lookup_error: int | None, label: str
+    output_state: str, lookup_error: int | None, after_lstat: bool, label: str
 ) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory)
@@ -393,7 +394,11 @@ def test_capture_preserves_the_settled_native_output_state(
 
         def fault(probe: Callable[..., os.stat_result]) -> Callable[..., os.stat_result]:
             def lookup(path: object, *args: Any, **kwargs: Any) -> os.stat_result:
-                if output is not None and str(path) == output:
+                if (
+                    output is not None
+                    and str(path) == output
+                    and (not after_lstat or kwargs.get("follow_symlinks", True))
+                ):
                     raise OSError(lookup_error, "capture output metadata unavailable")
                 return probe(path, *args, **kwargs)
 
@@ -423,7 +428,8 @@ def test_capture_preserves_the_settled_native_output_state(
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr(runtime.broker, "run", run_and_settle)
                 patch.setattr(os, "stat", fault(os.stat))
-                patch.setattr(os, "lstat", fault(os.lstat))
+                if not after_lstat:
+                    patch.setattr(os, "lstat", fault(os.lstat))
                 result = anyio.run(capture)
             evidence = runtime.read_evidence(result["preserved"]["evidence_id"])
             execution = evidence["body"]["capture_request"]["executions"][0]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import sys
@@ -846,14 +847,81 @@ def test_unreadable_directory_members_prevent_analysis_and_preservation(tmp_path
         hidden.chmod(0)
         with pytest.raises(RuntimeFailure) as analysis_failure:
             runtime.analyze("preview_artifact", [source], {})
-        assert analysis_failure.value.code == "INVALID_INPUT"
+        assert analysis_failure.value.code == "IO_FAILURE"
         with pytest.raises(RuntimeFailure) as preservation_failure:
             runtime.preserve_evidence(readable["analysis_id"])
-        assert preservation_failure.value.code == "INVALID_INPUT"
+        assert preservation_failure.value.code == "IO_FAILURE"
         assert not list(store.rglob("*.json"))
     finally:
         hidden.chmod(0o700)
         runtime.close()
+
+
+@pytest.mark.parametrize("boundary", ["resolve", "hash", "directory", "verify", "preserve"])
+@settings(max_examples=4, deadline=None)
+@given(contents=st.binary(max_size=64), failure_errno=st.sampled_from((errno.EIO, errno.ESTALE)))
+def test_native_source_io_failures_remain_typed_at_operation_boundaries(
+    boundary: str, contents: bytes, failure_errno: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        native = root / "input"
+        if boundary == "directory":
+            native.mkdir()
+            (native / "member").write_bytes(contents)
+        else:
+            native.write_bytes(contents)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        source = PathSource(path=str(native), format="text")
+        real_resolve, real_stat, real_scandir = Path.resolve, os.stat, os.scandir
+        read_rows = runtime._read_rows
+        active = boundary in {"directory", "preserve"}
+
+        def resolve(path: Path, *args: Any, **kwargs: Any) -> Path:
+            nonlocal active
+            if path == native and boundary == "resolve":
+                raise OSError(failure_errno, "native path lookup failed")
+            result = real_resolve(path, *args, **kwargs)
+            if path == native and boundary == "hash":
+                active = True
+            return result
+
+        def lookup(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if active and boundary != "directory" and str(path) == str(native):
+                raise OSError(failure_errno, "native metadata read failed")
+            return real_stat(path, *args, **kwargs)
+
+        def scan(path: Any) -> Any:
+            if active and boundary == "directory" and str(path) == str(native):
+                raise OSError(failure_errno, "native directory read failed")
+            return real_scandir(path)
+
+        def read_then_interrupt(*args: Any, **kwargs: Any) -> Any:
+            nonlocal active
+            result = read_rows(*args, **kwargs)
+            active = True
+            return result
+
+        try:
+            if boundary == "preserve":
+                saved_handle = runtime.analyze("preview_artifact", [source], {})["analysis_id"]
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(Path, "resolve", resolve)
+                patch.setattr(os, "stat", lookup)
+                patch.setattr(os, "scandir", scan)
+                if boundary == "verify":
+                    patch.setattr(runtime, "_read_rows", read_then_interrupt)
+                with pytest.raises(RuntimeFailure) as failure:
+                    if boundary == "preserve":
+                        runtime.preserve_evidence(saved_handle)
+                    else:
+                        runtime.analyze("preview_artifact", [source], {})
+            assert failure.value.code == "IO_FAILURE"
+            assert not list((root / "store").rglob("manifest.json"))
+            readable = runtime.analyze("preview_artifact", [source], {})
+            assert runtime.preserve_evidence(readable["analysis_id"])["evidence_id"]
+        finally:
+            runtime.close()
 
 
 @pytest.mark.parametrize("disappears", [False, True], ids=["unreadable", "disappears"])
