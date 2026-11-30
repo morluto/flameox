@@ -31,10 +31,12 @@ def test_verified_read_stays_failed_after_a_native_io_error(phase: str, payload:
                     self.fail_once()
                 return super().readinto(buffer)
 
-            def read(self, size: int = -1, /) -> bytes | None:
+            def read(self, size: int | None = -1, /) -> bytes:
                 if phase == "eof":
                     self.fail_once()
-                return super().read(size)
+                result = super().read(size)
+                assert result is not None
+                return result
 
             def fail_once(self) -> None:
                 nonlocal attempted
@@ -43,7 +45,7 @@ def test_verified_read_stays_failed_after_a_native_io_error(phase: str, payload:
                     raise OSError(errno.EIO, "interrupted native read")
 
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(native_input.io, "FileIO", InterruptedFile)
+            patch.setattr(io, "FileIO", InterruptedFile)
             with (
                 pytest.raises(DomainError) as exit_error,
                 native_input.open_verified_file(
