@@ -198,47 +198,60 @@ def test_self_reporting_capture_retains_workload_exit(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    "corruption", ["role_type", "index_type", "duplicate", "digest", "kind", "analysis_index"]
+    "corruption",
+    ["role_type", "index_type", "duplicate", "digest", "kind", "analysis_index", "analysis_alias"],
 )
+@settings(max_examples=5, deadline=None)
+@given(native_bytes=st.binary(max_size=64))
 def test_source_layout_corruption_is_a_typed_repository_failure(
-    tmp_path: Path, corruption: str
+    corruption: str, native_bytes: bytes
 ) -> None:
-    bundle = tmp_path / "bundle"
-    bundle.mkdir()
-    (bundle / "member").write_text("contents")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        result = runtime.analyze("preview_artifact", [PathSource(path=str(bundle))], {})
-        ref = runtime.preserve_evidence(result["analysis_id"])
-        evidence_id = ref["evidence_id"]
-        path = tmp_path / "store" / "evidence" / "sha256" / evidence_id[:2] / evidence_id
-        manifest = json.loads((path / "manifest.json").read_text())
-        layout = manifest["body"]["source_layout"]
-        match corruption:
-            case "role_type":
-                manifest["body"]["artifacts"][0]["role"] = 1
-            case "index_type":
-                layout["sources"][0]["artifact_indices"] = [True]
-            case "duplicate":
-                layout["sources"][0]["artifact_indices"] = [0, 0]
-            case "digest":
-                layout["sources"][0]["sha256"] = "0" * 64
-            case "kind":
-                layout["sources"][0]["is_directory"] = False
-            case "analysis_index":
-                layout["analysis_sources"] = [1]
-        malformed_id = hashlib.sha256(canonical_bytes(manifest["body"])).hexdigest()
-        manifest["evidence_id"] = malformed_id
-        destination = path.parent.parent / malformed_id[:2] / malformed_id
-        destination.parent.mkdir(exist_ok=True)
-        path.rename(destination)
-        (destination / "manifest.json").write_bytes(canonical_bytes(manifest))
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.read_evidence_agent_projection(malformed_id)
-        assert failure.value.code == "REPOSITORY_CORRUPTION"
-        assert "recovery" in failure.value.details
-    finally:
-        runtime.close()
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        bundle = root / "bundle"
+        bundle.mkdir()
+        (bundle / "member").write_bytes(native_bytes)
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            same_input = PathSource(path=str(bundle))
+            result = runtime.analyze("preview_artifact", [same_input, same_input], {})
+            ref = runtime.preserve_evidence(result["analysis_id"])
+            evidence_id = ref["evidence_id"]
+            projection = runtime.read_evidence_agent_projection(evidence_id)
+            first, second = projection["analysis_sources"]
+            assert first != second
+            assert len({item["sha256"] for item in projection["logical_sources"]}) == 1
+            path = store / "evidence" / "sha256" / evidence_id[:2] / evidence_id
+            manifest = json.loads((path / "manifest.json").read_text())
+            layout = manifest["body"]["source_layout"]
+            match corruption:
+                case "role_type":
+                    manifest["body"]["artifacts"][0]["role"] = 1
+                case "index_type":
+                    layout["sources"][0]["artifact_indices"] = [True]
+                case "duplicate":
+                    layout["sources"][0]["artifact_indices"] = [0, 0]
+                case "digest":
+                    layout["sources"][0]["sha256"] = "0" * 64
+                case "kind":
+                    layout["sources"][0]["is_directory"] = False
+                case "analysis_index":
+                    layout["analysis_sources"][0] = len(layout["sources"])
+                case "analysis_alias":
+                    layout["analysis_sources"][1] = layout["analysis_sources"][0]
+            malformed_id = hashlib.sha256(canonical_bytes(manifest["body"])).hexdigest()
+            manifest["evidence_id"] = malformed_id
+            destination = path.parent.parent / malformed_id[:2] / malformed_id
+            destination.parent.mkdir(exist_ok=True)
+            path.rename(destination)
+            (destination / "manifest.json").write_bytes(canonical_bytes(manifest))
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.read_evidence_agent_projection(malformed_id)
+            assert failure.value.code == "REPOSITORY_CORRUPTION"
+            assert "recovery" in failure.value.details
+        finally:
+            runtime.close()
 
 
 @pytest.mark.integration
