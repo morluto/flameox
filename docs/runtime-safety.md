@@ -57,6 +57,8 @@ as `IO_FAILURE`.
 Native source lookup, directory reads, and hashing report storage failures as `IO_FAILURE`
 during analysis and verification. Capture records these failures as `ARTIFACT_IO_FAILURE`
 on the rejected native output receipt.
+An input that disappears during directory enumeration or before its member can be opened
+reports `MISSING_OR_CHANGED_INPUT`.
 For worker-produced data files,
 the harness verifies bounded byte snapshots before exposing them to the provider. The provider
 reads those snapshots even if the original worker files change. Their combined declared bytes

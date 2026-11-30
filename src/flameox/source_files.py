@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, BinaryIO, Never
 
-from flameox.filesystem import BoundedFileSystem
+from flameox.filesystem import BoundedFileSystem, UnavailablePath
 from flameox.native_input import open_verified_file
 from flameox.paths import normalized_relative_path
 from flameox.runtime_contracts import RuntimeFailure
@@ -128,6 +128,10 @@ def sha256_file(path: Path, *, max_bytes: int | None = None) -> tuple[str, int]:
                 if max_bytes is not None and size > max_bytes:
                     raise RuntimeFailure("LIMIT_EXCEEDED", "Input exceeds max_input_bytes")
                 digest.update(chunk)
+    except UnavailablePath as error:
+        raise RuntimeFailure(
+            "MISSING_OR_CHANGED_INPUT", "Native input is no longer available."
+        ) from error
     except DomainError as error:
         if error.code is ErrorCode.LIMIT_EXCEEDED:
             raise RuntimeFailure("LIMIT_EXCEEDED", "Input exceeds max_input_bytes") from error
@@ -190,12 +194,8 @@ def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
         raise InvalidDirectoryMember(
             "INVALID_INPUT", "Directory members must have normalized relative POSIX paths"
         ) from error
-    except (FileNotFoundError, NotADirectoryError) as error:
-        raise RuntimeFailure(
-            "INVALID_INPUT", "Could not enumerate the complete source directory"
-        ) from error
     except OSError as error:
-        raise NativeSourceIOError("Could not read the source directory.") from error
+        _raise_native_lookup_error(error, "Could not read the source directory.")
     return sorted(files, key=lambda member: PurePosixPath(member.relative_to(path).as_posix()))
 
 

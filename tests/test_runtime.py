@@ -857,16 +857,23 @@ def test_unreadable_directory_members_prevent_analysis_and_preservation(tmp_path
         runtime.close()
 
 
-@pytest.mark.parametrize("boundary", ["resolve", "hash", "directory", "verify", "preserve"])
+@pytest.mark.parametrize(
+    "boundary", ["resolve", "hash", "directory", "member", "verify", "preserve"]
+)
 @settings(max_examples=4, deadline=None)
-@given(contents=st.binary(max_size=64), failure_errno=st.sampled_from((errno.EIO, errno.ESTALE)))
-def test_native_source_io_failures_remain_typed_at_operation_boundaries(
+@given(
+    contents=st.binary(max_size=64),
+    failure_errno=st.sampled_from((errno.EIO, errno.ESTALE, errno.ENOENT, errno.ENOTDIR)),
+)
+@example(contents=b"changed", failure_errno=errno.ENOENT)
+@example(contents=b"unreadable", failure_errno=errno.EIO)
+def test_native_source_failures_remain_typed_at_operation_boundaries(
     boundary: str, contents: bytes, failure_errno: int
 ) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         native = root / "input"
-        if boundary == "directory":
+        if boundary in {"directory", "member"}:
             native.mkdir()
             (native / "member").write_bytes(contents)
         else:
@@ -874,6 +881,7 @@ def test_native_source_io_failures_remain_typed_at_operation_boundaries(
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         source = PathSource(path=str(native), format="text")
         real_resolve, real_stat, real_scandir = Path.resolve, os.stat, os.scandir
+        open_beneath = BoundedFileSystem._open_beneath
         read_rows = runtime._read_rows
         active = boundary in {"directory", "preserve"}
 
@@ -896,6 +904,11 @@ def test_native_source_io_failures_remain_typed_at_operation_boundaries(
                 raise OSError(failure_errno, "native directory read failed")
             return real_scandir(path)
 
+        def open_member(root: Path, relative: Path) -> int:
+            if boundary == "member" and root == native and relative == Path("member"):
+                raise OSError(failure_errno, "native member could not be opened")
+            return open_beneath(root, relative)
+
         def read_then_interrupt(*args: Any, **kwargs: Any) -> Any:
             nonlocal active
             result = read_rows(*args, **kwargs)
@@ -909,6 +922,7 @@ def test_native_source_io_failures_remain_typed_at_operation_boundaries(
                 patch.setattr(Path, "resolve", resolve)
                 patch.setattr(os, "stat", lookup)
                 patch.setattr(os, "scandir", scan)
+                patch.setattr(BoundedFileSystem, "_open_beneath", staticmethod(open_member))
                 if boundary == "verify":
                     patch.setattr(runtime, "_read_rows", read_then_interrupt)
                 with pytest.raises(RuntimeFailure) as failure:
@@ -916,7 +930,11 @@ def test_native_source_io_failures_remain_typed_at_operation_boundaries(
                         runtime.preserve_evidence(saved_handle)
                     else:
                         runtime.analyze("preview_artifact", [source], {})
-            assert failure.value.code == "IO_FAILURE"
+            assert failure.value.code == (
+                "MISSING_OR_CHANGED_INPUT"
+                if failure_errno in {errno.ENOENT, errno.ENOTDIR}
+                else "IO_FAILURE"
+            )
             assert not list((root / "store").rglob("manifest.json"))
             readable = runtime.analyze("preview_artifact", [source], {})
             assert runtime.preserve_evidence(readable["analysis_id"])["evidence_id"]
