@@ -407,16 +407,18 @@ class _PublicationStage:
 
 
 def _create_staging_directory(path: Path, directory_fd: int | None) -> str:
-    prefix = f".{path.name}."
-    if directory_fd is None:
-        return tempfile.mkdtemp(dir=path.parent, prefix=prefix, suffix=".tmp")
+    destination_name = path.name.casefold()
     for _ in range(tempfile.TMP_MAX):
-        name = f"{prefix}{secrets.token_hex(8)}.tmp"
+        # A stage uses 13 ASCII bytes even when the destination uses the full name limit.
+        name = f".{secrets.token_hex(4)}.tmp"
+        if name == destination_name:
+            continue
+        location = str(path.parent / name) if directory_fd is None else name
         try:
-            os.mkdir(name, 0o700, dir_fd=directory_fd)
+            os.mkdir(location, 0o700, dir_fd=directory_fd)
         except FileExistsError:
             continue
-        return name
+        return location
     raise FileExistsError("Could not allocate a private staging directory")
 
 
