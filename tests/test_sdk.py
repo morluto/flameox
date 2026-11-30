@@ -6,11 +6,12 @@ import os
 import signal
 import subprocess
 import sys
-from contextlib import ExitStack, closing
+from collections.abc import Iterator
+from contextlib import ExitStack, closing, contextmanager
 from multiprocessing.synchronize import Event
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, BinaryIO, Literal
 from unittest.mock import patch
 
 import pytest
@@ -353,10 +354,16 @@ else:
 
 
 @pytest.mark.parametrize("change", ["rewrite-output", "create-output", "replace-lock"])
+@pytest.mark.parametrize(
+    "during_verification", [False, True], ids=["before-staging", "during-verification"]
+)
 @settings(max_examples=5, deadline=None)
 @given(sample=st.integers(0, 1000))
-def test_benchmark_append_preserves_changes_made_after_reading(change: str, sample: int) -> None:
-    from flameox import benchmark_output
+def test_benchmark_append_preserves_changes_made_after_reading(
+    change: str, during_verification: bool, sample: int
+) -> None:
+    from flameox import atomic, benchmark_output
+    from flameox.filesystem import owned_binary_stream
 
     with TemporaryDirectory() as directory:
         root = Path(directory)
@@ -367,18 +374,32 @@ def test_benchmark_append_preserves_changes_made_after_reading(change: str, samp
         _append_series(str(independent), "independent", None, None)
         expected = output.read_bytes() if change == "replace-lock" else independent.read_bytes()
 
-        def alter_then_write(path: Path, document: object, **kwargs: Any) -> None:
+        def alter_output() -> None:
             if change == "replace-lock":
                 lock.rename(root / "retired.lock")
                 lock.touch()
             else:
                 output.write_bytes(expected)
+
+        def alter_then_write(path: Path, document: object, **kwargs: Any) -> None:
+            alter_output()
             atomic_write_json(path, document, **kwargs)
 
-        with (
-            patch.object(benchmark_output, "atomic_write_json", alter_then_write),
-            pytest.raises(OSError),
-        ):
+        @contextmanager
+        def change_during_readback(
+            descriptor: int, mode: Literal["rb", "wb"]
+        ) -> Iterator[BinaryIO]:
+            with owned_binary_stream(descriptor, mode) as stream:
+                if mode == "rb":
+                    alter_output()
+                yield stream
+
+        mutation = (
+            patch.object(atomic, "owned_binary_stream", change_during_readback)
+            if during_verification
+            else patch.object(benchmark_output, "atomic_write_json", alter_then_write)
+        )
+        with mutation, pytest.raises(OSError):
             _append_series(str(output), "interrupted", None, None, sample=sample)
         assert output.read_bytes() == expected
         _append_series(str(output), "retry", None, None)
