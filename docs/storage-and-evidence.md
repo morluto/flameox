@@ -125,6 +125,8 @@ An expected native output is missing when its lookup reports absence. Other look
 reject the native output bundle and preserve the available console evidence.
 Each execution records at most one missing or rejected native output. The two outcomes are
 mutually exclusive even when the execution also recorded a process failure.
+Each retained capture source identifies a recorded execution and its capture provider.
+An execution with a missing or rejected native output can still retain its console files.
 
 Format 4 requires one reference to `data/analysis.json` with media type
 `application/vnd.flameox.evidence+json;version=4`. Declared data paths are unique, and each
