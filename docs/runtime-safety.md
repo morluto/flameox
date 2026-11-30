@@ -38,6 +38,8 @@ The broker signals the root, joins any resource sample in progress, and settles
 descendants whose identities became available during that sample. In-progress work cannot be polled or
 resumed after restart. Analysis continuations require available inputs with matching identities
 and analysis arguments; they do not resume execution.
+When format detection needs file content, it uses the prefix collected in the same read as the
+admitted SHA-256.
 Post-analysis identity checks use each source’s admitted byte and member counts. Directory
 preview uses the same member bound when enumerating rows.
 

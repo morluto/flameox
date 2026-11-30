@@ -35,7 +35,7 @@ from flameox.source_files import (
     NativeSource,
     NativeSourceIOError,
     directory_files,
-    hash_path_members,
+    inventory_native_source,
 )
 
 
@@ -610,22 +610,21 @@ def resolve_capture_artifacts(
             raise RuntimeFailure(
                 "INVALID_INPUT", "Node capture directory contains unexpected output"
             )
-        digest, size, directory_members = hash_path_members(
+        inventory = inventory_native_source(
             member, max_bytes=remaining_bytes, max_files=remaining_files
         )
-        file_count = 1 if directory_members is None else len(directory_members)
-        remaining_bytes -= size
-        remaining_files -= file_count
-        if file_count:
+        remaining_bytes -= inventory.size_bytes
+        remaining_files -= inventory.file_count
+        if inventory.file_count:
             sources.append(
                 NativeSource(
                     member,
-                    digest,
-                    size,
+                    inventory.sha256,
+                    inventory.size_bytes,
                     format_name,
                     provider_id,
                     f"{role}/{member.name}" if profiles else role,
-                    directory_members=directory_members,
+                    directory_members=inventory.directory_members,
                 )
             )
     return sources

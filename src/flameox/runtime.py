@@ -135,7 +135,7 @@ from flameox.source_files import (
     NativeSourceIOError,
     copy_verified_file,
     copy_verified_source,
-    hash_path_members,
+    inventory_native_source,
     resolve_native_source,
     sha256_file,
     verify_source_identity,
@@ -594,7 +594,7 @@ class AnalysisRuntime:
             validated.text_fragment_chars if isinstance(validated, PreviewArguments) else None
         )
         if text_fragment_chars is not None and any(
-            source.format != "text" or source.path.is_dir() for source in resolved
+            source.format != "text" or source.is_directory for source in resolved
         ):
             raise RuntimeFailure(
                 "INVALID_INPUT", "text_fragment_chars requires text file sources only."
@@ -2385,27 +2385,27 @@ class AnalysisRuntime:
                 admitted.append(selection)
             else:
                 path = resolve_native_source(Path(source.path))
-                digest, size, members = hash_path_members(
+                inventory = inventory_native_source(
                     path,
                     expected_sha256=source.expected_sha256,
                     max_bytes=limits.max_input_bytes - total_size,
                     max_files=limits.max_input_files - total_files,
                 )
-                total_size += size
-                total_files += 1 if members is None else len(members)
-                if source.expected_sha256 and digest != source.expected_sha256:
+                total_size += inventory.size_bytes
+                total_files += inventory.file_count
+                if source.expected_sha256 and inventory.sha256 != source.expected_sha256:
                     raise RuntimeFailure(
                         "MISSING_OR_CHANGED_INPUT", f"SHA-256 mismatch: {source.path}"
                     )
                 admitted.append(
                     NativeSource(
                         path,
-                        digest,
-                        size,
-                        source.format or self._sniff(path, is_directory=members is not None),
+                        inventory.sha256,
+                        inventory.size_bytes,
+                        source.format or self._infer_format(path, inventory.header),
                         source.producer,
                         "input" if len(sources) == 1 else f"input-{source_index + 1:04d}",
-                        directory_members=members,
+                        directory_members=inventory.directory_members,
                     )
                 )
         # Admit the entire request before allocating any bundle. Pin every source so
@@ -2440,7 +2440,7 @@ class AnalysisRuntime:
         return result
 
     @staticmethod
-    def _sniff(path: Path, *, is_directory: bool) -> str:
+    def _infer_format(path: Path, header: bytes | None) -> str:
         if path.name.lower().endswith(".autotune.json"):
             return "triton-cache"
         known = {
@@ -2462,13 +2462,9 @@ class AnalysisRuntime:
         }
         if path.suffix.lower() in known:
             return known[path.suffix.lower()]
-        if is_directory:
+        if header is None:
             return "directory"
-        try:
-            with open_binary(path) as stream:
-                header = stream.read(16).lstrip()
-        except OSError:
-            return "unknown"
+        header = header.lstrip()
         if path.name == ".coverage" and header.startswith(b"SQLite format 3"):
             return "coverage"
         if header.startswith(b"PAR1"):
@@ -2547,7 +2543,7 @@ class AnalysisRuntime:
     ) -> tuple[NativeMember, ...] | None:
         source = selection.source
         try:
-            digest, size, members = hash_path_members(
+            inventory = inventory_native_source(
                 path,
                 max_bytes=source.size_bytes,
                 max_files=len(selection.members),
@@ -2560,11 +2556,11 @@ class AnalysisRuntime:
                 RepositoryError("REPOSITORY_CORRUPTION", "Evidence materialization is invalid.")
             ) from error
         if (
-            (digest, size) == (source.sha256, source.size_bytes)
-            and members is not None
-            and len(members) == len(selection.members)
+            (inventory.sha256, inventory.size_bytes) == (source.sha256, source.size_bytes)
+            and inventory.directory_members is not None
+            and inventory.file_count == len(selection.members)
         ):
-            return members
+            return inventory.directory_members
         return None
 
     @contextmanager
@@ -3109,17 +3105,17 @@ class AnalysisRuntime:
                 raise RuntimeFailure(
                     "EXECUTION_FAILURE", f"{exporter.value} did not create its trace export"
                 )
-            digest, size, members = hash_path_members(
+            inventory = inventory_native_source(
                 output, max_bytes=limits.max_output_bytes, max_files=MAX_SESSION_SCRATCH_FILES
             )
             converted = NativeSource(
                 output,
-                digest,
-                size,
+                inventory.sha256,
+                inventory.size_bytes,
                 "trace-export",
                 exporter.value,
                 "converted",
-                directory_members=members,
+                directory_members=inventory.directory_members,
             )
             # Fresh output is already session-owned; a second full copy can exceed
             # the file ceiling when a multi-file export fills more than half of it.
