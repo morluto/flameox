@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -20,6 +22,41 @@ from flameox.execution import ExecutionRequest, SubprocessBroker
 from flameox.runtime_errors import DomainError, ErrorCode
 
 pytestmark = [pytest.mark.integration, pytest.mark.process, pytest.mark.serial]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses a local executable script")
+@settings(max_examples=6, deadline=None)
+@given(exit_status=st.integers(0, 255), reason=st.sampled_from([errno.EIO, errno.EACCES]))
+def test_executable_binding_releases_descriptor_when_stream_creation_fails(
+    exit_status: int, reason: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        executable = Path(directory) / "tool"
+        executable.write_text(f"#!/bin/sh\nexit {exit_status}\n")
+        executable.chmod(0o700)
+        resolver = ExecutableResolver()
+        expected = resolver.require_host_tool(str(executable))
+        descriptors: list[int] = []
+
+        def reject_stream(descriptor: int, *_args: object, **_kwargs: object) -> None:
+            descriptors.append(descriptor)
+            raise OSError(reason, "Cannot wrap the executable")
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(os, "fdopen", reject_stream)
+                with pytest.raises(DomainError) as failure:
+                    resolver.require_host_tool(str(executable))
+            assert failure.value.code is ErrorCode.EXECUTION_FAILURE
+            (descriptor,) = descriptors
+            with pytest.raises(OSError) as closed:
+                os.fstat(descriptor)
+            assert closed.value.errno == errno.EBADF
+            assert resolver.require_host_tool(str(executable)) == expected
+        finally:
+            for descriptor in descriptors:
+                with suppress(OSError):
+                    os.close(descriptor)
 
 
 @pytest.mark.anyio
