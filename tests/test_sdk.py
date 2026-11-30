@@ -29,6 +29,8 @@ def _append_series(
     name: str,
     paused: Event | None,
     release: Event | None,
+    *,
+    sample: int = 1,
 ) -> None:
     from flameox import benchmark_output
     from flameox.benchmark_samples import BenchmarkSeries
@@ -39,7 +41,11 @@ def _append_series(
             assert release.wait(timeout=30)
         atomic_write_json(path, payload, **kwargs)
 
-    with patch.object(benchmark_output, "atomic_write_json", pause_before_replacement):
+    with ExitStack() as controls:
+        if paused is not None and release is not None:
+            controls.enter_context(
+                patch.object(benchmark_output, "atomic_write_json", pause_before_replacement)
+            )
         benchmark_output.append_torch_benchmark_document(
             Path(output),
             producer_version="test",
@@ -49,7 +55,7 @@ def _append_series(
                     unit="ns",
                     measurement_clock="host_monotonic",
                     synchronization="not_required",
-                    samples=(1,),
+                    samples=(sample,),
                 ),
             ),
         )
@@ -259,7 +265,6 @@ def test_invalid_benchmark_configuration_fails_before_the_workload(raw: str) -> 
         assert not output.exists()
 
 
-@pytest.mark.requires_torch
 @pytest.mark.skipif(os.name != "posix", reason="Uses native directory aliases and rename")
 @pytest.mark.parametrize("change", ["retarget", "replace-directory"])
 @settings(max_examples=3, deadline=None)
@@ -268,10 +273,9 @@ def test_invalid_benchmark_configuration_fails_before_the_workload(raw: str) -> 
 def test_benchmark_publication_stays_with_the_directory_locked_before_reading(
     change: str, tag: int
 ) -> None:
-    pytest.importorskip("torch")
-    from flameox import benchmark_output, sdk
+    from flameox import benchmark_output
 
-    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as env:
+    with TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         primary, alternate, selected, displaced = (
             root / name for name in ("primary", "alternate", "selected", "displaced")
@@ -284,18 +288,11 @@ def test_benchmark_publication_stays_with_the_directory_locked_before_reading(
         else:
             selected = primary
             original_root = displaced
-        env.setenv(
-            "FLAMEOX_TORCH_BENCHMARK_CONFIG",
-            '{"min_run_time_seconds":0.01,"num_threads":1,"max_samples":2}',
-        )
         name = "samples.json"
-        env.setenv("FLAMEOX_BENCHMARK_OUTPUT", str(primary / name))
-        sdk.torch_benchmark(f"baseline-{tag}", lambda: tag)
-        env.setenv("FLAMEOX_BENCHMARK_OUTPUT", str(alternate / name))
-        sdk.torch_benchmark(f"other-{tag}", lambda: tag)
+        _append_series(str(primary / name), f"baseline-{tag}", None, None)
+        _append_series(str(alternate / name), f"other-{tag}", None, None)
         baseline = (primary / name).read_bytes()
         unrelated = (alternate / name).read_bytes()
-        env.setenv("FLAMEOX_BENCHMARK_OUTPUT", str(selected / name))
 
         def switch_parent(path: Path, payload: object, **kwargs: Any) -> None:
             if change == "retarget":
@@ -310,11 +307,11 @@ def test_benchmark_publication_stays_with_the_directory_locked_before_reading(
             patch.object(benchmark_output, "atomic_write_json", switch_parent),
             pytest.raises(OSError),
         ):
-            sdk.torch_benchmark(f"new-{tag}", lambda: tag)
+            _append_series(str(selected / name), f"new-{tag}", None, None)
         assert (original_root / name).read_bytes() == baseline
         assert (selected / name).read_bytes() == unrelated
 
-        sdk.torch_benchmark(f"retry-{tag}", lambda: tag)
+        _append_series(str(selected / name), f"retry-{tag}", None, None)
         result = json.loads((selected / name).read_bytes())
         assert [series["name"] for series in result["benchmarks"]] == [
             f"other-{tag}",
@@ -360,7 +357,6 @@ else:
 @given(sample=st.integers(0, 1000))
 def test_benchmark_append_preserves_changes_made_after_reading(change: str, sample: int) -> None:
     from flameox import benchmark_output
-    from flameox.benchmark_samples import BenchmarkSeries
 
     with TemporaryDirectory() as directory:
         root = Path(directory)
@@ -383,19 +379,7 @@ def test_benchmark_append_preserves_changes_made_after_reading(change: str, samp
             patch.object(benchmark_output, "atomic_write_json", alter_then_write),
             pytest.raises(OSError),
         ):
-            benchmark_output.append_torch_benchmark_document(
-                output,
-                producer_version="test",
-                benchmarks=(
-                    BenchmarkSeries(
-                        name="interrupted",
-                        unit="ns",
-                        measurement_clock="host_monotonic",
-                        synchronization="not_required",
-                        samples=(sample,),
-                    ),
-                ),
-            )
+            _append_series(str(output), "interrupted", None, None, sample=sample)
         assert output.read_bytes() == expected
         _append_series(str(output), "retry", None, None)
         names = [series["name"] for series in json.loads(output.read_bytes())["benchmarks"]]
