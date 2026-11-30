@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -24,6 +25,51 @@ from flameox.setup import (
     plan_client_setup,
     read_client_installations,
 )
+
+
+@pytest.mark.parametrize("stage", ["preferred", "directory"])
+@settings(max_examples=5, deadline=None)
+@given(tag=st.integers(1, 1_000), fault=st.sampled_from([errno.EIO, errno.EACCES]))
+def test_setup_keeps_lookup_errors_distinct_from_an_absent_opencode_config(
+    stage: str, tag: int, fault: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as environment:
+        root = Path(directory).resolve()
+        selected = root / f"config-{tag}"
+        selected.mkdir()
+        preferred = selected / "opencode.jsonc"
+        fallback = selected / "opencode.json"
+        preferred.write_text('{ "preferred": true }\n')
+        fallback.write_text('{ "older": true }\n')
+        environment.setenv("OPENCODE_CONFIG_DIR", str(selected))
+        target = preferred if stage == "preferred" else selected
+
+        def interrupt(original: Callable[..., os.stat_result]) -> Callable[..., os.stat_result]:
+            def stat(path: object, *args: Any, **kwargs: Any) -> os.stat_result:
+                if (
+                    isinstance(path, (str, bytes, os.PathLike))
+                    and Path(os.fsdecode(path)) == target
+                ):
+                    raise OSError(fault, "fixture configuration lookup failed", str(target))
+                return original(path, *args, **kwargs)
+
+            return stat
+
+        clients = [SetupClient.OPENCODE]
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(os, "lstat", interrupt(os.lstat))
+            if stage == "preferred":
+                patch.setattr(os, "stat", interrupt(os.stat))
+            with pytest.raises(SetupFailure, match="Could not inspect OpenCode configuration"):
+                plan_client_setup(clients, [], home=root)
+
+        (plan,) = plan_client_setup(clients, [], home=root)
+        assert plan.path == preferred
+        assert preferred.read_text() == '{ "preferred": true }\n'
+        assert fallback.read_text() == '{ "older": true }\n'
+        preferred.unlink()
+        (plan,) = plan_client_setup(clients, [], home=root)
+        assert plan.path == fallback
 
 
 @pytest.mark.process

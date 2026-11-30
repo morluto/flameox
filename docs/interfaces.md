@@ -425,6 +425,8 @@ Setup, detection, and update follow nonempty `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, 
 overrides. OpenCode follows `OPENCODE_CONFIG_DIR`, then `OPENCODE_CONFIG`, then the global directory
 under `XDG_CONFIG_HOME` (default `~/.config`). Within a selected directory, an existing
 `opencode.jsonc` wins over `opencode.json`; the global directory also admits `config.json`.
+An OpenCode lookup failure stops selection. The next candidate is considered when the earlier
+entry is absent.
 Setup and update bind the selected file and its resolved parent when planning. Publication
 reports a conflict if client precedence or the resolved parent changes by the final check.
 Relative override paths are relative to the setup/update working directory. Parent traversal follows
