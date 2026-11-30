@@ -5,6 +5,7 @@ import errno
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -455,6 +456,45 @@ def test_repository_rejects_invalid_json_metadata(
         assert metadata.read_bytes() == native
     finally:
         runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.e2e
+@pytest.mark.skipif(os.name != "posix", reason="FIFOs require POSIX")
+@pytest.mark.parametrize("filename", ["repository.json", "manifest.json", "artifact.json"])
+@settings(max_examples=5, deadline=None)
+@example(content="aé中")
+@given(content=st.text(alphabet="abc123é中", min_size=1, max_size=24))
+def test_repository_rejects_fifo_metadata_without_blocking(filename: str, content: str) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / "input.txt"
+        source.write_text(content + "\n", encoding="utf-8")
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            result = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+            evidence_id = runtime.preserve_evidence(result["analysis_id"])["evidence_id"]
+        finally:
+            runtime.close()
+        metadata = next(store.rglob(filename))
+        original = metadata.read_bytes()
+        metadata.unlink()
+        os.mkfifo(metadata)
+
+        cli = Path(sys.executable).with_name("flameox")
+        command = [str(cli), "evidence", "show", evidence_id]
+        env = {**os.environ, "FLAMEOX_DATA_DIR": str(store)}
+        rejected = subprocess.run(command, env=env, capture_output=True, timeout=15, check=False)
+        assert rejected.returncode == 1, rejected.stderr
+        assert json.loads(rejected.stderr)["code"] == "REPOSITORY_CORRUPTION"
+        assert stat.S_ISFIFO(metadata.lstat().st_mode)
+
+        metadata.unlink()
+        metadata.write_bytes(original)
+        restored = subprocess.run(command, env=env, capture_output=True, timeout=15, check=False)
+        assert restored.returncode == 0, restored.stderr
+        assert json.loads(restored.stdout)["evidence_id"] == evidence_id
 
 
 @pytest.mark.parametrize(
