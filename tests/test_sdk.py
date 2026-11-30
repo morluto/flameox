@@ -355,12 +355,12 @@ else:
 
 @pytest.mark.parametrize("change", ["rewrite-output", "create-output", "replace-lock"])
 @pytest.mark.parametrize(
-    "during_verification", [False, True], ids=["before-staging", "during-verification"]
+    "readback", [0, 1, 2], ids=["before-staging", "first-readback", "final-readback"]
 )
 @settings(max_examples=5, deadline=None)
 @given(sample=st.integers(0, 1000))
 def test_benchmark_append_preserves_changes_made_after_reading(
-    change: str, during_verification: bool, sample: int
+    change: str, readback: int, sample: int
 ) -> None:
     from flameox import atomic, benchmark_output
     from flameox.filesystem import owned_binary_stream
@@ -385,18 +385,23 @@ def test_benchmark_append_preserves_changes_made_after_reading(
             alter_output()
             atomic_write_json(path, document, **kwargs)
 
+        reads = 0
+
         @contextmanager
         def change_during_readback(
             descriptor: int, mode: Literal["rb", "wb"]
         ) -> Iterator[BinaryIO]:
+            nonlocal reads
             with owned_binary_stream(descriptor, mode) as stream:
                 if mode == "rb":
-                    alter_output()
+                    reads += 1
+                    if reads == readback:
+                        alter_output()
                 yield stream
 
         mutation = (
             patch.object(atomic, "owned_binary_stream", change_during_readback)
-            if during_verification
+            if readback
             else patch.object(benchmark_output, "atomic_write_json", alter_then_write)
         )
         with mutation, pytest.raises(OSError):

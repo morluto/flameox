@@ -282,6 +282,7 @@ def atomic_write_stream(
             verified = stage.verify(writer, mode)
             if before_publish is not None:
                 before_publish()
+                owner.require_current()
                 # Metadata alone can miss a rewrite when filesystem timestamps are coarse.
                 verified = stage.verify(writer, mode)
                 before_publish()
