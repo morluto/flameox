@@ -53,7 +53,7 @@ class AnalysisPosition:
         if self.projection_digest is not None and self.projection_digest != digest:
             raise RuntimeFailure(
                 "MISSING_OR_CHANGED_INPUT",
-                "The native converter returned a different projection for this continuation.",
+                "The decoder returned a different projection for this continuation.",
                 remediation=("Start a new analysis at the first page.",),
             )
 
@@ -87,9 +87,13 @@ def analysis_position(
             raise ValueError
         offset = page_offset(payload["offset"])
         if bind_projection:
-            digest = payload["projection_digest"]
+            digest = payload.get("projection_digest")
             if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
-                raise ValueError
+                raise RuntimeFailure(
+                    "INVALID_INPUT",
+                    "This continuation is missing a valid decoder projection digest.",
+                    remediation=("Start a new analysis at the first page.",),
+                )
             return AnalysisPosition(offset, digest)
         return AnalysisPosition(offset)
     except (ValueError, TypeError, KeyError, RecursionError) as exc:

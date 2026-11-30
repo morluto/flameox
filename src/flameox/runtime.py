@@ -700,8 +700,11 @@ class AnalysisRuntime:
                 "projection_implementation": {**implementation, "candidate_population": population},
             }
         default_offset = validated.offset if isinstance(validated, PreviewArguments) else 0
+        bind_projection = (
+            native_decoder is not None or perfetto_reader is not None or nsight_reader is not None
+        )
         position = analysis_position(
-            continuation, identity, default_offset, bind_projection=native_decoder is not None
+            continuation, identity, default_offset, bind_projection=bind_projection
         )
         offset = position.offset
         analysis_request = {**identity, "offset": offset}
@@ -787,7 +790,7 @@ class AnalysisRuntime:
             observed = provider_analysis.rows_observed
             next_offset = offset + len(rows)
             continuation_available = next_offset < len(provider_rows)
-            if native_decoder is not None and (continuation_available or continuation is not None):
+            if bind_projection and (continuation_available or continuation is not None):
                 projection_digest = hashlib.sha256(_projection_bytes(provider_analysis)).hexdigest()
                 position.verify_projection(projection_digest)
             if continuation is not None and offset >= len(provider_rows):

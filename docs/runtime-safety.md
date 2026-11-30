@@ -164,7 +164,9 @@ Failed analyses use the same bounded handle cache as successful analyses.
 Provider projections have a separate least-recently-used cache bounded by entry count and serialized
 bytes. Continuation pages reuse the same immutable bounded projection, while every request still
 binds the projection to the Flameox implementation and any external decoder executable digest, and
-resolves and hashes its sources before and after analysis. Cached perf, xctrace, and Nsight
+resolves and hashes its sources before and after analysis. A continuation for a native converter,
+Nsight Compute, or Perfetto verifies the bounded projection after a cache miss or restart.
+Cached perf, xctrace, and Nsight
 conversions are reused only when the decoder’s timeout, RSS, and output ceilings match.
 Page size changes can reuse the conversion. Fresh converter output is
 admitted and read in place, then retained as the cached output, so a multi-file export that
