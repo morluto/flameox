@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import cProfile
+import errno
 import json
 import marshal
 import os
@@ -16,12 +17,68 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from flameox.filesystem import BoundedFileSystem
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     CaptureTarget,
     PathSource,
     RuntimeFailure,
 )
+
+
+@settings(max_examples=5, deadline=None)
+@given(samples=st.integers(1, 32), fault=st.sampled_from((errno.EIO, errno.EACCES, errno.ENOENT)))
+@example(samples=1, fault=errno.EIO)
+def test_speedscope_decoder_preserves_read_failure_after_admission(
+    samples: int, fault: int
+) -> None:
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        profile = root / "native.json"
+        profile.write_text(
+            json.dumps(
+                {
+                    "shared": {"frames": [{"name": "work"}]},
+                    "profiles": [
+                        {
+                            "type": "sampled",
+                            "unit": "seconds",
+                            "samples": [[0]] * samples,
+                            "weights": [1] * samples,
+                        }
+                    ],
+                }
+            )
+        )
+        source = PathSource(path=str(profile), format="py-spy")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        native_open = BoundedFileSystem._open_beneath
+        opened = 0
+
+        def interrupt_decode(parent: Path, relative: Path) -> int:
+            nonlocal opened
+            if parent / relative == profile:
+                opened += 1
+                if opened == 2:
+                    raise OSError(fault, "decoder descriptor unavailable")
+            return native_open(parent, relative)
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(BoundedFileSystem, "_open_beneath", staticmethod(interrupt_decode))
+                with pytest.raises(RuntimeFailure) as error:
+                    runtime.analyze("rank_cpu_hotspots", [source], {})
+            assert error.value.code == (
+                "MISSING_OR_CHANGED_INPUT" if fault == errno.ENOENT else "IO_FAILURE"
+            )
+            assert not list((root / "store").glob("*"))
+            result = runtime.analyze("rank_cpu_hotspots", [source], {})
+            assert result["blocks"][1]["rows"][0]["function"] == "work"
+            assert result["blocks"][0]["values"]["sample_count"] == samples
+        finally:
+            runtime.close()
 
 
 def test_pstats_profile_is_bounded_deterministic_cpu_evidence(tmp_path: Path) -> None:

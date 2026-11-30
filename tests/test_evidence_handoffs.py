@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ from hypothesis import strategies as st
 from mcp import Client
 
 from flameox.canonical import canonical_bytes
+from flameox.filesystem import BoundedFileSystem
 from flameox.mcp.server import FlameoxServer
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
@@ -26,6 +28,48 @@ from flameox.runtime_contracts import (
     RequestLimits,
     RuntimeFailure,
 )
+
+
+@settings(max_examples=5, deadline=None)
+@given(payload=st.binary(max_size=32), fault=st.sampled_from((errno.EIO, errno.EACCES)))
+def test_late_authoritative_member_read_error_preserves_the_replay_handle(
+    payload: bytes, fault: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        bundle = root / "bundle"
+        bundle.mkdir()
+        (bundle / "member").write_bytes(payload)
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            analysis = runtime.analyze("preview_artifact", [PathSource(path=str(bundle))], {})
+            evidence_id = runtime.preserve_evidence(analysis["analysis_id"])["evidence_id"]
+            reference = EvidenceSource(kind="evidence", evidence_id=evidence_id)
+            digest = hashlib.sha256(payload).hexdigest()
+            authoritative = store / "artifacts" / "sha256" / digest[:2] / digest / "payload"
+            native_open = BoundedFileSystem._open_beneath
+            opened = 0
+
+            def interrupt_copy(parent: Path, relative: Path) -> int:
+                nonlocal opened
+                if parent / relative == authoritative:
+                    opened += 1
+                    if opened == 2:
+                        raise OSError(fault, "preserved member became unreadable")
+                return native_open(parent, relative)
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(BoundedFileSystem, "_open_beneath", staticmethod(interrupt_copy))
+                with pytest.raises(RuntimeFailure) as error:
+                    runtime.analyze("preview_artifact", [reference], {})
+            assert error.value.code == "REPOSITORY_IO_FAILURE"
+            assert authoritative.read_bytes() == payload
+            assert not any((runtime.scratch / "evidence-sources").iterdir())
+            replay = runtime.analyze("preview_artifact", [reference], {})
+            assert replay["blocks"] == analysis["blocks"]
+        finally:
+            runtime.close()
 
 
 @settings(max_examples=8, deadline=None)

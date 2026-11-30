@@ -21,6 +21,10 @@ def _input_changed(subject: str) -> DomainError:
     )
 
 
+def _input_unreadable(subject: str) -> DomainError:
+    return DomainError(ErrorCode.IO_FAILURE, f"Could not read the admitted {subject}.")
+
+
 def _is_missing_or_changed_io(error: OSError) -> bool:
     """Return True when the path disappeared or changed type after admission."""
     if isinstance(error, (FileNotFoundError, NotADirectoryError, IsADirectoryError)):
@@ -32,6 +36,7 @@ class _InputState(Enum):
     READING = auto()
     VERIFIED = auto()
     REJECTED = auto()
+    UNREADABLE = auto()
 
 
 class _VerifyingRawInput(io.RawIOBase):
@@ -53,6 +58,8 @@ class _VerifyingRawInput(io.RawIOBase):
                 return 0
             if self._state is _InputState.REJECTED:
                 raise _input_changed(self._subject)
+            if self._state is _InputState.UNREADABLE:
+                raise _input_unreadable(self._subject)
             try:
                 if self._remaining == 0:
                     if self._file.read(1) or self._digest.hexdigest() != self._expected_sha256:
@@ -64,7 +71,8 @@ class _VerifyingRawInput(io.RawIOBase):
             except OSError as error:
                 if _is_missing_or_changed_io(error):
                     self._reject(error)
-                raise
+                self._state = _InputState.UNREADABLE
+                raise _input_unreadable(self._subject) from error
             if not count:
                 self._reject()
             self._digest.update(destination[:count])
@@ -103,7 +111,7 @@ def open_verified_file(
         except OSError as error:
             if _is_missing_or_changed_io(error):
                 raise _input_changed(subject) from error
-            raise
+            raise _input_unreadable(subject) from error
         with io.BufferedReader(_VerifyingRawInput(file, size_bytes, sha256, subject)) as stream:
             try:
                 yield stream

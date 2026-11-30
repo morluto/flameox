@@ -19,7 +19,7 @@ import pytest
         ("scratch_files", ["unsat"]),
         ("capture_output_lookup", ["sat", "unsat", "unsat", "unsat"]),
         ("native_output_receipt", ["sat", "unsat", "unsat", "unsat"]),
-        ("native_input", ["unsat"] * 4),
+        ("native_input", ["unsat"] * 4 + ["sat", "unsat", "unsat"]),
         ("native_source_lookup", ["sat", "unsat", "unsat", "unsat"]),
         ("native_source_inventory", ["sat", "unsat", "unsat", "unsat"]),
         ("converter_inventory_bound", ["sat", "unsat", "unsat"]),

@@ -145,7 +145,7 @@ class NvbenchProvider:
                 primary.read_verified(source.path),
                 object_pairs_hook=unique_json_object,
             )
-        except (OSError, ValueError, RecursionError) as error:
+        except (ValueError, RecursionError) as error:
             raise ProviderFailure("DECODE_FAILURE", "NVBench JSON is invalid") from error
         root = _object(document, "NVBench document")
         meta = _object(root.get("meta", {}), "NVBench metadata")
