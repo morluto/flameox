@@ -18,6 +18,7 @@ from hypothesis import strategies as st
 
 from flameox.execution import ExecutionOutcome, ExecutionRequest
 from flameox.filesystem import BoundedFileSystem
+from flameox.repository import EvidenceRepository
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     CaptureTarget,
@@ -27,6 +28,7 @@ from flameox.runtime_contracts import (
     RequestLimits,
     RuntimeFailure,
 )
+from flameox.source_files import NativeSource
 
 
 def test_capture_rejects_declared_provider_capability_mismatch_before_execution(
@@ -858,7 +860,7 @@ def test_unreadable_directory_members_prevent_analysis_and_preservation(tmp_path
 
 
 @pytest.mark.parametrize(
-    "boundary", ["resolve", "hash", "directory", "member", "verify", "preserve"]
+    "boundary", ["resolve", "hash", "directory", "member", "verify", "preserve", "publish"]
 )
 @settings(max_examples=4, deadline=None)
 @given(
@@ -882,6 +884,7 @@ def test_native_source_failures_remain_typed_at_operation_boundaries(
         source = PathSource(path=str(native), format="text")
         real_resolve, real_stat, real_scandir = Path.resolve, os.stat, os.scandir
         open_beneath = BoundedFileSystem._open_beneath
+        publish_artifact = EvidenceRepository._publish_artifact
         read_rows = runtime._read_rows
         active = boundary in {"directory", "preserve"}
 
@@ -909,6 +912,14 @@ def test_native_source_failures_remain_typed_at_operation_boundaries(
                 raise OSError(failure_errno, "native member could not be opened")
             return open_beneath(root, relative)
 
+        def publish_after_lookup(
+            repository: EvidenceRepository, artifact: NativeSource
+        ) -> dict[str, Any]:
+            nonlocal active
+            if boundary == "publish" and artifact.path == native:
+                active = True
+            return publish_artifact(repository, artifact)
+
         def read_then_interrupt(*args: Any, **kwargs: Any) -> Any:
             nonlocal active
             result = read_rows(*args, **kwargs)
@@ -916,17 +927,18 @@ def test_native_source_failures_remain_typed_at_operation_boundaries(
             return result
 
         try:
-            if boundary == "preserve":
+            if boundary in {"preserve", "publish"}:
                 saved_handle = runtime.analyze("preview_artifact", [source], {})["analysis_id"]
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr(Path, "resolve", resolve)
                 patch.setattr(os, "stat", lookup)
                 patch.setattr(os, "scandir", scan)
                 patch.setattr(BoundedFileSystem, "_open_beneath", staticmethod(open_member))
+                patch.setattr(EvidenceRepository, "_publish_artifact", publish_after_lookup)
                 if boundary == "verify":
                     patch.setattr(runtime, "_read_rows", read_then_interrupt)
                 with pytest.raises(RuntimeFailure) as failure:
-                    if boundary == "preserve":
+                    if boundary in {"preserve", "publish"}:
                         runtime.preserve_evidence(saved_handle)
                     else:
                         runtime.analyze("preview_artifact", [source], {})
