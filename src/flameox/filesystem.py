@@ -4,6 +4,7 @@ import errno
 import io
 import os
 import stat
+import sys
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -17,6 +18,50 @@ def resolve_directory(path: Path) -> Path:
     if not stat.S_ISDIR(path.stat().st_mode):
         raise NotADirectoryError(errno.ENOTDIR, "Path must be a directory.")
     return path.resolve(strict=True)
+
+
+_LINUX_AT_FDCWD = -100
+_LINUX_RENAME_NOREPLACE = 1
+_DARWIN_RENAME_EXCL = 4
+
+
+def rename_exclusive(source: Path, destination: Path) -> None:
+    """Atomically rename an entry into an unoccupied destination."""
+    if os.name == "nt":
+        os.rename(source, destination)
+        return
+    if sys.platform not in {"darwin", "linux"}:
+        raise OSError(errno.ENOTSUP, "Atomic rename without replacement is unavailable")
+
+    import ctypes
+
+    before, after = os.fsencode(source), os.fsencode(destination)
+    if b"\0" in before or b"\0" in after:
+        raise ValueError("embedded null byte")
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        if sys.platform == "darwin":
+            rename = libc.renamex_np
+            rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        else:
+            rename = libc.renameat2
+            rename.argtypes = [
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_uint,
+            ]
+    except AttributeError as error:
+        raise OSError(errno.ENOTSUP, "Atomic rename without replacement is unavailable") from error
+    rename.restype = ctypes.c_int
+    if sys.platform == "darwin":
+        result = rename(before, after, _DARWIN_RENAME_EXCL)
+    else:
+        result = rename(_LINUX_AT_FDCWD, before, _LINUX_AT_FDCWD, after, _LINUX_RENAME_NOREPLACE)
+    if result != 0:
+        error_number = ctypes.get_errno()
+        raise OSError(error_number, os.strerror(error_number), source, None, destination)
 
 
 class BoundedFileSystem:
