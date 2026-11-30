@@ -57,7 +57,7 @@ from flameox.execution import (
     SubprocessBroker,
 )
 from flameox.experiments import experiment_blocks
-from flameox.filesystem import open_binary, resolve_directory
+from flameox.filesystem import open_binary, rename_exclusive, resolve_directory
 from flameox.pagination import analysis_continuation, analysis_offset
 from flameox.paths import default_data_directory
 from flameox.process_models import ProcessResult, process_exit_code
@@ -2170,7 +2170,12 @@ class AnalysisRuntime:
                     "The original rescued analysis episode is no longer available.",
                     remediation=_EXPIRED_ANALYSIS_REMEDIATION,
                 )
-            stage.rename(selected)
+            try:
+                rename_exclusive(stage, selected)
+            except FileExistsError as error:
+                raise RuntimeFailure(
+                    "INVALID_INPUT", "Rescue destination must be a new path that does not exist"
+                ) from error
             fsync_directory(selected.parent)
             alternate = EvidenceRepository(selected, f"{self.session_id}-rescue")
             return self._verified_rescue(alternate, rescued.evidence_id)
@@ -2531,7 +2536,7 @@ class AnalysisRuntime:
                 raise RuntimeFailure(
                     "IO_FAILURE", "Scratch cannot represent the preserved directory layout."
                 )
-            stage.rename(destination)
+            rename_exclusive(stage, destination)
             return members
 
     def _matching_bundle_members(
