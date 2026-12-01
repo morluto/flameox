@@ -220,47 +220,6 @@ def test_source_revalidation_does_not_read_bytes_beyond_admission(
         runtime.close()
 
 
-def test_directory_preview_rejects_members_added_after_admission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    source = tmp_path / "bundle"
-    source.mkdir()
-    (source / "original").write_bytes(b"")
-    rows: list[dict[str, Any]] = []
-
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    preview_rows = runtime._preview_rows
-
-    @contextmanager
-    def grows_before_preview(
-        admitted: NativeSource, *, text_fragment_chars: int | None
-    ) -> Iterator[Iterator[dict[str, Any]]]:
-        (admitted.path / "new").write_bytes(b"")
-        with preview_rows(admitted, text_fragment_chars=text_fragment_chars) as items:
-
-            def recorded() -> Iterator[dict[str, Any]]:
-                for row in items:
-                    rows.append(row)
-                    yield row
-
-            yield recorded()
-
-    monkeypatch.setattr(runtime, "_preview_rows", grows_before_preview)
-    try:
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(
-                "preview_artifact",
-                [PathSource(path=str(source), format="text")],
-                {},
-                limits=RequestLimits(max_input_files=1),
-            )
-        assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
-        # Preview emits the admitted inventory; revalidation rejects the extra member.
-        assert rows == [{"path": "original", "size_bytes": 0}]
-    finally:
-        runtime.close()
-
-
 def test_interrupted_evidence_publication_never_exposes_partial_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -30,7 +30,8 @@ from flameox.runtime_contracts import (
 
 @settings(max_examples=8, deadline=None)
 @given(payload=st.binary(max_size=128))
-def test_directory_preview_projects_the_admitted_inventory(payload: bytes) -> None:
+@pytest.mark.parametrize("restore", [False, True], ids=["changed", "restored"])
+def test_directory_preview_projects_the_admitted_inventory(restore: bool, payload: bytes) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory)
         bundle = root / "bundle"
@@ -39,26 +40,34 @@ def test_directory_preview_projects_the_admitted_inventory(payload: bytes) -> No
         member.write_bytes(payload)
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         read_rows = runtime._read_rows
+        projected: list[dict[str, Any]] = []
 
         def preview_during_revision(*args: Any, **kwargs: Any) -> Any:
             member.write_bytes(payload + b"x")
             extra.touch()
             try:
-                return read_rows(*args, **kwargs)
+                rows, observed, complete = read_rows(*args, **kwargs)
+                projected.extend(rows)
+                return rows, observed, complete
             finally:
-                member.write_bytes(payload)
-                extra.unlink()
+                if restore:
+                    member.write_bytes(payload)
+                    extra.unlink()
 
         try:
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr(runtime, "_read_rows", preview_during_revision)
-                result = runtime.analyze("preview_artifact", [PathSource(path=str(bundle))], {})
-            assert result["blocks"][1]["rows"] == [
-                {
-                    "path": member.name,
-                    "size_bytes": len(payload),
-                    "input_sha256": result["inputs"][0]["sha256"],
-                }
+                sources = [PathSource(path=str(bundle))]
+                limits = RequestLimits(max_input_files=1)
+                if not restore:
+                    with pytest.raises(RuntimeFailure) as failure:
+                        runtime.analyze("preview_artifact", sources, {}, limits=limits)
+                    assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+                else:
+                    result = runtime.analyze("preview_artifact", sources, {}, limits=limits)
+                    assert projected[0]["input_sha256"] == result["inputs"][0]["sha256"]
+            assert [(row["path"], row["size_bytes"]) for row in projected] == [
+                (member.name, len(payload))
             ]
         finally:
             runtime.close()
