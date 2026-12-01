@@ -21,6 +21,7 @@ import pytest
         ("native_input", ["unsat"] * 4),
         ("converter_inventory_bound", ["sat", "unsat", "unsat"]),
         ("trace_window", ["unsat"] * 2),
+        ("analysis_source_mapping", ["sat", "unsat", "unsat"]),
         ("int96_range", ["unsat"]),
         ("allocation_aliases", ["unsat"] * 2),
         ("perfetto_duration", ["unsat"] * 2),
