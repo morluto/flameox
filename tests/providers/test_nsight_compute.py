@@ -4,6 +4,7 @@ import errno
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import ModuleType
 from typing import Any
 
 import anyio
@@ -11,9 +12,106 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from flameox.filesystem import BoundedFileSystem
+from flameox.providers.contracts import ProviderFailure
+from flameox.providers.nsight_compute import NsightComputeProvider
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import CaptureTarget, EvidenceSource, PathSource, RuntimeFailure
 from flameox.source_files import copy_verified_file
+from flameox.workers import nsight_compute as worker
+from flameox.workers.nsight_compute_contract import NSIGHT_COMPUTE_WORKER
+from flameox.workers.protocol import (
+    TYPED_WORKER_RESPONSE,
+    WORKER_NATIVE_INPUT,
+    WorkerFailed,
+    WorkerRequestEnvelope,
+    WorkerSucceeded,
+    worker_failure_error_code,
+)
+
+
+@pytest.mark.parametrize("stage", ["revalidate", "worker"])
+@pytest.mark.parametrize(
+    ("fault", "expected"),
+    [
+        (errno.EIO, "IO_FAILURE"),
+        (errno.EACCES, "IO_FAILURE"),
+        (errno.ENOENT, "MISSING_OR_CHANGED_INPUT"),
+    ],
+)
+@settings(max_examples=4, deadline=None)
+@given(version=st.integers(min_value=1, max_value=100))
+def test_admitted_nsight_reader_distinguishes_io_from_change(
+    stage: str, fault: int, expected: str, version: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        interface = root / "ncu_report.py"
+        interface.write_text(
+            "class Report:\n"
+            f"    def get_version(self): return {str(version)!r}\n"
+            "    def num_ranges(self): return 0\n"
+            "def load_report(path): return Report()\n"
+        )
+        patch.setattr("flameox.providers.nsight_compute.find_report_interface", lambda _: interface)
+        reader = NsightComputeProvider.bind_reader()
+        request = root / "request.json"
+        response = root / "response.json"
+        (root / f"{WORKER_NATIVE_INPUT}.ncu-rep").write_bytes(b"report")
+        request.write_text(
+            WorkerRequestEnvelope(
+                request_id="1" * 32,
+                operation=NSIGHT_COMPUTE_WORKER.operation,
+                implementation=NSIGHT_COMPUTE_WORKER.implementation,
+                payload={
+                    "interface_path": str(reader.interface_path),
+                    "interface_sha256": reader.interface_sha256,
+                    "interface_size": reader.interface_size,
+                    "max_ranges": 1,
+                    "max_actions": 1,
+                    "max_metrics": 1,
+                    "max_observations": 1,
+                },
+            ).model_dump_json()
+        )
+        patch.setattr(
+            sys, "argv", ["worker", "--request", str(request), "--response", str(response)]
+        )
+        patch.setattr(sys, "path", list(sys.path))
+        patch.setitem(sys.modules, "ncu_report", ModuleType("fixture"))
+        native_open = BoundedFileSystem._open_beneath
+
+        def fail_reader(parent: Path, relative: Path) -> int:
+            if parent / relative == interface:
+                raise OSError(fault, "fixture reader error", str(interface))
+            return native_open(parent, relative)
+
+        first_reply = None
+        with pytest.MonkeyPatch.context() as failed_read:
+            failed_read.setattr(BoundedFileSystem, "_open_beneath", staticmethod(fail_reader))
+            if stage == "revalidate":
+                with pytest.raises(ProviderFailure) as failure:
+                    NsightComputeProvider.revalidate_reader(reader)
+                assert failure.value.code == expected
+                assert str(root) not in failure.value.message
+            else:
+                assert worker.main() == 1
+                first_reply = response.read_bytes()
+                envelope = TYPED_WORKER_RESPONSE.validate_json(first_reply)
+                assert isinstance(envelope, WorkerFailed)
+                assert worker_failure_error_code(envelope.failure.kind).value == expected
+                assert str(root) not in envelope.failure.message
+        assert NsightComputeProvider.revalidate_reader(reader) == reader
+        retry = root / "retry-response"
+        patch.setattr(sys, "argv", ["worker", "--request", str(request), "--response", str(retry)])
+        assert worker.main() == 0
+        if first_reply is not None:
+            assert response.read_bytes() == first_reply
+        result = TYPED_WORKER_RESPONSE.validate_json(retry.read_bytes())
+        assert isinstance(result, WorkerSucceeded)
+        assert NSIGHT_COMPUTE_WORKER.response.validate_python(result.payload).report_version == str(
+            version
+        )
 
 
 def test_capture_rejects_missing_vendor_interface_before_execution(

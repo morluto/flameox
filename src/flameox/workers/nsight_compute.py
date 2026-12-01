@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import math
 import sys
@@ -11,7 +10,7 @@ from typing import Any, cast
 
 from pydantic import JsonValue
 
-from flameox.filesystem import read_regular_bytes
+from flameox.native_input import open_verified_file
 from flameox.nsight_compute import (
     NsightComputeFocusMetric,
     NsightComputeProviderRuleFact,
@@ -20,7 +19,9 @@ from flameox.nsight_compute import (
     NsightComputeSpeedupEstimation,
     NsightComputeSpeedupMeaning,
 )
+from flameox.runtime_contracts import RuntimeFailure
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.source_files import resolve_native_source
 from flameox.workers.nsight_compute_contract import (
     NSIGHT_COMPRESSED_REPORT_SUFFIX,
     NSIGHT_COMPUTE_WORKER,
@@ -551,17 +552,19 @@ def _provider_rule_section_identifier(
 
 def _load_report_reader(path: Path, sha256: str, size: int) -> Any:
     try:
-        source = read_regular_bytes(path.resolve(strict=True), max_bytes=size)
-    except (OSError, RuntimeError) as error:
+        canonical = resolve_native_source(path.absolute())
+    except RuntimeFailure as error:
         raise DomainError(
-            ErrorCode.MISSING_OR_CHANGED_INPUT,
-            "The admitted Nsight Compute reader disappeared or changed.",
+            ErrorCode(error.code), "Could not resolve the admitted Nsight Compute reader."
         ) from error
-    if hashlib.sha256(source).hexdigest() != sha256:
-        raise DomainError(
-            ErrorCode.MISSING_OR_CHANGED_INPUT,
-            "The admitted Nsight Compute reader disappeared or changed.",
-        )
+    with open_verified_file(
+        canonical,
+        root=canonical.parent,
+        size_bytes=size,
+        sha256=sha256,
+        subject="Nsight Compute reader",
+    ) as stream:
+        source = stream.read()
     spec = importlib.util.spec_from_file_location("ncu_report", path)
     if spec is None:
         raise ValueError("The admitted Nsight Compute reader is not a Python source module")
