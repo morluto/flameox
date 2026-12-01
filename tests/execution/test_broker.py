@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import signal
+import subprocess
 import sys
-from collections.abc import Callable
+import threading
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -14,19 +18,27 @@ from typing import Any
 import anyio
 import psutil
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.command_binding import ExecutableResolver
 from flameox.execution import (
     ExecutionRequest,
     ProcessCancelledError,
+    ProcessDiscoverySource,
     ProcessExecutionError,
+    ProcessObservation,
+    ProcessSnapshotPhase,
     ResourcePolicy,
     SubprocessBroker,
 )
-from flameox.process_models import ExitedProcessTermination, ProcessCancellationCause
+from flameox.process_models import (
+    ExitedProcessTermination,
+    ProcessCancellationCause,
+    UnreportedProcessTermination,
+)
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.scratch_usage import TreeScanFailure, bounded_tree_size
 from tests.support.processes import process_is_alive, wait_for_pid_file
 
 pytestmark = [pytest.mark.integration, pytest.mark.process, pytest.mark.serial]
@@ -46,6 +58,81 @@ def request(tmp_path: Path, *arguments: str, **overrides: object) -> ExecutionRe
     }
     values.update(overrides)
     return ExecutionRequest.model_validate(values)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure_stage", ["stderr-conflict", "descriptor-wrap", "replaced-stdout"])
+@settings(max_examples=4, deadline=None)
+@given(existing=st.binary(min_size=1, max_size=32))
+async def test_failed_console_acquisition_leaves_room_for_retry(
+    failure_stage: str, existing: bytes
+) -> None:
+    if failure_stage == "replaced-stdout" and os.name != "posix":
+        pytest.skip("Replacing an open file requires POSIX semantics")
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        output = root / "console"
+        output.mkdir()
+        stdout = output / "stdout"
+        stderr = output / "stderr"
+        launched = root / "launched"
+        execution = request(
+            root,
+            "-c",
+            "from pathlib import Path; Path('launched').touch(); print('fresh output')",
+            output_directory=output,
+            output_root=root,
+        )
+        if failure_stage == "stderr-conflict":
+            stderr.write_bytes(existing)
+        wrap_descriptor = os.fdopen
+        failed_descriptors: list[int] = []
+
+        def refuse_stderr(descriptor: int, *args: Any, **kwargs: Any) -> Any:
+            if stderr.exists() and os.path.samestat(os.fstat(descriptor), stderr.stat()):
+                failed_descriptors.append(descriptor)
+                if failure_stage == "replaced-stdout":
+                    stdout.rename(output / "retired-stdout")
+                    stdout.write_bytes(existing)
+                raise OSError(errno.EIO, "fixture cannot wrap stderr")
+            return wrap_descriptor(descriptor, *args, **kwargs)
+
+        broker = SubprocessBroker()
+        with pytest.MonkeyPatch.context() as patch:
+            if failure_stage != "stderr-conflict":
+                patch.setattr(os, "fdopen", refuse_stderr)
+            with pytest.raises(ProcessExecutionError) as failure:
+                await broker.run(execution)
+
+        try:
+            assert failure.value.code is ErrorCode.EXECUTION_FAILURE
+            assert failure.value.process.cancellation_cause is ProcessCancellationCause.IO_FAILURE
+            assert failure.value.output_sink is None
+            assert not launched.exists()
+            if failure_stage == "replaced-stdout":
+                assert stdout.read_bytes() == existing
+                stdout.unlink()
+            else:
+                assert not stdout.exists()
+            if failure_stage == "stderr-conflict":
+                assert stderr.read_bytes() == existing
+                stderr.unlink()
+            else:
+                assert not stderr.exists()
+                (descriptor,) = failed_descriptors
+                with pytest.raises(OSError) as closed:
+                    os.fstat(descriptor)
+                assert closed.value.errno == errno.EBADF
+        finally:
+            for descriptor in failed_descriptors:
+                with suppress(OSError):
+                    os.close(descriptor)
+
+        retry = await broker.run(execution)
+        assert launched.exists()
+        assert retry.stdout == b"fresh output\n"
+        assert retry.output_sink is not None and retry.output_sink.stdout_complete
+        assert (output / "stdout").read_bytes() == b"fresh output\n"
 
 
 @pytest.mark.anyio
@@ -191,6 +278,8 @@ async def test_output_limit_settles_cleanup_and_interrupts_a_slow_resource_obser
             process: asyncio.subprocess.Process,
             request: ExecutionRequest,
             tracked_descendants: dict[int, float | None],
+            *,
+            finish_sampling: Callable[[], Awaitable[None]],
         ) -> bool:
             task = asyncio.current_task()
             assert task is not None
@@ -198,8 +287,12 @@ async def test_output_limit_settles_cleanup_and_interrupts_a_slow_resource_obser
             if len(cleanup_tasks) > 1:
                 competing_cleanup.set()
                 await release_cleanup.wait()
-                return await super()._terminate(process, request, tracked_descendants)
-            complete = await super()._terminate(process, request, tracked_descendants)
+                return await super()._terminate(
+                    process, request, tracked_descendants, finish_sampling=finish_sampling
+                )
+            complete = await super()._terminate(
+                process, request, tracked_descendants, finish_sampling=finish_sampling
+            )
             # A reaped root wakes the exit observer. Keep this teardown open while
             # checking whether another teardown has been started for the same child.
             with anyio.move_on_after(0.25):
@@ -389,191 +482,605 @@ async def test_timeout_and_output_budget_terminate_process(tmp_path: Path) -> No
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("child_rss", ["readable", "permission_denied", "process_exited"])
+@settings(max_examples=4, deadline=None)
+@given(output_bytes=st.integers(1, 8192))
 async def test_resource_policy_records_descendant_rss_disk_floor_and_root_growth(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child_rss: str
+    child_rss: str, output_bytes: int
 ) -> None:
-    output = tmp_path / "output"
-    output.mkdir()
-    root_pid: int | None = None
-    sampled = tmp_path / "sampled"
-    reads = 0
-    memory_info = psutil.Process.memory_info
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        tmp_path = Path(directory).resolve()
+        output = tmp_path / "output"
+        output.mkdir()
+        root_pid: int | None = None
+        sampled = tmp_path / "sampled"
+        reads = 0
+        memory_info = psutil.Process.memory_info
 
-    async def started(pid: int) -> None:
-        nonlocal root_pid
-        root_pid = pid
+        async def started(pid: int) -> None:
+            nonlocal root_pid
+            root_pid = pid
 
-    def read_rss(process: psutil.Process) -> Any:
-        nonlocal reads
-        if process.pid != root_pid:
-            reads += 1
-            if reads >= 2:
-                sampled.touch()
-            if child_rss == "permission_denied":
-                raise psutil.AccessDenied(process.pid)
-            if child_rss == "process_exited":
-                raise psutil.NoSuchProcess(process.pid)
-        return memory_info(process)
+        def read_rss(process: psutil.Process) -> Any:
+            nonlocal reads
+            if process.pid != root_pid:
+                reads += 1
+                if reads >= 2:
+                    sampled.touch()
+                if child_rss == "permission_denied":
+                    raise psutil.AccessDenied(process.pid)
+                if child_rss == "process_exited":
+                    raise psutil.NoSuchProcess(process.pid)
+            return memory_info(process)
 
-    monkeypatch.setattr(psutil.Process, "memory_info", read_rss)
-    child = (
-        "from pathlib import Path; import time; value = bytearray(4000000)\n"
-        "while not Path('sampled').exists(): time.sleep(0.01)"
-    )
-    code = (
-        "import pathlib, subprocess, sys; "
-        "pathlib.Path(sys.argv[1]).write_bytes(b'x' * 4096); "
-        "subprocess.run([sys.executable, '-c', sys.argv[2]], check=True)"
-    )
-    outcome = await SubprocessBroker().run(
-        request(
-            tmp_path,
-            "-c",
-            code,
-            str(output / "build.bin"),
-            child,
-            resource_policy=ResourcePolicy(
-                filesystem_path=tmp_path,
-                writable_roots=(output,),
-                minimum_free_bytes=0,
-                sampling_interval_ms=25,
-            ),
-        ),
-        on_started=started,
-    )
-
-    resources = outcome.process.resources
-    assert resources is not None
-    assert resources.minimum_free_bytes is not None
-    assert resources.peak_rss_bytes is not None
-    assert resources.peak_rss_bytes > 0
-    assert ("peak_rss_bytes" in resources.unavailable_metrics) == (child_rss == "permission_denied")
-    assert resources.peak_rss_backend == "psutil_recursive_polling"
-    assert resources.writable_root_growth_bytes[str(output)] == 4096
-    assert resources.policy_termination is None
-    assert outcome.process.peak_rss_bytes == resources.peak_rss_bytes
-    assert any(item.snapshot_phase == "post_root_exit" for item in outcome.process_observations)
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("deny_enumeration", [False, True])
-async def test_resource_policy_terminates_process_tree_above_memory_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deny_enumeration: bool
-) -> None:
-    if deny_enumeration:
-
-        def denied(process: psutil.Process, *, recursive: bool) -> list[psutil.Process]:
-            raise psutil.AccessDenied(process.pid)
-
-        monkeypatch.setattr(psutil.Process, "children", denied)
-    with pytest.raises(DomainError) as error:
-        await SubprocessBroker().run(
-            request(
-                tmp_path,
-                "-c",
-                "import time; value = bytearray(20_000_000); time.sleep(10)",
-                resource_policy=ResourcePolicy(
-                    filesystem_path=tmp_path,
-                    writable_roots=(tmp_path,),
-                    minimum_free_bytes=0,
-                    maximum_rss_bytes=1_000_000,
-                    sampling_interval_ms=25,
-                ),
-            )
+        patch.setattr(psutil.Process, "memory_info", read_rss)
+        child = (
+            "from pathlib import Path; import time; value = bytearray(4000000)\n"
+            "while not Path('sampled').exists(): time.sleep(0.01)"
         )
-
-    assert error.value.code is ErrorCode.LIMIT_EXCEEDED
-    process = error.value.details["process"]
-    assert process["cancellation_cause"] == "memory_limit_exceeded"
-    assert process["resources"]["policy_termination"] == "memory_limit_exceeded"
-    assert process["peak_rss_bytes"] == process["resources"]["peak_rss_bytes"] > 1_000_000
-    assert ("peak_rss_bytes" in process["resources"]["unavailable_metrics"]) == deny_enumeration
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("file_sizes", "cause"),
-    [([1_000_000], "writable_limit_exceeded"), ([0, 0], "writable_file_limit_exceeded")],
-)
-@pytest.mark.parametrize("keep_alive", [True, False])
-async def test_writable_policy_reports_the_limit_it_observed(
-    tmp_path: Path,
-    file_sizes: list[int],
-    cause: str,
-    keep_alive: bool,
-) -> None:
-    output = tmp_path / "bounded-output"
-    output.mkdir()
-    code = (
-        "from pathlib import Path; import sys; "
-        "[(Path(sys.argv[1])/str(i)).write_bytes(bytes(int(n))) "
-        "for i,n in enumerate(sys.argv[2:])]"
-    )
-
-    if keep_alive:
-        code += "; import time; time.sleep(30)"
-
-    with pytest.raises(ProcessExecutionError) as error:
-        await SubprocessBroker().run(
+        code = (
+            "import pathlib, subprocess, sys; "
+            f"pathlib.Path(sys.argv[1]).write_bytes(b'x' * {output_bytes}); "
+            "subprocess.run([sys.executable, '-c', sys.argv[2]], check=True)"
+        )
+        outcome = await SubprocessBroker().run(
             request(
                 tmp_path,
                 "-c",
                 code,
-                str(output),
-                *map(str, file_sizes),
+                str(output / "build.bin"),
+                child,
                 resource_policy=ResourcePolicy(
                     filesystem_path=tmp_path,
                     writable_roots=(output,),
                     minimum_free_bytes=0,
-                    max_observed_files=1,
-                    maximum_writable_growth_bytes=1024,
                     sampling_interval_ms=25,
                 ),
-            )
+            ),
+            on_started=started,
         )
 
-    assert error.value.process.cleanup_complete
-    assert error.value.code is ErrorCode.LIMIT_EXCEEDED
-    process = error.value.details["process"]
-    assert process["cancellation_cause"] == cause
-    assert process["resources"]["policy_termination"] == cause
-    resources = process["resources"]
-    if len(file_sizes) > 1:
-        assert resources["observed_file_limit"] == 1
-        assert resources["triggering_writable_growth_bytes"] is None
-    else:
-        assert resources["triggering_writable_growth_bytes"] == sum(file_sizes)
+        resources = outcome.process.resources
+        assert resources is not None
+        assert resources.minimum_free_bytes is not None
+        assert resources.peak_rss_bytes is not None
+        assert resources.peak_rss_bytes > 0
+        assert ("peak_rss_bytes" in resources.unavailable_metrics) == (
+            child_rss == "permission_denied"
+        )
+        assert resources.peak_rss_backend == "psutil_recursive_polling"
+        assert resources.writable_root_growth_bytes[str(output)] == output_bytes
+        assert resources.policy_termination is None
+        assert outcome.process.peak_rss_bytes == resources.peak_rss_bytes
+        assert any(item.snapshot_phase == "post_root_exit" for item in outcome.process_observations)
 
 
-def test_unreadable_writable_root_has_no_observed_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.anyio
+@pytest.mark.parametrize("deny_enumeration", [False, True])
+@settings(max_examples=5, deadline=None)
+@given(budget=st.integers(2_000_000, 32_000_000))
+async def test_memory_budget_uses_readable_rss_when_enumeration_fails(
+    deny_enumeration: bool, budget: int
 ) -> None:
-    root = tmp_path / "output"
-    root.mkdir()
-    walk = Path.walk
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        if deny_enumeration:
 
-    def denied(path: Path, **kwargs: Any) -> Any:
-        if path == root:
-            raise PermissionError("test directory unavailable")
-        return walk(path, **kwargs)
+            def denied(process: psutil.Process, *, recursive: bool) -> list[psutil.Process]:
+                raise psutil.AccessDenied(process.pid)
 
-    monkeypatch.setattr(Path, "walk", denied)
-    with pytest.raises(ProcessExecutionError) as failure:
-        SubprocessBroker().run_sync(
-            request(
-                tmp_path,
-                "-c",
-                "pass",
-                resource_policy=ResourcePolicy(
-                    filesystem_path=tmp_path,
-                    writable_roots=(root,),
-                    maximum_writable_growth_bytes=1024,
-                    minimum_free_bytes=0,
-                ),
+            patch.setattr(psutil.Process, "children", denied)
+
+        program = f"""
+import time
+value = bytearray({budget + 4_000_000})
+for index in range(0, len(value), 4096):
+    value[index] = 1
+time.sleep(10)
+"""
+        with pytest.raises(ProcessExecutionError) as error:
+            await SubprocessBroker().run(
+                request(
+                    root,
+                    "-c",
+                    program,
+                    resource_policy=ResourcePolicy(
+                        filesystem_path=root,
+                        minimum_free_bytes=0,
+                        maximum_rss_bytes=budget,
+                        sampling_interval_ms=25,
+                    ),
+                )
             )
+
+    assert error.value.code is ErrorCode.LIMIT_EXCEEDED
+    process = error.value.process
+    assert process.cancellation_cause is ProcessCancellationCause.MEMORY_LIMIT_EXCEEDED
+    resources = process.resources
+    assert resources is not None
+    assert resources.policy_termination is ProcessCancellationCause.MEMORY_LIMIT_EXCEEDED
+    assert resources.peak_rss_bytes is not None
+    assert process.peak_rss_bytes == resources.peak_rss_bytes > budget
+    assert ("peak_rss_bytes" in resources.unavailable_metrics) == deny_enumeration
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("by_file_count", [False, True], ids=["byte-limit", "file-limit"])
+@pytest.mark.parametrize("keep_alive", [True, False])
+@settings(max_examples=5, deadline=None)
+@given(file_limit=st.integers(1, 5), byte_limit=st.integers(32, 4096), excess=st.integers(1, 128))
+async def test_writable_policy_reports_the_limit_it_observed(
+    by_file_count: bool, keep_alive: bool, file_limit: int, byte_limit: int, excess: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        output = root / "bounded-output"
+        output.mkdir()
+        code = """
+from pathlib import Path
+import sys, time
+output = Path(sys.argv[1])
+for index, length in enumerate(sys.argv[3:]):
+    ready = output.parent / 'pending'
+    ready.write_bytes(bytes(int(length)))
+    ready.replace(output / str(index))
+if sys.argv[2] == 'stay':
+    time.sleep(30)
+"""
+        extra_bytes = byte_limit + excess
+        file_sizes = (
+            [0] * (file_limit + 1) if by_file_count else [0] * (file_limit - 1) + [extra_bytes]
         )
-    assert failure.value.code is ErrorCode.EXECUTION_FAILURE
-    assert failure.value.process.cancellation_cause == "writable_scan_unavailable"
+        with pytest.raises(ProcessExecutionError) as error:
+            await SubprocessBroker().run(
+                request(
+                    root,
+                    "-c",
+                    code,
+                    str(output),
+                    "stay" if keep_alive else "exit",
+                    *map(str, file_sizes),
+                    resource_policy=ResourcePolicy(
+                        filesystem_path=root,
+                        writable_roots=(output,),
+                        minimum_free_bytes=0,
+                        max_observed_files=file_limit,
+                        maximum_writable_growth_bytes=byte_limit,
+                        sampling_interval_ms=25,
+                    ),
+                )
+            )
+
+    process = error.value.process
+    assert process.cleanup_complete
+    assert error.value.code is ErrorCode.LIMIT_EXCEEDED
+    cause = (
+        ProcessCancellationCause.WRITABLE_FILE_LIMIT_EXCEEDED
+        if by_file_count
+        else ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED
+    )
+    assert process.cancellation_cause is cause
+    resources = process.resources
+    assert resources is not None
+    assert resources.policy_termination is cause
+    if by_file_count:
+        assert resources.observed_file_limit == file_limit
+        assert resources.triggering_writable_growth_bytes is None
+    else:
+        assert resources.triggering_writable_growth_bytes == extra_bytes
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("file_ceiling", [False, True], ids=["read-failure", "file-limit"])
+@pytest.mark.parametrize("enforce_growth", [False, True], ids=["collect-only", "enforce"])
+@settings(max_examples=4, deadline=None)
+@given(file_limit=st.integers(1, 8))
+async def test_writable_baseline_controls_process_admission(
+    file_ceiling: bool, enforce_growth: bool, file_limit: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        base = Path(directory).resolve()
+        root = base / "writable"
+        root.mkdir()
+        console = base / "console"
+        scandir = os.scandir
+        identity = root.stat()
+        processes: list[int] = []
+
+        def denied(path: Any = ".") -> Any:
+            matches = (
+                os.path.samestat(os.fstat(path), identity)
+                if isinstance(path, int)
+                else Path(os.fsdecode(path)) == root
+            )
+            if matches:
+                raise PermissionError("test directory unavailable")
+            return scandir(path)
+
+        async def started(pid: int) -> None:
+            processes.append(pid)
+
+        if file_ceiling:
+            for index in range(file_limit + 1):
+                (root / str(index)).touch()
+        else:
+            patch.setattr(os, "scandir", denied)
+        work = request(
+            base,
+            "-c",
+            "print('started')",
+            output_directory=console,
+            output_root=base,
+            resource_policy=ResourcePolicy(
+                filesystem_path=base,
+                writable_roots=(root,),
+                max_observed_files=file_limit,
+                maximum_writable_growth_bytes=1024 if enforce_growth else None,
+                minimum_free_bytes=0,
+            ),
+        )
+        broker = SubprocessBroker()
+        if not enforce_growth:
+            outcome = await broker.run(work, on_started=started)
+            assert len(processes) == 1
+            assert outcome.stdout == b"started\n"
+            assert outcome.process.resources is not None
+            assert f"writable_root_growth:{root}" in outcome.process.resources.unavailable_metrics
+            return
+
+        with pytest.raises(ProcessExecutionError) as failure:
+            await broker.run(work, on_started=started)
+
+        assert not processes
+        assert not console.exists()
+        error = failure.value
+        assert error.process_observations == ()
+        assert error.console is None
+        assert isinstance(error.process.termination, UnreportedProcessTermination)
+        assert error.process.cleanup_complete is True
+        cause = (
+            ProcessCancellationCause.WRITABLE_FILE_LIMIT_EXCEEDED
+            if file_ceiling
+            else ProcessCancellationCause.WRITABLE_SCAN_UNAVAILABLE
+        )
+        assert error.code is (
+            ErrorCode.LIMIT_EXCEEDED if file_ceiling else ErrorCode.EXECUTION_FAILURE
+        )
+        assert error.process.cancellation_cause is cause
+        resources = error.process.resources
+        assert resources is not None
+        assert resources.policy_termination is cause
+        assert resources.observed_file_limit == (file_limit if file_ceiling else None)
+        assert resources.writable_root_growth_bytes == {}
+        assert f"writable_root_growth:{root}" in resources.unavailable_metrics
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stage", ["baseline", "live-growth", "final-staging"])
+@settings(max_examples=3, deadline=None)
+@given(size=st.integers(1, 32))
+async def test_broker_storage_samples_allow_other_loop_work(stage: str, size: int) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        staging = root / "staging"
+        writable = staging / "writable"
+        writable.mkdir(parents=True)
+        (writable / "existing").write_bytes(b"a" * size)
+        selected = staging if stage == "final-staging" else writable
+        target_sample = 1 if stage == "baseline" else 2
+        loop = asyncio.get_running_loop()
+        sample_started = asyncio.Event()
+        other_request_ran = threading.Event()
+        progress: list[bool] = []
+        scans = 0
+
+        def sample(
+            path: Path, *, max_files: int, exclude: tuple[Path, ...] = ()
+        ) -> int | TreeScanFailure:
+            nonlocal scans
+            if path == selected:
+                scans += 1
+                if scans == target_sample:
+                    loop.call_soon_threadsafe(sample_started.set)
+                    progress.append(other_request_ran.wait(1.0))
+            return bounded_tree_size(path, max_files=max_files, exclude=exclude)
+
+        async def unrelated_request() -> None:
+            await sample_started.wait()
+            other_request_ran.set()
+            (root / "continue").touch()
+
+        patch.setattr("flameox.execution.bounded_tree_size", sample)
+        job = request(
+            root,
+            "-c",
+            "import time; from pathlib import Path\n"
+            "while not Path('continue').exists(): time.sleep(.005)"
+            if stage == "live-growth"
+            else "pass",
+            resource_policy=ResourcePolicy(
+                filesystem_path=root,
+                staging_root=staging,
+                writable_roots=(writable,),
+                maximum_writable_growth_bytes=1024,
+                minimum_free_bytes=0,
+            ),
+        )
+        with anyio.fail_after(4):
+            outcome, _ = await asyncio.gather(SubprocessBroker().run(job), unrelated_request())
+        assert isinstance(outcome.process.termination, ExitedProcessTermination)
+        assert outcome.process.termination.exit_code == 0
+        assert progress == [True]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("interrupt", ["scope", "task", "deadline"])
+@pytest.mark.parametrize("unreadable", [False, True])
+async def test_interrupted_baseline_is_joined_before_a_receipt(
+    tmp_path: Path, interrupt: str, unreadable: bool
+) -> None:
+    root = tmp_path.resolve()
+    writable = root / "writable"
+    writable.mkdir()
+    sink = root / "console"
+    marker = root / "spawned"
+    loop = asyncio.get_running_loop()
+    sample_started = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    scope = anyio.CancelScope()
+    receipts: list[ProcessCancelledError | ProcessExecutionError] = []
+    runner: asyncio.Task[None] | None = None
+    launches: list[tuple[object, ...]] = []
+    create_process = asyncio.create_subprocess_exec
+
+    async def observe_launch(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        launches.append(args)
+        return await create_process(*args, **kwargs)
+
+    def sample(
+        path: Path, *, max_files: int, exclude: tuple[Path, ...] = ()
+    ) -> int | TreeScanFailure:
+        if path == writable:
+            loop.call_soon_threadsafe(sample_started.set)
+            if not release.wait(3):
+                raise TimeoutError("test could not cancel the pending sample")
+        size = bounded_tree_size(path, max_files=max_files, exclude=exclude)
+        if path == writable:
+            finished.set()
+            if unreadable:
+                return TreeScanFailure.UNAVAILABLE
+        return size
+
+    job = request(
+        root,
+        "-c",
+        "from pathlib import Path; Path('spawned').touch()",
+        timeout_seconds=0.5 if interrupt == "deadline" else None,
+        output_directory=sink,
+        output_root=root,
+        resource_policy=ResourcePolicy(
+            filesystem_path=root,
+            writable_roots=(writable,),
+            maximum_writable_growth_bytes=1024,
+            minimum_free_bytes=0,
+        ),
+    )
+
+    async def execute() -> None:
+        nonlocal runner
+        runner = asyncio.current_task()
+        expected = ProcessExecutionError if interrupt == "deadline" else ProcessCancelledError
+        with scope, pytest.raises(expected) as stopped:
+            await SubprocessBroker().run(job)
+        assert isinstance(stopped.value, (ProcessCancelledError, ProcessExecutionError))
+        receipts.append(stopped.value)
+
+    with pytest.MonkeyPatch.context() as patch, anyio.fail_after(7):
+        patch.setattr("flameox.execution.bounded_tree_size", sample)
+        patch.setattr(asyncio, "create_subprocess_exec", observe_launch)
+        async with anyio.create_task_group() as group:
+            group.start_soon(execute)
+            try:
+                await sample_started.wait()
+                assert runner is not None
+                if interrupt == "scope":
+                    scope.cancel()
+                elif interrupt == "task":
+                    runner.cancel()
+                    await anyio.wait_all_tasks_blocked()
+                    runner.cancel()
+                else:
+                    with anyio.fail_after(2):
+                        while not runner.cancelling():
+                            await anyio.sleep(0.01)
+                await anyio.wait_all_tasks_blocked()
+                assert not finished.is_set()
+                assert not receipts
+                assert not sink.exists()
+            finally:
+                release.set()
+
+    assert finished.is_set()
+    assert len(receipts) == 1
+    receipt = receipts[0]
+    if interrupt == "deadline":
+        assert isinstance(receipt, ProcessExecutionError)
+        assert receipt.code is ErrorCode.EXECUTION_TIMEOUT
+        assert receipt.process.cancellation_cause is ProcessCancellationCause.TIMEOUT
+    else:
+        assert receipt.process.cancellation_cause is ProcessCancellationCause.CALLER_CANCELLED
+    assert receipt.process.cleanup_complete
+    assert isinstance(receipt.process.termination, UnreportedProcessTermination)
+    assert not launches
+    assert not sink.exists()
+    assert not marker.exists()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("file_ceiling", [False, True], ids=["bytes", "files"])
+@settings(max_examples=4, deadline=None)
+@given(limit=st.integers(1, 8))
+async def test_writable_poll_rechecks_persistent_output_after_exit(
+    file_ceiling: bool, limit: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        output = root / "output"
+        output.mkdir()
+        release = root / "release"
+        child_readied = asyncio.Event()
+        child_exited = threading.Event()
+        child: asyncio.subprocess.Process | None = None
+        create_process = asyncio.create_subprocess_exec
+        scans = 0
+
+        async def observe_process(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+            nonlocal child
+            child = await create_process(*args, **kwargs)
+            child_readied.set()
+            return child
+
+        async def acknowledge_exit() -> None:
+            await child_readied.wait()
+            assert child is not None
+            await child.wait()
+            child_exited.set()
+
+        def sample(
+            path: Path, *, max_files: int, exclude: tuple[Path, ...] = ()
+        ) -> int | TreeScanFailure:
+            nonlocal scans
+            measured = bounded_tree_size(path, max_files=max_files, exclude=exclude)
+            if path == output:
+                scans += 1
+                if scans == 2:
+                    release.touch()
+                    if not child_exited.wait(5):
+                        raise TimeoutError("test child did not exit during the sample")
+            return measured
+
+        patch.setattr(asyncio, "create_subprocess_exec", observe_process)
+        patch.setattr("flameox.execution.bounded_tree_size", sample)
+        job = request(
+            root,
+            "-c",
+            """
+import sys
+import time
+from pathlib import Path
+
+while not Path('release').exists():
+    time.sleep(.005)
+for index, size in enumerate(sys.argv[1:]):
+    (Path('output') / str(index)).write_bytes(b'x' * int(size))
+""",
+            *map(str, [0] * (limit + 1) if file_ceiling else [limit + 1]),
+            resource_policy=ResourcePolicy(
+                filesystem_path=root,
+                writable_roots=(output,),
+                max_observed_files=limit,
+                maximum_writable_growth_bytes=limit,
+                minimum_free_bytes=0,
+            ),
+        )
+
+        async def expect_failure() -> None:
+            with pytest.raises(ProcessExecutionError) as error:
+                await SubprocessBroker().run(job)
+            failure = error.value
+            assert failure.code is ErrorCode.LIMIT_EXCEEDED
+            assert failure.process.termination == ExitedProcessTermination(exit_code=0)
+            assert failure.process.cleanup_complete
+            resources = failure.process.resources
+            assert resources is not None
+            if file_ceiling:
+                assert resources.policy_termination is (
+                    ProcessCancellationCause.WRITABLE_FILE_LIMIT_EXCEEDED
+                )
+                assert resources.observed_file_limit == limit
+            else:
+                assert (
+                    resources.policy_termination is ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED
+                )
+                assert resources.triggering_writable_growth_bytes == limit + 1
+
+        with anyio.fail_after(7):
+            await asyncio.gather(expect_failure(), acknowledge_exit())
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="Requires observable POSIX signal handling")
+async def test_cancel_signals_the_child_and_joins_pending_storage_sample(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    writable = root / "writable"
+    writable.mkdir()
+    loop = asyncio.get_running_loop()
+    sample_started = asyncio.Event()
+    release_sample = threading.Event()
+    scans = 0
+    receipts: list[ProcessCancelledError] = []
+    scope = anyio.CancelScope()
+
+    def sample(
+        path: Path, *, max_files: int, exclude: tuple[Path, ...] = ()
+    ) -> int | TreeScanFailure:
+        nonlocal scans
+        if path == writable:
+            scans += 1
+            if scans == 2:
+                loop.call_soon_threadsafe(sample_started.set)
+                if not release_sample.wait(8):
+                    raise TimeoutError("test did not release the writable sample")
+        return bounded_tree_size(path, max_files=max_files, exclude=exclude)
+
+    job = request(
+        root,
+        "-c",
+        """
+import os
+import signal
+import time
+from pathlib import Path
+
+def terminate(*_):
+    Path('signalled').write_text(str(os.getpid()))
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, terminate)
+Path('ready').write_text(str(os.getpid()))
+time.sleep(30)
+""",
+        timeout_seconds=None,
+        resource_policy=ResourcePolicy(
+            filesystem_path=root,
+            writable_roots=(writable,),
+            maximum_writable_growth_bytes=1024,
+            minimum_free_bytes=0,
+        ),
+    )
+
+    async def execute() -> None:
+        with scope, pytest.raises(ProcessCancelledError) as cancelled:
+            await SubprocessBroker().run(job)
+        receipts.append(cancelled.value)
+
+    with pytest.MonkeyPatch.context() as patch, anyio.fail_after(6):
+        patch.setattr("flameox.execution.bounded_tree_size", sample)
+        async with anyio.create_task_group() as group:
+            group.start_soon(execute)
+            try:
+                await sample_started.wait()
+                pid = await wait_for_pid_file(root / "ready")
+                scope.cancel()
+                assert await wait_for_pid_file(root / "signalled") == pid
+                assert not receipts
+            finally:
+                release_sample.set()
+
+    assert len(receipts) == 1
+    assert receipts[0].process.cleanup_complete
+    assert receipts[0].process.cancellation_cause is ProcessCancellationCause.CALLER_CANCELLED
+    assert not process_is_alive(pid)
 
 
 @pytest.mark.anyio
@@ -628,18 +1135,28 @@ async def test_writable_growth_observation_tolerates_disappearing_temporary_file
     output.mkdir()
     temporary = output / "temporary"
     temporary.write_bytes(b"x")
-    original_stat = Path.stat
+    original_stat = os.stat
+    directory = output.stat()
     observations = 0
 
-    def stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+    def stat(
+        path: Any, *, dir_fd: int | None = None, follow_symlinks: bool = True
+    ) -> os.stat_result:
         nonlocal observations
-        if path == temporary:
-            observations += 1
-            if observations == 4:
-                temporary.unlink()
-        return original_stat(path, follow_symlinks=follow_symlinks)
+        if not isinstance(path, int):
+            name = Path(os.fsdecode(path))
+            targets_temporary = (
+                name == temporary
+                if dir_fd is None
+                else name == Path(temporary.name) and os.path.samestat(os.fstat(dir_fd), directory)
+            )
+            if targets_temporary:
+                observations += 1
+                if observations == 4:
+                    temporary.unlink()
+        return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
-    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(os, "stat", stat)
     result = await SubprocessBroker().run(
         request(
             tmp_path,
@@ -698,3 +1215,605 @@ def test_budget_counts_only_owned_regular_files(tmp_path: Path, layout: str) -> 
     assert summary is not None
     assert summary.writable_root_growth_bytes == {str(output): expected}
     assert summary.staging_growth_bytes == (0 if layout == "same" else 41)
+
+
+_REPARENTED_GROUP_PROGRAM = """
+import os, signal, sys, time
+from pathlib import Path
+
+exec(sys.argv[1])
+Path('ready').touch()
+while not Path('launch').exists():
+    time.sleep(.005)
+
+parent = os.fork()
+if parent == 0:
+    previous_parent = os.getpid()
+    child = os.fork()
+    if child == 0:
+        with open(os.devnull, 'wb') as sink:
+            os.dup2(sink.fileno(), 1)
+            os.dup2(sink.fileno(), 2)
+        while os.getppid() == previous_parent:
+            time.sleep(.005)
+        Path('reparented.pid').write_text(str(os.getpid()))
+        exec(sys.argv[2])
+        time.sleep(20)
+        os._exit(0)
+    os._exit(0)
+os.waitpid(parent, 0)
+if len(sys.argv) > 3:
+    exec(sys.argv[3])
+time.sleep(20)
+"""
+
+
+def _settle_group_fixture(pid_path: Path) -> None:
+    if pid_path.exists() and process_is_alive(child := int(pid_path.read_text())):
+        with suppress(psutil.NoSuchProcess):
+            process = psutil.Process(child)
+            if _REPARENTED_GROUP_PROGRAM in process.cmdline():
+                process.kill()
+
+
+async def _release_group_fixture(root: Path) -> None:
+    while not (root / "ready").exists():
+        await anyio.sleep(0.005)
+    # The initial broker sample runs before the process opens this gate.
+    await anyio.sleep(0.1)
+    (root / "launch").touch()
+    await wait_for_pid_file(root / "reparented.pid")
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX process groups and reparenting")
+@settings(max_examples=4, deadline=None)
+@given(exit_code=st.integers(0, 15))
+async def test_cancellation_settles_a_reparented_group_member(exit_code: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        pid_path = root / "reparented.pid"
+        execution = request(
+            root,
+            "-c",
+            _REPARENTED_GROUP_PROGRAM,
+            f"signal.signal(signal.SIGTERM, lambda *_: sys.exit({exit_code}))",
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+            timeout_seconds=None,
+            resource_policy=ResourcePolicy(
+                filesystem_path=root, minimum_free_bytes=0, sampling_interval_ms=10_000
+            ),
+        )
+        try:
+            with anyio.fail_after(8), anyio.CancelScope() as scope:
+
+                async def request_cancellation() -> None:
+                    await _release_group_fixture(root)
+                    scope.cancel()
+
+                async with anyio.create_task_group() as group:
+                    group.start_soon(request_cancellation)
+                    with pytest.raises(ProcessCancelledError) as cancelled:
+                        await SubprocessBroker().run(execution)
+            child = int(pid_path.read_text())
+            assert cancelled.value.process.termination == ExitedProcessTermination(
+                exit_code=exit_code
+            )
+            assert cancelled.value.process.cleanup_complete
+            assert not process_is_alive(child)
+        finally:
+            _settle_group_fixture(pid_path)
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX group signals")
+@pytest.mark.parametrize("by_file_count", [False, True], ids=["bytes", "files"])
+@pytest.mark.parametrize("cancel_final", [False, True], ids=["enforce", "cancel-final"])
+@settings(max_examples=4, deadline=None)
+@given(limit=st.integers(1, 8))
+async def test_writable_ceiling_applies_to_output_written_during_group_cleanup(
+    by_file_count: bool, cancel_final: bool, limit: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        writable = root / "output"
+        writable.mkdir()
+        staging = root / "stage"
+        staging.mkdir()
+        loop = asyncio.get_running_loop()
+        live_sample_started = asyncio.Event()
+        final_sample_started = asyncio.Event()
+        release_final = threading.Event()
+        scope = anyio.CancelScope()
+        samples = 0
+        staging_samples = 0
+        group_id: int | None = None
+        killpg = os.killpg
+        sizes = [0] * (limit + 1) if by_file_count else [limit + 1]
+        write_late_output = f"""
+while not Path('settling').exists():
+    time.sleep(.005)
+for index, size in enumerate({sizes!r}):
+    (Path('output') / str(index)).write_bytes(b'x' * size)
+Path('written').touch()
+"""
+        exit_root = """
+while not Path('reparented.pid').exists():
+    time.sleep(.005)
+print('finished root', flush=True)
+sys.exit(7)
+"""
+
+        def sample(
+            path: Path, *, max_files: int, exclude: tuple[Path, ...] = ()
+        ) -> int | TreeScanFailure:
+            nonlocal samples, staging_samples
+            if path == writable:
+                samples += 1
+                if samples == 2:
+                    loop.call_soon_threadsafe(live_sample_started.set)
+            if cancel_final and path == staging:
+                staging_samples += 1
+                if staging_samples == 2:
+                    loop.call_soon_threadsafe(final_sample_started.set)
+                    if not release_final.wait(4):
+                        raise TimeoutError("test final sample was not released")
+            return bounded_tree_size(path, max_files=max_files, exclude=exclude)
+
+        def defer_group_signal(pid: int, sig: int) -> None:
+            if pid == group_id:
+                if sig == signal.SIGKILL and not (root / "written").exists():
+                    return
+                if sig == 0:
+                    if (root / "written").exists():
+                        killpg(pid, signal.SIGKILL)
+                    else:
+                        (root / "settling").touch()
+            killpg(pid, sig)
+
+        async def observe_root(pid: int) -> None:
+            nonlocal group_id
+            group_id = pid
+
+        async def release_group_fixture() -> None:
+            await live_sample_started.wait()
+            (root / "launch").touch()
+
+        async def interrupt_final_sample() -> None:
+            await final_sample_started.wait()
+            try:
+                scope.cancel()
+                await anyio.wait_all_tasks_blocked()
+            finally:
+                release_final.set()
+
+        patch.setattr("flameox.execution.bounded_tree_size", sample)
+        patch.setattr(os, "killpg", defer_group_signal)
+        work = request(
+            root,
+            "-c",
+            _REPARENTED_GROUP_PROGRAM,
+            "",
+            write_late_output,
+            exit_root,
+            output_directory=root / "console",
+            output_root=root,
+            resource_policy=ResourcePolicy(
+                filesystem_path=root,
+                staging_root=staging,
+                writable_roots=(writable,),
+                minimum_free_bytes=0,
+                max_observed_files=limit,
+                maximum_writable_growth_bytes=limit,
+                sampling_interval_ms=10_000,
+            ),
+        )
+        try:
+            failure: ProcessExecutionError | ProcessCancelledError | None = None
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(release_group_fixture)
+                tasks.start_soon(interrupt_final_sample)
+                with scope:
+                    try:
+                        await SubprocessBroker().run(work, on_started=observe_root)
+                    except (ProcessExecutionError, ProcessCancelledError) as rejected:
+                        failure = rejected
+                    finally:
+                        tasks.cancel_scope.cancel()
+            assert (root / "written").exists()
+            assert not process_is_alive(int((root / "reparented.pid").read_text()))
+            assert failure is not None
+            if cancel_final:
+                assert isinstance(failure, ProcessCancelledError)
+                assert (
+                    failure.process.cancellation_cause is ProcessCancellationCause.CALLER_CANCELLED
+                )
+            else:
+                assert isinstance(failure, ProcessExecutionError)
+                assert failure.code is ErrorCode.LIMIT_EXCEEDED
+            assert failure.process.cleanup_complete
+            assert failure.process.termination == ExitedProcessTermination(exit_code=7)
+            assert failure.stdout == b"finished root\n"
+            assert failure.output_sink is not None
+            assert failure.output_sink.stdout_complete and failure.output_sink.stderr_complete
+            assert failure.process.resources is not None
+            if by_file_count:
+                assert failure.process.resources.observed_file_limit == limit
+                assert failure.process.resources.policy_termination is (
+                    ProcessCancellationCause.WRITABLE_FILE_LIMIT_EXCEEDED
+                )
+            else:
+                assert failure.process.resources.triggering_writable_growth_bytes == limit + 1
+                assert failure.process.resources.policy_termination is (
+                    ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED
+                )
+        finally:
+            _settle_group_fixture(root / "reparented.pid")
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX group signals")
+@pytest.mark.parametrize(
+    "settlement", ["delayed", "visible", "hidden", "unreadable", "unreadable-then-settled"]
+)
+async def test_group_cleanup_preserves_receipt_while_signal_is_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settlement: str
+) -> None:
+    pid_path = tmp_path / "reparented.pid"
+    exit_after_reparent = """
+while not Path('reparented.pid').exists():
+    time.sleep(.005)
+print('captured output', flush=True)
+sys.exit(7)
+"""
+    execution = request(
+        tmp_path,
+        "-c",
+        _REPARENTED_GROUP_PROGRAM,
+        "",
+        "",
+        exit_after_reparent,
+        resource_policy=ResourcePolicy(
+            filesystem_path=tmp_path, minimum_free_bytes=0, sampling_interval_ms=10_000
+        ),
+    )
+    group_id: int | None = None
+    probes = 0
+    eventually_settles = settlement in {"delayed", "unreadable-then-settled"}
+    killpg = os.killpg
+    getpgid = os.getpgid
+    pids = psutil.pids
+
+    def visible_pids() -> list[int]:
+        visible = pids()
+        if settlement == "hidden" and pid_path.exists():
+            owner = pid_path.read_text().strip()
+            if owner:
+                return [pid for pid in visible if pid != int(owner)]
+        return visible
+
+    def group_id_of(pid: int) -> int:
+        enumeration_unavailable = settlement.startswith("unreadable") and (
+            not eventually_settles or probes < 3
+        )
+        if enumeration_unavailable and pid_path.exists():
+            owner = pid_path.read_text().strip()
+            if owner and pid == int(owner):
+                raise PermissionError("test cannot inspect the reparented member")
+        return getpgid(pid)
+
+    async def observe_root(pid: int) -> None:
+        nonlocal group_id
+        group_id = pid
+
+    def defer_group_signal(pid: int, sig: int) -> None:
+        nonlocal probes
+        if pid == group_id:
+            if sig == signal.SIGKILL:
+                return
+            if sig == 0:
+                probes += 1
+                if eventually_settles and probes == 3:
+                    killpg(pid, signal.SIGKILL)
+        killpg(pid, sig)
+
+    monkeypatch.setattr(os, "killpg", defer_group_signal)
+    monkeypatch.setattr(os, "getpgid", group_id_of)
+    monkeypatch.setattr(psutil, "pids", visible_pids)
+    try:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(_release_group_fixture, tmp_path)
+            if eventually_settles:
+                outcome = await SubprocessBroker().run(execution, on_started=observe_root)
+                assert outcome.process.cleanup_complete is True
+                assert outcome.process.termination == ExitedProcessTermination(exit_code=7)
+                assert outcome.stdout == b"captured output\n"
+                assert not process_is_alive(int(pid_path.read_text()))
+            else:
+                with pytest.raises(ProcessExecutionError) as failure:
+                    outcome = await SubprocessBroker().run(execution, on_started=observe_root)
+                    assert not outcome.process.cleanup_complete
+                error = failure.value
+                assert error.code is ErrorCode.EXECUTION_FAILURE
+                assert error.process.cleanup_complete is False
+                assert error.process.termination == ExitedProcessTermination(exit_code=7)
+                assert error.stdout == b"captured output\n"
+                assert process_is_alive(int(pid_path.read_text()))
+            assert probes >= 3
+    finally:
+        _settle_group_fixture(pid_path)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX process groups and reparenting")
+@pytest.mark.parametrize("within_budget", [False, True], ids=["over-budget", "within-budget"])
+@settings(max_examples=4, deadline=None)
+@example(mebibytes=112)
+@given(mebibytes=st.integers(112, 144))
+def test_memory_budget_counts_reparented_group_members(mebibytes: int, within_budget: bool) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        (root / "launch").touch()
+        pid_path = root / "reparented.pid"
+        budget = (240 if within_budget else 80) * 1024**2
+        allocate = f"""
+retained = bytearray({mebibytes} * 1024**2)
+for index in range(0, len(retained), 4096):
+    retained[index] = 1
+Path('allocated').touch()
+"""
+        exit_after_sample = """
+while not Path('allocated').exists():
+    time.sleep(.005)
+time.sleep(.15)
+sys.exit(0)
+"""
+        execution = request(
+            root,
+            "-c",
+            _REPARENTED_GROUP_PROGRAM,
+            "",
+            allocate,
+            exit_after_sample,
+            timeout_seconds=4,
+            resource_policy=ResourcePolicy(
+                filesystem_path=root,
+                minimum_free_bytes=0,
+                sampling_interval_ms=25,
+                maximum_rss_bytes=budget,
+            ),
+        )
+        try:
+            if within_budget:
+                process = SubprocessBroker().run_sync(execution).process
+                assert process.termination == ExitedProcessTermination(exit_code=0)
+            else:
+                with pytest.raises(ProcessExecutionError) as stopped:
+                    SubprocessBroker().run_sync(execution)
+                assert stopped.value.code is ErrorCode.LIMIT_EXCEEDED
+                process = stopped.value.process
+                assert process.cancellation_cause is ProcessCancellationCause.MEMORY_LIMIT_EXCEEDED
+            assert process.resources is not None
+            peak = process.resources.peak_rss_bytes
+            assert peak is not None
+            if within_budget:
+                assert mebibytes * 1024**2 <= peak <= budget
+            else:
+                assert peak > budget
+            assert process.cleanup_complete
+            assert not process_is_alive(int(pid_path.read_text()))
+        finally:
+            _settle_group_fixture(pid_path)
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="Requires separate process groups")
+@pytest.mark.parametrize("identity", ["matching", "reused", "unknown", "denied", "group-denied"])
+async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, identity: str
+) -> None:
+    with subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(20)"],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ) as candidate:
+        try:
+            born = psutil.Process(candidate.pid).create_time()
+            retained_birth = {
+                "matching": born,
+                "reused": born - 1,
+                "unknown": None,
+                "denied": born,
+                "group-denied": None,
+            }[identity]
+            retained = ProcessObservation(
+                pid=candidate.pid,
+                create_time=retained_birth,
+                discovery_source=ProcessDiscoverySource.ANCESTRY,
+                snapshot_phase=ProcessSnapshotPhase.RUNNING,
+            )
+            broker = SubprocessBroker()
+            snapshot = broker._snapshot_processes
+            memory_info = psutil.Process.memory_info
+            create_time = psutil.Process.create_time
+            getpgid = os.getpgid
+            event_loop = threading.get_ident()
+            root_reads = 0
+            retained_lookups = 0
+            release = tmp_path / "sampled"
+            resident = 256 * 1024**2
+
+            def record_prior_member(*args: Any, **kwargs: Any) -> tuple[ProcessObservation, ...]:
+                observations = snapshot(*args, **kwargs)
+                if args[1] is ProcessSnapshotPhase.RUNNING and identity != "group-denied":
+                    return (*observations, retained)
+                return observations
+
+            def read_rss(process: psutil.Process) -> Any:
+                nonlocal root_reads
+                if process.pid == candidate.pid:
+                    return SimpleNamespace(rss=resident)
+                if threading.get_ident() != event_loop:
+                    root_reads += 1
+                    if root_reads >= 4:
+                        release.touch()
+                return memory_info(process)
+
+            def read_birth(process: psutil.Process) -> float:
+                nonlocal retained_lookups
+                if process.pid == candidate.pid:
+                    if threading.get_ident() != event_loop:
+                        retained_lookups += 1
+                    if identity == "denied":
+                        raise psutil.AccessDenied(process.pid)
+                return create_time(process)
+
+            def read_group(pid: int) -> int:
+                if pid == candidate.pid and identity == "group-denied":
+                    raise PermissionError("Process group access denied")
+                return getpgid(pid)
+
+            monkeypatch.setattr(broker, "_snapshot_processes", record_prior_member)
+            monkeypatch.setattr(os, "getpgid", read_group)
+            monkeypatch.setattr(psutil.Process, "memory_info", read_rss)
+            monkeypatch.setattr(psutil.Process, "create_time", read_birth)
+            outcome = await broker.run(
+                request(
+                    tmp_path,
+                    "-c",
+                    "import time; from pathlib import Path\n"
+                    "while not Path('sampled').exists(): time.sleep(.01)",
+                    resource_policy=ResourcePolicy(
+                        filesystem_path=tmp_path, minimum_free_bytes=0, sampling_interval_ms=25
+                    ),
+                )
+            )
+            resources = outcome.process.resources
+            assert resources is not None
+            assert resources.peak_rss_bytes is not None
+            assert (resources.peak_rss_bytes >= resident) == (identity == "matching")
+            assert ("peak_rss_bytes" in resources.unavailable_metrics) == (
+                identity in {"denied", "group-denied"}
+            )
+            if identity == "reused":
+                assert 1 <= retained_lookups <= 2
+            elif identity == "unknown":
+                assert retained_lookups == 0
+            assert process_is_alive(candidate.pid) == (identity != "matching")
+            assert outcome.process.cleanup_complete
+        finally:
+            if candidate.poll() is None:
+                candidate.kill()
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin can return EPERM for zombie groups")
+async def test_output_limit_retains_exit_when_group_is_already_zombie(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop = asyncio.get_running_loop()
+    get_watcher = getattr(asyncio, "get_child_watcher", None)
+    if get_watcher is None:
+        pytest.skip("The test controls reaping through the Python 3.12 or 3.13 child watcher.")
+    watcher = get_watcher()
+    register = watcher.add_child_handler
+    handlers: list[tuple[int, Callable[..., object], tuple[object, ...]]] = []
+
+    def defer_reaping(pid: int, callback: Callable[..., object], *args: object) -> None:
+        handlers.append((pid, callback, args))
+
+    async def observe_unreaped_exit(pid: int) -> None:
+        try:
+            with anyio.fail_after(2):
+                while psutil.Process(pid).status() != psutil.STATUS_ZOMBIE:
+                    await anyio.sleep(0.005)
+        finally:
+            for handle_pid, callback, args in handlers:
+                loop.call_later(0.5, register, handle_pid, callback, *args)
+
+    monkeypatch.setattr(watcher, "add_child_handler", defer_reaping)
+    with pytest.raises(ProcessExecutionError) as constrained:
+        await SubprocessBroker().run(
+            request(tmp_path, "-c", "print('x' * 2000); raise SystemExit(7)"),
+            on_started=observe_unreaped_exit,
+        )
+
+    error = constrained.value
+    assert error.code is ErrorCode.LIMIT_EXCEEDED
+    assert error.process.cancellation_cause is ProcessCancellationCause.OUTPUT_LIMIT
+    assert error.process.termination == ExitedProcessTermination(exit_code=7)
+    assert error.process.cleanup_complete
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="Requires an escaping POSIX descendant")
+async def test_cleanup_settles_a_descendant_observed_by_an_in_flight_sample(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    child_pid_path = tmp_path / "sample-candidate.pid"
+    resume_sample = threading.Event()
+    owner_thread = threading.get_ident()
+    group_id: int | None = None
+    memory_info = psutil.Process.memory_info
+    killpg = os.killpg
+    program = """
+import os, sys, time
+from pathlib import Path
+time.sleep(.1)
+if os.fork() == 0:
+    Path('sample-candidate.pid').write_text(str(os.getpid()))
+    while not Path('leave-group').exists():
+        time.sleep(.005)
+    os.setsid()
+    with open(os.devnull, 'wb') as sink:
+        os.dup2(sink.fileno(), 1)
+        os.dup2(sink.fileno(), 2)
+    Path('has-left-group').touch()
+    time.sleep(20)
+    os._exit(0)
+while not Path('has-left-group').exists():
+    time.sleep(.005)
+sys.exit(7)
+"""
+
+    async def observe_root(pid: int) -> None:
+        nonlocal group_id
+        group_id = pid
+
+    def pending_rss(process: psutil.Process) -> Any:
+        if threading.get_ident() != owner_thread and child_pid_path.exists():
+            candidate = child_pid_path.read_text().strip()
+            if candidate and process.pid == int(candidate):
+                (tmp_path / "leave-group").touch()
+                assert resume_sample.wait(3)
+        return memory_info(process)
+
+    def resume_on_group_cleanup(pid: int, signum: int) -> None:
+        if pid == group_id and signum == signal.SIGKILL:
+            resume_sample.set()
+        killpg(pid, signum)
+
+    monkeypatch.setattr(psutil.Process, "memory_info", pending_rss)
+    monkeypatch.setattr(os, "killpg", resume_on_group_cleanup)
+    try:
+        outcome = await SubprocessBroker().run(
+            request(
+                tmp_path,
+                "-c",
+                program,
+                resource_policy=ResourcePolicy(
+                    filesystem_path=tmp_path, minimum_free_bytes=0, sampling_interval_ms=25
+                ),
+            ),
+            on_started=observe_root,
+        )
+        assert outcome.process.termination == ExitedProcessTermination(exit_code=7)
+        assert outcome.process.cleanup_complete
+        assert not process_is_alive(int(child_pid_path.read_text()))
+    finally:
+        resume_sample.set()
+        if child_pid_path.exists():
+            with suppress(psutil.NoSuchProcess):
+                child = psutil.Process(int(child_pid_path.read_text()))
+                if program in child.cmdline():
+                    child.kill()
