@@ -145,6 +145,11 @@ verifies and the directory sync completes. Generated tests fail consecutive sync
 while publishing repository metadata, a native artifact, and an evidence manifest.
 The model treats sync results as inputs and does not model storage crash behavior.
 
+The [rescue publication model](../tests/proofs/rescue_publication.smt2) checks that
+a successful rename retains the evidence identity across failed directory syncs. A retry
+requires the recorded bundle to verify and the directory sync to finish before success.
+Generated tests remove the input, expire the analysis, and resume from the rescued handoff.
+
 The [NVBench device model](../tests/proofs/nvbench_device_identity.smt2) checks that
 distinct inventory ordinals make selected device lookup independent of listing order.
 It finds a counterexample for matching states on ordinal alone. Generated comparisons use
