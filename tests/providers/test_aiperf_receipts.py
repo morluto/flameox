@@ -82,7 +82,7 @@ def project(request, root):
             media_type='application/x-ndjson', byte_length=len(rows),
             sha256='sha256:' + hashlib.sha256(rows).hexdigest(),
         ),
-        row_count=fixture['count'], truncated=False, aiperf_version='fixture',
+        row_count=fixture['count'], truncated=False, aiperf_version='1.0',
     )
 
 

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib.metadata
 import json
 import math
 import sys
@@ -26,6 +25,7 @@ from flameox.workers.protocol import (
     WorkerOutputFile,
     run_typed_worker,
 )
+from flameox.workers.reader_version import require_reader_version
 
 if TYPE_CHECKING:
     from aiperf.common.models import MetricRecordInfo, MetricValue
@@ -155,6 +155,7 @@ def _has_unprojected_records(stream: BinaryIO) -> bool:
 
 
 def _handle(request: AIPerfWorkerRequest, job_root: Path) -> AIPerfWorkerResult:
+    version = require_reader_version("aiperf", extra="inference")
     try:
         from aiperf.common.models import MetricRecordInfo
     except ImportError as error:
@@ -208,7 +209,7 @@ def _handle(request: AIPerfWorkerRequest, job_root: Path) -> AIPerfWorkerResult:
         ),
         row_count=row_count,
         truncated=truncated,
-        aiperf_version=importlib.metadata.version("aiperf"),
+        aiperf_version=version,
     )
     return result
 

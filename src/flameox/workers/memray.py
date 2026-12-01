@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import heapq
-import importlib.metadata
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +29,7 @@ from flameox.workers.protocol import (
     WorkerOutputFile,
     run_typed_worker,
 )
+from flameox.workers.reader_version import require_reader_version
 
 if TYPE_CHECKING:
     from memray import FileReader
@@ -384,6 +384,7 @@ def _allocation_history_totals(reader: FileReader) -> tuple[int, int] | tuple[No
 
 
 def _handle(request: MemrayWorkerRequest, job_root: Path) -> MemrayWorkerResult:
+    version = require_reader_version("memray", extra="memory")
     try:
         import memray
     except ImportError as error:
@@ -465,7 +466,7 @@ def _handle(request: MemrayWorkerRequest, job_root: Path) -> MemrayWorkerResult:
         remaining_bytes -= output.byte_length
         files.append(output)
     return MemrayWorkerResult(
-        reader_version=importlib.metadata.version("memray"),
+        reader_version=version,
         peak_memory_bytes=int(metadata.peak_memory),
         retained_end_bytes=retained_end,
         allocation_operations=allocation_operations,
