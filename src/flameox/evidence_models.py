@@ -22,7 +22,6 @@ from pydantic import (
 from flameox.canonical import canonical_bytes
 from flameox.capture_outcome import (
     CAPTURE_LIMITS,
-
     ArtifactFailure,
     CaptureFailureReason,
     CaptureSucceeded,
