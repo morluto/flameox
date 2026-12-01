@@ -25,7 +25,7 @@ from uuid import uuid4
 import psutil
 from pydantic import BaseModel
 
-from flameox.atomic import fsync_directory
+from flameox.atomic import atomic_write_bytes, fsync_directory
 from flameox.canonical import canonical_bytes, unique_json_object
 from flameox.evidence_models import (
     ANALYSIS_DATA_PATH,
@@ -246,9 +246,16 @@ class EvidenceRepository:
             "created_at": datetime.now(UTC).isoformat(),
         }
         try:
-            self._write_file(self.root / "repository.json", canonical_bytes(metadata))
+            atomic_write_bytes(
+                self.root / "repository.json",
+                canonical_bytes(metadata),
+                replace_existing=False,
+                create_parent=False,
+                staging_parent=self.root / ".staging" / self.session_id,
+            )
         except FileExistsError:
-            self._validate_repository()
+            if not self.exists:
+                raise
         fsync_directory(self.root, missing_ok=False)
         self._validate_repository()
 
@@ -275,9 +282,18 @@ class EvidenceRepository:
             stage = self._new_stage("evidence")
             try:
                 (stage / "data").mkdir()
-                self._write_file(stage / ANALYSIS_DATA_PATH, analysis_bytes)
-                fsync_directory(stage / "data", missing_ok=False)
-                self._write_file(stage / "manifest.json", canonical_bytes(manifest))
+                atomic_write_bytes(
+                    stage / ANALYSIS_DATA_PATH,
+                    analysis_bytes,
+                    replace_existing=False,
+                    create_parent=False,
+                )
+                atomic_write_bytes(
+                    stage / "manifest.json",
+                    canonical_bytes(manifest),
+                    replace_existing=False,
+                    create_parent=False,
+                )
                 self._validate_evidence(stage, expected=manifest)
                 placement = self._install_staged_bundle(stage, destination)
                 if placement is _BundlePlacement.CONCURRENT_BUNDLE:
@@ -860,7 +876,12 @@ class EvidenceRepository:
                     raise RepositoryError(error.code, error.message) from error
                 with (stage / "payload").open("rb") as stream:
                     os.fsync(stream.fileno())
-                self._write_file(stage / "artifact.json", canonical_bytes(metadata))
+                atomic_write_bytes(
+                    stage / "artifact.json",
+                    canonical_bytes(metadata),
+                    replace_existing=False,
+                    create_parent=False,
+                )
                 self._validate_artifact(stage, metadata)
                 placement = self._install_staged_bundle(stage, destination)
                 if placement is _BundlePlacement.CONCURRENT_BUNDLE:
@@ -1084,24 +1105,6 @@ class EvidenceRepository:
             raise RepositoryError(
                 "INVALID_INPUT", "evidence_id must be a lowercase SHA-256 digest."
             )
-
-    def _write_file(self, path: Path, content: bytes) -> None:
-        temporary_parent = path.parent
-        if path == self.root / "repository.json":
-            temporary_parent = self.root / ".staging" / self.session_id
-            self._assert_no_symlink_path(temporary_parent)
-            temporary_parent.mkdir(parents=True, exist_ok=True)
-            self._assert_no_symlink_path(temporary_parent)
-        temporary = temporary_parent / f".{path.name}.{uuid4().hex}.tmp"
-        try:
-            with temporary.open("xb") as stream:
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.link(temporary, path)
-            fsync_directory(path.parent, missing_ok=False)
-        finally:
-            temporary.unlink(missing_ok=True)
 
 
 def _empty_digest() -> str:

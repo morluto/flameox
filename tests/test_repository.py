@@ -40,6 +40,39 @@ from flameox.runtime_contracts import (
 from flameox.source_files import NativeSource
 
 
+@settings(max_examples=8, deadline=None)
+@given(occupied=st.binary(max_size=64), collision_id=st.uuids())
+def test_repository_bootstrap_preserves_an_occupied_stage(
+    occupied: bytes, collision_id: UUID
+) -> None:
+    with TemporaryDirectory() as folder, pytest.MonkeyPatch.context() as patch:
+        root = Path(folder)
+        source = root / "source.txt"
+        source.write_text("observed bytes\n")
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            staging = store / ".staging" / runtime.session_id
+            staging.mkdir(parents=True)
+            independent = staging / f".repository.json.{collision_id.hex}.tmp"
+            independent.write_bytes(occupied)
+            patch.setattr("flameox.repository.uuid4", lambda: collision_id)
+            analysis = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+
+            try:
+                saved = runtime.preserve_evidence(analysis["analysis_id"])
+            finally:
+                assert independent.read_bytes() == occupied
+            manifest = runtime.read_evidence(saved["evidence_id"])
+            assert (
+                manifest["body"]["artifacts"][0]["sha256"]
+                == hashlib.sha256(source.read_bytes()).hexdigest()
+            )
+            assert set(staging.iterdir()) == {independent}
+        finally:
+            runtime.close()
+
+
 @pytest.mark.parametrize("component", ["artifacts", "evidence"])
 @settings(max_examples=6, deadline=None)
 @given(content=st.binary(max_size=64))
