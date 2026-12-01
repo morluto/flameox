@@ -27,6 +27,10 @@ class TraceExport(StrEnum):
             return cls.XCTRACE_TOC
         return None
 
+    @property
+    def input_name(self) -> str:
+        return "input.nsys-rep" if self is TraceExport.NSYS_PARQUET else "input.trace"
+
     def arguments(self, source: Path, root: Path) -> tuple[str, ...]:
         if self is TraceExport.NSYS_PARQUET:
             return (

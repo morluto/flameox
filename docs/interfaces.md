@@ -187,9 +187,9 @@ Server-import requirements are compared with the active release, its advertised 
 installed dependency versions. Distribution metadata, the prepared server's version output, and the
 PATH CLI advisory use Python package version equality, so equivalent spellings such as `1.2` and
 `1.2.0` identify the same release. The launcher retains its exact version pin.
-A release missing the requested extra has unknown activation status. If an installed dependency
-reports a missing or malformed version, readiness remains unknown unless another required
-dependency is known to be missing or incompatible.
+A release missing the requested extra has unknown activation status. An unreadable requirement
+or dependency version leaves readiness unknown unless a required dependency is known to be
+missing or incompatible. Dependency order does not change that decision.
 `activation_status` is `ready`, `restart_required`, `unknown`, or `not_applicable`. `next_action` is
 null for ready or host-only requests. Otherwise `reconnect_mcp` explicitly says whether reconnection
 is required or conditional and tells the caller to preserve needed session analyses first. The launcher
@@ -221,12 +221,19 @@ inputs remain available, so an analysis of explicit paths can resume in a later 
 `flameox analyze OPERATION --evidence EVIDENCE_ID` loads a preserved record's ordered analysis sources
 directly. Tokens bind ordered content digests, formats,
 producer identities, arguments, and limits, independently of storage paths and publication roles.
+Native converter tokens also bind the ordered projection. If replay produces different
+rows or metadata from the same native bytes, the continuation returns
+`MISSING_OR_CHANGED_INPUT`. A fresh analysis starts a new page sequence.
 Paginated CLI analysis returns an executable `next_page.argv` for its explicit paths or evidence
 record. After preserving a CLI capture, execute the same field. A rescued handoff also includes
 the exact `next_page.environment` needed to open its alternate evidence store. An unpreserved CLI capture
 sets continuation to null and reports the exact preservation or rescue rerun because its scratch is
 released at exit. Scratch can be released immediately after preserved evidence is available.
-A changed input cannot reuse a continuation. Preview `offset` counts logical rows: text lines, JSONL
+A changed input cannot reuse a continuation. A successful preview page verifies the admitted
+bytes, including the part of a file beyond the returned rows. Replacing a file after admission
+returns `MISSING_OR_CHANGED_INPUT`. Parquet is read from a verified
+private copy because its decoder seeks within the file. Preview `offset` counts logical rows: text
+lines, JSONL
 records, CSV data records, Parquet records, and projected JSON entries. JSONL and native pytest
 and observation streams split at LF (including CRLF). A carriage return inside a record is JSON
 whitespace between tokens. Parquet map values appear as ordered arrays of
@@ -417,6 +424,8 @@ Setup, detection, and update follow nonempty `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, 
 overrides. OpenCode follows `OPENCODE_CONFIG_DIR`, then `OPENCODE_CONFIG`, then the global directory
 under `XDG_CONFIG_HOME` (default `~/.config`). Within a selected directory, an existing
 `opencode.jsonc` wins over `opencode.json`; the global directory also admits `config.json`.
+Setup and update bind the selected file and its resolved parent when planning. Publication
+reports a conflict if client precedence or the resolved parent changes by the final check.
 Relative override paths are relative to the setup/update working directory. Parent traversal follows
 the native filesystem when choosing the configuration. These commands edit
 the selected user configuration; they do not establish whether project or administrator policy
@@ -443,7 +452,14 @@ download, and compatibility failures retain bounded local uvx stderr. Setup veri
 release even without optional providers. The release probe must return the planned version and
 a list of extra names. Release discovery, collector receipts, and tool catalogs require unique
 JSON object members. The catalog must contain at least one tool, and every entry must have a
-nonempty name. Setup checks the original configuration bytes again before writing. Setup and update share the broker execution boundary, including
+nonempty name. Setup checks the original configuration bytes again after staging the replacement.
+A plan for an absent file publishes only while that path remains absent, preserving a configuration
+created by another writer. Setup and update serialize cooperating commands in each client
+directory on the same host. A concurrent command reports the busy directory and can retry with a
+fresh plan. Release preparation and dry runs take place before acquiring the publication lock.
+Setup and update verify the locked directory's identity before publication. On POSIX, staging,
+publication, and cleanup use the open directory, so reusing its former path cannot redirect them.
+Setup and update share the broker execution boundary, including
 output limits and descendant cleanup. System and
 vendor providers receive external installation guidance. Setup does not create a persistent global
 tool, durable operation, project state, or MCP setup endpoint. Other CLI commands use the same

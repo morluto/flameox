@@ -56,7 +56,10 @@ The broker shields asynchronous finalization from AnyIO cancellation scopes; cal
 detach or shield broker work themselves. Worker sessions retain their job directory until their
 child has settled, including when the owning request is cancelled or the consuming code fails.
 The worker harness has one synchronous session boundary; asynchronous requests
-enter it through the runtime's request-owned worker thread. For worker-produced data files,
+enter it through the runtime's request-owned worker thread. Worker request preparation,
+response publication, response reads, and reads of declared worker outputs report storage errors
+as `IO_FAILURE`.
+For worker-produced data files,
 the harness verifies bounded byte snapshots before exposing them to the provider. The provider
 reads those snapshots even if the original worker files change. Their combined declared bytes
 must fit the request's output limit, and the snapshots close when the provider leaves the read
@@ -68,7 +71,9 @@ process reaches broker-owned cleanup; an explicitly configured deadline remains 
 Cancellation before acquisition returns a cleanup receipt with an unreported
 termination, not a fabricated exit code. If the operating system cannot start an admitted executable,
 the capture records a failed attempt with an unreported return code and incomplete console streams.
-If the output sink cannot open, the attempt never starts and has no console receipt. Earlier
+If the output sink cannot open, the attempt never starts and has no console receipt. The sink
+establishes stream identities in private staging before publishing the filenames. It closes
+acquired descriptors and removes partial stream files whose identities still match. Earlier
 cases retain their native output. A failed oracle records its own launch error alongside the
 workload’s observed exit code.
 Capture records the launch scope for any acquired process, including a timeout or an output
@@ -137,7 +142,9 @@ files while workload and oracle processes may still write. Other captures and ev
 materializations count that reservation even before its output exists; written bytes consume the
 reservation rather than being counted twice. Finalization releases unused growth capacity after
 those processes settle. The resulting files still count toward session usage and stay pinned
-until the request releases them. When new and active reservations alone exceed a
+until the request releases them. Readers that stage Coverage and Memray files reserve
+session capacity for the private input and their worker protocol files together. Memray
+also reserves capacity for its derived tables. When new and active reservations alone exceed a
 session ceiling, admission fails before evicting any analysis or native scratch. Active capture
 roots cannot be evicted. The capture scope releases the reservation and removes unretained scratch
 on every exit, including cancellation and progress-callback failure.
@@ -157,8 +164,17 @@ Failed analyses use the same bounded handle cache as successful analyses.
 Provider projections have a separate least-recently-used cache bounded by entry count and serialized
 bytes. Continuation pages reuse the same immutable bounded projection, while every request still
 binds the projection to the Flameox implementation and any external decoder executable digest, and
-resolves and hashes its sources before and after analysis. Cached perf, xctrace, and Nsight conversions are reused only when the decoder’s timeout, RSS,
-and output ceilings match. Page size changes can reuse the conversion. Eviction changes latency only.
+resolves and hashes its sources before and after analysis. Cached perf, xctrace, and Nsight
+conversions are reused only when the decoder’s timeout, RSS, and output ceilings match.
+Page size changes can reuse the conversion. Fresh converter output is
+admitted and read in place, then retained as the cached output, so a multi-file export that
+fills more than half of the session file ceiling still fits. If the cached output and its
+private copy cannot fit together, the runtime reads the cached output in place and verifies it
+was not modified. Filesystem failures while preparing or verifying a private
+converter input report `IO_FAILURE`. Allocating or writing a cached perf output reports the
+same code on filesystem failure. Converter output directories remain request-owned until a
+verified export is retained. A directory allocation failure reports `IO_FAILURE` before launch.
+Filesystem read failures while verifying or decoding the export report the same code.
 Each V8 profile pass verifies the length and digest of the bytes it reads. The pstats and
 Compute Sanitizer workers also verify the admitted input before returning a successful result.
 

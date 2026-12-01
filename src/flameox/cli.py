@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shlex
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn, cast
 
@@ -795,7 +796,7 @@ def _cli_analysis_sources(
     paths: list[Path] | None,
     evidence_id: str | None,
     format_name: str | None,
-) -> list[PathSource | EvidenceSource]:
+) -> Sequence[PathSource | EvidenceSource]:
     if paths and evidence_id is not None:
         raise RuntimeFailure("INVALID_INPUT", "Use either artifact paths or --evidence, not both.")
     if evidence_id is not None:
@@ -804,8 +805,7 @@ def _cli_analysis_sources(
                 "INVALID_INPUT",
                 "--format applies to artifact paths; preserved evidence retains its format.",
             )
-        projection = runtime.read_evidence_agent_projection(evidence_id)
-        handoff = projection["analysis_sources"]
+        handoff = runtime.evidence_replay_sources(evidence_id)
         if not handoff:
             raise RuntimeFailure(
                 "INVALID_INPUT",
@@ -816,7 +816,7 @@ def _cli_analysis_sources(
                     "analysis tool or AnalysisRuntime.analyze.",
                 ),
             )
-        return [EvidenceSource.model_validate(item) for item in handoff]
+        return handoff
     if not paths:
         raise RuntimeFailure("INVALID_INPUT", "Provide artifact paths or --evidence EVIDENCE_ID.")
     return [PathSource(path=str(path.absolute()), format=format_name) for path in paths]

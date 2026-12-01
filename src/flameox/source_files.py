@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -17,6 +18,10 @@ from flameox.runtime_contracts import RuntimeFailure
 from flameox.runtime_errors import DomainError, ErrorCode
 
 
+class DirectoryReadFailure(RuntimeFailure):
+    """Filesystem I/O failed while enumerating directory members."""
+
+
 class InvalidDirectoryMember(RuntimeFailure):
     """A readable directory contains a member outside the native input contract."""
 
@@ -27,11 +32,14 @@ class NativeMember:
     sha256: str
     size_bytes: int
 
+    def open_verified(self, root: Path) -> AbstractContextManager[BinaryIO]:
+        return open_verified_file(
+            root / self.relative_path, root=root, size_bytes=self.size_bytes, sha256=self.sha256
+        )
+
     def read_verified(self, root: Path) -> bytes:
         """Read a bounded snapshot of this admitted directory member."""
-        with open_verified_file(
-            root / self.relative_path, root=root, size_bytes=self.size_bytes, sha256=self.sha256
-        ) as stream:
+        with self.open_verified(root) as stream:
             return stream.read()
 
 
@@ -43,18 +51,27 @@ class NativeSource:
     format: str
     producer: str | None
     role: str
-    directory_file_count: int | None = None
     directory_members: tuple[NativeMember, ...] | None = None
 
     @property
-    def is_directory(self) -> bool:
-        return self.directory_file_count is not None or self.directory_members is not None
+    def directory_file_count(self) -> int | None:
+        return None if self.directory_members is None else len(self.directory_members)
 
-    def open_verified(self) -> AbstractContextManager[BinaryIO]:
+    @property
+    def is_directory(self) -> bool:
+        return self.directory_members is not None
+
+    def open_verified(
+        self, *, verify_on_error: tuple[type[Exception], ...] = ()
+    ) -> AbstractContextManager[BinaryIO]:
         if self.is_directory:
             raise DomainError(ErrorCode.DECODE_FAILURE, "The reader requires a native file.")
         return open_verified_file(
-            self.path, root=self.path.parent, size_bytes=self.size_bytes, sha256=self.sha256
+            self.path,
+            root=self.path.parent,
+            size_bytes=self.size_bytes,
+            sha256=self.sha256,
+            verify_on_error=verify_on_error,
         )
 
     def read_verified(self) -> bytes:
@@ -113,28 +130,30 @@ def sha256_file(path: Path, *, max_bytes: int | None = None) -> tuple[str, int]:
 
 
 def copy_verified_file(source: NativeSource, target: Path) -> None:
-    """Copy no more than the admitted bytes, rejecting changed native inputs."""
-    digest = hashlib.sha256()
-    remaining = source.size_bytes
+    """Copy only the admitted bytes of a regular file."""
+    _copy_admitted_input(source.open_verified(), target)
+
+
+def copy_verified_source(source: NativeSource, target: Path) -> None:
+    """Materialize the admitted file or exact directory member inventory."""
+    if source.directory_members is None:
+        copy_verified_file(source, target)
+        return
+    target.mkdir()
+    for member in source.directory_members:
+        destination = target / member.relative_path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        _copy_admitted_input(member.open_verified(source.path), destination)
+
+
+def _copy_admitted_input(opened: AbstractContextManager[BinaryIO], target: Path) -> None:
     try:
-        with (
-            BoundedFileSystem((source.path.parent,)).open_regular(
-                source.path, max_bytes=source.size_bytes
-            ) as descriptor,
-            os.fdopen(descriptor, "rb", closefd=False) as reader,
-            target.open("xb") as writer,
-        ):
-            while remaining:
-                chunk = reader.read(min(1024 * 1024, remaining))
-                if not chunk:
-                    break
-                writer.write(chunk)
-                digest.update(chunk)
-                remaining -= len(chunk)
-            if remaining or reader.read(1) or digest.hexdigest() != source.sha256:
-                raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", "Input changed during copying")
+        with opened as reader, target.open("xb") as writer:
+            shutil.copyfileobj(reader, writer, length=1024 * 1024)
     except DomainError as error:
-        raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", "Input changed before copying") from error
+        if error.code is not ErrorCode.MISSING_OR_CHANGED_INPUT:
+            raise
+        raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", "Input changed during copying") from error
 
 
 def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
@@ -165,25 +184,15 @@ def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
         raise InvalidDirectoryMember(
             "INVALID_INPUT", "Directory members must have normalized relative POSIX paths"
         ) from error
-    except OSError as error:
+    except (FileNotFoundError, NotADirectoryError) as error:
         raise RuntimeFailure(
             "INVALID_INPUT", "Could not enumerate the complete source directory"
         ) from error
+    except OSError as error:
+        raise DirectoryReadFailure(
+            "INVALID_INPUT", "Could not enumerate the complete source directory"
+        ) from error
     return sorted(files, key=lambda member: PurePosixPath(member.relative_to(path).as_posix()))
-
-
-def hash_path(
-    path: Path,
-    *,
-    max_bytes: int | None = None,
-    max_files: int | None = None,
-    expected_sha256: str | None = None,
-) -> tuple[str, int, int | None]:
-    """Return the digest, size, and directory member count (None for a regular file)."""
-    digest, size, members = hash_path_members(
-        path, max_bytes=max_bytes, max_files=max_files, expected_sha256=expected_sha256
-    )
-    return digest, size, None if members is None else len(members)
 
 
 def hash_path_members(
@@ -222,7 +231,7 @@ def verify_source_identity(source: NativeSource) -> None:
     changed = f"Input changed during analysis: {source.path}"
     member_limit = source.directory_file_count if source.directory_file_count is not None else 1
     try:
-        current = hash_path(
+        current = hash_path_members(
             source.path,
             max_bytes=source.size_bytes,
             max_files=member_limit,
@@ -232,5 +241,5 @@ def verify_source_identity(source: NativeSource) -> None:
         raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed) from error
     except OSError as error:
         raise RuntimeFailure("IO_FAILURE", "Could not verify the admitted input.") from error
-    if current != (source.sha256, source.size_bytes, source.directory_file_count):
+    if current != (source.sha256, source.size_bytes, source.directory_members):
         raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed)

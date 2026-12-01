@@ -172,41 +172,45 @@ def test_experiment_environment_limit_applies_after_overrides_are_merged(
 
 @pytest.mark.process
 @pytest.mark.parametrize("with_oracle", [False, True])
-@pytest.mark.parametrize("padding", ["x" * 1_500, '"' * 750], ids=["plain", "escaped"])
+@settings(max_examples=5, deadline=None)
+@given(symbol=st.sampled_from(("x", '"', "\\", "é", "界")), bytes_target=st.integers(1_400, 1_700))
+@example(symbol='"', bytes_target=1_500)
 def test_capture_admits_terminal_provenance_before_running_workloads(
-    tmp_path: Path, with_oracle: bool, padding: str
+    with_oracle: bool, symbol: str, bytes_target: int
 ) -> None:
     from flameox.canonical import canonical_bytes
 
-    marker = tmp_path / "ran"
-    workload = [sys.executable, "-c", "from pathlib import Path; Path('ran').touch()"]
-    failure_script = (
-        "from pathlib import Path; import os, sys; "
-        "fail = Path('fail').exists(); os.write(1, bytes(2048) if fail else b''); "
-        "sys.exit(int(fail))"
-    )
-    if not with_oracle:
-        workload[2] += "; " + failure_script
-    target = CaptureTarget(
-        argv=workload if with_oracle else [*workload, padding],
-        cwd=str(tmp_path),
-        provider_id="direct",
-    )
-    experiment = (
-        ExperimentDesign(
-            cases=[ExperimentCase(name="one"), ExperimentCase(name="two")],
-            blocks=1,
-            seed=0,
-            metric="wall_time_ns",
-            estimand="mean_difference",
-            practical_threshold=0,
-            semantic_oracle=[sys.executable, "-c", failure_script, padding],
-        )
-        if with_oracle
-        else None
-    )
+    padding = symbol * (bytes_target // len(symbol.encode()))
 
-    async def exercise() -> None:
+    async def exercise(tmp_path: Path) -> None:
+        marker = tmp_path / "ran"
+        workload = [sys.executable, "-c", "from pathlib import Path; Path('ran').touch()"]
+        failure_script = (
+            "from pathlib import Path; import os, sys; "
+            "fail = Path('fail').exists(); os.write(1, bytes(2048) if fail else b''); "
+            "sys.exit(int(fail))"
+        )
+        if not with_oracle:
+            workload[2] += "; " + failure_script
+        target = CaptureTarget(
+            argv=workload if with_oracle else [*workload, padding],
+            cwd=str(tmp_path),
+            provider_id="direct",
+        )
+        experiment = (
+            ExperimentDesign(
+                cases=[ExperimentCase(name="one"), ExperimentCase(name="two")],
+                blocks=1,
+                seed=0,
+                metric="wall_time_ns",
+                estimand="mean_difference",
+                practical_threshold=0,
+                semantic_oracle=[sys.executable, "-c", failure_script, padding],
+            )
+            if with_oracle
+            else None
+        )
+
         runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
         try:
             first = await runtime.capture_and_analyze(
@@ -252,7 +256,8 @@ def test_capture_admits_terminal_provenance_before_running_workloads(
         finally:
             runtime.close()
 
-    anyio.run(exercise)
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory))
 
 
 def test_session_analysis_cache_expires_least_recently_used_handles(tmp_path: Path) -> None:
@@ -921,7 +926,12 @@ def test_projection_cache_and_continuations_bind_external_reader_identity(
     from flameox.providers.nsight_compute import NsightComputeProvider
     from flameox.providers.perfetto import PerfettoProvider
 
-    reader = tmp_path / ("trace_processor_shell" if provider == "perfetto" else "ncu_report.py")
+    if provider == "perfetto":
+        reader = tmp_path / "trace_processor_shell"
+    else:
+        reader = tmp_path / "extras" / "python" / "ncu_report.py"
+        reader.parent.mkdir(parents=True)
+        monkeypatch.setattr("flameox.providers.nsight_compute._INSTALL_ROOTS", (tmp_path,))
     reader.write_text("#!/bin/sh\n# first reader\nexit 0\n")
     reader.chmod(0o755)
     if symlink:
@@ -939,7 +949,6 @@ def test_projection_cache_and_continuations_bind_external_reader_identity(
         selected = runtime.perfetto
         operation, format_name = "summarize_trace", "chrome-trace"
     else:
-        runtime.nsight_compute.interface_path = reader
         selected = runtime.nsight_compute
         operation, format_name = "inspect_gpu_kernel_metrics", "nsight-compute"
     artifact = tmp_path / "input.json"
@@ -950,7 +959,7 @@ def test_projection_cache_and_continuations_bind_external_reader_identity(
     def project(*_args: Any, **_kwargs: Any) -> ProviderAnalysis:
         nonlocal calls
         calls += 1
-        identity = selected.projection_identity()
+        identity = reader.read_text()
         return ProviderAnalysis(
             provider_id=provider,
             provider_version=identity,
