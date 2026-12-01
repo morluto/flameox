@@ -6,11 +6,12 @@ import hashlib
 import importlib
 import itertools
 import json
-import os
 import time
 from bisect import bisect_right
 from pathlib import Path
 from typing import Any
+
+from .event_output import append_event
 
 pytest = importlib.import_module("pytest")
 
@@ -46,13 +47,7 @@ def _write(event: dict[str, Any]) -> None:
     encoded = (json.dumps(event, separators=(",", ":"), sort_keys=True) + "\n").encode()
     if len(encoded) > _MAX_EVENT_BYTES:
         raise pytest.UsageError("Flameox pytest event exceeds 64 KiB")
-    destination = _output_path
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(destination, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
-    try:
-        os.write(descriptor, encoded)
-    finally:
-        os.close(descriptor)
+    append_event(_output_path, encoded, creation_mode=0o600)
 
 
 def _text(value: object) -> str:

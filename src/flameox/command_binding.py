@@ -15,7 +15,7 @@ from flameox.executable_models import (
     ExecutableTrustPolicy,
     ResolvedExecutable,
 )
-from flameox.filesystem import resolve_directory
+from flameox.filesystem import owned_binary_stream, resolve_directory
 from flameox.runtime_errors import DomainError, ErrorCode
 
 
@@ -197,26 +197,41 @@ def _search_directories(value: str | None, cwd: Path) -> tuple[Path, ...]:
     return tuple((cwd / item).absolute() for item in value.split(os.pathsep))
 
 
-def _sha256(path: Path) -> str:
+def _fingerprint_metadata(value: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (
+        value.st_dev,
+        value.st_ino,
+        value.st_mode,
+        value.st_size,
+        value.st_mtime_ns,
+        value.st_ctime_ns,
+    )
+
+
+def _identity(path: Path, admitted: os.stat_result) -> ExecutableIdentity:
     digest = hashlib.sha256()
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    with os.fdopen(descriptor, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+    with owned_binary_stream(descriptor, "rb") as stream:
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode):
             raise DomainError(
                 ErrorCode.MISSING_OR_CHANGED_INPUT, "Executable target is not a regular file."
             )
+        fingerprint = _fingerprint_metadata(opened)
+        if fingerprint != _fingerprint_metadata(admitted):
+            raise OSError("Executable target changed before fingerprinting.")
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
-    return sha256_id(digest.hexdigest())
-
-
-def _identity(path: Path, path_stat: os.stat_result | None = None) -> ExecutableIdentity:
-    target_stat = path_stat or path.stat()
+        if (
+            _fingerprint_metadata(os.fstat(descriptor)) != fingerprint
+            or _fingerprint_metadata(path.stat()) != fingerprint
+        ):
+            raise OSError("Executable target changed during fingerprinting.")
     return ExecutableIdentity(
-        sha256=_sha256(path),
-        size=target_stat.st_size,
-        mode=stat.S_IMODE(target_stat.st_mode),
-        device=target_stat.st_dev,
-        inode=target_stat.st_ino,
-        modified_ns=target_stat.st_mtime_ns,
+        sha256=sha256_id(digest.hexdigest()),
+        size=opened.st_size,
+        mode=stat.S_IMODE(opened.st_mode),
+        device=opened.st_dev,
+        inode=opened.st_ino,
+        modified_ns=opened.st_mtime_ns,
     )
