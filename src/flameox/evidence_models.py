@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Literal
@@ -410,6 +411,28 @@ class SourceLayout(EvidenceModel):
     sources: list[LogicalSource]
     analysis_sources: list[Count]
 
+    def bind_analysis_inputs(self, inputs: Sequence[AnalysisInput]) -> list[LogicalSource]:
+        indices = self.analysis_sources
+        if len(indices) != len(inputs):
+            raise ValueError("Analysis source mapping does not match the analyzed input count")
+        if len(indices) != len(set(indices)):
+            raise ValueError("Each analysis input requires its own logical source position")
+        bound: list[LogicalSource] = []
+        for index, item in zip(indices, inputs, strict=True):
+            if index >= len(self.sources):
+                raise ValueError("Analysis source mapping is out of range")
+            source = self.sources[index]
+            if item.is_directory != source.is_directory:
+                raise ValueError("Analysis input kind differs from its preserved source")
+            if (source.sha256, source.format, source.producer) != (
+                item.sha256,
+                item.format,
+                item.producer,
+            ):
+                raise ValueError("Analysis input is absent from preserved sources")
+            bound.append(source)
+        return bound
+
 
 class ManifestBody(EvidenceModel):
     evidence_kind: Literal["analysis", "capture"]
@@ -456,21 +479,6 @@ class ManifestBody(EvidenceModel):
             source.validate_members(members)
         if used != set(range(len(self.artifacts))):
             raise ValueError("Incomplete artifact membership")
-        inputs = self.analysis_request.inputs
-        if len(layout.analysis_sources) != len(inputs):
-            raise ValueError("Invalid analysis source mapping")
-        for index, item in zip(layout.analysis_sources, inputs, strict=False):
-            if index >= len(layout.sources):
-                raise ValueError("Invalid analysis source index")
-            source = layout.sources[index]
-            if item.is_directory != source.is_directory:
-                raise ValueError("Invalid analysis source kind")
-            if (source.sha256, source.format, source.producer) != (
-                item.sha256,
-                item.format,
-                item.producer,
-            ):
-                raise ValueError("Invalid analysis source identity")
         return self
 
     @model_validator(mode="after")
@@ -482,10 +490,10 @@ class ManifestBody(EvidenceModel):
             raise ValueError("Evidence kind differs from the recorded request")
 
         layout = self.source_layout
+        sources = layout.bind_analysis_inputs(request.inputs)
         if request.failure is None:
             if not request.inputs:
                 raise ValueError("Successful analysis requires native inputs")
-            sources = [layout.sources[index] for index in layout.analysis_sources]
             roles = [item.role for item in request.inputs]
         else:
             if self.capture_request is None:
