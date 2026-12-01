@@ -5,9 +5,12 @@ import multiprocessing
 import os
 import time
 from collections import Counter
+from collections.abc import Callable
 from multiprocessing.synchronize import Barrier
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -145,6 +148,82 @@ def test_host_samples_include_work_completed_at_the_accelerator_barrier(
     assert min(series["samples"]) >= 1_000_000_000
 
 
+def _supply_event_clock(
+    patch: pytest.MonkeyPatch, torch: Any, backend: str, read: Callable[[], object]
+) -> None:
+    # ROCm and CUDA share the torch.cuda event API.
+    class Event:
+        def __init__(self, *, enable_timing: bool) -> None:
+            pass
+
+        def record(self) -> None:
+            pass
+
+        def elapsed_time(self, _end: Event) -> object:
+            return read()
+
+    patch.setattr(torch.version, "hip", "6.0" if backend == "hip" else None)
+    patch.setattr(torch.cuda, "is_available", lambda: True)
+    patch.setattr(torch.cuda, "current_device", lambda: 0)
+    patch.setattr(torch.cuda, "current_stream", lambda: None)
+    patch.setattr(torch.cuda, "synchronize", lambda: None)
+    patch.setattr(torch.cuda, "Event", Event)
+
+
+@pytest.mark.parametrize("clock", ["host", "cuda"])
+@settings(max_examples=8, deadline=None)
+@given(
+    reading=st.one_of(
+        st.floats(min_value=0, max_value=10).map(lambda value: (value, True)),
+        st.sampled_from([None, True, 1, -1.0, float("-inf"), float("nan")]).map(
+            lambda value: (value, False)
+        ),
+    )
+)
+@example(reading=(float("inf"), False))
+@example(reading=(1e308, False))
+def test_native_benchmark_readings_must_convert_to_finite_nanoseconds(
+    clock: str, reading: tuple[object, bool]
+) -> None:
+    torch = pytest.importorskip("torch")
+    from torch.utils.benchmark import Timer
+
+    value, valid = reading
+    elapsed: object = 0.125
+
+    def timer_result(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(times=[elapsed if clock == "host" else 0.125], number_per_run=1)
+
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        output = Path(directory) / "samples.json"
+        patch.setenv("FLAMEOX_BENCHMARK_OUTPUT", str(output))
+        patch.setenv("FLAMEOX_TORCH_BENCHMARK_CONFIG", '{"max_samples": 1}')
+        patch.setattr(Timer, "blocked_autorange", timer_result)
+        patch.setattr(torch.accelerator, "is_available", lambda: False)
+        torch_benchmark("baseline", lambda: None)
+        baseline = output.read_bytes()
+        prior_threads = torch.get_num_threads()
+        if clock == "cuda":
+            patch.setenv(
+                "FLAMEOX_TORCH_BENCHMARK_CONFIG", '{"cuda_event_timing":true,"max_samples":1}'
+            )
+            _supply_event_clock(patch, torch, "cuda", lambda: elapsed)
+
+        elapsed = value
+        if valid:
+            torch_benchmark("candidate", lambda: None)
+            series = json.loads(output.read_bytes())["benchmarks"]
+            assert series[0] == json.loads(baseline)["benchmarks"][0]
+            assert isinstance(value, float)
+            scale = 1_000_000 if clock == "cuda" else 1_000_000_000
+            assert series[-1]["samples"] == [round(value * scale)]
+        else:
+            with pytest.raises(RuntimeError, match="returned an invalid sample"):
+                torch_benchmark("candidate", lambda: None)
+            assert output.read_bytes() == baseline
+        assert torch.get_num_threads() == prior_threads
+
+
 @pytest.mark.parametrize("backend", ["cuda", "hip"])
 def test_event_series_uses_the_active_backend_and_requested_threads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
@@ -166,24 +245,14 @@ def test_event_series_uses_the_active_backend_and_requested_threads(
         ),
     )
 
-    # ROCm and CUDA share the torch.cuda event API. Supply only the device side
-    # so the real Timer and thread-setting behavior also run on CPU-only hosts.
-    class Event:
-        def __init__(self, *, enable_timing: bool) -> None:
-            pass
+    interrupted = False
 
-        def record(self) -> None:
-            pass
+    def read_event() -> float:
+        if interrupted:
+            raise RuntimeError("event timing failed")
+        return 0.125
 
-        def elapsed_time(self, end: Event) -> float:
-            return 0.125
-
-    monkeypatch.setattr(torch.version, "hip", "6.0" if backend == "hip" else None)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
-    monkeypatch.setattr(torch.cuda, "Event", Event)
+    _supply_event_clock(monkeypatch, torch, backend, read_event)
     seen: set[int] = set()
     torch_benchmark("op", lambda: seen.add(torch.get_num_threads()))
     host, device = json.loads(output.read_bytes())["benchmarks"]
@@ -194,11 +263,8 @@ def test_event_series_uses_the_active_backend_and_requested_threads(
     assert device["name"] == f"op.{backend}_event"
     assert device["device"]["type"] == backend
 
-    def elapsed_failure(self: Event, other: Event) -> float:
-        raise RuntimeError("event timing failed")
-
     saved = output.read_bytes()
-    monkeypatch.setattr(Event, "elapsed_time", elapsed_failure)
+    interrupted = True
     with pytest.raises(RuntimeError, match="event timing failed"):
         torch_benchmark("interrupted", lambda: None)
     assert torch.get_num_threads() == prior

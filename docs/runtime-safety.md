@@ -28,7 +28,14 @@ Capture snapshots the target and experiment design at admission. Later edits to 
 request objects cannot change workload arguments, oracle execution or recorded provenance.
 Capture and analysis run inside the live MCP request. Progress uses the request
 context. Cancellation propagates to the broker, which terminates the process
-group and settles bounded output readers before unwinding. In-progress work cannot be polled or
+group and settles bounded output readers before unwinding. On POSIX the broker checks
+for live members of its group after the root settles. A reparented member can retain
+that group. Zombie processes count as settled when the broker can establish group membership.
+If the group still exists and enumeration is incomplete or finds no members, cleanup remains
+unconfirmed until a later sample establishes settlement. An incomplete cleanup retains the
+root's observed termination and console output.
+The broker signals the root, joins any resource sample in progress, and settles
+descendants whose identities became available during that sample. In-progress work cannot be polled or
 resumed after restart. Analysis continuations require available inputs with matching identities
 and analysis arguments; they do not resume execution.
 Post-analysis identity checks use each source’s admitted byte and member counts. Directory
@@ -44,7 +51,10 @@ The broker shields asynchronous finalization from AnyIO cancellation scopes; cal
 detach or shield broker work themselves. Worker sessions retain their job directory until their
 child has settled, including when the owning request is cancelled or the consuming code fails.
 The worker harness has one synchronous session boundary; asynchronous requests
-enter it through the runtime's request-owned worker thread. For worker-produced data files,
+enter it through the runtime's request-owned worker thread. Worker request preparation,
+response publication, response reads, and reads of declared worker outputs report storage errors
+as `IO_FAILURE`.
+For worker-produced data files,
 the harness verifies bounded byte snapshots before exposing them to the provider. The provider
 reads those snapshots even if the original worker files change. Their combined declared bytes
 must fit the request's output limit, and the snapshots close when the provider leaves the read
@@ -56,7 +66,8 @@ process reaches broker-owned cleanup; an explicitly configured deadline remains 
 Cancellation before acquisition returns a cleanup receipt with an unreported
 termination, not a fabricated exit code. If the operating system cannot start an admitted executable,
 the capture records a failed attempt with an unreported return code and incomplete console streams.
-If the output sink cannot open, the attempt never starts and has no console receipt. Earlier
+If the output sink cannot open, the attempt never starts and has no console receipt. The sink
+closes acquired descriptors and removes the partial stream files it still owns. Earlier
 cases retain their native output. A failed oracle records its own launch error alongside the
 workload’s observed exit code.
 Capture records the launch scope for any acquired process, including a timeout or an output
@@ -68,16 +79,33 @@ context rather than substituting a distant deadline. Cleanup grace
 periods and reader-settlement bounds remain finite; they are not workload budgets.
 
 Writable-root growth checks account for the pre-launch baseline and perform a final persistent-output
-check after process exit. The broker and session sample regular file sizes without charging
-static symlink targets. Staging growth excludes writable subtrees. Read failures make the broker
-measurement unavailable. A scan that encounters an extra regular file reports the configured
-file-count ceiling. A byte-limit termination retains the triggering growth sample. Read failures
-prevent admission when session scratch usage cannot be established.
+check after descendant cleanup and, on POSIX, confirmed group settlement. When a root needed for
+growth enforcement cannot be measured or already exceeds the file ceiling, the broker rejects
+the request before starting the process or opening its console sink. Report-only measurements
+can be unavailable without preventing execution.
+Baseline measurement runs off the broker event loop under the same request deadline as process
+startup. If cancellation or the deadline interrupts that measurement, the broker waits for the
+filesystem read to settle before releasing the request's paths or returning the failure receipt.
+The broker and session sample regular file sizes without charging
+static symlink targets. On POSIX, each stat is bound to the opened directory, including
+when a queued name is replaced or a directory is renamed during sampling. The scan keeps
+its descriptor use independent of tree depth. Staging growth excludes writable subtrees.
+Read failures make the broker measurement unavailable. A scan that encounters an extra regular
+file reports the configured file-count ceiling. A byte-limit termination retains the triggering
+growth sample. Read failures prevent admission when session scratch usage cannot be established.
+After launch, storage polling and the final tree sample run off the broker event loop.
+Process cleanup can signal the child during a pending sample and joins the sample before
+returning the receipt. Live polling can trigger a limit. The final sample starts after the
+scope is settled and supplies both enforcement and the reported writable growth.
+If cancellation interrupts the final sample, the receipt retains the completed measurements
+while reporting cancellation as its primary cause.
 Enforcement is sampled, not an atomic filesystem snapshot or strict disk
 quota. When a process exits before its RSS can be read, the broker keeps the other readings
 from that sample. A permission failure during enumeration or measurement marks `peak_rss_bytes`
-in `unavailable_metrics`. The reported peak then covers the readable processes and can still
-trigger the memory budget. Without any RSS reading, the peak and backend are null on both
+in `unavailable_metrics`. The sampled population includes
+current descendants, POSIX group members, and previously observed descendants whose process
+identity still matches. The reported peak covers readable members and can still trigger the
+memory budget. Without any RSS reading, the peak and backend are null on both
 successful and policy-terminated runs.
 
 Synchronous adapters running in an AnyIO worker thread return broker execution to the
@@ -130,8 +158,14 @@ Failed analyses use the same bounded handle cache as successful analyses.
 Provider projections have a separate least-recently-used cache bounded by entry count and serialized
 bytes. Continuation pages reuse the same immutable bounded projection, while every request still
 binds the projection to the Flameox implementation and any external decoder executable digest, and
-resolves and hashes its sources before and after analysis. Cached perf, xctrace, and Nsight conversions are reused only when the decoder’s timeout, RSS,
-and output ceilings match. Page size changes can reuse the conversion. Eviction changes latency only.
+resolves and hashes its sources before and after analysis. Cached perf, xctrace, and Nsight
+conversions are reused only when the decoder’s timeout, RSS, and output ceilings match.
+Page size changes can reuse the conversion. Fresh converter output is
+admitted and read in place, then retained as the cached output, so a multi-file export that
+fills more than half of the session file ceiling still fits. If the cached output and its
+private copy cannot fit together, the runtime reads the cached output in place and verifies it
+was not modified. Filesystem failures while preparing or verifying a private
+converter input report `IO_FAILURE`.
 Each V8 profile pass verifies the length and digest of the bytes it reads. The pstats and
 Compute Sanitizer workers also verify the admitted input before returning a successful result.
 
