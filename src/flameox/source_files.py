@@ -11,7 +11,7 @@ from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, BinaryIO, Never
+from typing import Any, BinaryIO, ClassVar, Never
 
 from flameox.filesystem import BoundedFileSystem, UnavailablePath
 from flameox.native_input import open_verified_file
@@ -46,6 +46,27 @@ class NativeMember:
         """Read a bounded snapshot of this admitted directory member."""
         with self.open_verified(root) as stream:
             return stream.read()
+
+
+@dataclass(frozen=True, slots=True)
+class NativeFileInventory:
+    sha256: str
+    size_bytes: int
+    header: bytes
+    directory_members: ClassVar[None] = None
+    file_count: ClassVar[int] = 1
+
+
+@dataclass(frozen=True, slots=True)
+class NativeDirectoryInventory:
+    sha256: str
+    size_bytes: int
+    directory_members: tuple[NativeMember, ...]
+    header: ClassVar[None] = None
+
+    @property
+    def file_count(self) -> int:
+        return len(self.directory_members)
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,8 +139,14 @@ def _ordered_digest(members: Iterable[tuple[str, str]]) -> str:
 
 
 def sha256_file(path: Path, *, max_bytes: int | None = None) -> tuple[str, int]:
+    inventory = _inventory_file(path, max_bytes=max_bytes)
+    return inventory.sha256, inventory.size_bytes
+
+
+def _inventory_file(path: Path, *, max_bytes: int | None) -> NativeFileInventory:
     digest = hashlib.sha256()
     size = 0
+    header = b""
     try:
         with (
             BoundedFileSystem((path.parent,)).open_regular(path, max_bytes=max_bytes) as descriptor,
@@ -131,6 +158,8 @@ def sha256_file(path: Path, *, max_bytes: int | None = None) -> tuple[str, int]:
                 size += len(chunk)
                 if max_bytes is not None and size > max_bytes:
                     raise RuntimeFailure("LIMIT_EXCEEDED", "Input exceeds max_input_bytes")
+                if len(header) < 16:
+                    header += chunk[: 16 - len(header)]
                 digest.update(chunk)
     except UnavailablePath as error:
         raise RuntimeFailure(
@@ -140,7 +169,7 @@ def sha256_file(path: Path, *, max_bytes: int | None = None) -> tuple[str, int]:
         if error.code is ErrorCode.LIMIT_EXCEEDED:
             raise RuntimeFailure("LIMIT_EXCEEDED", "Input exceeds max_input_bytes") from error
         raise RuntimeFailure("INVALID_INPUT", "Source must be a regular file") from error
-    return digest.hexdigest(), size
+    return NativeFileInventory(digest.hexdigest(), size, header)
 
 
 def copy_verified_file(source: NativeSource, target: Path) -> None:
@@ -236,21 +265,20 @@ def native_source_mode(path: Path) -> int:
         _raise_native_lookup_error(error, "Could not inspect the native input.")
 
 
-def hash_path_members(
+def inventory_native_source(
     path: Path,
     *,
     max_bytes: int | None = None,
     max_files: int | None = None,
     expected_sha256: str | None = None,
-) -> tuple[str, int, tuple[NativeMember, ...] | None]:
-    """Return the digest, size, and admitted member identities (None for a regular file)."""
+) -> NativeFileInventory | NativeDirectoryInventory:
+    """Describe the admitted bytes and members of a regular file or directory."""
     mode = native_source_mode(path)
     try:
         if stat.S_ISREG(mode):
             if max_files is not None and max_files < 1:
                 raise RuntimeFailure("LIMIT_EXCEEDED", "Input exceeds max_input_files")
-            digest, size = sha256_file(path, max_bytes=max_bytes)
-            return digest, size, None
+            return _inventory_file(path, max_bytes=max_bytes)
         if not stat.S_ISDIR(mode):
             raise RuntimeFailure("INVALID_INPUT", "Source must be a regular file or directory.")
         members: list[NativeMember] = []
@@ -265,7 +293,7 @@ def hash_path_members(
             ((member.relative_path, member.sha256) for member in members),
             expected=expected_sha256,
         )
-        return digest, size, tuple(members)
+        return NativeDirectoryInventory(digest, size, tuple(members))
     except OSError as error:
         raise NativeSourceIOError("Could not hash the native input.") from error
 
@@ -274,7 +302,7 @@ def verify_source_identity(source: NativeSource, *, path: Path | None = None) ->
     """Recheck an admitted input within its original byte and member bounds."""
     changed = f"Input changed during analysis: {source.path}"
     try:
-        current = hash_path_members(
+        inventory = inventory_native_source(
             source.path if path is None else path,
             max_bytes=source.size_bytes,
             max_files=source.file_count,
@@ -286,5 +314,9 @@ def verify_source_identity(source: NativeSource, *, path: Path | None = None) ->
         raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed) from error
     except OSError as error:
         raise RuntimeFailure("IO_FAILURE", "Could not verify the admitted input.") from error
-    if current != (source.sha256, source.size_bytes, source.directory_members):
+    if (inventory.sha256, inventory.size_bytes, inventory.directory_members) != (
+        source.sha256,
+        source.size_bytes,
+        source.directory_members,
+    ):
         raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed)

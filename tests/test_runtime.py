@@ -31,6 +31,41 @@ from flameox.runtime_contracts import (
 from flameox.source_files import NativeSource
 
 
+@settings(max_examples=8, deadline=None)
+@given(value=st.integers(min_value=-1000, max_value=1000))
+def test_admitted_json_never_falls_back_to_text_after_a_read_error(value: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        source = root / "rows"
+        source.write_text(json.dumps({"count": value}))
+        request = [PathSource(path=str(source))]
+        native_open = BoundedFileSystem._open_beneath
+        opened = 0
+
+        def interrupt_after_admission(parent: Path, relative: Path) -> int:
+            nonlocal opened
+            if parent / relative == source:
+                opened += 1
+                if opened == 2:
+                    raise OSError(errno.EIO, "could not read the admitted bytes")
+            return native_open(parent, relative)
+
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(
+                    BoundedFileSystem, "_open_beneath", staticmethod(interrupt_after_admission)
+                )
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("preview_artifact", request, {})
+            assert failure.value.code == "IO_FAILURE"
+            retry = runtime.analyze("preview_artifact", request, {})
+            assert retry["blocks"][1]["rows"][0]["key"] == "count"
+            assert retry["blocks"][1]["rows"][0]["value"] == value
+        finally:
+            runtime.close()
+
+
 def test_capture_rejects_declared_provider_capability_mismatch_before_execution(
     tmp_path: Path,
 ) -> None:
