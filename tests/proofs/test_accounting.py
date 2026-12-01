@@ -18,6 +18,7 @@ import pytest
         ("query_pagination", ["unsat"] * 2),
         ("session_close", ["sat", "unsat", "unsat", "unsat", "unsat"]),
         ("collector_publication", ["sat", "sat", "unsat", "unsat", "unsat"]),
+        ("capture_release", ["sat", "unsat", "unsat", "unsat", "sat", "unsat", "unsat"]),
         ("replay_admission", ["sat", "unsat", "unsat", "unsat"]),
         ("profiler_cleanup", ["sat", "unsat", "unsat", "unsat"]),
         ("rescue_parent", ["sat", "sat", "unsat", "unsat", "unsat"]),

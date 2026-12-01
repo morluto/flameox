@@ -89,6 +89,14 @@ cannot commit a binding. The generated request test pauses the real executable
 verification, cancels via the caller task or scope, and checks shutdown and the
 preserved prior binding.
 
+The [capture release model](../tests/proofs/capture_release.smt2) checks that
+after cancellation the capture retains its reservation until the state boundary
+allows cleanup. The generated capture test sends repeated caller cancellations
+while a sibling request owns the boundary, then verifies that a new capture
+can use the released budget and shutdown removes the scratch directory.
+A second generated case cancels before admission and races with either a
+completed or retryable shutdown, checking that cancellation remains primary.
+
 The [profiler cleanup model](../tests/proofs/profiler_cleanup.smt2) checks exception
 precedence across a phase range and its enclosing profiler. Generated CPU schedules
 exercise phase cleanup, trace export, and combined failures with a real PyTorch
