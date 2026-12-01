@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import re
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Literal
@@ -19,6 +21,8 @@ from pydantic import (
 
 from flameox.canonical import canonical_bytes
 from flameox.capture_outcome import (
+    CAPTURE_LIMITS,
+    ArtifactFailure,
     CaptureFailureReason,
     CaptureSucceeded,
     assess_capture,
@@ -44,6 +48,9 @@ type Count = Annotated[int, Field(ge=0)]
 
 
 MAX_CAPTURE_DIAGNOSTIC_BYTES = 4096
+_CAPTURE_CONSOLE_ROLES = frozenset({"stdout", "stderr", "oracle_stdout", "oracle_stderr"})
+
+_CAPTURE_CONSOLE_ROLE = re.compile(r"capture-[0-9]{4,}/(?:oracle_)?(?:stdout|stderr)")
 
 
 def capture_role_prefix(sequence_number: int) -> str:
@@ -119,17 +126,24 @@ class DataReference(EvidenceModel):
 
 class ExecutionLimit(EvidenceModel):
     kind: str
-    configured: int | float
-    observed: int | float | None
+    configured: int | float = Field(gt=0)
+    observed: int | float | None = Field(ge=0)
     unit: str
     observation_available: bool
     recovery: str
 
     @model_validator(mode="after")
-    def observation_matches_availability(self) -> ExecutionLimit:
+    def coherent_observation(self) -> ExecutionLimit:
+        semantics = CAPTURE_LIMITS.get(self.kind)
+        if semantics is None or self.unit != semantics.unit:
+            raise ValueError("Limit kind and measurement unit must agree")
         if self.observation_available != (self.observed is not None):
             raise ValueError("Limit observation availability contradicts the recorded value")
         return self
+
+    def validate_failure_code(self, failure_code: str | None) -> None:
+        if failure_code != CAPTURE_LIMITS[self.kind].failure_code:
+            raise ValueError("Process failure code must agree with the limit kind")
 
 
 class OutputStreams(EvidenceModel):
@@ -144,13 +158,6 @@ class OutputStreams(EvidenceModel):
         if self.io_error and (self.stdout_complete or self.stderr_complete):
             raise ValueError("Output I/O failures cannot claim complete streams")
         return self
-
-    def validate_source_sizes(self, sizes: dict[str, int], prefix: str) -> None:
-        if (self.stdout_bytes, self.stderr_bytes) != (
-            sizes.get(prefix + "stdout"),
-            sizes.get(prefix + "stderr"),
-        ):
-            raise ValueError("Full console byte counts must match the retained stream files")
 
 
 class ConsoleDiagnostics(EvidenceModel):
@@ -201,8 +208,8 @@ class OracleOutcome(ExecutionConsole):
 
     @model_validator(mode="after")
     def verdict(self) -> OracleOutcome:
-        if self.limit is not None and self.failure_code is None:
-            raise ValueError("An oracle terminated by a limit requires a failure code")
+        if self.limit is not None:
+            self.limit.validate_failure_code(self.failure_code)
         if self.status != oracle_status(self.returncode, self.failure_code):
             raise ValueError("Oracle status contradicts the observed process outcome")
         return self
@@ -238,7 +245,7 @@ class CaptureExecution(ExecutionConsole):
     returncode: int | None
     status: Literal["succeeded", "failed"]
     failure_code: str | None
-    missing_artifact_roles: list[Nonempty]
+    missing_artifact_roles: Annotated[list[Nonempty], Field(max_length=1)]
     semantic_oracle: OracleOutcome | None
     wall_time_ns: Count | None
     containment: str
@@ -247,7 +254,9 @@ class CaptureExecution(ExecutionConsole):
     workload_returncode: int | None
     collector_executable_sha256: Digest
     workload_executable_sha256: Digest
-    artifact_rejections: list[ArtifactRejection] = Field(default_factory=list)
+    artifact_rejections: Annotated[list[ArtifactRejection], Field(max_length=1)] = Field(
+        default_factory=list
+    )
 
     @model_validator(mode="after")
     def attribution(self) -> CaptureExecution:
@@ -257,14 +266,20 @@ class CaptureExecution(ExecutionConsole):
             raise ValueError("Invalid capture exit attribution")
         if self.returncode is not None and self.wall_time_ns is None:
             raise ValueError("A recorded capture exit requires elapsed wall time")
+        if self.missing_artifact_roles and self.artifact_rejections:
+            raise ValueError("Native output cannot be both missing and rejected")
+        artifact_failure: ArtifactFailure | None = None
+        if self.missing_artifact_roles:
+            artifact_failure = CaptureFailureReason.MISSING
+        elif self.artifact_rejections:
+            artifact_failure = CaptureFailureReason.REJECTED
         process_failure = None if self.failure_code in CaptureFailureReason else self.failure_code
-        if self.limit is not None and process_failure is None:
-            raise ValueError("A process terminated by a limit requires a failure code")
+        if self.limit is not None:
+            self.limit.validate_failure_code(process_failure)
         verdict = assess_capture(
             self.returncode,
             process_failure,
-            missing_artifacts=bool(self.missing_artifact_roles),
-            rejected_artifacts=bool(self.artifact_rejections),
+            artifact_failure=artifact_failure,
         )
         if self.semantic_oracle is not None:
             if not isinstance(verdict, CaptureSucceeded):
@@ -402,6 +417,28 @@ class SourceLayout(EvidenceModel):
     sources: list[LogicalSource]
     analysis_sources: list[Count]
 
+    def bind_analysis_inputs(self, inputs: Sequence[AnalysisInput]) -> list[LogicalSource]:
+        indices = self.analysis_sources
+        if len(indices) != len(inputs):
+            raise ValueError("Analysis source mapping does not match the analyzed input count")
+        if len(indices) != len(set(indices)):
+            raise ValueError("Each analysis input requires its own logical source position")
+        bound: list[LogicalSource] = []
+        for index, item in zip(indices, inputs, strict=True):
+            if index >= len(self.sources):
+                raise ValueError("Analysis source mapping is out of range")
+            source = self.sources[index]
+            if item.is_directory != source.is_directory:
+                raise ValueError("Analysis input kind differs from its preserved source")
+            if (source.sha256, source.format, source.producer) != (
+                item.sha256,
+                item.format,
+                item.producer,
+            ):
+                raise ValueError("Analysis input is absent from preserved sources")
+            bound.append(source)
+        return bound
+
 
 class ManifestBody(EvidenceModel):
     evidence_kind: Literal["analysis", "capture"]
@@ -448,21 +485,6 @@ class ManifestBody(EvidenceModel):
             source.validate_members(members)
         if used != set(range(len(self.artifacts))):
             raise ValueError("Incomplete artifact membership")
-        inputs = self.analysis_request.inputs
-        if len(layout.analysis_sources) != len(inputs):
-            raise ValueError("Invalid analysis source mapping")
-        for index, item in zip(layout.analysis_sources, inputs, strict=False):
-            if index >= len(layout.sources):
-                raise ValueError("Invalid analysis source index")
-            source = layout.sources[index]
-            if item.is_directory != source.is_directory:
-                raise ValueError("Invalid analysis source kind")
-            if (source.sha256, source.format, source.producer) != (
-                item.sha256,
-                item.format,
-                item.producer,
-            ):
-                raise ValueError("Invalid analysis source identity")
         return self
 
     @model_validator(mode="after")
@@ -474,10 +496,10 @@ class ManifestBody(EvidenceModel):
             raise ValueError("Evidence kind differs from the recorded request")
 
         layout = self.source_layout
+        sources = layout.bind_analysis_inputs(request.inputs)
         if request.failure is None:
             if not request.inputs:
                 raise ValueError("Successful analysis requires native inputs")
-            sources = [layout.sources[index] for index in layout.analysis_sources]
             roles = [item.role for item in request.inputs]
         else:
             if self.capture_request is None:
@@ -498,24 +520,71 @@ class ManifestBody(EvidenceModel):
         return self
 
     @model_validator(mode="after")
+    def capture_source_ownership(self) -> ManifestBody:
+        capture = self.capture_request
+        if capture is None:
+            return self
+        attempts = {
+            capture_role_prefix(number): execution
+            for number, execution in enumerate(capture.executions, 1)
+        }
+        for source in self.source_layout.sources:
+            scope, separator, role = source.role.partition("/")
+            execution = attempts.get(scope + separator)
+            if execution is None or not role:
+                raise ValueError("Retained capture sources must belong to a recorded execution")
+            if source.producer != capture.target.provider_id:
+                raise ValueError("Retained capture source producer differs from its capture target")
+            if role in _CAPTURE_CONSOLE_ROLES:
+                # A console name is only a console file when its execution retained that stream.
+                oracle = execution.semantic_oracle
+                receipt = (
+                    (oracle.output_streams if oracle is not None else None)
+                    if role.startswith("oracle_")
+                    else execution.output_streams
+                )
+                if receipt is None or source.is_directory or source.format != "text":
+                    raise ValueError("Capture console source lacks its retained stream receipt")
+            elif execution.missing_artifact_roles or execution.artifact_rejections:
+                raise ValueError("Capture source contradicts its recorded native output failure")
+        return self
+
+    @model_validator(mode="after")
     def console_files(self) -> ManifestBody:
         capture = self.capture_request
         if capture is None:
             return self
-        sizes = {
-            source.role: source.size_bytes
-            for source in self.source_layout.sources
-            if not source.is_directory
-            and source.format == "text"
-            and source.producer == capture.target.provider_id
-        }
+        by_role = {source.role: source for source in self.source_layout.sources}
         for number, execution in enumerate(capture.executions, 1):
             prefix = capture_role_prefix(number)
-            if execution.output_streams is not None:
-                execution.output_streams.validate_source_sizes(sizes, prefix)
             oracle = execution.semantic_oracle
-            if oracle is not None and oracle.output_streams is not None:
-                oracle.output_streams.validate_source_sizes(sizes, prefix + "oracle_")
+            for role_prefix, streams in (
+                (prefix, execution.output_streams),
+                (prefix + "oracle_", oracle.output_streams if oracle is not None else None),
+            ):
+                sources = (
+                    by_role.pop(role_prefix + "stdout", None),
+                    by_role.pop(role_prefix + "stderr", None),
+                )
+                if streams is None:
+                    if any(source is not None for source in sources):
+                        raise ValueError("Retained full console files require their stream receipt")
+                    continue
+                sizes = tuple(
+                    source.size_bytes
+                    if source is not None
+                    and not source.is_directory
+                    and source.format == "text"
+                    and source.producer == capture.target.provider_id
+                    else None
+                    for source in sources
+                )
+                if sizes != (streams.stdout_bytes, streams.stderr_bytes):
+                    raise ValueError(
+                        "Full console byte counts must match the retained stream files"
+                    )
+        if any(_CAPTURE_CONSOLE_ROLE.fullmatch(role) for role in by_role):
+            raise ValueError("Retained console files must belong to a recorded execution")
         return self
 
 

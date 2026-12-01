@@ -33,6 +33,7 @@ from flameox.providers.environment import (
     external_provider_requirements,
     mcp_launcher,
 )
+from flameox.request_work import run_joined_thread
 from flameox.runtime_contracts import RequestLimits, RuntimeFailure
 from flameox.runtime_errors import DomainError
 
@@ -221,8 +222,8 @@ class ProviderDependencies:
         if collector is not None:
             async with self._state_lock:
                 try:
-                    current = await anyio.to_thread.run_sync(
-                        self._bind, str(collector.invocation_path)
+                    current = await run_joined_thread(
+                        lambda: self._bind(str(collector.invocation_path))
                     )
                 except (DomainError, OSError) as error:
                     raise SetupFailure(
@@ -230,5 +231,6 @@ class ProviderDependencies:
                     ) from error
                 if current.identity != collector.identity:
                     raise SetupFailure("Verified collector changed during preparation.")
+                await anyio.lowlevel.checkpoint_if_cancelled()
                 self._py_spy = collector
         return preparation

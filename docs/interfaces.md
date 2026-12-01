@@ -23,21 +23,25 @@ An unsupported declared artifact format returns the operation's accepted formats
 `rescue_evidence` accepts one live session analysis and an agent-selected explicit absolute path
 below an existing parent to a distinct new directory outside the configured repository and
 session scratch. It stages the normal immutable evidence
-format beside that destination, publishes it with a filesystem rename, and returns the
-`FLAMEOX_DATA_DIR` restart/reconnect handoff. It does not repair or modify the configured repository,
+format beside that destination, publishes it with a filesystem rename that requires the
+destination to remain unoccupied, and returns the `FLAMEOX_DATA_DIR` restart/reconnect handoff. It does not repair or modify the configured repository,
 change the active runtime store, release the session handle, or make the alternate store available to
 the active server. Repeating the same rescue request during the live session validates the published
 evidence and returns the original handoff, including its next page while the rescue receipt is
 retained, even after eviction of the original analysis. If the directory has moved, retrying can republish
 the same immutable episode while its inputs and analysis are still available. Publication follows ordinary
 local filesystem path semantics; Flameox does not impose a workspace or repository-root policy on
-the selected parent.
+the selected parent. If another operation occupies the destination before publication, rescue
+returns `INVALID_INPUT` and keeps the occupied path intact.
 
 The one-shot CLI mirrors this lifecycle with `analyze --rescue-to ABSOLUTE_PATH` and
 `capture --rescue-to ABSOLUTE_PATH`. It requires a destination that does not exist and preflights
 its parent before decoding or executing the workload, then returns the same rescue handoff in
 `rescued`. The `--preserve` and `--rescue-to` options are mutually exclusive so the publication
 destination is unambiguous.
+
+If a filesystem outage prevents resolving the parent or checking the selected entry,
+preflight and live rescue report `REPOSITORY_IO_FAILURE`.
 
 Each analysis tool exposes `sources`, its operation-specific typed fields, optional `continuation`,
 `limits`, and `page_size` at the top level. Each capture tool exposes `target`, a discriminated `provider`

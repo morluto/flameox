@@ -328,3 +328,48 @@ def test_posix_publication_lock_does_not_create_a_lock_file(tmp_path: Path) -> N
     with lock_publication_directory(tmp_path):
         assert not publication_lock_path(tmp_path).exists()
         assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses native directory symlinks")
+@pytest.mark.parametrize("locked", [False, True])
+@settings(max_examples=5, deadline=None)
+@given(previous=st.binary(max_size=32), revision=st.binary(max_size=32))
+def test_staging_permission_repair_never_follows_a_swapped_symlink(
+    locked: bool, previous: bytes, revision: bytes
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        publication_root = root / "publication"
+        publication_root.mkdir()
+        outside = root / "outside"
+        outside.mkdir()
+        outside.chmod(0o755)
+        destination = publication_root / "config"
+        destination.write_bytes(previous)
+        real_stat = os.stat
+        swapped: list[str] = []
+
+        def swap_after_identity(path: object, *args: object, **kwargs: Any) -> os.stat_result:
+            metadata = real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+            name = os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else ""
+            if not swapped and Path(name).name.endswith(".tmp") and stat.S_ISDIR(metadata.st_mode):
+                staged = publication_root / Path(name).name
+                staged.rename(root / "moved-stage")
+                staged.symlink_to(outside, target_is_directory=True)
+                swapped.append(name)
+                # Report a permissive identity so the staging mode repair runs.
+                values = list(metadata)
+                values[stat.ST_MODE] = stat.S_IFDIR | 0o755
+                return os.stat_result(values)
+            return metadata
+
+        with (
+            lock_publication_directory(publication_root) if locked else nullcontext(None) as lock,
+            pytest.MonkeyPatch.context() as patch,
+        ):
+            patch.setattr(os, "stat", swap_after_identity)
+            with pytest.raises(OSError):
+                atomic_write_bytes(destination, revision, publication=lock)
+        assert swapped
+        assert stat.S_IMODE(outside.stat().st_mode) == 0o755
+        assert destination.read_bytes() == previous

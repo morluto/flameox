@@ -267,6 +267,22 @@ def _cuda_event_samples(
     return device, tuple(samples)
 
 
+@contextmanager
+def _profiler_cleanup(component: str) -> Iterator[ExitStack]:
+    """Run profiler exits while retaining a failure from inside the scope."""
+    with ExitStack() as cleanup:
+        try:
+            yield cleanup
+        except BaseException as error:
+            try:
+                cleanup.__exit__(type(error), error, error.__traceback__)
+            except BaseException as close_error:
+                error.add_note(
+                    f"Flameox {component} cleanup also failed ({type(close_error).__name__})."
+                )
+            raise
+
+
 class TorchProfilerSession:
     """Narrow scheduled-profiler handle exposed to an approved workload."""
 
@@ -290,9 +306,8 @@ class TorchProfilerSession:
     def phase(self, name: str) -> Iterator[None]:
         """Emit both a semantic phase and a trace-visible record-function range."""
         self._active_profile()
-        with ExitStack() as stack:
-            stack.enter_context(phase(name))
-            stack.enter_context(self._torch.profiler.record_function(f"flameox.phase:{name}"))
+        with phase(name), _profiler_cleanup("profiler phase") as cleanup:
+            cleanup.enter_context(self._torch.profiler.record_function(f"flameox.phase:{name}"))
             yield
 
 
@@ -357,24 +372,15 @@ def torch_profiler() -> Iterator[TorchProfilerSession]:
         with_flops=config.with_flops,
         with_modules=config.with_modules,
     )
-    with ExitStack() as cleanup:
+    with _profiler_cleanup("profiler") as cleanup:
         cleanup.enter_context(profile)
         session = TorchProfilerSession(profile, torch)
         try:
-            try:
-                yield session
-                # PyTorch can also export an unfinished recording when the context closes.
-                completed_cycles = cycle
-            finally:
-                session._close()
-        except BaseException as error:
-            try:
-                cleanup.__exit__(type(error), error, error.__traceback__)
-            except BaseException as close_error:
-                error.add_note(
-                    f"Flameox profiler cleanup also failed ({type(close_error).__name__})."
-                )
-            raise
+            yield session
+            # PyTorch can also export an unfinished recording when the context closes.
+            completed_cycles = cycle
+        finally:
+            session._close()
     if completed_cycles != cycle_count:
         raise RuntimeError(
             f"torch.profiler completed {completed_cycles} of {cycle_count} requested trace cycles. "
