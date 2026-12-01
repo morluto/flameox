@@ -3186,7 +3186,7 @@ class AnalysisRuntime:
                 digest, size, members = hash_path_members(
                     output, max_bytes=limits.max_output_bytes, max_files=MAX_SESSION_SCRATCH_FILES
                 )
-            except (DirectoryReadFailure, OSError) as error:
+            except (NativeSourceIOError, OSError) as error:
                 raise RuntimeFailure(
                     "IO_FAILURE", "Could not read the native converter output."
                 ) from error
