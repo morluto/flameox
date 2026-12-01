@@ -121,6 +121,8 @@ with their process outcomes, required artifacts and retained failure reasons. Ex
 are recorded in ascending block order, preserving the observed case order within each block. Each workload argv
 must match the case override or the target default. An oracle receipt must identify the declared
 oracle command, and every successful execution with a declared oracle must have its receipt.
+An expected native output is missing when its lookup reports absence. Other lookup errors
+reject the native output bundle and preserve the available console evidence.
 
 Format 4 requires one reference to `data/analysis.json` with media type
 `application/vnd.flameox.evidence+json;version=4`. Declared data paths are unique, and each
