@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import re
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Literal
@@ -45,6 +47,7 @@ type Count = Annotated[int, Field(ge=0)]
 
 
 MAX_CAPTURE_DIAGNOSTIC_BYTES = 4096
+_CAPTURE_CONSOLE_ROLE = re.compile(r"capture-[0-9]{4,}/(?:oracle_)?(?:stdout|stderr)")
 
 
 def capture_role_prefix(sequence_number: int) -> str:
@@ -145,13 +148,6 @@ class OutputStreams(EvidenceModel):
         if self.io_error and (self.stdout_complete or self.stderr_complete):
             raise ValueError("Output I/O failures cannot claim complete streams")
         return self
-
-    def validate_source_sizes(self, sizes: dict[str, int], prefix: str) -> None:
-        if (self.stdout_bytes, self.stderr_bytes) != (
-            sizes.get(prefix + "stdout"),
-            sizes.get(prefix + "stderr"),
-        ):
-            raise ValueError("Full console byte counts must match the retained stream files")
 
 
 class ConsoleDiagnostics(EvidenceModel):
@@ -411,6 +407,28 @@ class SourceLayout(EvidenceModel):
     sources: list[LogicalSource]
     analysis_sources: list[Count]
 
+    def bind_analysis_inputs(self, inputs: Sequence[AnalysisInput]) -> list[LogicalSource]:
+        indices = self.analysis_sources
+        if len(indices) != len(inputs):
+            raise ValueError("Analysis source mapping does not match the analyzed input count")
+        if len(indices) != len(set(indices)):
+            raise ValueError("Each analysis input requires its own logical source position")
+        bound: list[LogicalSource] = []
+        for index, item in zip(indices, inputs, strict=True):
+            if index >= len(self.sources):
+                raise ValueError("Analysis source mapping is out of range")
+            source = self.sources[index]
+            if item.is_directory != source.is_directory:
+                raise ValueError("Analysis input kind differs from its preserved source")
+            if (source.sha256, source.format, source.producer) != (
+                item.sha256,
+                item.format,
+                item.producer,
+            ):
+                raise ValueError("Analysis input is absent from preserved sources")
+            bound.append(source)
+        return bound
+
 
 class ManifestBody(EvidenceModel):
     evidence_kind: Literal["analysis", "capture"]
@@ -457,21 +475,6 @@ class ManifestBody(EvidenceModel):
             source.validate_members(members)
         if used != set(range(len(self.artifacts))):
             raise ValueError("Incomplete artifact membership")
-        inputs = self.analysis_request.inputs
-        if len(layout.analysis_sources) != len(inputs):
-            raise ValueError("Invalid analysis source mapping")
-        for index, item in zip(layout.analysis_sources, inputs, strict=False):
-            if index >= len(layout.sources):
-                raise ValueError("Invalid analysis source index")
-            source = layout.sources[index]
-            if item.is_directory != source.is_directory:
-                raise ValueError("Invalid analysis source kind")
-            if (source.sha256, source.format, source.producer) != (
-                item.sha256,
-                item.format,
-                item.producer,
-            ):
-                raise ValueError("Invalid analysis source identity")
         return self
 
     @model_validator(mode="after")
@@ -483,10 +486,10 @@ class ManifestBody(EvidenceModel):
             raise ValueError("Evidence kind differs from the recorded request")
 
         layout = self.source_layout
+        sources = layout.bind_analysis_inputs(request.inputs)
         if request.failure is None:
             if not request.inputs:
                 raise ValueError("Successful analysis requires native inputs")
-            sources = [layout.sources[index] for index in layout.analysis_sources]
             roles = [item.role for item in request.inputs]
         else:
             if self.capture_request is None:
@@ -511,20 +514,37 @@ class ManifestBody(EvidenceModel):
         capture = self.capture_request
         if capture is None:
             return self
-        sizes = {
-            source.role: source.size_bytes
-            for source in self.source_layout.sources
-            if not source.is_directory
-            and source.format == "text"
-            and source.producer == capture.target.provider_id
-        }
+        by_role = {source.role: source for source in self.source_layout.sources}
         for number, execution in enumerate(capture.executions, 1):
             prefix = capture_role_prefix(number)
-            if execution.output_streams is not None:
-                execution.output_streams.validate_source_sizes(sizes, prefix)
             oracle = execution.semantic_oracle
-            if oracle is not None and oracle.output_streams is not None:
-                oracle.output_streams.validate_source_sizes(sizes, prefix + "oracle_")
+            for role_prefix, streams in (
+                (prefix, execution.output_streams),
+                (prefix + "oracle_", oracle.output_streams if oracle is not None else None),
+            ):
+                sources = (
+                    by_role.pop(role_prefix + "stdout", None),
+                    by_role.pop(role_prefix + "stderr", None),
+                )
+                if streams is None:
+                    if any(source is not None for source in sources):
+                        raise ValueError("Retained full console files require their stream receipt")
+                    continue
+                sizes = tuple(
+                    source.size_bytes
+                    if source is not None
+                    and not source.is_directory
+                    and source.format == "text"
+                    and source.producer == capture.target.provider_id
+                    else None
+                    for source in sources
+                )
+                if sizes != (streams.stdout_bytes, streams.stderr_bytes):
+                    raise ValueError(
+                        "Full console byte counts must match the retained stream files"
+                    )
+        if any(_CAPTURE_CONSOLE_ROLE.fullmatch(role) for role in by_role):
+            raise ValueError("Retained console files must belong to a recorded execution")
         return self
 
 

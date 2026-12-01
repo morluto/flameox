@@ -39,6 +39,9 @@ its parent before decoding or executing the workload, then returns the same resc
 `rescued`. The `--preserve` and `--rescue-to` options are mutually exclusive so the publication
 destination is unambiguous.
 
+If a filesystem outage prevents resolving the parent or checking the selected entry,
+preflight and live rescue report `REPOSITORY_IO_FAILURE`.
+
 Each analysis tool exposes `sources`, its operation-specific typed fields, optional `continuation`,
 `limits`, and `page_size` at the top level. Each capture tool exposes `target`, a discriminated `provider`
 object with `kind` and that collector's typed fields, operation-specific fields, `preserve`,
@@ -457,7 +460,8 @@ A plan for an absent file publishes only while that path remains absent, preserv
 created by another writer. Setup and update serialize cooperating commands in each client
 directory on the same host. A concurrent command reports the busy directory and can retry with a
 fresh plan. Release preparation and dry runs take place before acquiring the publication lock.
-Setup and update verify the locked directory's identity before publication. On POSIX, staging,
+Setup and update prepare each file in its own staging directory, verify its identity and bytes,
+and recheck the locked directory before publication. On POSIX, staging,
 publication, and cleanup use the open directory, so reusing its former path cannot redirect them.
 Setup and update share the broker execution boundary, including
 output limits and descendant cleanup. System and

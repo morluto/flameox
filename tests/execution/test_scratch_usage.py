@@ -347,3 +347,28 @@ def test_scratch_commitment_charges_actual_and_outstanding_bytes_and_files(
         ) == ScratchCommitment(
             used_bytes, used_files, len(sizes[consumer]) if consumer is not None else 0
         )
+
+
+@pytest.mark.skipif(not hasattr(os, "link"), reason="Requires hard links")
+@settings(max_examples=10, deadline=None)
+@given(
+    sizes=st.lists(st.integers(0, 4096), min_size=1, max_size=4),
+    extra_links=st.integers(1, 3),
+)
+def test_tree_size_charges_a_hard_linked_publication_once(
+    sizes: list[int], extra_links: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        stage = root / ".stage"
+        stage.mkdir()
+        for index, size in enumerate(sizes):
+            (stage / f"table-{index}").write_bytes(b"x" * size)
+        # Publication links the staged table into place before removing the stage name.
+        for link in range(extra_links):
+            os.link(stage / "table-0", root / f"published-{link}.parquet")
+        assert bounded_tree_size(root, max_files=len(sizes)) == sum(sizes)
+        assert bounded_tree_size(root, max_files=len(sizes) - 1) is TreeScanFailure.FILE_LIMIT
+        # Independent files with equal sizes are still charged separately.
+        (root / "copy").write_bytes(b"x" * sizes[0])
+        assert bounded_tree_size(root, max_files=len(sizes) + 1) == sum(sizes) + sizes[0]

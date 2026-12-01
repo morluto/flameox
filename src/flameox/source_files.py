@@ -56,12 +56,15 @@ class NativeSource:
     format: str
     producer: str | None
     role: str
-    directory_file_count: int | None = None
     directory_members: tuple[NativeMember, ...] | None = None
 
     @property
+    def directory_file_count(self) -> int | None:
+        return None if self.directory_members is None else len(self.directory_members)
+
+    @property
     def is_directory(self) -> bool:
-        return self.directory_file_count is not None or self.directory_members is not None
+        return self.directory_members is not None
 
     def open_verified(
         self, *, verify_on_error: tuple[type[Exception], ...] = ()
@@ -262,7 +265,7 @@ def verify_source_identity(source: NativeSource) -> None:
     changed = f"Input changed during analysis: {source.path}"
     member_limit = source.directory_file_count if source.directory_file_count is not None else 1
     try:
-        digest, size, members = hash_path_members(
+        current = hash_path_members(
             source.path,
             max_bytes=source.size_bytes,
             max_files=member_limit,
@@ -272,6 +275,7 @@ def verify_source_identity(source: NativeSource) -> None:
         raise
     except RuntimeFailure as error:
         raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed) from error
-    current = digest, size, None if members is None else len(members)
-    if current != (source.sha256, source.size_bytes, source.directory_file_count):
+    except OSError as error:
+        raise RuntimeFailure("IO_FAILURE", "Could not verify the admitted input.") from error
+    if current != (source.sha256, source.size_bytes, source.directory_members):
         raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed)
