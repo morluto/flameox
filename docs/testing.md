@@ -144,6 +144,11 @@ filesystem reads, missing evidence, and invalid saved contents. Generated inspec
 and replay calls inject file status and read failures at the inventory, metadata, payload,
 and derived-data boundaries, then reopen the same saved evidence.
 
+The [rescue publication model](../tests/proofs/rescue_publication.smt2) checks that
+a successful rename retains the evidence identity across failed directory syncs. A retry
+requires the recorded bundle to verify and the directory sync to finish before success.
+Generated tests remove the input, expire the analysis, and resume from the rescued handoff.
+
 The [NVBench device model](../tests/proofs/nvbench_device_identity.smt2) checks that
 distinct inventory ordinals make selected device lookup independent of listing order.
 It finds a counterexample for matching states on ordinal alone. Generated comparisons use

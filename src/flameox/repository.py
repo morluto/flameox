@@ -48,6 +48,7 @@ from flameox.runtime_contracts import (
     LOWERCASE_SHA256_PATTERN,
     MAX_INPUTS,
     MAX_SAFE_JSON_INTEGER,
+    EvidenceSource,
     RuntimeFailure,
 )
 from flameox.runtime_errors import DomainError
@@ -453,6 +454,25 @@ class EvidenceRepository:
     def _read_manifest(self, evidence_id: str) -> EvidenceManifest:
         return self._validate_evidence(self._require_evidence_path(evidence_id))
 
+    def replay_sources(self, evidence_id: str) -> list[EvidenceSource]:
+        manifest = self._parse_evidence(self._require_evidence_path(evidence_id))
+        return self._analysis_source_references(manifest)
+
+    @staticmethod
+    def _analysis_source_references(manifest: EvidenceManifest) -> list[EvidenceSource]:
+        indices = manifest.body.source_layout.analysis_sources
+        if len(indices) > MAX_INPUTS:
+            return []
+        evidence_id = manifest.evidence_id
+        return [
+            EvidenceSource(
+                kind="evidence",
+                evidence_id=evidence_id,
+                artifact_selector=artifact_selector(evidence_id, "logical", index),
+            )
+            for index in indices
+        ]
+
     def select_source(self, evidence_id: str, *, selector: str | None) -> EvidenceSelection:
         """Resolve validated metadata without reading payloads before runtime admission."""
         manifest = self._parse_evidence(self._require_evidence_path(evidence_id))
@@ -578,15 +598,13 @@ class EvidenceRepository:
             "offset": analysis.offset,
             "failure": {"code": analysis.failure.code} if analysis.failure is not None else None,
         }
-        indices = body.source_layout.analysis_sources
         return {
             "format_version": manifest.format_version,
             "evidence_id": manifest.evidence_id,
             "analysis_sources": [
-                evidence_source(evidence_id, "logical", index) for index in indices
-            ]
-            if len(indices) <= MAX_INPUTS
-            else [],
+                source.model_dump(mode="json")
+                for source in self._analysis_source_references(manifest)
+            ],
             "logical_sources": [
                 {"sha256": item.sha256, "size_bytes": item.size_bytes, "format": item.format}
                 | {"source": evidence_source(evidence_id, "logical", index)}
