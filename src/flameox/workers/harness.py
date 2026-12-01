@@ -364,6 +364,10 @@ class IsolatedWorkerHarness:
                 },
             )
 
+        if exit_code == WorkerExitCode.REQUEST_IO_FAILURE:
+            raise DomainError(
+                ErrorCode.IO_FAILURE, f"Could not read the {definition.name} worker request."
+            )
         if exit_code == WorkerExitCode.RESPONSE_IO_FAILURE:
             raise DomainError(
                 ErrorCode.IO_FAILURE, f"Could not publish the {definition.name} worker response."

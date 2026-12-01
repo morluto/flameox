@@ -309,6 +309,9 @@ def test_harness_requires_one_result_for_a_worker_request(
     [
         "directory",
         "request",
+        "request-write",
+        "request-open",
+        "request-read",
         "reply-stage",
         "reply-commit",
         "reply-exists",
@@ -322,7 +325,7 @@ def test_harness_requires_one_result_for_a_worker_request(
 @settings(max_examples=3, deadline=None)
 @given(value=st.integers(1, 100), rejected=st.booleans())
 @example(value=5, rejected=True)
-def test_worker_protocol_reports_request_and_reply_publication_failures(
+def test_worker_protocol_reports_request_and_reply_io_failures(
     stage: str, value: int, rejected: bool
 ) -> None:
     with TemporaryDirectory() as directory:
@@ -339,13 +342,38 @@ import os
 import sys
 from pathlib import Path
 from pydantic import TypeAdapter
+from flameox.filesystem import BoundedFileSystem
 from flameox.workers.protocol import (
     WorkerApplication, WorkerDefinition, WorkerFailureKind, WorkerOperationId, run_typed_worker,
 )
 
+stage = {stage!r}
+pending = Path({str(pending)!r})
+request = Path(sys.argv[sys.argv.index("--request") + 1])
+if stage == "request-open":
+    open_beneath = BoundedFileSystem._open_beneath
+
+    def open_request(parent, relative):
+        if parent / relative == request and pending.exists():
+            pending.unlink()
+            raise OSError(errno.EACCES, "fixture request open failed")
+        return open_beneath(parent, relative)
+
+    BoundedFileSystem._open_beneath = staticmethod(open_request)
+elif stage == "request-read":
+    identity = request.stat()
+    read_descriptor = os.read
+
+    def read_request(descriptor, count):
+        if os.path.samestat(os.fstat(descriptor), identity) and pending.exists():
+            pending.unlink()
+            raise OSError(errno.EIO, "fixture request read failed")
+        return read_descriptor(descriptor, count)
+
+    os.read = read_request
+
 def handle(value, job):
     Path({str(handled)!r}).touch()
-    pending = Path({str(pending)!r})
     if pending.exists():
         pending.unlink()
         response = Path(sys.argv[sys.argv.index("--response") + 1])
@@ -389,6 +417,12 @@ raise SystemExit(status)
         harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
         prepare = harness._prepare_request
 
+        def block_request(
+            definition: WorkerDefinition[int, int], request: int, job_root: Path
+        ) -> tuple[Path, Path, str]:
+            (job_root / "request.json").mkdir()
+            return prepare(definition, request, job_root)
+
         def obstruct_publication(
             definition: WorkerDefinition[int, int], request: int, job_root: Path
         ) -> tuple[Path, Path, str]:
@@ -402,6 +436,8 @@ raise SystemExit(status)
                 occupied.mkdir()
                 (occupied / "marker").touch()
                 fault.setattr(harness, "_job_root", lambda _name: occupied)
+            elif stage == "request-write":
+                fault.setattr(harness, "_prepare_request", block_request)
             elif stage in {"request", "reply-parent"}:
                 fault.setattr(harness, "_prepare_request", obstruct_publication)
             else:
