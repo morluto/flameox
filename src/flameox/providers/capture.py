@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import stat
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -519,13 +520,18 @@ def resolve_capture_artifacts(
     max_files: int,
 ) -> list[NativeSource]:
     """Admit native output, retaining Node's distinct process/thread profile filenames."""
-    if path.is_symlink():
-        raise RuntimeFailure("INVALID_INPUT", "Capture artifact must not be a symlink")
-    if not path.exists():
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
         return []
-    if not path.is_file() and not path.is_dir():
-        raise RuntimeFailure("INVALID_INPUT", "Capture artifact must be a regular file")
-    profiles = provider_id in {"node-cpu-profile", "node-heap-profile"} and path.is_dir()
+    if stat.S_ISLNK(mode):
+        raise RuntimeFailure("INVALID_INPUT", "Capture artifact must not be a symlink")
+    is_directory = stat.S_ISDIR(mode)
+    if not (stat.S_ISREG(mode) or is_directory):
+        raise RuntimeFailure(
+            "INVALID_INPUT", "Capture artifact must be a regular file or directory"
+        )
+    profiles = is_directory and provider_id in {"node-cpu-profile", "node-heap-profile"}
     members = directory_files(path, max_files=max_files) if profiles else [path]
     sources: list[NativeSource] = []
     remaining_bytes = max_bytes
@@ -550,9 +556,6 @@ def resolve_capture_artifacts(
                     format_name,
                     provider_id,
                     f"{role}/{member.name}" if profiles else role,
-                    directory_file_count=(
-                        None if directory_members is None else len(directory_members)
-                    ),
                     directory_members=directory_members,
                 )
             )

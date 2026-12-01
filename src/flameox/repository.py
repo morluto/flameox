@@ -47,6 +47,7 @@ from flameox.runtime_contracts import (
     LOWERCASE_SHA256_PATTERN,
     MAX_INPUTS,
     MAX_SAFE_JSON_INTEGER,
+    EvidenceSource,
     RuntimeFailure,
 )
 from flameox.runtime_errors import DomainError
@@ -393,30 +394,14 @@ class EvidenceRepository:
         indices = list(
             analysis_source_indices if analysis_source_indices is not None else range(len(sources))
         )
-        if len(indices) != len(request.inputs):
+        try:
+            layout = SourceLayout(sources=logical, analysis_sources=indices)
+            layout.bind_analysis_inputs(request.inputs)
+        except ValueError as error:
             raise RepositoryError(
-                "MISSING_OR_CHANGED_INPUT",
-                "Analysis source mapping does not match the analyzed input count.",
-            )
-        for item, source_index in zip(request.inputs, indices, strict=True):
-            if not 0 <= source_index < len(sources):
-                raise RepositoryError(
-                    "MISSING_OR_CHANGED_INPUT", "Analysis source mapping is out of range."
-                )
-            source = sources[source_index]
-            if item.is_directory != source.is_directory:
-                raise RepositoryError(
-                    "MISSING_OR_CHANGED_INPUT", "Analysis input kind changed before preservation."
-                )
-            if (source.sha256, source.format, source.producer) != (
-                item.sha256,
-                item.format,
-                item.producer,
-            ):
-                raise RepositoryError(
-                    "MISSING_OR_CHANGED_INPUT", "Analysis input is absent from preserved sources."
-                )
-        return artifacts, SourceLayout(sources=logical, analysis_sources=indices)
+                "MISSING_OR_CHANGED_INPUT", "Analysis inputs could not bind to preserved sources."
+            ) from error
+        return artifacts, layout
 
     def read(self, evidence_id: str) -> dict[str, Any]:
         return self._read_manifest(evidence_id).model_dump(mode="json", exclude_unset=True)
@@ -441,6 +426,25 @@ class EvidenceRepository:
 
     def _read_manifest(self, evidence_id: str) -> EvidenceManifest:
         return self._validate_evidence(self._require_evidence_path(evidence_id))
+
+    def replay_sources(self, evidence_id: str) -> list[EvidenceSource]:
+        manifest = self._parse_evidence(self._require_evidence_path(evidence_id))
+        return self._analysis_source_references(manifest)
+
+    @staticmethod
+    def _analysis_source_references(manifest: EvidenceManifest) -> list[EvidenceSource]:
+        indices = manifest.body.source_layout.analysis_sources
+        if len(indices) > MAX_INPUTS:
+            return []
+        evidence_id = manifest.evidence_id
+        return [
+            EvidenceSource(
+                kind="evidence",
+                evidence_id=evidence_id,
+                artifact_selector=artifact_selector(evidence_id, "logical", index),
+            )
+            for index in indices
+        ]
 
     def select_source(self, evidence_id: str, *, selector: str | None) -> EvidenceSelection:
         """Resolve validated metadata without reading payloads before runtime admission."""
@@ -567,15 +571,13 @@ class EvidenceRepository:
             "offset": analysis.offset,
             "failure": {"code": analysis.failure.code} if analysis.failure is not None else None,
         }
-        indices = body.source_layout.analysis_sources
         return {
             "format_version": manifest.format_version,
             "evidence_id": manifest.evidence_id,
             "analysis_sources": [
-                evidence_source(evidence_id, "logical", index) for index in indices
-            ]
-            if len(indices) <= MAX_INPUTS
-            else [],
+                source.model_dump(mode="json")
+                for source in self._analysis_source_references(manifest)
+            ],
             "logical_sources": [
                 {"sha256": item.sha256, "size_bytes": item.size_bytes, "format": item.format}
                 | {"source": evidence_source(evidence_id, "logical", index)}
