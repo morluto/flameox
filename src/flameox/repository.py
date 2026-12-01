@@ -855,9 +855,9 @@ class EvidenceRepository:
             shutil.rmtree(claimed)
 
     def _publish_artifact(self, artifact: NativeSource) -> dict[str, Any]:
-        if not artifact.path.is_file():
+        if not stat.S_ISREG(native_source_mode(artifact.path)):
             raise RepositoryError(
-                "UNSUPPORTED_FORMAT", "Only regular native artifact files can be preserved."
+                "MISSING_OR_CHANGED_INPUT", "Native input kind changed before artifact publication."
             )
         destination = self._artifact_path(artifact.sha256)
         metadata = {
