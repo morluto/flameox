@@ -122,6 +122,13 @@ it encounters a duplicate while appending a series. On POSIX, a child created wi
 `fork()` can append to the same capture after its parent finishes publishing or exits.
 Completed series remain in the document.
 
+Benchmark append serializes writers within the output directory from the existing-document read
+through publication. The runtime-managed output also honors its existing lock file for earlier
+SDK versions. Append requires a regular existing output and checks the directory, any lock file,
+and the output identity after verifying the staged bytes and before committing. POSIX reads and publication use the
+opened directory. If the output name was absent, the first publication requires it to remain
+absent at commit.
+
 ## Comparison compatibility
 
 Benchmark and kernel comparisons join only complete semantic identities. Units, dimensions,

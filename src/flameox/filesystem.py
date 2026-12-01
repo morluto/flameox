@@ -4,10 +4,11 @@ import errno
 import io
 import os
 import stat
+import sys
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import TextIO
+from typing import BinaryIO, Literal, TextIO
 
 from flameox.runtime_errors import DomainError, ErrorCode
 
@@ -27,6 +28,95 @@ def resolve_directory(path: Path) -> Path:
     if not stat.S_ISDIR(path.stat().st_mode):
         raise NotADirectoryError(errno.ENOTDIR, "Path must be a directory.")
     return path.resolve(strict=True)
+
+
+_LINUX_AT_FDCWD = -100
+_LINUX_RENAME_NOREPLACE = 1
+_DARWIN_AT_FDCWD = -2
+_DARWIN_RENAME_EXCL = 4
+
+
+def rename_exclusive(
+    source: Path,
+    destination: Path,
+    *,
+    expected_destination_parent: os.stat_result | None = None,
+    destination_parent_fd: int | None = None,
+) -> None:
+    """Atomically rename into an unoccupied destination, optionally binding its parent.
+
+    A caller that already holds a checked descriptor for the parent passes it so that
+    publication never re-resolves intermediate path components.
+    """
+    if os.name != "nt" and sys.platform not in {"darwin", "linux"}:
+        raise OSError(errno.ENOTSUP, "Atomic rename without replacement is unavailable")
+    if destination_parent_fd is not None and expected_destination_parent is None:
+        raise ValueError("A bound parent descriptor needs its expected identity")
+    with _exclusive_destination(
+        destination, expected_destination_parent, destination_parent_fd
+    ) as (target, parent_fd):
+        if os.name == "nt":
+            os.rename(source, target)
+        else:
+            _rename_posix_exclusive(source, target, parent_fd)
+
+
+@contextmanager
+def _exclusive_destination(
+    destination: Path, expected_parent: os.stat_result | None, bound_parent_fd: int | None = None
+) -> Iterator[tuple[Path, int | None]]:
+    if expected_parent is None:
+        yield destination, None
+        return
+
+    parent = destination.parent
+
+    def require_parent(metadata: os.stat_result) -> None:
+        if not stat.S_ISDIR(metadata.st_mode) or not os.path.samestat(metadata, expected_parent):
+            raise OSError(errno.EBUSY, "The publication destination directory changed")
+
+    parent_fd = None
+    try:
+        if os.name == "nt":
+            require_parent(parent.lstat())
+        elif bound_parent_fd is not None:
+            require_parent(os.fstat(bound_parent_fd))
+            # The path must still name the bound directory before anything is renamed into it.
+            require_parent(parent.lstat())
+        else:
+            parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            require_parent(os.fstat(parent_fd))
+        target_fd = bound_parent_fd if parent_fd is None and os.name != "nt" else parent_fd
+        try:
+            yield (destination if target_fd is None else Path(destination.name)), target_fd
+        finally:
+            require_parent(parent.lstat())
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
+def _rename_posix_exclusive(source: Path, destination: Path, parent_fd: int | None) -> None:
+    import ctypes
+
+    before, after = os.fsencode(source), os.fsencode(destination)
+    if b"\0" in before or b"\0" in after:
+        raise ValueError("embedded null byte")
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        if sys.platform == "darwin":
+            rename = libc.renameatx_np
+            cwd, flag = _DARWIN_AT_FDCWD, _DARWIN_RENAME_EXCL
+        else:
+            rename = libc.renameat2
+            cwd, flag = _LINUX_AT_FDCWD, _LINUX_RENAME_NOREPLACE
+    except AttributeError as error:
+        raise OSError(errno.ENOTSUP, "Atomic rename without replacement is unavailable") from error
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(cwd, before, cwd if parent_fd is None else parent_fd, after, flag) != 0:
+        error_number = ctypes.get_errno()
+        raise OSError(error_number, os.strerror(error_number), source, None, destination)
 
 
 class BoundedFileSystem:
@@ -202,6 +292,21 @@ def _windows_final_path(descriptor: int) -> Path:
     elif value.startswith("\\\\?\\"):
         value = value[4:]
     return Path(value)
+
+
+@contextmanager
+def owned_descriptor(descriptor: int) -> Iterator[None]:
+    try:
+        yield
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def owned_binary_stream(descriptor: int, mode: Literal["rb", "wb"]) -> Iterator[BinaryIO]:
+    """Close the owned descriptor even if creating the stream fails."""
+    with owned_descriptor(descriptor), os.fdopen(descriptor, mode, closefd=False) as stream:
+        yield stream
 
 
 @contextmanager
