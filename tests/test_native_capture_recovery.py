@@ -361,27 +361,29 @@ def test_rejected_native_symlink_does_not_delete_external_target(tmp_path: Path)
 
 @pytest.mark.process
 @pytest.mark.parametrize(
-    ("output_state", "lookup_error"),
+    ("output_state", "lookup_error", "after_lstat"),
     [
-        pytest.param("missing", None, id="absent"),
-        pytest.param("collected", None, id="collected"),
-        pytest.param("rejected", errno.EIO, id="io"),
-        pytest.param("rejected", errno.EACCES, id="permission"),
+        pytest.param("missing", None, False, id="absent"),
+        pytest.param("collected", None, False, id="collected"),
+        pytest.param("rejected", errno.EIO, False, id="io"),
+        pytest.param("rejected", errno.EACCES, False, id="permission"),
         # Windows has no ESTALE; keep the remaining lookup cases on every platform.
         pytest.param(
             "rejected",
             getattr(errno, "ESTALE", None),
+            False,
             id="stale",
             marks=pytest.mark.skipif(
                 not hasattr(errno, "ESTALE"), reason="ESTALE is unavailable on this platform"
             ),
         ),
+        pytest.param("rejected", errno.EIO, True, id="io-during-hashing"),
     ],
 )
 @settings(max_examples=3, deadline=None)
 @given(label=st.text(alphabet="abc012", min_size=1, max_size=12))
 def test_capture_preserves_the_settled_native_output_state(
-    output_state: str, lookup_error: int | None, label: str
+    output_state: str, lookup_error: int | None, after_lstat: bool, label: str
 ) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory)
@@ -400,7 +402,11 @@ def test_capture_preserves_the_settled_native_output_state(
 
         def fault(probe: Callable[..., os.stat_result]) -> Callable[..., os.stat_result]:
             def lookup(path: object, *args: Any, **kwargs: Any) -> os.stat_result:
-                if output is not None and str(path) == output:
+                if (
+                    output is not None
+                    and str(path) == output
+                    and (not after_lstat or kwargs.get("follow_symlinks", True))
+                ):
                     raise OSError(lookup_error, "capture output metadata unavailable")
                 return probe(path, *args, **kwargs)
 
@@ -430,7 +436,8 @@ def test_capture_preserves_the_settled_native_output_state(
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr(runtime.broker, "run", run_and_settle)
                 patch.setattr(os, "stat", fault(os.stat))
-                patch.setattr(os, "lstat", fault(os.lstat))
+                if not after_lstat:
+                    patch.setattr(os, "lstat", fault(os.lstat))
                 result = anyio.run(capture)
             evidence = runtime.read_evidence(result["preserved"]["evidence_id"])
             execution = evidence["body"]["capture_request"]["executions"][0]
@@ -499,6 +506,68 @@ def test_capture_preserves_the_settled_native_output_state(
                         runtime.read_evidence(changed_id)
                     assert failure.value.code == "REPOSITORY_CORRUPTION"
                 assert runtime.read_evidence(original.name)["evidence_id"] == evidence_id
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
+@settings(max_examples=3, deadline=None)
+@given(
+    label=st.text(alphabet="abc012", min_size=1, max_size=12),
+    failure=st.sampled_from([errno.EIO, errno.EACCES]),
+)
+def test_capture_preservation_read_failure_keeps_the_capture_for_retry(
+    label: str, failure: int
+) -> None:
+    from flameox import repository, source_files
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        workload_runs = root / "runs"
+        hash_file = source_files.sha256_file
+        failed: list[Path] = []
+
+        def unreadable_once(path: Path, *args: Any, **kwargs: Any) -> tuple[str, int]:
+            if not failed:
+                failed.append(path)
+                raise OSError(failure, "native input became unreadable while saving")
+            return hash_file(path, *args, **kwargs)
+
+        async def capture() -> dict[str, Any]:
+            return await runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=[
+                        sys.executable,
+                        "-c",
+                        "import sys; from pathlib import Path; from flameox.sdk import observe; "
+                        "Path(sys.argv[2]).open('a').write('run\\n'); observe(sys.argv[1])",
+                        label,
+                        str(workload_runs),
+                    ],
+                    cwd=str(root),
+                    provider_id="observations",
+                    console_output="full",
+                ),
+                "summarize_failures",
+                preserve=True,
+            )
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(repository, "sha256_file", unreadable_once)
+                with pytest.raises(RuntimeFailure) as rejected:
+                    anyio.run(capture)
+            assert failed
+            assert rejected.value.code == "IO_FAILURE"
+            analysis_id = rejected.value.details["analysis_id"]
+            assert any("Retry publication" in step for step in rejected.value.remediation)
+            assert workload_runs.read_text().splitlines() == ["run"]
+
+            preserved = runtime.preserve_evidence(analysis_id)
+            manifest = runtime.read_evidence(preserved["evidence_id"])
+            assert manifest["body"]["capture_request"]["executions"][0]["status"] == "succeeded"
+            assert workload_runs.read_text().splitlines() == ["run"]
         finally:
             runtime.close()
 

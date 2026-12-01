@@ -55,9 +55,11 @@ from flameox.runtime_errors import DomainError
 from flameox.source_files import (
     InvalidDirectoryMember,
     NativeSource,
+    NativeSourceIOError,
     bundle_digest,
     copy_verified_file,
     directory_files,
+    native_source_mode,
     sha256_file,
 )
 
@@ -357,7 +359,8 @@ class EvidenceRepository:
 
     @staticmethod
     def _publication_files(source: NativeSource) -> list[Path]:
-        if source.path.is_dir() != source.is_directory:
+        mode = native_source_mode(source.path)
+        if not (stat.S_ISDIR(mode) if source.is_directory else stat.S_ISREG(mode)):
             raise RepositoryError(
                 "MISSING_OR_CHANGED_INPUT", "Input kind changed before preservation."
             )
@@ -391,6 +394,10 @@ class EvidenceRepository:
             for path in files:
                 try:
                     digest, size = sha256_file(path, max_bytes=remaining)
+                except OSError as error:
+                    raise NativeSourceIOError(
+                        "Could not read the native input for preservation."
+                    ) from error
                 except RuntimeFailure as error:
                     raise RepositoryError(
                         "MISSING_OR_CHANGED_INPUT", "Input changed before preservation."

@@ -133,12 +133,13 @@ from flameox.runtime_contracts import (
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.scratch_usage import ScratchCommitment, ScratchReservation, scratch_commitment
 from flameox.source_files import (
-    DirectoryReadFailure,
     NativeMember,
     NativeSource,
+    NativeSourceIOError,
     copy_verified_file,
     copy_verified_source,
     hash_path_members,
+    resolve_native_source,
     sha256_file,
     verify_source_identity,
 )
@@ -757,11 +758,14 @@ class AnalysisRuntime:
                 )
             except DomainError as error:
                 raise RuntimeFailure(error.code.value, error.message) from error
+            except OSError as error:
+                raise NativeSourceIOError(
+                    "Could not read the admitted input for preview."
+                ) from error
             except (
                 ijson.JSONError,
                 InvalidOperation,
                 csv.Error,
-                OSError,
                 ValueError,
                 RecursionError,
                 ProviderFailure,
@@ -1464,7 +1468,9 @@ class AnalysisRuntime:
                     try:
                         result["preserved"] = self.preserve_evidence(str(result["analysis_id"]))
                     except RuntimeFailure as error:
-                        if error.code not in {
+                        # A native read failure while saving keeps IO_FAILURE, but the capture
+                        # itself completed and must stay available for a publication retry.
+                        if not isinstance(error, NativeSourceIOError) and error.code not in {
                             "REPOSITORY_CORRUPTION",
                             "UNSUPPORTED_REPOSITORY_FORMAT",
                             "REPOSITORY_IO_FAILURE",
@@ -2429,17 +2435,7 @@ class AnalysisRuntime:
                     )
                 admitted.append(selection)
             else:
-                path = Path(source.path)
-                if not path.is_absolute():
-                    raise RuntimeFailure(
-                        "INVALID_INPUT", f"Source path must be absolute: {source.path}"
-                    )
-                try:
-                    path = path.resolve(strict=True)
-                except (OSError, RuntimeError) as exc:
-                    raise RuntimeFailure(
-                        "MISSING_OR_CHANGED_INPUT", f"Source could not be resolved: {source.path}"
-                    ) from exc
+                path = resolve_native_source(Path(source.path))
                 digest, size, members = hash_path_members(
                     path,
                     expected_sha256=source.expected_sha256,
@@ -2457,7 +2453,7 @@ class AnalysisRuntime:
                         path,
                         digest,
                         size,
-                        source.format or self._sniff(path),
+                        source.format or self._sniff(path, is_directory=members is not None),
                         source.producer,
                         "input" if len(sources) == 1 else f"input-{source_index + 1:04d}",
                         directory_members=members,
@@ -2495,7 +2491,7 @@ class AnalysisRuntime:
         return result
 
     @staticmethod
-    def _sniff(path: Path) -> str:
+    def _sniff(path: Path, *, is_directory: bool) -> str:
         if path.name.lower().endswith(".autotune.json"):
             return "triton-cache"
         known = {
@@ -2517,7 +2513,7 @@ class AnalysisRuntime:
         }
         if path.suffix.lower() in known:
             return known[path.suffix.lower()]
-        if path.is_dir():
+        if is_directory:
             return "directory"
         try:
             with open_binary(path) as stream:
@@ -2606,6 +2602,8 @@ class AnalysisRuntime:
                 max_files=len(selection.members),
                 expected_sha256=source.sha256,
             )
+        except NativeSourceIOError:
+            raise
         except RuntimeFailure as error:
             raise RuntimeFailure(
                 "IO_FAILURE", "Could not verify the preserved directory in session scratch."
@@ -2940,7 +2938,7 @@ class AnalysisRuntime:
             digest, size, members = hash_path_members(
                 staged, max_bytes=source.size_bytes, max_files=input_files
             )
-        except (DirectoryReadFailure, OSError) as error:
+        except (NativeSourceIOError, OSError) as error:
             raise RuntimeFailure(
                 "IO_FAILURE", "Could not verify the private native input."
             ) from error
@@ -3203,7 +3201,7 @@ class AnalysisRuntime:
                 digest, size, members = hash_path_members(
                     output, max_bytes=limits.max_output_bytes, max_files=MAX_SESSION_SCRATCH_FILES
                 )
-            except (DirectoryReadFailure, OSError) as error:
+            except (NativeSourceIOError, OSError) as error:
                 raise RuntimeFailure(
                     "IO_FAILURE", "Could not read the native converter output."
                 ) from error
