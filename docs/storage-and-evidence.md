@@ -116,7 +116,10 @@ that were outside the requested analysis.
 
 Published capture executions carry terminal verdicts. A recorded exit includes elapsed wall
 time. Workload and oracle limit receipts distinguish an observed value, including zero, from an
-unavailable measurement. Capture and oracle verdicts must agree
+unavailable measurement. Retained workload and oracle console files require their
+matching full-output receipts, and those receipts must account for both stream files.
+Canonical console roles must identify a recorded execution.
+Capture and oracle verdicts must agree
 with their process outcomes, required artifacts and retained failure reasons. Experiment receipts
 are recorded in ascending block order, preserving the observed case order within each block. Each workload argv
 must match the case override or the target default. An oracle receipt must identify the declared

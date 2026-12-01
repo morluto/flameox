@@ -16,6 +16,7 @@ import pytest
         ("recursive_attribution", ["unsat"] * 2),
         ("request_limits", ["unsat"]),
         ("query_pagination", ["unsat"] * 2),
+        ("console_retention", ["sat", "unsat", "unsat", "unsat", "sat", "unsat"]),
         ("session_close", ["sat", "unsat", "unsat", "unsat", "unsat"]),
         ("collector_publication", ["sat", "sat", "unsat", "unsat", "unsat"]),
         ("capture_release", ["sat", "unsat", "unsat", "unsat", "sat", "unsat", "unsat"]),

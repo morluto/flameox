@@ -78,6 +78,11 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The [console retention model](../tests/proofs/console_retention.smt2) checks the
+association between native stream files and full-output receipts. Generated workload
+and oracle captures are reopened through inspection and inventory query after changing
+byte counts, removing receipts or outcomes, or moving a stream pair to an unrecorded execution.
+
 The [session close model](../tests/proofs/session_close.smt2) checks the transition
 from closing to closed using a definitive scratch lookup. Generated shutdown tests
 interrupt native directory removal, block subsequent path lookups, and verify that
