@@ -74,6 +74,14 @@ def test_late_authoritative_read_error_preserves_the_replay_handle(
                     runtime.analyze("preview_artifact", [reference], {})
             expected = "REPOSITORY_CORRUPTION" if fault == errno.ENOENT else "REPOSITORY_IO_FAILURE"
             assert error.value.code == expected
+            if expected == "REPOSITORY_CORRUPTION":
+                # Every corruption path keeps the store recovery contract.
+                assert (
+                    error.value.details["store_identifier"]
+                    == hashlib.sha256(str(store).encode()).hexdigest()
+                )
+                assert error.value.details["configuration_variable"] == "FLAMEOX_DATA_DIR"
+                assert len(error.value.details["recovery"]) == 2
             assert str(root) not in error.value.message
             assert authoritative.read_bytes() == payload
             assert not any(runtime.scratch.glob("evidence-sources/*"))

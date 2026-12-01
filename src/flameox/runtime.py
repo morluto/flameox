@@ -525,8 +525,18 @@ class AnalysisRuntime:
         retained_artifacts = dict(self.scratch_artifacts)
         try:
             yield
-        except BaseException:
+        except BaseException as error:
             self._discard_unretained_scratch(retained_artifacts)
+            if (
+                isinstance(error, RuntimeFailure)
+                and error.code in {"REPOSITORY_CORRUPTION", "UNSUPPORTED_REPOSITORY_FORMAT"}
+                and "store_identifier" not in error.details
+            ):
+                # Deep replay reads raise plain failures; attach store recovery details once.
+                enriched = self._repository_failure(RepositoryError(error.code, error.message))
+                enriched.details = {**enriched.details, **error.details}
+                enriched.retryable, enriched.remediation = error.retryable, error.remediation
+                raise enriched from error
             raise
         finally:
             self._protected_sources = protected
