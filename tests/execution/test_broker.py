@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import signal
@@ -57,6 +58,81 @@ def request(tmp_path: Path, *arguments: str, **overrides: object) -> ExecutionRe
     }
     values.update(overrides)
     return ExecutionRequest.model_validate(values)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure_stage", ["stderr-conflict", "descriptor-wrap", "replaced-stdout"])
+@settings(max_examples=4, deadline=None)
+@given(existing=st.binary(min_size=1, max_size=32))
+async def test_failed_console_acquisition_leaves_room_for_retry(
+    failure_stage: str, existing: bytes
+) -> None:
+    if failure_stage == "replaced-stdout" and os.name != "posix":
+        pytest.skip("Replacing an open file requires POSIX semantics")
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        output = root / "console"
+        output.mkdir()
+        stdout = output / "stdout"
+        stderr = output / "stderr"
+        launched = root / "launched"
+        execution = request(
+            root,
+            "-c",
+            "from pathlib import Path; Path('launched').touch(); print('fresh output')",
+            output_directory=output,
+            output_root=root,
+        )
+        if failure_stage == "stderr-conflict":
+            stderr.write_bytes(existing)
+        wrap_descriptor = os.fdopen
+        failed_descriptors: list[int] = []
+
+        def refuse_stderr(descriptor: int, *args: Any, **kwargs: Any) -> Any:
+            if stderr.exists() and os.path.samestat(os.fstat(descriptor), stderr.stat()):
+                failed_descriptors.append(descriptor)
+                if failure_stage == "replaced-stdout":
+                    stdout.rename(output / "retired-stdout")
+                    stdout.write_bytes(existing)
+                raise OSError(errno.EIO, "fixture cannot wrap stderr")
+            return wrap_descriptor(descriptor, *args, **kwargs)
+
+        broker = SubprocessBroker()
+        with pytest.MonkeyPatch.context() as patch:
+            if failure_stage != "stderr-conflict":
+                patch.setattr(os, "fdopen", refuse_stderr)
+            with pytest.raises(ProcessExecutionError) as failure:
+                await broker.run(execution)
+
+        try:
+            assert failure.value.code is ErrorCode.EXECUTION_FAILURE
+            assert failure.value.process.cancellation_cause is ProcessCancellationCause.IO_FAILURE
+            assert failure.value.output_sink is None
+            assert not launched.exists()
+            if failure_stage == "replaced-stdout":
+                assert stdout.read_bytes() == existing
+                stdout.unlink()
+            else:
+                assert not stdout.exists()
+            if failure_stage == "stderr-conflict":
+                assert stderr.read_bytes() == existing
+                stderr.unlink()
+            else:
+                assert not stderr.exists()
+                (descriptor,) = failed_descriptors
+                with pytest.raises(OSError) as closed:
+                    os.fstat(descriptor)
+                assert closed.value.errno == errno.EBADF
+        finally:
+            for descriptor in failed_descriptors:
+                with suppress(OSError):
+                    os.close(descriptor)
+
+        retry = await broker.run(execution)
+        assert launched.exists()
+        assert retry.stdout == b"fresh output\n"
+        assert retry.output_sink is not None and retry.output_sink.stdout_complete
+        assert (output / "stdout").read_bytes() == b"fresh output\n"
 
 
 @pytest.mark.anyio
