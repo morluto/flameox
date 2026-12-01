@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import sys
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -30,7 +31,8 @@ from flameox.runtime_contracts import (
 
 @settings(max_examples=8, deadline=None)
 @given(payload=st.binary(max_size=128))
-def test_directory_preview_projects_the_admitted_inventory(payload: bytes) -> None:
+@pytest.mark.parametrize("restore", [False, True], ids=["changed", "restored"])
+def test_directory_preview_projects_the_admitted_inventory(restore: bool, payload: bytes) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory)
         bundle = root / "bundle"
@@ -39,26 +41,34 @@ def test_directory_preview_projects_the_admitted_inventory(payload: bytes) -> No
         member.write_bytes(payload)
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         read_rows = runtime._read_rows
+        projected: list[dict[str, Any]] = []
 
         def preview_during_revision(*args: Any, **kwargs: Any) -> Any:
             member.write_bytes(payload + b"x")
             extra.touch()
             try:
-                return read_rows(*args, **kwargs)
+                rows, observed, complete = read_rows(*args, **kwargs)
+                projected.extend(rows)
+                return rows, observed, complete
             finally:
-                member.write_bytes(payload)
-                extra.unlink()
+                if restore:
+                    member.write_bytes(payload)
+                    extra.unlink()
 
         try:
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr(runtime, "_read_rows", preview_during_revision)
-                result = runtime.analyze("preview_artifact", [PathSource(path=str(bundle))], {})
-            assert result["blocks"][1]["rows"] == [
-                {
-                    "path": member.name,
-                    "size_bytes": len(payload),
-                    "input_sha256": result["inputs"][0]["sha256"],
-                }
+                sources = [PathSource(path=str(bundle))]
+                limits = RequestLimits(max_input_files=1)
+                if not restore:
+                    with pytest.raises(RuntimeFailure) as failure:
+                        runtime.analyze("preview_artifact", sources, {}, limits=limits)
+                    assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+                else:
+                    result = runtime.analyze("preview_artifact", sources, {}, limits=limits)
+                    assert projected[0]["input_sha256"] == result["inputs"][0]["sha256"]
+            assert [(row["path"], row["size_bytes"]) for row in projected] == [
+                (member.name, len(payload))
             ]
         finally:
             runtime.close()
@@ -198,47 +208,60 @@ def test_self_reporting_capture_retains_workload_exit(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    "corruption", ["role_type", "index_type", "duplicate", "digest", "kind", "analysis_index"]
+    "corruption",
+    ["role_type", "index_type", "duplicate", "digest", "kind", "analysis_index", "analysis_alias"],
 )
+@settings(max_examples=5, deadline=None)
+@given(native_bytes=st.binary(max_size=64))
 def test_source_layout_corruption_is_a_typed_repository_failure(
-    tmp_path: Path, corruption: str
+    corruption: str, native_bytes: bytes
 ) -> None:
-    bundle = tmp_path / "bundle"
-    bundle.mkdir()
-    (bundle / "member").write_text("contents")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        result = runtime.analyze("preview_artifact", [PathSource(path=str(bundle))], {})
-        ref = runtime.preserve_evidence(result["analysis_id"])
-        evidence_id = ref["evidence_id"]
-        path = tmp_path / "store" / "evidence" / "sha256" / evidence_id[:2] / evidence_id
-        manifest = json.loads((path / "manifest.json").read_text())
-        layout = manifest["body"]["source_layout"]
-        match corruption:
-            case "role_type":
-                manifest["body"]["artifacts"][0]["role"] = 1
-            case "index_type":
-                layout["sources"][0]["artifact_indices"] = [True]
-            case "duplicate":
-                layout["sources"][0]["artifact_indices"] = [0, 0]
-            case "digest":
-                layout["sources"][0]["sha256"] = "0" * 64
-            case "kind":
-                layout["sources"][0]["is_directory"] = False
-            case "analysis_index":
-                layout["analysis_sources"] = [1]
-        malformed_id = hashlib.sha256(canonical_bytes(manifest["body"])).hexdigest()
-        manifest["evidence_id"] = malformed_id
-        destination = path.parent.parent / malformed_id[:2] / malformed_id
-        destination.parent.mkdir(exist_ok=True)
-        path.rename(destination)
-        (destination / "manifest.json").write_bytes(canonical_bytes(manifest))
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.read_evidence_agent_projection(malformed_id)
-        assert failure.value.code == "REPOSITORY_CORRUPTION"
-        assert "recovery" in failure.value.details
-    finally:
-        runtime.close()
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        bundle = root / "bundle"
+        bundle.mkdir()
+        (bundle / "member").write_bytes(native_bytes)
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            same_input = PathSource(path=str(bundle))
+            result = runtime.analyze("preview_artifact", [same_input, same_input], {})
+            ref = runtime.preserve_evidence(result["analysis_id"])
+            evidence_id = ref["evidence_id"]
+            projection = runtime.read_evidence_agent_projection(evidence_id)
+            first, second = projection["analysis_sources"]
+            assert first != second
+            assert len({item["sha256"] for item in projection["logical_sources"]}) == 1
+            path = store / "evidence" / "sha256" / evidence_id[:2] / evidence_id
+            manifest = json.loads((path / "manifest.json").read_text())
+            layout = manifest["body"]["source_layout"]
+            match corruption:
+                case "role_type":
+                    manifest["body"]["artifacts"][0]["role"] = 1
+                case "index_type":
+                    layout["sources"][0]["artifact_indices"] = [True]
+                case "duplicate":
+                    layout["sources"][0]["artifact_indices"] = [0, 0]
+                case "digest":
+                    layout["sources"][0]["sha256"] = "0" * 64
+                case "kind":
+                    layout["sources"][0]["is_directory"] = False
+                case "analysis_index":
+                    layout["analysis_sources"][0] = len(layout["sources"])
+                case "analysis_alias":
+                    layout["analysis_sources"][1] = layout["analysis_sources"][0]
+            malformed_id = hashlib.sha256(canonical_bytes(manifest["body"])).hexdigest()
+            manifest["evidence_id"] = malformed_id
+            destination = path.parent.parent / malformed_id[:2] / malformed_id
+            destination.parent.mkdir(exist_ok=True)
+            path.rename(destination)
+            (destination / "manifest.json").write_bytes(canonical_bytes(manifest))
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.read_evidence_agent_projection(malformed_id)
+            assert failure.value.code == "REPOSITORY_CORRUPTION"
+            assert "recovery" in failure.value.details
+        finally:
+            runtime.close()
 
 
 @pytest.mark.integration
@@ -519,60 +542,95 @@ def test_preview_json_empty_object_and_malformed_boundaries(tmp_path: Path, cont
         runtime.close()
 
 
-@pytest.mark.parametrize("alias", [False, True])
-def test_rescue_store_survives_session_cleanup(tmp_path: Path, alias: bool) -> None:
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    source = tmp_path / "rows.txt"
-    source.write_text("one\ntwo\n")
-    parent = tmp_path / "selected"
-    child = parent / "child"
-    child.mkdir(parents=True)
-    safe = parent / "durable"
-    destination = safe
-    if alias:
-        link = tmp_path / "link"
-        link.symlink_to(child, target_is_directory=True)
-        destination = link / ".." / safe.name
-    try:
-        handle = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})[
-            "analysis_id"
-        ]
-        scratch = runtime.scratch
-        if alias:
-            scratch = tmp_path / "scratch-link"
-            scratch.symlink_to(runtime.scratch, target_is_directory=True)
-        for operation, parent_error in (
-            (runtime.preflight_rescue_destination, "INVALID_INPUT"),
-            (
-                lambda destination: runtime.rescue_evidence(handle, destination),
-                "REPOSITORY_IO_FAILURE",
-            ),
-        ):
-            with pytest.raises(RuntimeFailure) as overlap:
-                operation(str(scratch / "rescue"))
-            assert overlap.value.code == "INVALID_INPUT"
-            if not alias:
-                for invalid_parent in (tmp_path / "missing", source):
-                    with pytest.raises(RuntimeFailure) as failure:
-                        operation(str(invalid_parent / ".." / "rescue"))
-                    assert failure.value.code == parent_error
-        assert not (tmp_path / "rescue").exists()
-        assert Path(runtime.preflight_rescue_destination(str(destination))) == safe.resolve()
-        receipt = runtime.rescue_evidence(handle, str(destination))
-        assert safe.is_dir()
-        assert not (tmp_path / safe.name).exists()
-        assert runtime.rescue_evidence(handle, str(safe)) == receipt
-        safe.rename(tmp_path / "moved")
-        assert runtime.rescue_evidence(handle, str(destination)) == receipt
-    finally:
-        runtime.close()
-    reopened = AnalysisRuntime(evidence_directory=safe)
-    try:
-        assert reopened.read_evidence(receipt["evidence_id"])["body"]["artifacts"][0]["sha256"] == (
-            hashlib.sha256(source.read_bytes()).hexdigest()
-        )
-    finally:
-        reopened.close()
+@pytest.mark.skipif(os.name != "posix", reason="Uses native POSIX symlink traversal")
+@settings(max_examples=8, deadline=None)
+@given(depth=st.integers(1, 6))
+@example(depth=1)
+def test_rescue_publishes_at_the_physical_parent_and_survives_session_cleanup(
+    depth: int,
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        source = root / "rows.txt"
+        source.write_text("one\ntwo\n")
+        selected = root / "selected"
+        nested = selected.joinpath(*(f"level-{index}" for index in range(depth)))
+        nested.mkdir(parents=True)
+        alias = root / "alias"
+        alias.symlink_to(nested, target_is_directory=True)
+        destination = alias.joinpath(*(".." for _ in range(depth)), "durable")
+        expected = selected / "durable"
+        primary = root / "store"
+        with closing(AnalysisRuntime(evidence_directory=primary)) as runtime:
+            result = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+            handle = result["analysis_id"]
+            assert Path(runtime.preflight_rescue_destination(str(destination))) == expected
+            receipt = runtime.rescue_evidence(handle, str(destination))
+            assert Path(receipt["next_action"]["environment"]["FLAMEOX_DATA_DIR"]) == expected
+            assert expected.is_dir()
+            assert not (root / expected.name).exists()
+            assert runtime.rescue_evidence(handle, str(expected)) == receipt
+            expected.rename(root / "moved")
+            assert runtime.rescue_evidence(handle, str(destination)) == receipt
+        assert not primary.exists()
+        source.unlink()
+        with closing(AnalysisRuntime(evidence_directory=expected)) as reopened:
+            replayed = reopened.analyze(
+                "preview_artifact",
+                [EvidenceSource(kind="evidence", evidence_id=receipt["evidence_id"])],
+                {},
+            )
+            assert [row["text"] for row in replayed["blocks"][1]["rows"]] == ["one", "two"]
+
+
+@settings(max_examples=8, deadline=None)
+@given(depth=st.integers(1, 6))
+@example(depth=1)
+def test_rescue_rejects_untraversable_parents_and_scratch_overlap(depth: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        source = root / "rows.txt"
+        source.write_text("one\n")
+        nested = root.joinpath(*(f"level-{index}" for index in range(depth - 1)))
+        nested.mkdir(parents=True, exist_ok=True)
+        regular_file = nested / "regular-file"
+        regular_file.write_bytes(b"present")
+        primary = root / "store"
+        with closing(AnalysisRuntime(evidence_directory=primary)) as runtime:
+            result = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+            handle = result["analysis_id"]
+            unavailable = [regular_file, nested / "missing"]
+            parents = unavailable.copy()
+            if os.name == "posix":
+                loop = nested / "loop"
+                loop.symlink_to(loop)
+                parents.append(loop)
+            for parent in parents:
+                destination = str(parent.joinpath(*(".." for _ in range(depth)), "rejected"))
+                with pytest.raises(RuntimeFailure) as preflight:
+                    runtime.preflight_rescue_destination(destination)
+                assert preflight.value.code == "INVALID_INPUT"
+                assert str(root) not in preflight.value.message
+                if parent in unavailable:
+                    with pytest.raises(RuntimeFailure) as rescue:
+                        runtime.rescue_evidence(handle, destination)
+                    assert rescue.value.code == "REPOSITORY_IO_FAILURE"
+            scratch_paths = [runtime.scratch]
+            if os.name == "posix":
+                alias = root / "scratch-alias"
+                alias.symlink_to(runtime.scratch, target_is_directory=True)
+                scratch_paths.append(alias)
+            for scratch in scratch_paths:
+                destination = str(scratch / "rejected")
+                with pytest.raises(RuntimeFailure) as preflight:
+                    runtime.preflight_rescue_destination(destination)
+                assert preflight.value.code == "INVALID_INPUT"
+                with pytest.raises(RuntimeFailure) as rescue:
+                    runtime.rescue_evidence(handle, destination)
+                assert rescue.value.code == "INVALID_INPUT"
+            assert not (runtime.scratch / "rejected").exists()
+        assert not (root / "rejected").exists()
+        assert not primary.exists()
 
 
 @given(

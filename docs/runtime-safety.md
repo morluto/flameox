@@ -68,7 +68,8 @@ process reaches broker-owned cleanup; an explicitly configured deadline remains 
 Cancellation before acquisition returns a cleanup receipt with an unreported
 termination, not a fabricated exit code. If the operating system cannot start an admitted executable,
 the capture records a failed attempt with an unreported return code and incomplete console streams.
-If the output sink cannot open, the attempt never starts and has no console receipt. Earlier
+If the output sink cannot open, the attempt never starts and has no console receipt. The sink
+closes acquired descriptors and removes the partial stream files it still owns. Earlier
 cases retain their native output. A failed oracle records its own launch error alongside the
 workload’s observed exit code.
 Capture records the launch scope for any acquired process, including a timeout or an output
