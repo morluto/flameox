@@ -46,8 +46,9 @@ MCP shared-state operations enter `AnalysisRuntime.run_in_request`, which owns a
 task-group-joined worker thread and a per-runtime lock. The same boundary covers
 capture admission/finalization and scratch bookkeeping. It keeps blocking readers
 off the transport loop without allowing overlapping cache or protection-set
-mutations. Capture subprocesses run outside the lock. Dependency preparation only
-joins the state boundary when publishing a verified collector binding.
+mutations. Capture subprocesses run outside the lock. Provider installation also
+runs outside the state boundary. Final collector verification holds that boundary
+until its thread settles, then publishes only if the preparation is still active.
 
 `analysis_id` is a session handle. It is intentionally meaningless after
 restart and can be passed to `preserve_evidence` or the bounded
