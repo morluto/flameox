@@ -80,6 +80,10 @@ class NativeSource:
     directory_members: tuple[NativeMember, ...] | None = None
 
     @property
+    def directory_file_count(self) -> int | None:
+        return None if self.directory_members is None else len(self.directory_members)
+
+    @property
     def is_directory(self) -> bool:
         return self.directory_members is not None
 
@@ -203,13 +207,16 @@ def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
             with os.scandir(pending.pop()) as entries:
                 for entry in entries:
                     item = Path(entry.path)
-                    if entry.is_symlink():
+                    # lstat the member: DirEntry.is_* report False for a member that vanished
+                    # while its type was unknown, which would misreport it as a special file.
+                    mode = entry.stat(follow_symlinks=False).st_mode
+                    if stat.S_ISLNK(mode):
                         raise InvalidDirectoryMember(
                             "INVALID_INPUT", f"Directory sources cannot contain symlinks: {item}"
                         )
-                    if entry.is_dir(follow_symlinks=False):
+                    if stat.S_ISDIR(mode):
                         pending.append(item)
-                    elif entry.is_file(follow_symlinks=False):
+                    elif stat.S_ISREG(mode):
                         normalized_relative_path(item.relative_to(path).as_posix())
                         files.append(item)
                         if max_files is not None and len(files) > max_files:
@@ -303,6 +310,8 @@ def verify_source_identity(source: NativeSource, *, path: Path | None = None) ->
         raise
     except RuntimeFailure as error:
         raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed) from error
+    except OSError as error:
+        raise RuntimeFailure("IO_FAILURE", "Could not verify the admitted input.") from error
     if (inventory.sha256, inventory.size_bytes, inventory.directory_members) != (
         source.sha256,
         source.size_bytes,

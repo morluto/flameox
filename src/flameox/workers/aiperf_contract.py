@@ -7,6 +7,7 @@ from pydantic import Field, TypeAdapter
 from flameox.models import ContractModel
 from flameox.workers.input_file import WorkerInputFile
 from flameox.workers.protocol import WorkerDefinition, WorkerOperationId, WorkerOutputFile
+from flameox.workers.reader_version import ReaderVersion
 
 AIPERF_NATIVE_MODEL: Literal["aiperf.common.models.MetricRecordInfo"] = (
     "aiperf.common.models.MetricRecordInfo"
@@ -60,7 +61,7 @@ class AIPerfWorkerResult(ContractModel):
     output: WorkerOutputFile
     row_count: Annotated[int, Field(ge=0)]
     truncated: bool
-    aiperf_version: str = Field(min_length=1, max_length=100)
+    aiperf_version: ReaderVersion
     native_model: Literal["aiperf.common.models.MetricRecordInfo"] = AIPERF_NATIVE_MODEL
     projection_profile: Literal["flameox.aiperf.request.v1"] = AIPERF_PROJECTION_PROFILE
 

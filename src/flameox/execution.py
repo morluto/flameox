@@ -421,6 +421,12 @@ class _ProcessMembership:
     access_denied: bool
 
 
+class _GroupSignal(StrEnum):
+    ABSENT = "absent"
+    DELIVERED = "delivered"
+    DENIED = "denied"
+
+
 class _GroupState(StrEnum):
     MEMBER_UNSETTLED = "member_unsettled"
     SETTLED = "settled"
@@ -633,6 +639,14 @@ class SubprocessBroker:
             ProcessContainment.PROCESS_GROUP if start_new_session else ProcessContainment.PROCESS
         )
 
+        root_identity: psutil.Process | None = None
+        if start_new_session and process.returncode is None:
+            with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                candidate = psutil.Process(process.pid)
+                candidate.create_time()
+                if candidate.ppid() == os.getpid():
+                    root_identity = candidate
+
         output_budget = OutputBudget(request.max_output_bytes)
         stdout_buffer = bytearray()
         stderr_buffer = bytearray()
@@ -683,7 +697,11 @@ class SubprocessBroker:
             if teardown_task is None:
                 teardown_task = asyncio.create_task(
                     self._terminate(
-                        process, request, tracked_descendants, finish_sampling=finish_sampling
+                        process,
+                        request,
+                        tracked_descendants,
+                        root_identity=root_identity,
+                        finish_sampling=finish_sampling,
                     )
                 )
             return teardown_task
@@ -1322,6 +1340,7 @@ class SubprocessBroker:
         request: ExecutionRequest,
         tracked_descendants: dict[int, float | None],
         *,
+        root_identity: psutil.Process | None,
         finish_sampling: Callable[[], Awaitable[None]],
     ) -> bool:
         descendants = tuple(
@@ -1334,22 +1353,27 @@ class SubprocessBroker:
                 descendant.terminate()
         if process.returncode is None:
             if os.name == "posix":
-                self._signal_group(process, signal.SIGTERM)
+                if self._signal_group(process.pid, signal.SIGTERM) is _GroupSignal.DENIED:
+                    self._signal_root(root_identity, signal.SIGTERM)
             else:
-                with suppress(ProcessLookupError):
+                with suppress(ProcessLookupError, PermissionError):
                     process.terminate()
             with suppress(TimeoutError):
                 async with asyncio.timeout(request.graceful_shutdown_seconds):
                     await self._wait_root_exit(process)
 
         # A graceful root exit can leave reparented members in the owned group.
-        group_may_exist = False
+        group_signal = _GroupSignal.ABSENT
         if os.name == "posix":
-            group_may_exist = self._signal_group(process, signal.SIGKILL)
+            group_signal = self._signal_group(process.pid, signal.SIGKILL)
+            if group_signal is _GroupSignal.DENIED and process.returncode is None:
+                self._signal_root(root_identity, signal.SIGKILL)
         elif process.returncode is None:
-            with suppress(ProcessLookupError):
+            with suppress(ProcessLookupError, PermissionError):
                 process.kill()
-        await self._wait_root_exit(process)
+        with suppress(TimeoutError):
+            async with asyncio.timeout(_PROCESS_SETTLE_SECONDS):
+                await self._wait_root_exit(process)
         # A sample can discover an escaping child while termination starts.
         # Collect its identity before issuing a complete cleanup receipt.
         await finish_sampling()
@@ -1359,22 +1383,34 @@ class SubprocessBroker:
         descendants_stopped = await self._finish_descendant_cleanup(
             tuple(final_population.members.values())
         )
-        group_stopped = not group_may_exist or await self._confirm_group_exit(process.pid)
-        return descendants_stopped and group_stopped
+        group_stopped = group_signal is _GroupSignal.ABSENT or await self._confirm_group_exit(
+            process.pid
+        )
+        return (
+            process.returncode is not None
+            and descendants_stopped
+            and not final_population.access_denied
+            and group_stopped
+        )
 
     @staticmethod
-    def _signal_group(process: asyncio.subprocess.Process, signum: signal.Signals) -> bool:
+    def _signal_root(root: psutil.Process | None, signum: signal.Signals) -> None:
+        # The launch-time handle checks identity across PID reuse and leaves
+        # reaping to the asyncio child watcher.
+        if root is not None:
+            with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                root.send_signal(signum)
+
+    @staticmethod
+    def _signal_group(group_id: int, signum: signal.Signals) -> _GroupSignal:
         try:
-            os.killpg(process.pid, signum)
+            os.killpg(group_id, signum)
         except ProcessLookupError:
-            return False
+            return _GroupSignal.ABSENT
         except PermissionError:
-            # macOS can refuse to signal a zombie before asyncio has reaped it.
-            if process.returncode is None:
-                with suppress(psutil.NoSuchProcess):
-                    if not SubprocessBroker._process_stopped(psutil.Process(process.pid)):
-                        raise
-        return True
+            # Darwin can report this for an unreaped zombie as well as a denied signal.
+            return _GroupSignal.DENIED
+        return _GroupSignal.DELIVERED
 
     @staticmethod
     async def _confirm_group_exit(group_id: int) -> bool:
@@ -1522,7 +1558,9 @@ class SubprocessBroker:
         # event loop is still active, avoiding loop-closed __del__ warnings.
         transport = getattr(process, "_transport", None)
         if transport is not None:
-            transport.close()
+            # asyncio may try to kill a still-running child after closing its pipes.
+            with suppress(PermissionError):
+                transport.close()
 
     async def _failure_resource_summary(
         self,
