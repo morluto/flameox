@@ -2328,6 +2328,10 @@ class AnalysisRuntime:
             return self.repository.replay_sources(evidence_id)
         except RepositoryError as error:
             raise self._repository_failure(error) from error
+        except OSError as error:
+            raise RuntimeFailure(
+                "REPOSITORY_IO_FAILURE", "The requested evidence replay sources could not be read."
+            ) from error
 
     def _repository_failure(
         self,

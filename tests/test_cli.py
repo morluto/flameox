@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -365,6 +366,26 @@ def test_cli_replay_verifies_only_selected_native_inputs(label: str, seed: int) 
         rejected = runner.invoke(app, replay, env=env)
         assert rejected.exit_code == 1
         assert json.loads(rejected.stderr)["code"] == "REPOSITORY_CORRUPTION"
+
+
+@pytest.mark.parametrize("error", [PermissionError, IsADirectoryError, OSError])
+def test_cli_replay_source_lookup_failures_are_structured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[OSError]
+) -> None:
+    from flameox.repository import EvidenceRepository
+
+    def unavailable(self: EvidenceRepository, evidence_id: str) -> object:
+        raise error(errno.EACCES, "injected evidence lookup failure", evidence_id)
+
+    monkeypatch.setenv("FLAMEOX_DATA_DIR", str(tmp_path / "store"))
+    monkeypatch.setattr(EvidenceRepository, "replay_sources", unavailable)
+    result = CliRunner().invoke(app, ["analyze", "preview_artifact", "--evidence", "ev-test"])
+
+    assert result.exit_code == 1
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    payload = json.loads(result.stderr)
+    assert payload["code"] == "REPOSITORY_IO_FAILURE"
+    assert "injected" not in result.stderr
 
 
 @pytest.mark.process
