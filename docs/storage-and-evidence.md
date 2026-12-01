@@ -126,6 +126,8 @@ must match the case override or the target default. An oracle receipt must ident
 oracle command, and every successful execution with a declared oracle must have its receipt.
 An expected native output is missing when its lookup reports absence. Other lookup errors
 reject the native output bundle and preserve the available console evidence.
+Each execution records at most one missing or rejected native output. The two outcomes are
+mutually exclusive even when the execution also recorded a process failure.
 
 Format 4 requires one reference to `data/analysis.json` with media type
 `application/vnd.flameox.evidence+json;version=4`. Declared data paths are unique, and each

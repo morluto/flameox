@@ -32,6 +32,8 @@ from flameox.adapters.artifact_preview import iter_preview_rows
 from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
 from flameox.capture_outcome import (
+    ArtifactFailure,
+    CaptureFailureReason,
     CaptureProcessAttempt,
     CaptureSucceeded,
     assess_capture,
@@ -1221,6 +1223,7 @@ class AnalysisRuntime:
                     analysis_sources.extend(output_sources)
                 missing_artifact_roles: list[str] = []
                 artifact_rejections: list[dict[str, str]] = []
+                artifact_failure: ArtifactFailure | None = None
                 if (artifact := invocation.artifact) is not None:
                     native_output = await self.run_in_request(
                         partial(
@@ -1238,8 +1241,10 @@ class AnalysisRuntime:
                                 captured.append(captured_native)
                                 analysis_sources.append(captured_native)
                         case MissingNativeOutput(role):
+                            artifact_failure = CaptureFailureReason.MISSING
                             missing_artifact_roles.append(role)
                         case RejectedNativeOutput(role, code):
+                            artifact_failure = CaptureFailureReason.REJECTED
                             artifact_rejections.append(artifact_rejection(role, code))
                             await self.run_in_request(
                                 partial(
@@ -1253,8 +1258,7 @@ class AnalysisRuntime:
                 verdict = assess_capture(
                     returncode,
                     attempt.failure_code,
-                    missing_artifacts=bool(missing_artifact_roles),
-                    rejected_artifacts=bool(artifact_rejections),
+                    artifact_failure=artifact_failure,
                 )
                 oracle: dict[str, Any] | None = None
                 if (

@@ -25,6 +25,7 @@ import pytest
         ("rescue_parent", ["sat", "sat", "unsat", "unsat", "unsat"]),
         ("scratch_files", ["unsat"]),
         ("capture_output_lookup", ["sat", "unsat", "unsat", "unsat"]),
+        ("native_output_receipt", ["sat", "unsat", "unsat", "unsat"]),
         ("native_input", ["unsat"] * 4),
         ("repository_read", ["sat", "sat", "unsat", "unsat"]),
         ("evidence_materialization", ["sat", "unsat", "unsat"]),

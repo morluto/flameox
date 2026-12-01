@@ -21,6 +21,7 @@ from pydantic import (
 
 from flameox.canonical import canonical_bytes
 from flameox.capture_outcome import (
+    ArtifactFailure,
     CaptureFailureReason,
     CaptureSucceeded,
     assess_capture,
@@ -234,7 +235,7 @@ class CaptureExecution(ExecutionConsole):
     returncode: int | None
     status: Literal["succeeded", "failed"]
     failure_code: str | None
-    missing_artifact_roles: list[Nonempty]
+    missing_artifact_roles: Annotated[list[Nonempty], Field(max_length=1)]
     semantic_oracle: OracleOutcome | None
     wall_time_ns: Count | None
     containment: str
@@ -243,7 +244,9 @@ class CaptureExecution(ExecutionConsole):
     workload_returncode: int | None
     collector_executable_sha256: Digest
     workload_executable_sha256: Digest
-    artifact_rejections: list[ArtifactRejection] = Field(default_factory=list)
+    artifact_rejections: Annotated[list[ArtifactRejection], Field(max_length=1)] = Field(
+        default_factory=list
+    )
 
     @model_validator(mode="after")
     def attribution(self) -> CaptureExecution:
@@ -253,14 +256,20 @@ class CaptureExecution(ExecutionConsole):
             raise ValueError("Invalid capture exit attribution")
         if self.returncode is not None and self.wall_time_ns is None:
             raise ValueError("A recorded capture exit requires elapsed wall time")
+        if self.missing_artifact_roles and self.artifact_rejections:
+            raise ValueError("Native output cannot be both missing and rejected")
+        artifact_failure: ArtifactFailure | None = None
+        if self.missing_artifact_roles:
+            artifact_failure = CaptureFailureReason.MISSING
+        elif self.artifact_rejections:
+            artifact_failure = CaptureFailureReason.REJECTED
         process_failure = None if self.failure_code in CaptureFailureReason else self.failure_code
         if self.limit is not None and process_failure is None:
             raise ValueError("A process terminated by a limit requires a failure code")
         verdict = assess_capture(
             self.returncode,
             process_failure,
-            missing_artifacts=bool(self.missing_artifact_roles),
-            rejected_artifacts=bool(self.artifact_rejections),
+            artifact_failure=artifact_failure,
         )
         if self.semantic_oracle is not None:
             if not isinstance(verdict, CaptureSucceeded):
