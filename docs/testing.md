@@ -145,6 +145,11 @@ verifies and the directory sync completes. Generated tests fail consecutive sync
 while publishing repository metadata, a native artifact, and an evidence manifest.
 The model treats sync results as inputs and does not model storage crash behavior.
 
+The [evidence materialization model](../tests/proofs/evidence_materialization.smt2) checks
+that a scratch failure after repository verification cannot produce a repository-corruption error.
+Generated cold replay, warm replay, and rescue cases verify the preserved bundle during the
+fault and check that the operation succeeds after the scratch read recovers.
+
 The [rescue publication model](../tests/proofs/rescue_publication.smt2) checks that
 a successful rename retains the evidence identity across failed directory syncs. A retry
 requires the recorded bundle to verify and the directory sync to finish before success.
@@ -169,6 +174,13 @@ that file admission uses the same member count as the verified copy. The model a
 that a successful copy materializes exactly the admitted inventory and checks the regular
 file and empty-directory cases. The Nsight property pages multi-table directories and
 verifies reused output from a generated exporter without running it again.
+
+The [converter workspace model](../tests/proofs/converter_workspace.smt2) checks the
+typed failure on allocation and the transfer of an allocated directory after verification.
+Generated faults exercise both the shared conversion root and the exporter job directory,
+along with failures reading export files and enumerating export directories.
+Released state represents running the registered cleanup. The generated cases check that
+failed allocation leaves native input intact and that retry can publish a valid result.
 
 ## Evidence and limits
 
