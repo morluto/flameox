@@ -69,7 +69,7 @@ def terminal_metadata_envelope(
     *,
     full_output: bool,
     max_output_bytes: int,
-    artifact_roles: Sequence[str],
+    artifact_role: str | None,
     workload_returncode: bool,
     oracle_argv: Sequence[str] | None,
     full_oracle_output: bool,
@@ -94,18 +94,16 @@ def terminal_metadata_envelope(
         "wall_time_ns": MAX_SAFE_JSON_INTEGER,
         "workload_returncode": status["returncode"] if workload_returncode else None,
         "containment": max(ProcessContainment, key=len),
-        "missing_artifact_roles": list(artifact_roles),
+        "missing_artifact_roles": [artifact_role] if artifact_role is not None else [],
         "artifact_rejections": [],
         "semantic_oracle": None,
         **_console_envelope(full_output, max_output_bytes),
     }
-    if artifact_roles:
-        # Rejection stops artifact inspection, so at most one rejection is recorded.
+    if artifact_role is not None:
         capture["artifact_rejections"] = [
             max(
                 (
-                    artifact_rejection(role, code)
-                    for role in artifact_roles
+                    artifact_rejection(artifact_role, code)
                     for code in ("LIMIT_EXCEEDED", "ARTIFACT_IO_FAILURE", _MAX_FAILURE_CODE)
                 ),
                 key=lambda item: len(canonical_bytes(item)),
