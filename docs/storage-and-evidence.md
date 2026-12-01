@@ -184,6 +184,9 @@ page; an empty page therefore means that the valid remaining inventory contains 
 `inspect_evidence` validates the canonical manifest for an exact evidence ID and returns its
 redacted projection inline. `flameox evidence show` remains the explicit local administrative view
 of the full canonical manifest. Missing or corrupt evidence returns a structured tool failure.
+A filesystem outage while reading saved metadata or payloads reports
+`REPOSITORY_IO_FAILURE`. Missing required components and invalid saved contents report
+repository corruption.
 Native payload bytes remain local; their digest and source selector are visible in the projection.
 Evidence references contain IDs rather than resource URIs.
 
