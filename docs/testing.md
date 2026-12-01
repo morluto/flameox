@@ -78,6 +78,11 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The [rescue lookup model](../tests/proofs/rescue_lookup.smt2) distinguishes a
+known missing destination from a failed lookup. Generated faults exercise both
+parent resolution and the final entry check. They assert that an unavailable
+lookup prevents publication and that the same analysis can be rescued after recovery.
+
 The [console retention model](../tests/proofs/console_retention.smt2) checks the
 association between native stream files and full-output receipts. Generated workload
 and oracle captures are reopened through inspection and inventory query after changing

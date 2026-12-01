@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import errno
 import hashlib
 import os
 import secrets
@@ -1985,7 +1986,7 @@ class AnalysisRuntime:
         self._require_active_session()
         try:
             selected = self._rescue_destination(destination)
-            destination_exists = os.path.lexists(selected)
+            destination_exists = self._rescue_destination_exists(selected)
         except (FileNotFoundError, NotADirectoryError) as exc:
             raise RuntimeFailure("INVALID_INPUT", "Rescue destination parent must exist") from exc
         except OSError as exc:
@@ -2008,7 +2009,7 @@ class AnalysisRuntime:
         self._require_active_session()
         try:
             selected = self._rescue_destination(destination)
-        except (FileNotFoundError, NotADirectoryError) as exc:
+        except OSError as exc:
             raise RuntimeFailure(
                 "REPOSITORY_IO_FAILURE", "Session evidence could not be rescued."
             ) from exc
@@ -2019,7 +2020,7 @@ class AnalysisRuntime:
         protected = self._protected_sources.copy()
         retained_artifacts = dict(self.scratch_artifacts)
         try:
-            exists = os.path.lexists(selected)
+            exists = self._rescue_destination_exists(selected)
             if previous is not None and exists:
                 continuation = previous.continuation
                 result, body = self._verified_rescue(alternate, previous.evidence_id)
@@ -2119,11 +2120,7 @@ class AnalysisRuntime:
         if not supplied.is_absolute():
             raise RuntimeFailure("INVALID_INPUT", "Rescue destination must be an absolute path")
         try:
-            parent = supplied.parent
-            # Check the native path first. Even strict realpath can fold "file/..".
-            if not parent.is_dir():
-                raise NotADirectoryError(str(parent))
-            resolved_parent = parent.resolve(strict=True)
+            resolved_parent = resolve_directory(supplied.parent)
             # Leave the final component for the repository to validate on publication.
             selected = (
                 resolved_parent.parent if supplied.name == ".." else resolved_parent / supplied.name
@@ -2131,9 +2128,9 @@ class AnalysisRuntime:
             overlaps = self._paths_overlap(selected, self.repository.root) or self._paths_overlap(
                 selected, self.scratch
             )
-        except (FileNotFoundError, NotADirectoryError):
-            raise
         except (OSError, ValueError, RuntimeError) as error:
+            if isinstance(error, OSError) and error.errno not in {errno.ELOOP, errno.ENAMETOOLONG}:
+                raise
             raise RuntimeFailure(
                 "INVALID_INPUT", "Rescue destination cannot be resolved"
             ) from error
@@ -2143,6 +2140,14 @@ class AnalysisRuntime:
                 "Rescue destination must be outside the configured repository and session scratch",
             )
         return selected
+
+    @staticmethod
+    def _rescue_destination_exists(path: Path) -> bool:
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return False
+        return True
 
     @staticmethod
     def _scratch_paths_overlap(first: Path, second: Path) -> bool:
