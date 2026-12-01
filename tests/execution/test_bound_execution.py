@@ -25,6 +25,79 @@ pytestmark = [pytest.mark.integration, pytest.mark.process, pytest.mark.serial]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Uses a local executable script")
+@pytest.mark.parametrize(
+    "change", ["replace-before-open", "rewrite-after-open", "replace-after-open"]
+)
+@settings(max_examples=4, deadline=None)
+@given(exit_status=st.integers(0, 255))
+def test_executable_binding_rejects_a_changed_fingerprint_source(
+    change: str, exit_status: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        executable, replacement, saved = (root / name for name in ("tool", "new", "saved"))
+        original_bytes = f"#!/bin/sh\nexit {exit_status}\n".encode()
+        replacement_bytes = original_bytes + b"# changed bytes\n"
+        executable.write_bytes(original_bytes)
+        executable.chmod(0o700)
+        replacement.write_bytes(replacement_bytes)
+        replacement.chmod(0o700)
+        original_metadata = executable.stat()
+        resolver = ExecutableResolver()
+        expected = resolver.require_host_tool(str(executable))
+        native_open, native_fstat = os.open, os.fstat
+        interrupted = False
+
+        def replace() -> None:
+            executable.rename(saved)
+            replacement.rename(executable)
+
+        def restore() -> None:
+            executable.rename(replacement)
+            saved.rename(executable)
+
+        def open_file(path: str | bytes | Path, flags: int, *args: int) -> int:
+            nonlocal interrupted
+            if path != executable or change != "replace-before-open":
+                return native_open(path, flags, *args)
+            interrupted = True
+            replace()
+            try:
+                return native_open(path, flags, *args)
+            finally:
+                restore()
+
+        def observe_descriptor(descriptor: int) -> os.stat_result:
+            nonlocal interrupted
+            metadata = native_fstat(descriptor)
+            if (
+                not interrupted
+                and change != "replace-before-open"
+                and os.path.samestat(metadata, original_metadata)
+            ):
+                interrupted = True
+                if change == "rewrite-after-open":
+                    executable.write_bytes(replacement_bytes)
+                else:
+                    replace()
+            return metadata
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(os, "open", open_file)
+            patch.setattr(os, "fstat", observe_descriptor)
+            with pytest.raises(DomainError) as failure:
+                resolver.require_host_tool(str(executable))
+        assert interrupted
+        assert failure.value.code is ErrorCode.EXECUTION_FAILURE
+        if saved.exists():
+            restore()
+        if change == "rewrite-after-open":
+            executable.write_bytes(original_bytes)
+            os.utime(executable, ns=(original_metadata.st_atime_ns, original_metadata.st_mtime_ns))
+        assert resolver.require_host_tool(str(executable)) == expected
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses a local executable script")
 @settings(max_examples=6, deadline=None)
 @given(exit_status=st.integers(0, 255), reason=st.sampled_from([errno.EIO, errno.EACCES]))
 def test_executable_binding_releases_descriptor_when_stream_creation_fails(
