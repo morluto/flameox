@@ -93,6 +93,9 @@ class CaptureFailureReason(StrEnum):
     ORACLE = "SEMANTIC_ORACLE_FAILED"
 
 
+type ArtifactFailure = Literal[CaptureFailureReason.MISSING, CaptureFailureReason.REJECTED]
+
+
 @dataclass(frozen=True, slots=True)
 class CaptureSucceeded:
     status: ClassVar[Literal["succeeded"]] = "succeeded"
@@ -115,15 +118,14 @@ def assess_capture(
     returncode: int | None,
     failure_code: str | None,
     *,
-    missing_artifacts: bool,
-    rejected_artifacts: bool,
+    artifact_failure: ArtifactFailure | None,
 ) -> CaptureOutcome:
     if failure_code is not None:
         return CaptureFailed(failure_code)
-    if returncode == 0 and missing_artifacts:
-        return CaptureFailed(CaptureFailureReason.MISSING)
-    if rejected_artifacts:
-        return CaptureFailed(CaptureFailureReason.REJECTED)
+    if artifact_failure is not None and (
+        returncode == 0 or artifact_failure == CaptureFailureReason.REJECTED
+    ):
+        return CaptureFailed(artifact_failure)
     return CaptureSucceeded() if returncode == 0 else CaptureFailed(None)
 
 

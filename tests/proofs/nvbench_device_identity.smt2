@@ -34,3 +34,26 @@
 (assert (not compatible))
 (check-sat)
 (pop)
+
+(declare-const label-key String)
+(declare-const already-present Bool)
+(define-fun reserved-key () Bool
+  (or (= label-key "device")
+      (= label-key "device_model")
+      (= label-key "type_config_index")
+      (= label-key "axis_types")))
+(define-fun old-label-component () Bool (not already-present))
+(define-fun label-component () Bool (and old-label-component (not reserved-key)))
+
+; Without device metadata, a legacy label previously supplied its own device model.
+(push)
+(assert (= label-key "device_model"))
+(assert old-label-component)
+(check-sat)
+(pop)
+
+(push)
+(assert reserved-key)
+(assert label-component)
+(check-sat)
+(pop)

@@ -83,6 +83,16 @@ the failure code, unit, and measurement availability agree with a retained limit
 Generated workload and oracle output overruns preserve the actual console receipts, then
 exercise the evidence validator with contradictory metadata.
 
+The [rescue lookup model](../tests/proofs/rescue_lookup.smt2) distinguishes a
+known missing destination from a failed lookup. Generated faults exercise both
+parent resolution and the final entry check. They assert that an unavailable
+lookup prevents publication and that the same analysis can be rescued after recovery.
+
+The [console retention model](../tests/proofs/console_retention.smt2) checks the
+association between native stream files and full-output receipts. Generated workload
+and oracle captures are reopened through inspection and inventory query after changing
+byte counts, removing receipts or outcomes, or moving a stream pair to an unrecorded execution.
+
 The [session close model](../tests/proofs/session_close.smt2) checks the transition
 from closing to closed using a definitive scratch lookup. Generated shutdown tests
 interrupt native directory removal, block subsequent path lookups, and verify that
@@ -93,6 +103,14 @@ that an in-flight verification owns session scratch and a cancelled preparation
 cannot commit a binding. The generated request test pauses the real executable
 verification, cancels via the caller task or scope, and checks shutdown and the
 preserved prior binding.
+
+The [capture release model](../tests/proofs/capture_release.smt2) checks that
+after cancellation the capture retains its reservation until the state boundary
+allows cleanup. The generated capture test sends repeated caller cancellations
+while a sibling request owns the boundary, then verifies that a new capture
+can use the released budget and shutdown removes the scratch directory.
+A second generated case cancels before admission and races with either a
+completed or retryable shutdown, checking that cancellation remains primary.
 
 The [profiler cleanup model](../tests/proofs/profiler_cleanup.smt2) checks exception
 precedence across a phase range and its enclosing profiler. Generated CPU schedules
@@ -124,6 +142,9 @@ The [process population model](../tests/proofs/process_population.smt2) checks t
 union of current descendants, process-group membership, and retained identities.
 It finds counterexamples for tree-only sampling and summing overlapping populations.
 Generated workloads allocate memory after reparenting to exercise the process budget.
+The model also checks cleanup when a retained identity becomes unreadable. The broker property
+holds a sample open during root exit and generates exit statuses with readable and denied identity
+lookups. A denied lookup leaves the descendant untouched and preserves the root's exit status.
 
 The [writable-tree model](../tests/proofs/writable_tree.smt2) checks identity
 selection after a pathname change. POSIX tests replace queued or opened directories, resume
@@ -162,6 +183,12 @@ requested count. Filesystem tests exercise size changes between the descriptor c
 read, and verify that later writes leave the consumer's byte snapshot unchanged. The snapshot
 accounting checks that all retained bytes fit the admitted bundle total.
 
+The [repository publication model](../tests/proofs/repository_publication.smt2) checks
+that an entry made visible by a prior attempt cannot satisfy preservation until it
+verifies and the directory sync completes. Generated tests fail consecutive syncs
+while publishing repository metadata, a native artifact, and an evidence manifest.
+The model treats sync results as inputs and does not model storage crash behavior.
+
 The [repository read model](../tests/proofs/repository_read.smt2) distinguishes unavailable
 filesystem reads, missing evidence, and invalid saved contents. Generated inspection, query,
 and replay calls inject file status and read failures at the inventory, metadata, payload,
@@ -181,6 +208,8 @@ The [NVBench device model](../tests/proofs/nvbench_device_identity.smt2) checks 
 distinct inventory ordinals make selected device lookup independent of listing order.
 It finds a counterexample for matching states on ordinal alone. Generated comparisons use
 native reports with reordered inventories, different device models, and different SM metadata.
+The same model checks that legacy labels cannot supply reserved metadata. The label property
+covers raw label retention, typed device metadata, and continuation across the new projection.
 
 The [native decoder model](../tests/proofs/native_decoder_invocation.smt2) finds two
 counterexamples to byte-only identity and checks that an admitted invocation fixes both the
@@ -205,6 +234,15 @@ Released state represents running the registered cleanup. The generated cases ch
 failed allocation leaves native input intact and that retry can publish a valid result.
 
 ## Evidence and limits
+
+Setup publication properties exercise replacement and rewriting before the commit check. The
+final identity check and filesystem commit are separate operations. A failed initial payload
+metadata read cleans up the file within the owned staging directory. An unavailable directory
+identity can leave an empty staging directory. Windows staged publication needs a host check.
+
+final identity check and filesystem commit are separate operations. An initial metadata failure
+can leave an empty staging file when its ownership cannot be established. Windows staged
+publication requires a matching host check.
 
 Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with
 a simulated executable. Native recording and symbol resolution require a Linux perf host.

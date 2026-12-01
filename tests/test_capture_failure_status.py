@@ -450,7 +450,8 @@ def test_only_consistent_terminal_verdicts_can_be_published() -> None:
             else None,
         )
         if (
-            (oracle is None or eligible)
+            not (missing and rejected)
+            and (oracle is None or eligible)
             and expected_code == code
             and alleged == ("succeeded" if success else "failed")
         ):

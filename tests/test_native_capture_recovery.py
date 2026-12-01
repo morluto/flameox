@@ -4,6 +4,7 @@ import errno
 import hashlib
 import json
 import os
+import shutil
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -17,6 +18,7 @@ from hypothesis import strategies as st
 from mcp import Client
 from mcp_types import TextContent
 
+from flameox.canonical import canonical_bytes
 from flameox.execution import ExecutionOutcome, ExecutionRequest
 from flameox.mcp.server import FlameoxServer
 from flameox.providers.capture import build_capture_invocation
@@ -467,5 +469,35 @@ def test_capture_preserves_the_settled_native_output_state(
                     payload = consoles[item["role"]]
                     assert item["size_bytes"] == len(payload)
                     assert item["sha256"] == hashlib.sha256(payload).hexdigest()
+            if output_state == "missing":
+                evidence_id = evidence["evidence_id"]
+                inventory = root / "store" / "evidence" / "sha256"
+                original = inventory / evidence_id[:2] / evidence_id
+                absent = ["observations"]
+                rejected = {
+                    "role": "observations",
+                    "code": "ARTIFACT_IO_FAILURE",
+                    "message": "Capture output could not be inspected.",
+                }
+                for missing, rejections, failure_code in (
+                    (absent, [rejected], "CAPTURE_ARTIFACT_MISSING"),
+                    (absent * 2, [], "CAPTURE_ARTIFACT_MISSING"),
+                    ([], [rejected] * 2, "CAPTURE_ARTIFACT_REJECTED"),
+                ):
+                    execution.update(
+                        missing_artifact_roles=missing,
+                        artifact_rejections=rejections,
+                        failure_code=failure_code,
+                    )
+                    changed_id = hashlib.sha256(canonical_bytes(evidence["body"])).hexdigest()
+                    evidence["evidence_id"] = changed_id
+                    changed = inventory / changed_id[:2] / changed_id
+                    changed.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(original, changed)
+                    (changed / "manifest.json").write_bytes(canonical_bytes(evidence))
+                    with pytest.raises(RuntimeFailure) as failure:
+                        runtime.read_evidence(changed_id)
+                    assert failure.value.code == "REPOSITORY_CORRUPTION"
+                assert runtime.read_evidence(original.name)["evidence_id"] == evidence_id
         finally:
             runtime.close()

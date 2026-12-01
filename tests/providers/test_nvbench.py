@@ -11,6 +11,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from flameox.pagination import analysis_continuation
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     EvidenceSource,
@@ -275,6 +276,62 @@ def test_sampled_nvbench_device_must_resolve_unambiguously_in_an_existing_invent
                     "summarize_benchmarks", [PathSource(path=str(bundle), format="nvbench")], {}
                 )
             assert failure.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
+
+
+@pytest.mark.parametrize("reserved", ["device_model", "axis_types"])
+@pytest.mark.parametrize("has_inventory", [False, True])
+@settings(max_examples=4, deadline=None)
+@given(label=st.text(alphabet="abcdef", min_size=1, max_size=8))
+def test_nvbench_legacy_label_cannot_supply_reserved_metadata(
+    reserved: str, has_inventory: bool, label: str
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        state_name = f"{reserved}={label}, elements=16"
+        bundle = _bundle(root / "bundle", [1.0, 2.0], state_name=state_name)
+        model = {"name": "declared GPU", "sm_version": 900}
+        if has_inventory:
+            report = bundle / "results.json"
+            document = json.loads(report.read_bytes())
+            document["devices"] = [{"id": 0, **model}]
+            report.write_text(json.dumps(document))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        sources = [PathSource(path=str(bundle), format="nvbench")]
+        limits = RequestLimits(max_rows=1)
+        try:
+            first = runtime.analyze("summarize_benchmarks", sources, {}, limits=limits)
+            dimensions = first["blocks"][1]["rows"][0]["dimensions"]
+            assert dimensions["state"] == state_name
+            assert dimensions["elements"] == "16"
+            if has_inventory:
+                assert dimensions["device_model"] == model
+            else:
+                assert "device_model" not in dimensions
+            assert "axis_types" not in dimensions
+
+            evidence = runtime.preserve_evidence(first["analysis_id"])
+            manifest = runtime.read_evidence(evidence["evidence_id"])
+            legacy = dict(manifest["body"]["analysis_request"])
+            legacy.pop("offset")
+            legacy["projection_implementation"].pop("nvbench_state_label", None)
+            old_cursor = analysis_continuation(legacy, 1)
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze(
+                    "summarize_benchmarks", sources, {}, limits=limits, continuation=old_cursor
+                )
+            assert failure.value.code == "INVALID_INPUT"
+
+            resumed = runtime.analyze(
+                "summarize_benchmarks",
+                sources,
+                {},
+                limits=limits,
+                continuation=first["continuation"],
+            )
+            assert resumed["blocks"][1]["rows"][0]["dimensions"] == dimensions
+            assert resumed["blocks"][1]["rows"][0]["value_float"] == 2.0
         finally:
             runtime.close()
 

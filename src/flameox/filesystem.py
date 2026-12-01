@@ -198,13 +198,18 @@ def _windows_final_path(descriptor: int) -> Path:
 
 
 @contextmanager
-def owned_binary_stream(descriptor: int, mode: Literal["rb", "wb"]) -> Iterator[BinaryIO]:
-    """Close the owned descriptor even if creating the stream fails."""
+def owned_descriptor(descriptor: int) -> Iterator[None]:
     try:
-        with os.fdopen(descriptor, mode, closefd=False) as stream:
-            yield stream
+        yield
     finally:
         os.close(descriptor)
+
+
+@contextmanager
+def owned_binary_stream(descriptor: int, mode: Literal["rb", "wb"]) -> Iterator[BinaryIO]:
+    """Close the owned descriptor even if creating the stream fails."""
+    with owned_descriptor(descriptor), os.fdopen(descriptor, mode, closefd=False) as stream:
+        yield stream
 
 
 @contextmanager

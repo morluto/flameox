@@ -20,6 +20,14 @@ def _raise_walk_error(error: OSError) -> None:
 def regular_file_sizes(
     root: Path, *, exclude: tuple[Path, ...] = ()
 ) -> Generator[tuple[Path, int], None, None]:
+    with closing(_regular_files(root, exclude)) as entries:
+        for path, metadata in entries:
+            yield path, metadata.st_size
+
+
+def _regular_files(
+    root: Path, exclude: tuple[Path, ...]
+) -> Generator[tuple[Path, os.stat_result], None, None]:
     if any(root.is_relative_to(other) for other in exclude) or root.is_symlink():
         return
     if os.name == "posix":
@@ -34,7 +42,7 @@ def regular_file_sizes(
             except FileNotFoundError:
                 continue  # A live workload may remove temporary files during a sample.
             if stat.S_ISREG(metadata.st_mode):
-                yield path, metadata.st_size
+                yield path, metadata
 
 
 _DIRECTORY_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW if os.name == "posix" else 0
@@ -85,7 +93,9 @@ def _reopen_directory(directory: _QueuedDirectory, root_fd: int) -> int | None:
             os.close(descriptor)
 
 
-def _descriptor_file_sizes(root: Path, exclude: tuple[Path, ...]) -> Iterator[tuple[Path, int]]:
+def _descriptor_file_sizes(
+    root: Path, exclude: tuple[Path, ...]
+) -> Iterator[tuple[Path, os.stat_result]]:
     try:
         root_fd = os.open(root, _DIRECTORY_OPEN_FLAGS)
     except FileNotFoundError:
@@ -135,7 +145,7 @@ def _descriptor_file_sizes(root: Path, exclude: tuple[Path, ...]) -> Iterator[tu
                     except FileNotFoundError:
                         continue
                     if stat.S_ISREG(metadata.st_mode):
-                        yield path, metadata.st_size
+                        yield path, metadata
                     elif stat.S_ISDIR(metadata.st_mode) and path not in exclude:
                         pending.append(_QueuedDirectory(path, metadata, directory))
     finally:
@@ -152,13 +162,21 @@ class TreeScanFailure(Enum):
 def bounded_tree_size(
     root: Path, *, max_files: int, exclude: tuple[Path, ...] = ()
 ) -> int | TreeScanFailure:
-    size = 0
+    size = count = 0
+    # An atomic publication briefly gives one staged file two names; charge each inode once.
+    linked: set[tuple[int, int]] = set()
     try:
-        with closing(regular_file_sizes(root, exclude=exclude)) as entries:
-            for count, (_, length) in enumerate(entries, 1):
+        with closing(_regular_files(root, exclude)) as entries:
+            for _, metadata in entries:
+                if metadata.st_nlink > 1:
+                    identity = (metadata.st_dev, metadata.st_ino)
+                    if identity in linked:
+                        continue
+                    linked.add(identity)
+                count += 1
                 if count > max_files:
                     return TreeScanFailure.FILE_LIMIT
-                size += length
+                size += metadata.st_size
     except OSError:
         return TreeScanFailure.UNAVAILABLE
     return size

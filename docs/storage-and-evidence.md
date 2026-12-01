@@ -118,6 +118,9 @@ Published capture executions carry terminal verdicts. A recorded exit includes e
 time. Workload and oracle limit receipts bind the termination kind to its measurement unit and
 process failure code. The configured threshold is positive. An observed measurement is
 nonnegative, and the availability flag distinguishes zero from an unavailable measurement.
+Retained workload and oracle console files require their
+matching full-output receipts, and those receipts must account for both stream files.
+Canonical console roles must identify a recorded execution.
 Capture and oracle verdicts must agree
 with their process outcomes, required artifacts and retained failure reasons. Experiment receipts
 are recorded in ascending block order, preserving the observed case order within each block. Each workload argv
@@ -125,6 +128,8 @@ must match the case override or the target default. An oracle receipt must ident
 oracle command, and every successful execution with a declared oracle must have its receipt.
 An expected native output is missing when its lookup reports absence. Other lookup errors
 reject the native output bundle and preserve the available console evidence.
+Each execution records at most one missing or rejected native output. The two outcomes are
+mutually exclusive even when the execution also recorded a process failure.
 
 Format 4 requires one reference to `data/analysis.json` with media type
 `application/vnd.flameox.evidence+json;version=4`. Declared data paths are unique, and each
@@ -153,7 +158,9 @@ instead, its destination is independently validated before reuse.
 
 Concurrent identical publications converge on one destination and validate it.
 An existing payload or manifest that differs from its content identity is
-repository corruption. Repeating `preserve_evidence` for the same session
+repository corruption. A visible entry can outlive a failed directory sync.
+Publication verifies reused entries and completes their directory sync before
+reporting success. Repeating `preserve_evidence` for the same session
 analysis revalidates the immutable bundle and returns the same evidence reference.
 
 Every bundle is independently valid and retained. There are no generations,

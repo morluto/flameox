@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import errno
 import hashlib
 import os
 import secrets
@@ -32,6 +33,8 @@ from flameox.adapters.artifact_preview import iter_preview_rows
 from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
 from flameox.capture_outcome import (
+    ArtifactFailure,
+    CaptureFailureReason,
     CaptureProcessAttempt,
     CaptureSucceeded,
     assess_capture,
@@ -87,7 +90,7 @@ from flameox.providers.memray import MemrayProvider
 from flameox.providers.native_conversion import BoundNativeDecoder, ConversionKey
 from flameox.providers.nsight_compute import NsightComputeProvider, NsightComputeReader
 from flameox.providers.nsight_systems import NsightSystemsParquetProvider
-from flameox.providers.nvbench import NvbenchProvider
+from flameox.providers.nvbench import NVBENCH_OPERATIONS, NvbenchProvider
 from flameox.providers.otlp import OtlpProvider
 from flameox.providers.perf import PERF_SCRIPT_FIELDS, rank_script_output
 from flameox.providers.perfetto import PerfettoProvider
@@ -103,7 +106,7 @@ from flameox.repository import (
     RepositoryError,
     evidence_source,
 )
-from flameox.request_work import run_joined_thread
+from flameox.request_work import run_joined_thread, run_required_cleanup
 from flameox.runtime_contracts import (
     MAX_INPUTS,
     MAX_ROWS,
@@ -968,6 +971,10 @@ class AnalysisRuntime:
         self, operation: str, sources: Sequence[NativeSource]
     ) -> dict[str, str]:
         identity = {"flameox": __version__}
+        if operation in NVBENCH_OPERATIONS and all(
+            source.format == "nvbench" for source in sources
+        ):
+            identity["nvbench_state_label"] = "reserved-metadata-v1"
         if operation in {"preview_artifact", "inspect_triton_autotune"} and any(
             source.is_directory for source in sources
         ):
@@ -1221,6 +1228,7 @@ class AnalysisRuntime:
                     analysis_sources.extend(output_sources)
                 missing_artifact_roles: list[str] = []
                 artifact_rejections: list[dict[str, str]] = []
+                artifact_failure: ArtifactFailure | None = None
                 if (artifact := invocation.artifact) is not None:
                     native_output = await self.run_in_request(
                         partial(
@@ -1238,8 +1246,10 @@ class AnalysisRuntime:
                                 captured.append(captured_native)
                                 analysis_sources.append(captured_native)
                         case MissingNativeOutput(role):
+                            artifact_failure = CaptureFailureReason.MISSING
                             missing_artifact_roles.append(role)
                         case RejectedNativeOutput(role, code):
+                            artifact_failure = CaptureFailureReason.REJECTED
                             artifact_rejections.append(artifact_rejection(role, code))
                             await self.run_in_request(
                                 partial(
@@ -1253,8 +1263,7 @@ class AnalysisRuntime:
                 verdict = assess_capture(
                     returncode,
                     attempt.failure_code,
-                    missing_artifacts=bool(missing_artifact_roles),
-                    rejected_artifacts=bool(artifact_rejections),
+                    artifact_failure=artifact_failure,
                 )
                 oracle: dict[str, Any] | None = None
                 if (
@@ -1977,7 +1986,7 @@ class AnalysisRuntime:
         self._require_active_session()
         try:
             selected = self._rescue_destination(destination)
-            destination_exists = os.path.lexists(selected)
+            destination_exists = self._rescue_destination_exists(selected)
         except (FileNotFoundError, NotADirectoryError) as exc:
             raise RuntimeFailure("INVALID_INPUT", "Rescue destination parent must exist") from exc
         except OSError as exc:
@@ -2000,7 +2009,7 @@ class AnalysisRuntime:
         self._require_active_session()
         try:
             selected = self._rescue_destination(destination)
-        except (FileNotFoundError, NotADirectoryError) as exc:
+        except OSError as exc:
             raise RuntimeFailure(
                 "REPOSITORY_IO_FAILURE", "Session evidence could not be rescued."
             ) from exc
@@ -2011,7 +2020,7 @@ class AnalysisRuntime:
         protected = self._protected_sources.copy()
         retained_artifacts = dict(self.scratch_artifacts)
         try:
-            exists = os.path.lexists(selected)
+            exists = self._rescue_destination_exists(selected)
             if previous is not None and exists:
                 continuation = previous.continuation
                 result, body = self._verified_rescue(alternate, previous.evidence_id)
@@ -2111,11 +2120,7 @@ class AnalysisRuntime:
         if not supplied.is_absolute():
             raise RuntimeFailure("INVALID_INPUT", "Rescue destination must be an absolute path")
         try:
-            parent = supplied.parent
-            # Check the native path first. Even strict realpath can fold "file/..".
-            if not parent.is_dir():
-                raise NotADirectoryError(str(parent))
-            resolved_parent = parent.resolve(strict=True)
+            resolved_parent = resolve_directory(supplied.parent)
             # Leave the final component for the repository to validate on publication.
             selected = (
                 resolved_parent.parent if supplied.name == ".." else resolved_parent / supplied.name
@@ -2123,9 +2128,9 @@ class AnalysisRuntime:
             overlaps = self._paths_overlap(selected, self.repository.root) or self._paths_overlap(
                 selected, self.scratch
             )
-        except (FileNotFoundError, NotADirectoryError):
-            raise
         except (OSError, ValueError, RuntimeError) as error:
+            if isinstance(error, OSError) and error.errno not in {errno.ELOOP, errno.ENAMETOOLONG}:
+                raise
             raise RuntimeFailure(
                 "INVALID_INPUT", "Rescue destination cannot be resolved"
             ) from error
@@ -2135,6 +2140,14 @@ class AnalysisRuntime:
                 "Rescue destination must be outside the configured repository and session scratch",
             )
         return selected
+
+    @staticmethod
+    def _rescue_destination_exists(path: Path) -> bool:
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return False
+        return True
 
     @staticmethod
     def _scratch_paths_overlap(first: Path, second: Path) -> bool:
@@ -3270,8 +3283,14 @@ class AnalysisRuntime:
             yield root
             failed = False
         finally:
-            with anyio.CancelScope(shield=True):
-                await self.run_in_request(partial(self._release_capture_scope, root, failed))
+
+            async def settle() -> None:
+                async with self._request_lock:
+                    # Shutdown can own scratch if cancellation prevented capture admission.
+                    if self._session_state is _SessionState.ACTIVE:
+                        await run_joined_thread(partial(self._release_capture_scope, root, failed))
+
+            await run_required_cleanup(settle)
 
     def _release_capture_scope(self, root: Path, failed: bool) -> None:
         if failed:
