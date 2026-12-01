@@ -62,6 +62,10 @@ The Perfetto duration model proves integer carry bounds and ordering for the thr
 The Perfetto allocation proof checks the empty aggregate and each additional slice argument.
 Given SQL integer extrema that ignore nulls, the projection reports a byte count exactly when
 all observed counts agree. The trace tests exercise that assumption with the native reader.
+The [process group model](../tests/proofs/perfetto_process_group.smt2) checks the
+broker's cleanup after a worker exits. Generated POSIX tests kill a Perfetto worker
+between process samples and also exercise a request timeout. The model assumes
+the kernel delivers the group signal and the decoder inherits its worker's group.
 
 The Memray proof checks first-visit attribution for an arbitrary source location, record weight
 and bounded stack prefix. Native recursive profiles check both byte and allocation-count weights
@@ -73,6 +77,12 @@ consumed. A continuation starts at the first unread match and advances beyond th
 page start. Generated repository tests exercise publication, restart, and cursor invalidation
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
+
+The [rescue parent model](../tests/proofs/rescue_parent.smt2) checks that
+following a directory alias and then traversing real parents reaches the
+selected physical parent. Lexical folding has counterexamples for valid aliases
+and untraversable parents. The generated filesystem test checks both paths
+against the host and replays the resulting bundle after the live session closes.
 
 The [group settlement model](../tests/proofs/process_group_settlement.smt2) checks
 that a graceful root exit or a pending signal alone cannot yield complete cleanup.
@@ -129,6 +139,21 @@ verifies and the directory sync completes. Generated tests fail consecutive sync
 while publishing repository metadata, a native artifact, and an evidence manifest.
 The model treats sync results as inputs and does not model storage crash behavior.
 
+The [native decoder model](../tests/proofs/native_decoder_invocation.smt2) finds two
+counterexamples to byte-only identity and checks that an admitted invocation fixes both the
+executed program and its forwarded `PATH`. The cache argument assumes collision-free
+digests and unchanged dependencies of the invoked program. Generated tests exercise
+installation changes, symlink retargeting, and a `PATH` change after admission.
+The [converter continuation model](../tests/proofs/conversion_pagination.smt2) checks
+that a cursor cannot admit a page with a different projection, including on a warm
+analysis-cache hit. Generated tests cover relocated native inputs and changed decoder dependencies.
+
+The [converter inventory model](../tests/proofs/converter_inventory_bound.smt2) checks
+that file admission uses the same member count as the verified copy. The model assumes
+that a successful copy materializes exactly the admitted inventory and checks the regular
+file and empty-directory cases. The Nsight property pages multi-table directories and
+verifies reused output from a generated exporter without running it again.
+
 ## Evidence and limits
 
 Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with
@@ -139,7 +164,7 @@ The maintained workflows cover these boundaries:
 | Surface | Evidence exercised | Limit of that proof |
 | --- | --- | --- |
 | CLI and MCP | Schemas, inline results, validation, continuation, preservation, rescue, restart, replay | Does not measure agents' tool-selection quality |
-| Setup and update | Client formats and profile overrides, terminal consent, pinned launchers, environment forwarding, bounded failures, atomic writes | Installer shims do not prove live dependency resolution or native clients loading registrations |
+| Setup and update | Client formats and profile overrides, terminal consent, pinned launchers, environment forwarding, bounded failures, competing writers and POSIX directory replacement during publication | Installer shims do not prove live dependency resolution or native clients loading registrations |
 | Native analysis and capture | Forked Node CPU/heap capture, failed exits and saved-input replay, Python profiles, inference and benchmark exports, pytest, coverage, streaming traces | Supplied artifacts do not establish every producer release or complete vendor capture lifecycle |
 | Processes and storage | Cancellation, descendant cleanup, output and scratch bounds, FIFO substitution, corruption, source-kind changes, immutable publication | Sampled resource observations are not strict OS quotas |
 | Comparisons | Native identities, exclusions, oracle outcomes, incompatible and partial coverage | Profiles alone do not establish causality or improvement |
