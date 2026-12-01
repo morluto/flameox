@@ -12,10 +12,15 @@ from functools import partial
 from pathlib import Path
 
 from flameox.atomic import PublicationDirectory, atomic_write_json
-from flameox.benchmark_samples import BenchmarkSamplesV1, BenchmarkSeries
+from flameox.benchmark_samples import (
+    BENCHMARK_SAMPLES_FILENAME,
+    BenchmarkSamplesV1,
+    BenchmarkSeries,
+)
 
 _BENCHMARK_FORK_GUARD = threading.Lock()
 _BENCHMARK_DESCRIPTORS: set[int] = set()
+_MANAGED_LOCK_NAME = f".{BENCHMARK_SAMPLES_FILENAME}.lock"
 
 
 def _close_inherited_descriptors() -> None:
@@ -72,20 +77,28 @@ def _benchmark_fingerprint(
 
 
 @dataclass(frozen=True, slots=True)
+class _BenchmarkLockFile:
+    name: str | Path
+    identity: os.stat_result
+
+
+@dataclass(frozen=True, slots=True)
 class _BenchmarkOutput:
     directory: PublicationDirectory
     name: str | Path
-    lock_name: str | Path
-    lock_identity: os.stat_result
     process_id: int
+    lock_file: _BenchmarkLockFile | None
 
     def require_current(self) -> None:
         if os.getpid() != self.process_id:
             raise OSError(errno.EBADF, "Benchmark publication cannot use an inherited lock")
         self.directory.require_current()
-        lock = os.stat(self.lock_name, dir_fd=self.directory.descriptor, follow_symlinks=False)
-        if not os.path.samestat(lock, self.lock_identity):
-            raise OSError(errno.EBUSY, "The benchmark publication lock changed")
+        if self.lock_file is not None:
+            lock = os.stat(
+                self.lock_file.name, dir_fd=self.directory.descriptor, follow_symlinks=False
+            )
+            if not os.path.samestat(lock, self.lock_file.identity):
+                raise OSError(errno.EBUSY, "The benchmark publication lock changed")
 
     def existing_file(self) -> os.stat_result | None:
         try:
@@ -123,41 +136,52 @@ class _BenchmarkOutput:
 
 @contextmanager
 def _benchmark_output_lock(output: Path) -> Iterator[_BenchmarkOutput]:
-    # Atomic publication replaces the output inode. Keep a stable lock in the admitted parent.
+    # The directory persists when a benchmark file is first created or atomically replaced.
+    if os.name == "nt" and output.name.rstrip(" .").casefold() == _MANAGED_LOCK_NAME:
+        raise OSError(errno.EINVAL, "Benchmark output cannot use its directory lock path")
     parent = output.parent
     parent.mkdir(parents=True, exist_ok=True)
-    lock = output.with_name(f".{output.name}.lock")
     name: str | Path
-    lock_name: str | Path
+    lock_file = None
     with ExitStack() as stack:
         if os.name == "nt":
             directory = PublicationDirectory(parent, parent.stat(), follow_symlinks=True)
-            name, lock_name = output, lock
+            name = output
         else:
+            import fcntl
+
             parent_fd = stack.enter_context(
                 _benchmark_descriptor(parent, os.O_RDONLY | os.O_DIRECTORY)
             )
             directory = PublicationDirectory(
                 parent, os.fstat(parent_fd), parent_fd, follow_symlinks=True
             )
-            name, lock_name = output.name, lock.name
+            name = output.name
+            fcntl.flock(parent_fd, fcntl.LOCK_EX)
         directory.require_current()
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        descriptor = stack.enter_context(
-            _benchmark_descriptor(lock_name, flags, directory_fd=directory.descriptor)
-        )
-        identity = os.fstat(descriptor)
-        if not stat.S_ISREG(identity.st_mode):
-            raise OSError(errno.EINVAL, "Benchmark publication requires a regular lock file")
-        if sys.platform == "win32":
-            import msvcrt
 
-            msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
+        # Keep the existing lock for the runtime's managed output so earlier SDKs can
+        # continue appending to the same capture during an upgrade.
+        if os.name == "nt" or output.name.casefold() == BENCHMARK_SAMPLES_FILENAME:
+            lock_name = parent / _MANAGED_LOCK_NAME if os.name == "nt" else _MANAGED_LOCK_NAME
+            flags = (
+                os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            )
+            descriptor = stack.enter_context(
+                _benchmark_descriptor(lock_name, flags, directory_fd=directory.descriptor)
+            )
+            identity = os.fstat(descriptor)
+            if not stat.S_ISREG(identity.st_mode):
+                raise OSError(errno.EINVAL, "Benchmark publication requires a regular lock file")
+            if sys.platform == "win32":
+                import msvcrt
 
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-        binding = _BenchmarkOutput(directory, name, lock_name, identity, os.getpid())
+                msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+            else:
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+            lock_file = _BenchmarkLockFile(lock_name, identity)
+
+        binding = _BenchmarkOutput(directory, name, os.getpid(), lock_file)
         binding.require_current()
         yield binding
 

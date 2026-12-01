@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
 from multiprocessing.synchronize import Event
@@ -367,7 +368,7 @@ def test_benchmark_append_preserves_changes_made_after_reading(
 
     with TemporaryDirectory() as directory:
         root = Path(directory)
-        output, independent = root / "samples.json", root / "independent.json"
+        output, independent = root / "benchmark-samples.json", root / "independent.json"
         lock = output.with_name(f".{output.name}.lock")
         if change != "create-output":
             _append_series(str(output), "original", None, None)
@@ -645,13 +646,49 @@ def test_nested_observations_restore_the_enclosing_phase(
     ]
 
 
+@pytest.mark.skipif(not hasattr(os, "pathconf"), reason="Requires a native filename limit")
+@settings(max_examples=6, deadline=None)
+@given(slack=st.integers(min_value=0, max_value=4), sample=st.integers(0, 1024))
+def test_benchmark_append_accepts_a_native_limit_output_name(slack: int, sample: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        limit = os.pathconf(root, "PC_NAME_MAX")
+        if limit < 10:
+            pytest.skip("Requires a finite native filename limit")
+        output = root / ("n" * (limit - slack))
+        output.touch()
+        output.unlink()
+
+        _append_series(str(output), "first", None, None, sample=sample)
+        _append_series(str(output), "second", None, None, sample=sample + 1)
+
+        document = json.loads(output.read_bytes())
+        assert [(series["name"], series["samples"]) for series in document["benchmarks"]] == [
+            ("first", [sample]),
+            ("second", [sample + 1]),
+        ]
+
+
 @pytest.mark.process
-def test_benchmark_publication_waits_for_a_paused_writer(tmp_path: Path) -> None:
-    output = tmp_path / "samples.json"
+@pytest.mark.parametrize("long_name", [False, True], ids=["ordinary-name", "native-limit"])
+def test_benchmark_publication_waits_for_a_paused_writer(tmp_path: Path, long_name: bool) -> None:
+    if long_name and not hasattr(os, "pathconf"):
+        pytest.skip("Requires a native filename limit")
+    name = "samples.json"
+    if long_name:
+        limit = os.pathconf(tmp_path, "PC_NAME_MAX")
+        if limit < len(name):
+            pytest.skip("Requires a finite native filename limit")
+        name = "n" * (limit - len(".json")) + ".json"
+    output = tmp_path / name
+    marker = tmp_path / "case-probe"
+    marker.touch()
+    second_output = tmp_path / name.upper() if marker.with_name("CASE-PROBE").exists() else output
+    marker.unlink()
     context = multiprocessing.get_context("spawn")
     paused, release = context.Event(), context.Event()
     first = context.Process(target=_append_series, args=(str(output), "first", paused, release))
-    second = context.Process(target=_append_series, args=(str(output), "second", None, None))
+    second = context.Process(target=_append_series, args=(str(second_output), "second", None, None))
     try:
         first.start()
         assert paused.wait(timeout=30)
@@ -672,6 +709,64 @@ def test_benchmark_publication_waits_for_a_paused_writer(tmp_path: Path) -> None
                 writer.join()
     names = [item["name"] for item in json.loads(output.read_bytes())["benchmarks"]]
     assert names == ["first", "second"]
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Exercises the previous POSIX lock protocol")
+def test_managed_benchmark_waits_for_the_previous_sdk_lock(tmp_path: Path) -> None:
+    import fcntl
+
+    output = tmp_path / "benchmark-samples.json"
+    record = tmp_path / ".benchmark-samples.json.lock"
+    attempted = tmp_path / "attempted"
+    program = """
+import fcntl
+import os
+import sys
+from pathlib import Path
+from flameox.benchmark_output import append_torch_benchmark_document
+from flameox.benchmark_samples import BenchmarkSeries
+
+output, record, attempted = map(Path, sys.argv[1:])
+identity = record.stat()
+native_lock = fcntl.flock
+def observe_lock(descriptor, mode):
+    if os.path.samestat(os.fstat(descriptor), identity):
+        attempted.touch()
+    return native_lock(descriptor, mode)
+fcntl.flock = observe_lock
+append_torch_benchmark_document(output, producer_version="test", benchmarks=(
+    BenchmarkSeries(name="retained", unit="ns", measurement_clock="host_monotonic",
+                    synchronization="not_required", samples=(1,)),
+))
+"""
+    with record.open("xb") as previous:
+        fcntl.flock(previous.fileno(), fcntl.LOCK_EX)
+        with subprocess.Popen(
+            [sys.executable, "-c", program, str(output), str(record), str(attempted)],
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as current:
+            try:
+                expires = time.monotonic() + 8
+                while (
+                    current.poll() is None and not attempted.exists() and time.monotonic() < expires
+                ):
+                    time.sleep(0.01)
+                assert attempted.exists(), "the current SDK did not open the previous lock"
+                assert current.poll() is None and not output.exists()
+            finally:
+                fcntl.flock(previous.fileno(), fcntl.LOCK_UN)
+                try:
+                    _, stderr = current.communicate(timeout=8)
+                except subprocess.TimeoutExpired:
+                    current.kill()
+                    current.communicate()
+                    raise
+            assert current.returncode == 0, stderr
+    assert [series["name"] for series in json.loads(output.read_bytes())["benchmarks"]] == [
+        "retained"
+    ]
 
 
 @pytest.mark.process

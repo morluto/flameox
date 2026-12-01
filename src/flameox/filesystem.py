@@ -13,6 +13,16 @@ from typing import BinaryIO, Literal, TextIO
 from flameox.runtime_errors import DomainError, ErrorCode
 
 
+class UnavailablePath(DomainError):
+    """A trusted-root path was missing or stopped being traversable."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            ErrorCode.EXECUTION_FAILURE,
+            "Trusted-root file is missing or contains a symbolic link.",
+        )
+
+
 def resolve_directory(path: Path) -> Path:
     """Check native traversal before canonicalization can collapse a parent segment."""
     if not stat.S_ISDIR(path.stat().st_mode):
@@ -193,10 +203,7 @@ class BoundedFileSystem:
                 return self._open_beneath(root, relative)
             except OSError as exc:
                 if exc.errno in {errno.ELOOP, errno.ENOENT, errno.ENOTDIR}:
-                    raise DomainError(
-                        ErrorCode.EXECUTION_FAILURE,
-                        "Trusted-root file is missing or contains a symbolic link.",
-                    ) from exc
+                    raise UnavailablePath() from exc
                 raise
         raise DomainError(
             ErrorCode.EXECUTION_FAILURE,
