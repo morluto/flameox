@@ -66,6 +66,11 @@ class NativeSource:
     def is_directory(self) -> bool:
         return self.directory_members is not None
 
+    @property
+    def file_count(self) -> int:
+        members = self.directory_members
+        return 1 if members is None else len(members)
+
     def open_verified(
         self, *, verify_on_error: tuple[type[Exception], ...] = ()
     ) -> AbstractContextManager[BinaryIO]:
@@ -260,15 +265,14 @@ def hash_path_members(
         raise NativeSourceIOError("Could not hash the native input.") from error
 
 
-def verify_source_identity(source: NativeSource) -> None:
+def verify_source_identity(source: NativeSource, *, path: Path | None = None) -> None:
     """Recheck an admitted input within its original byte and member bounds."""
     changed = f"Input changed during analysis: {source.path}"
-    member_limit = source.directory_file_count if source.directory_file_count is not None else 1
     try:
         current = hash_path_members(
-            source.path,
+            source.path if path is None else path,
             max_bytes=source.size_bytes,
-            max_files=member_limit,
+            max_files=source.file_count,
             expected_sha256=source.sha256,
         )
     except NativeSourceIOError:

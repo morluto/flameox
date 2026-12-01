@@ -31,6 +31,7 @@ import pytest
         ("capture_source_ownership", ["sat", "unsat", "unsat", "unsat"]),
         ("native_input", ["unsat"] * 4),
         ("native_source_lookup", ["sat", "unsat", "unsat", "unsat"]),
+        ("native_source_inventory", ["sat", "unsat", "unsat", "unsat"]),
         ("repository_publication", ["sat", "unsat", "unsat", "unsat", "sat", "unsat", "unsat"]),
         ("repository_read", ["sat", "sat", "unsat", "unsat"]),
         ("evidence_materialization", ["sat", "unsat", "unsat"]),

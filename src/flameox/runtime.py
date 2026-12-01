@@ -2936,14 +2936,9 @@ class AnalysisRuntime:
     def _ensure_native_source_unchanged(
         self, source: NativeSource, path: Path | None = None
     ) -> None:
-        staged = source.path if path is None else path
-        admitted_members = source.directory_members
-        input_files = 1 if admitted_members is None else len(admitted_members)
         try:
-            digest, size, members = hash_path_members(
-                staged, max_bytes=source.size_bytes, max_files=input_files
-            )
-        except (NativeSourceIOError, OSError) as error:
+            verify_source_identity(source, path=path)
+        except NativeSourceIOError as error:
             raise RuntimeFailure(
                 "IO_FAILURE", "Could not verify the private native input."
             ) from error
@@ -2951,24 +2946,15 @@ class AnalysisRuntime:
             raise RuntimeFailure(
                 "DECODE_FAILURE", "Reader modified its private native input."
             ) from error
-        unchanged = (
-            members is None and digest == source.sha256
-            if admitted_members is None
-            else members is not None and set(members) == set(admitted_members)
-        )
-        if not unchanged or size != source.size_bytes:
-            raise RuntimeFailure("DECODE_FAILURE", "Reader modified its private native input.")
 
     @contextmanager
     def _native_snapshot(
         self, source: NativeSource, input_name: str, *, output_bytes: int = 0
     ) -> Iterator[Path]:
-        admitted_members = source.directory_members
-        input_files = 1 if admitted_members is None else len(admitted_members)
         self._prune_scratch(
             protected_root=source.path,
             reserved_bytes=source.size_bytes + output_bytes,
-            reserved_files=input_files + int(output_bytes > 0),
+            reserved_files=source.file_count + int(output_bytes > 0),
         )
         with ExitStack() as scope:
             try:
@@ -3034,8 +3020,6 @@ class AnalysisRuntime:
                     raise
                 # A pinned cache entry and its copy can exceed the file ceiling.
                 # Confirm the owned output is still intact before reading it in place.
-                # Use the member-aware check: converted traces record directory_members
-                # without directory_file_count, which verify_source_identity treats as 1.
                 try:
                     self._ensure_native_source_unchanged(cached.output)
                 except RuntimeFailure as verify_error:
