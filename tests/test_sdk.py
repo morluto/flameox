@@ -134,13 +134,13 @@ def test_forked_workload_records_observations_while_parent_writer_is_active(tmp_
         "destination = Path(os.environ['FLAMEOX_OBSERVATIONS_PATH'])\n"
         "root = os.getpid()\n"
         "paused, release = threading.Event(), threading.Event()\n"
-        "native_open = Path.open\n"
-        "def pause_parent_writer(path, mode):\n"
-        "    if os.getpid() == root and path == destination and mode == 'ab':\n"
+        "native_open = os.open\n"
+        "def pause_parent_writer(path, flags, *args, **kwargs):\n"
+        "    if os.getpid() == root and path == destination and flags & os.O_APPEND:\n"
         "        paused.set()\n"
         "        assert release.wait(5)\n"
-        "    return native_open(path, mode)\n"
-        "Path.open = pause_parent_writer\n"
+        "    return native_open(path, flags, *args, **kwargs)\n"
+        "os.open = pause_parent_writer\n"
         "writer = threading.Thread(target=observe, args=('parent',))\n"
         "writer.start()\n"
         "assert paused.wait(5)\n"
@@ -511,6 +511,89 @@ def test_observation_writer_and_reader_enforce_collection_bounds(
         ]
         assert _read_observation_values(imported) == [values]
     assert imported.read_bytes() == native_bytes
+
+
+@pytest.mark.process
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Requires POSIX FIFO and symlink support")
+@pytest.mark.parametrize("occupant", ["fifo", "symlink", "fifo-during-open"])
+def test_observation_writer_rejects_nonregular_sinks_and_can_recover(
+    tmp_path: Path, occupant: str
+) -> None:
+    destination = tmp_path / "observations.jsonl"
+    unrelated = tmp_path / "unrelated.jsonl"
+    unrelated.write_bytes(b"existing native bytes\n")
+    if occupant == "fifo":
+        os.mkfifo(destination)
+    elif occupant == "symlink":
+        destination.symlink_to(unrelated)
+    else:
+        destination.write_bytes(b"regular sink\n")
+    script = (
+        "import os\n"
+        "from pathlib import Path\n"
+        "from sys import argv\n"
+        "from unittest.mock import patch\n"
+        "from flameox.sdk import observe\n"
+        "destination = Path(argv[1])\n"
+        "native_open = os.open\n"
+        "def swap_before_open(path, flags, *args, **kwargs):\n"
+        "    if path == destination and argv[2] == 'fifo-during-open':\n"
+        "        destination.unlink()\n"
+        "        os.mkfifo(destination)\n"
+        "    return native_open(path, flags, *args, **kwargs)\n"
+        "try:\n"
+        "    with patch.object(os, 'open', swap_before_open):\n"
+        "        observe('rejected')\n"
+        "except OSError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('observe accepted a nonregular sink')\n"
+        "destination.unlink()\n"
+        "observe('recovered', count=1)\n"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(destination), occupant],
+        env={**os.environ, "FLAMEOX_OBSERVATIONS_PATH": str(destination)},
+        capture_output=True,
+        text=True,
+        timeout=8,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert unrelated.read_bytes() == b"existing native bytes\n"
+    [event] = destination.read_bytes().splitlines()
+    assert json.loads(event)["name"] == "recovered"
+    assert _read_observation_values(destination) == [{"count": 1}]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Requires renaming an open file")
+@given(st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=20))
+def test_observation_writer_rejects_a_sink_replaced_during_open(name: str) -> None:
+    with TemporaryDirectory() as directory:
+        destination = Path(directory) / "observations.jsonl"
+        displaced = destination.with_suffix(".displaced")
+        prior = b"previous observations\n"
+        replacement = b"replacement observations\n"
+        destination.write_bytes(prior)
+        native_open = os.open
+
+        def replace_during_open(path: Path, flags: int, mode: int) -> int:
+            descriptor = native_open(path, flags, mode)
+            assert path == destination
+            destination.rename(displaced)
+            destination.write_bytes(replacement)
+            return descriptor
+
+        with (
+            patch.dict(os.environ, {"FLAMEOX_OBSERVATIONS_PATH": str(destination)}),
+            patch.object(os, "open", replace_during_open),
+            pytest.raises(OSError),
+        ):
+            observe(name)
+        assert displaced.read_bytes() == prior
+        assert destination.read_bytes() == replacement
 
 
 @given(

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import contextvars
+import errno
 import json
 import math
 import os
+import stat
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -18,6 +20,7 @@ from flameox.benchmark_samples import (
     BenchmarkSeriesLabel,
 )
 from flameox.canonical import unique_json_object
+from flameox.filesystem import owned_binary_stream
 from flameox.observations import (
     MAX_OBSERVATION_EVENT_BYTES,
     bounded_observation_value,
@@ -65,9 +68,35 @@ def observe(name: str, **values: Any) -> None:
         raise ValueError("observation exceeds the 16 KiB event limit")
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with _WRITE_LOCK, destination.open("ab") as stream:
+    with _WRITE_LOCK:
+        _append_observation(destination, encoded)
+
+
+def _append_observation(destination: Path, encoded: bytes) -> None:
+    flags = os.O_WRONLY | os.O_APPEND
+    for flag in ("O_BINARY", "O_NOFOLLOW", "O_NONBLOCK"):
+        flags |= getattr(os, flag, 0)
+    try:
+        previous = destination.lstat()
+    except FileNotFoundError:
+        # Multiple workload processes can legitimately create the stream at once.
+        previous = None
+        flags |= os.O_CREAT
+    if previous is not None and not stat.S_ISREG(previous.st_mode):
+        raise OSError(errno.EINVAL, "Flameox observation output requires a regular file")
+
+    descriptor = os.open(destination, flags, 0o666)
+    with owned_binary_stream(descriptor, "wb") as stream:
+        opened = os.fstat(descriptor)
+        current = destination.lstat()
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or not stat.S_ISREG(current.st_mode)
+            or not os.path.samestat(opened, current)
+            or (previous is not None and not os.path.samestat(previous, opened))
+        ):
+            raise OSError(errno.EAGAIN, "Flameox observation output changed during open")
         stream.write(encoded)
-        stream.flush()
 
 
 @contextmanager
