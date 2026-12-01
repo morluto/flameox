@@ -7,7 +7,7 @@ import stat
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import TextIO
+from typing import BinaryIO, Literal, TextIO
 
 from flameox.runtime_errors import DomainError, ErrorCode
 
@@ -195,6 +195,16 @@ def _windows_final_path(descriptor: int) -> Path:
     elif value.startswith("\\\\?\\"):
         value = value[4:]
     return Path(value)
+
+
+@contextmanager
+def owned_binary_stream(descriptor: int, mode: Literal["rb", "wb"]) -> Iterator[BinaryIO]:
+    """Close the owned descriptor even if creating the stream fails."""
+    try:
+        with os.fdopen(descriptor, mode, closefd=False) as stream:
+            yield stream
+    finally:
+        os.close(descriptor)
 
 
 @contextmanager
