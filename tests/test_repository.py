@@ -625,57 +625,73 @@ def _rehash_bundle(bundle: Path, manifest: dict[str, Any]) -> Path:
 
 @pytest.mark.process
 @pytest.mark.parametrize(
-    "recorded_cwd", ["/recording/work", r"C:\recording\work", r"\\server\share\recording"]
+    "path_template", ["/recording/{}", r"C:\recording\{}", r"\\server\share\recording\{}"]
 )
+@settings(max_examples=5, deadline=None)
+@given(name=st.text(alphabet="abc09 -_é中", min_size=1, max_size=12))
 def test_capture_replay_accepts_working_directories_from_the_recording_host(
-    tmp_path: Path, recorded_cwd: str
+    path_template: str, name: str
 ) -> None:
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        store = root / "store"
+        resolved = root / "work"
+        resolved.mkdir()
+        requested = root / "alias"
+        requested.symlink_to(resolved, target_is_directory=True)
+        runtime = AnalysisRuntime(evidence_directory=store)
 
-    async def capture() -> str:
-        result = await runtime.capture_and_analyze(
-            CaptureTarget(
-                argv=[sys.executable, "-c", "print('done')"],
-                cwd=str(tmp_path),
-                provider_id="direct",
-            ),
-            "preview_artifact",
-            preserve=True,
-        )
-        return str(result["preserved"]["evidence_id"])
+        async def capture() -> str:
+            result = await runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=[sys.executable, "-c", "import os; print(os.getcwd())"],
+                    cwd=str(requested),
+                    provider_id="direct",
+                ),
+                "preview_artifact",
+                preserve=True,
+            )
+            return str(result["preserved"]["evidence_id"])
 
-    try:
-        evidence_id = anyio.run(capture)
-    finally:
-        runtime.close()
-    store = tmp_path / "store"
-    bundle = store / "evidence" / "sha256" / evidence_id[:2] / evidence_id
-    manifest = json.loads((bundle / "manifest.json").read_bytes())
-    capture_request = manifest["body"]["capture_request"]
-    capture_request["target"]["cwd"] = recorded_cwd
-    capture_request["executions"][0]["cwd"] = recorded_cwd
-    changed = _rehash_bundle(bundle, manifest)
-    runtime = AnalysisRuntime(evidence_directory=store)
-    try:
-        assert (
-            runtime.read_evidence(changed.name)["body"]["capture_request"]["target"]["cwd"]
-            == recorded_cwd
-        )
-        refs = runtime.read_evidence_agent_projection(changed.name)["analysis_sources"]
-        replay = runtime.analyze(
-            "preview_artifact", [EvidenceSource.model_validate(ref) for ref in refs], {}
-        )
-        assert replay["blocks"][1]["rows"][0]["text"] == "done"
-        for record in (capture_request["target"], capture_request["executions"][0]):
-            for invalid in ("relative", "C:relative", "/bad\x00name"):
-                record["cwd"] = invalid
-                changed = _rehash_bundle(changed, manifest)
-                with pytest.raises(RuntimeFailure) as failure:
-                    runtime.read_evidence(changed.name)
-                assert failure.value.code == "REPOSITORY_CORRUPTION"
-            record["cwd"] = recorded_cwd
-    finally:
-        runtime.close()
+        try:
+            evidence_id = anyio.run(capture)
+        finally:
+            runtime.close()
+        bundle = store / "evidence" / "sha256" / evidence_id[:2] / evidence_id
+        manifest = json.loads((bundle / "manifest.json").read_bytes())
+        capture_request = manifest["body"]["capture_request"]
+        target = capture_request["target"]
+        execution = capture_request["executions"][0]
+        assert target["cwd"] == str(requested)
+        assert execution["cwd"] == str(resolved.resolve())
+
+        recorded_target = path_template.format(f"requested-{name}-dir")
+        recorded_execution = path_template.format(f"resolved-{name}-dir")
+        target["cwd"] = recorded_target
+        execution["cwd"] = recorded_execution
+        changed = _rehash_bundle(bundle, manifest)
+        reopened = AnalysisRuntime(evidence_directory=store)
+        try:
+            saved = reopened.read_evidence(changed.name)["body"]["capture_request"]
+            assert saved["target"]["cwd"] == recorded_target
+            assert saved["executions"][0]["cwd"] == recorded_execution
+            refs = reopened.read_evidence_agent_projection(changed.name)["analysis_sources"]
+            replay = reopened.analyze(
+                "preview_artifact", [EvidenceSource.model_validate(ref) for ref in refs], {}
+            )
+            assert replay["blocks"][1]["rows"][0]["text"] == str(resolved.resolve())
+
+            for record in (target, execution):
+                portable_cwd = record["cwd"]
+                for invalid in (f"relative-{name}", f"C:relative-{name}", f"/bad\x00{name}"):
+                    record["cwd"] = invalid
+                    changed = _rehash_bundle(changed, manifest)
+                    with pytest.raises(RuntimeFailure) as failure:
+                        reopened.read_evidence(changed.name)
+                    assert failure.value.code == "REPOSITORY_CORRUPTION"
+                record["cwd"] = portable_cwd
+        finally:
+            reopened.close()
 
 
 @pytest.mark.process
