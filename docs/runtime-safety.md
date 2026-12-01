@@ -59,7 +59,8 @@ child has settled, including when the owning request is cancelled or the consumi
 The worker harness has one synchronous session boundary; asynchronous requests
 enter it through the runtime's request-owned worker thread. Worker request preparation,
 response publication, response reads, and reads of declared worker outputs report storage errors
-as `IO_FAILURE`.
+as `IO_FAILURE`. The worker verifies the staged reply and publishes it only while its response
+path is absent inside the existing job directory.
 For worker-produced data files,
 the harness verifies bounded byte snapshots before exposing them to the provider. The provider
 reads those snapshots even if the original worker files change. Their combined declared bytes

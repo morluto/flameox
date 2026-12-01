@@ -192,11 +192,13 @@ def atomic_write_bytes(
     *,
     mode: int = 0o600,
     replace_existing: bool = True,
+    create_parent: bool = True,
     before_publish: Callable[[], None] | None = None,
     publication: PublicationDirectory | None = None,
 ) -> None:
     if publication is None:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        if create_parent:
+            path.parent.mkdir(parents=True, exist_ok=True)
     elif publication.path != path.parent:
         raise ValueError("The publication directory must be the destination's parent")
     directory_fd = publication.descriptor if publication is not None else None
