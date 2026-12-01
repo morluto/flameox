@@ -19,6 +19,7 @@ import pytest
         ("rescue_parent", ["sat", "sat", "unsat", "unsat", "unsat"]),
         ("scratch_files", ["unsat"]),
         ("native_input", ["unsat"] * 4),
+        ("nvbench_device_identity", ["sat", "unsat", "unsat"]),
         ("converter_inventory_bound", ["sat", "unsat", "unsat"]),
         ("trace_window", ["unsat"] * 2),
         ("analysis_source_mapping", ["sat", "unsat", "unsat"]),
