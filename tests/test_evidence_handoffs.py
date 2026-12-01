@@ -17,9 +17,8 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from mcp import Client
 
-from flameox import source_files
-
 from flameox import runtime as runtime_module
+from flameox import source_files
 from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
 from flameox.mcp.server import FlameoxServer
