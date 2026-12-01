@@ -79,9 +79,7 @@ class PerfettoProvider:
         maximum_output_bytes: int,
     ) -> ProviderAnalysis:
         version = reader.executable.identity.sha256
-        source = WorkerInputFile(
-            path=str(admitted.path), sha256=admitted.sha256, byte_length=admitted.size_bytes
-        )
+        source = WorkerInputFile.from_native_source(admitted)
         if operation == "inspect_trace_window":
             start_ns = arguments.get("start_ns")
             end_ns = arguments.get("end_ns")

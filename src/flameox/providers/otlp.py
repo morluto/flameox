@@ -35,9 +35,7 @@ class OtlpProvider:
         response = self.harness.run_typed_sync(
             OTLP_WORKER,
             OtlpWorkerRequest(
-                source=OtlpWorkerInput(
-                    path=str(source.path), byte_length=source.size_bytes, sha256=source.sha256
-                ),
+                source=OtlpWorkerInput.from_native_source(source),
                 operation=OtlpOperation(operation),
                 row_limit=max_rows,
                 start_ns=arguments.get("start_ns"),

@@ -220,6 +220,8 @@ digests, sizes, and analysis mappings. Each analysis input has its own logical s
 even for repeated inputs with identical bytes. Layouts and relative paths are required; readers never infer
 membership from role strings. Omitting the selector chooses the sole recorded analysis input.
 Records with zero or several analysis inputs require an explicit selector from `inspect_evidence`.
+During replay, an outage reading an original payload reports `REPOSITORY_IO_FAILURE`.
+If the payload disappears or changes after verification, replay reports `REPOSITORY_CORRUPTION`.
 
 Directory previews and Triton cache bundle analyses order members by relative POSIX path components
 on every host. Restart older pages from the beginning because their offsets used the host’s path order.

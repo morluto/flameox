@@ -63,9 +63,7 @@ class BenchmarkProvider:
             self.harness.run_typed_sync(
                 PYPERF_WORKER,
                 PyperfWorkerRequest(
-                    source=WorkerInputFile(
-                        path=str(source.path), sha256=source.sha256, byte_length=source.size_bytes
-                    ),
+                    source=WorkerInputFile.from_native_source(source),
                     max_rows=(
                         _MAX_AGGREGATE_SERIES
                         if operation in {"compare_benchmarks", "analyze_benchmark_scaling"}
@@ -154,9 +152,7 @@ class BenchmarkProvider:
             self.harness.run_typed_sync(
                 BENCHMARK_SAMPLES_WORKER,
                 BenchmarkSamplesWorkerRequest(
-                    source=WorkerInputFile(
-                        path=str(source.path), sha256=source.sha256, byte_length=source.size_bytes
-                    ),
+                    source=WorkerInputFile.from_native_source(source),
                     max_rows=_MAX_AGGREGATE_SERIES if projection != "samples" else max_rows,
                     projection=projection,
                     metric=(

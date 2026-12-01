@@ -34,20 +34,29 @@ from flameox.runtime_contracts import (
 )
 
 
-@settings(max_examples=5, deadline=None)
-@given(payload=st.binary(max_size=32), fault=st.sampled_from((errno.EIO, errno.EACCES)))
-def test_late_authoritative_member_read_error_preserves_the_replay_handle(
-    payload: bytes, fault: int
+@pytest.mark.parametrize(("shape", "failed_open"), [("file", 2), ("file", 3), ("directory", 2)])
+@settings(max_examples=6, deadline=None)
+@given(
+    payload=st.binary(max_size=32), fault=st.sampled_from((errno.EIO, errno.EACCES, errno.ENOENT))
+)
+@example(payload=b"rows", fault=errno.ENOENT)
+def test_late_authoritative_read_error_preserves_the_replay_handle(
+    shape: str, failed_open: int, payload: bytes, fault: int
 ) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory).resolve()
-        bundle = root / "bundle"
-        bundle.mkdir()
-        (bundle / "member").write_bytes(payload)
+        source = root / "source"
+        if shape == "directory":
+            source.mkdir()
+            (source / "member").write_bytes(payload)
+        else:
+            source.write_bytes(payload)
         store = root / "store"
         runtime = AnalysisRuntime(evidence_directory=store)
         try:
-            analysis = runtime.analyze("preview_artifact", [PathSource(path=str(bundle))], {})
+            analysis = runtime.analyze(
+                "preview_artifact", [PathSource(path=str(source), format="text")], {}
+            )
             evidence_id = runtime.preserve_evidence(analysis["analysis_id"])["evidence_id"]
             reference = EvidenceSource(kind="evidence", evidence_id=evidence_id)
             digest = hashlib.sha256(payload).hexdigest()
@@ -55,21 +64,31 @@ def test_late_authoritative_member_read_error_preserves_the_replay_handle(
             native_open = BoundedFileSystem._open_beneath
             opened = 0
 
-            def interrupt_copy(parent: Path, relative: Path) -> int:
+            def interrupt_replay(parent: Path, relative: Path) -> int:
                 nonlocal opened
                 if parent / relative == authoritative:
                     opened += 1
-                    if opened == 2:
+                    if opened == failed_open:
                         raise OSError(fault, "preserved member became unreadable")
                 return native_open(parent, relative)
 
             with pytest.MonkeyPatch.context() as patch:
-                patch.setattr(BoundedFileSystem, "_open_beneath", staticmethod(interrupt_copy))
+                patch.setattr(BoundedFileSystem, "_open_beneath", staticmethod(interrupt_replay))
                 with pytest.raises(RuntimeFailure) as error:
                     runtime.analyze("preview_artifact", [reference], {})
-            assert error.value.code == "REPOSITORY_IO_FAILURE"
+            expected = "REPOSITORY_CORRUPTION" if fault == errno.ENOENT else "REPOSITORY_IO_FAILURE"
+            assert error.value.code == expected
+            if expected == "REPOSITORY_CORRUPTION":
+                # Every corruption path keeps the store recovery contract.
+                assert (
+                    error.value.details["store_identifier"]
+                    == hashlib.sha256(str(store).encode()).hexdigest()
+                )
+                assert error.value.details["configuration_variable"] == "FLAMEOX_DATA_DIR"
+                assert len(error.value.details["recovery"]) == 2
+            assert str(root) not in error.value.message
             assert authoritative.read_bytes() == payload
-            assert not any((runtime.scratch / "evidence-sources").iterdir())
+            assert not any(runtime.scratch.glob("evidence-sources/*"))
             replay = runtime.analyze("preview_artifact", [reference], {})
             assert replay["blocks"] == analysis["blocks"]
         finally:

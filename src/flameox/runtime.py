@@ -538,8 +538,18 @@ class AnalysisRuntime:
         retained_artifacts = dict(self.scratch_artifacts)
         try:
             yield
-        except BaseException:
+        except BaseException as error:
             self._discard_unretained_scratch(retained_artifacts)
+            if (
+                isinstance(error, RuntimeFailure)
+                and error.code in {"REPOSITORY_CORRUPTION", "UNSUPPORTED_REPOSITORY_FORMAT"}
+                and "store_identifier" not in error.details
+            ):
+                # Deep replay reads raise plain failures; attach store recovery details once.
+                enriched = self._repository_failure(RepositoryError(error.code, error.message))
+                enriched.details = {**enriched.details, **error.details}
+                enriched.retryable, enriched.remediation = error.retryable, error.remediation
+                raise enriched from error
             raise
         finally:
             self._protected_sources = protected
@@ -2579,13 +2589,9 @@ class AnalysisRuntime:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 try:
                     copy_verified_file(artifact, target)
-                except NativeSourceIOError as error:
-                    raise self._repository_failure(
-                        RepositoryError("REPOSITORY_IO_FAILURE", error.message)
-                    ) from error
                 except RuntimeFailure as error:
                     raise self._repository_failure(
-                        RepositoryError("REPOSITORY_CORRUPTION", error.message)
+                        RepositoryError(error.code, error.message)
                     ) from error
             # A volume can silently coalesce distinct directory names.
             members = self._matching_bundle_members(stage, selection)
@@ -2844,6 +2850,8 @@ class AnalysisRuntime:
                     ErrorCode.LIMIT_EXCEEDED,
                     ErrorCode.MISSING_OR_CHANGED_INPUT,
                     ErrorCode.IO_FAILURE,
+                    ErrorCode.REPOSITORY_IO_FAILURE,
+                    ErrorCode.REPOSITORY_CORRUPTION,
                 }
                 else "DECODE_FAILURE"
             )
