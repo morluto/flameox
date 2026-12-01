@@ -78,7 +78,11 @@ verifies the complete native byte stream before returning a projection. After fi
 budget, it scans remaining bytes for nonblank input in fixed-size chunks. The native line size
 bound applies while looking for rows to project. The worker checks each encoded row against
 the projection's byte budget before writing it.
-AIPerf projection storage failures report `IO_FAILURE`.
+AIPerf verifies the streamed projection before publishing it into an absent output path.
+Projection storage failures report `IO_FAILURE`.
+AIPerf and Memray require one valid installed reader version before loading the decoder.
+Missing or invalid version metadata reports `UNAVAILABLE_CAPABILITY`. Storage errors while
+reading that metadata report `IO_FAILURE`.
 
 Pstats ranks integer call counts at native precision. On recursive cProfile edges, total calls
 include every invocation and primitive calls exclude recursive re-entry. The standard-library
@@ -163,6 +167,8 @@ contain 1–200 characters, values nest at most eight levels, and each collectio
 entries. Timestamps are integers, excluding booleans. Text must be valid Unicode encodable as UTF-8,
 including labels and object keys. Non-finite values, invalid Unicode, excessive nesting, and
 oversized records produce `DECODE_FAILURE`; they do not become successful evidence or CLI tracebacks.
+The SDK and pytest recorder append only to regular files. They raise an I/O error for a terminal
+symlink, FIFO, file replacement detected while opening the stream, or incomplete event write.
 
 Support is honest rather than substitutive. A missing Trace Processor does not
 turn a Perfetto request into a JSON preview; a missing `ncu` does not become an
@@ -234,7 +240,8 @@ Trace windows include instants at the start and exclude instants at the end. Pos
 spans and slices match when their intervals overlap. Perfetto counts matching rows before paging. The worker
 verifies the length and digest of the native trace as it streams it to Trace Processor.
 Trace Processor selection and its forwarded `PATH` are bound at admission. The worker
-checks the admitted executable before launch and again before accepting query results.
+checks the admitted executable before launch, before accepting query results, and after a
+startup or decode failure. A changed executable produces `MISSING_OR_CHANGED_INPUT`.
 On POSIX the decoder joins the broker's process group. The worker connects to the
 loopback listener opened by the decoder process family. It keeps using Perfetto's
 Python API for parsing and queries.
@@ -290,8 +297,10 @@ label can round floats and print powers of two as exponents. The `axis_types` di
 identically spelled values of different native types distinct. Axes named `device`, `device_model`,
 `type_config_index`, or `axis_types`, and names already beginning with `axis.`, gain an `axis.`
 prefix in the projection. A null or empty array declares a state without axes. For older inputs
-that omit `axis_values`, Flameox decodes the state label and retains it when a component is
-ambiguous. These label-only inputs lack native type information for matching typed series.
+that omit `axis_values`, Flameox decodes unambiguous label components. A reserved metadata
+name in the label keeps the original label in `state` and cannot supply structured metadata.
+Saved pages are tied to this projection. Label-only inputs lack native type information for
+matching typed series.
 
 Numeric aggregation requires compatible semantic units. Providers normalize convertible units to
 one declared output unit before pooling and reject incompatible dimensions; for example, seconds
@@ -357,7 +366,8 @@ Nsight Systems prefers `parquetdir` export. Flameox does not read or create a
 Nsight SQLite export. Memray aggregation streams bounded records or uses
 session-local in-memory DuckDB; it does not create a temporary SQLite database.
 Its worker returns only frame identities and frame measurements consumed by the
-provider. Filesystem errors while writing or verifying these tables report `IO_FAILURE`.
+provider. Table writes share the extraction byte budget. The worker verifies the staged bytes
+before publishing into an absent table path. Filesystem errors report `IO_FAILURE`.
 Scalar metrics travel in the typed worker result; native captures stay
 authoritative. Timeout and RSS enforcement remain at the worker harness boundary.
 
@@ -394,8 +404,8 @@ With the PyTorch profiler SDK, call `session.step()` after each scheduled worklo
 Closing the context early can flush a partial native trace. Flameox retains that trace for
 inspection and reports an incomplete schedule as a workload failure. Selecting only
 `cuda_if_available` records CPU activity when CUDA is unavailable.
-If the workload and partial trace export both fail, the SDK raises the workload exception
-with a note identifying the secondary profiler failure.
+If the workload fails while closing a phase range or exporting a partial trace also fails,
+the SDK raises the workload exception with notes identifying the secondary failures.
 The PyTorch SDK session is active inside the `torch_profiler()` context. After exit,
 `step()` and entering a session phase raise `RuntimeError`, including after a workload exception.
 The PyTorch profiler SDK validates its environment before creating the output directory or

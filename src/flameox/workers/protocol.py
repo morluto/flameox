@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
@@ -11,6 +10,7 @@ from typing import Annotated, Literal, cast
 
 from pydantic import AfterValidator, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
+from flameox.atomic import atomic_write_bytes
 from flameox.canonical import finite_json_float, unique_json_object
 from flameox.filesystem import BoundedFileSystem
 from flameox.models import ContractModel
@@ -196,7 +196,12 @@ def run_typed_worker[RequestT, ResponseT](
         return WorkerExitCode.REJECTED_REQUEST
     outgoing = _execute_request(application, envelope, arguments.request.parent)
     try:
-        _write_typed_response(arguments.response, outgoing)
+        atomic_write_bytes(
+            arguments.response,
+            TYPED_WORKER_RESPONSE.dump_json(outgoing),
+            replace_existing=False,
+            create_parent=False,
+        )
     except OSError:
         return WorkerExitCode.RESPONSE_IO_FAILURE
     return WorkerExitCode.FAILURE if isinstance(outgoing, WorkerFailed) else WorkerExitCode.SUCCESS
@@ -248,13 +253,3 @@ def _execute_request[RequestT, ResponseT](
 
 def _bounded_message(value: str) -> str:
     return " ".join(value.split())[:500] or "Worker operation failed."
-
-
-def _write_typed_response(path: Path, payload: TypedWorkerResponse) -> None:
-    temporary = path.with_suffix(".tmp")
-    encoded = TYPED_WORKER_RESPONSE.dump_json(payload)
-    with temporary.open("xb") as stream:
-        stream.write(encoded)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
