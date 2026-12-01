@@ -21,6 +21,7 @@ from flameox import runtime as runtime_module
 from flameox import source_files
 from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
+from flameox.filesystem import rename_exclusive
 from flameox.mcp.server import FlameoxServer
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
@@ -31,6 +32,94 @@ from flameox.runtime_contracts import (
     RequestLimits,
     RuntimeFailure,
 )
+
+
+@settings(max_examples=6, deadline=None)
+@given(content=st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=16))
+def test_rescue_preserves_a_destination_created_before_publication(content: str) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        source, destination = root / "source.txt", root / "rescue"
+        source.write_text(content + "\n")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        occupied: os.stat_result | None = None
+
+        def occupy_destination(stage: Path, target: Path) -> None:
+            nonlocal occupied
+            if target == destination and occupied is None:
+                target.mkdir()
+                occupied = target.stat()
+            rename_exclusive(stage, target)
+
+        try:
+            analysis = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+            handle = analysis["analysis_id"]
+            patch.setattr(runtime_module, "rename_exclusive", occupy_destination)
+            with pytest.raises(RuntimeFailure) as failed:
+                runtime.rescue_evidence(handle, str(destination))
+            assert failed.value.code == "INVALID_INPUT"
+            assert occupied is not None and os.path.samestat(occupied, destination.stat())
+            assert not list(destination.iterdir())
+            destination.rmdir()
+            receipt = runtime.rescue_evidence(handle, str(destination))
+            assert runtime.rescue_evidence(handle, str(destination)) == receipt
+            reopened = AnalysisRuntime(evidence_directory=destination)
+            try:
+                replay = reopened.analyze(
+                    "preview_artifact",
+                    [EvidenceSource(kind="evidence", evidence_id=receipt["evidence_id"])],
+                    {},
+                )
+                assert (
+                    replay["inputs"][0]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+                )
+            finally:
+                reopened.close()
+        finally:
+            runtime.close()
+
+
+@settings(max_examples=6, deadline=None)
+@given(payload=st.binary(max_size=32))
+def test_evidence_replay_preserves_an_occupied_scratch_directory(payload: bytes) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        bundle, store = root / "bundle", root / "store"
+        bundle.mkdir()
+        (bundle / "member").write_bytes(payload)
+        first = AnalysisRuntime(evidence_directory=store)
+        try:
+            analysis = first.analyze("preview_artifact", [PathSource(path=str(bundle))], {})
+            reference = first.preserve_evidence(analysis["analysis_id"])
+        finally:
+            first.close()
+        shutil.rmtree(bundle)
+        runtime = AnalysisRuntime(evidence_directory=store)
+        occupied: Path | None = None
+        identity: os.stat_result | None = None
+
+        def occupy_destination(stage: Path, target: Path) -> None:
+            nonlocal occupied, identity
+            if target.is_relative_to(runtime.scratch / "evidence-sources") and occupied is None:
+                target.mkdir()
+                occupied, identity = target, target.stat()
+            rename_exclusive(stage, target)
+
+        try:
+            sources = [EvidenceSource(kind="evidence", evidence_id=reference["evidence_id"])]
+            patch.setattr(runtime_module, "rename_exclusive", occupy_destination)
+            with pytest.raises(RuntimeFailure) as failed:
+                runtime.analyze("preview_artifact", sources, {})
+            assert failed.value.code == "IO_FAILURE"
+            assert occupied is not None and identity is not None
+            assert os.path.samestat(identity, occupied.stat())
+            assert not list(occupied.iterdir())
+            occupied.rmdir()
+            replay = runtime.analyze("preview_artifact", sources, {})
+            assert replay["inputs"][0]["sha256"] == analysis["inputs"][0]["sha256"]
+            assert (occupied / "member").read_bytes() == payload
+        finally:
+            runtime.close()
 
 
 @pytest.mark.parametrize("phase", ["parent", "destination"])
