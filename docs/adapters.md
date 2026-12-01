@@ -234,7 +234,8 @@ Trace windows include instants at the start and exclude instants at the end. Pos
 spans and slices match when their intervals overlap. Perfetto counts matching rows before paging. The worker
 verifies the length and digest of the native trace as it streams it to Trace Processor.
 Trace Processor selection and its forwarded `PATH` are bound at admission. The worker
-checks the admitted executable before launch and again before accepting query results.
+checks the admitted executable before launch, before accepting query results, and after a
+startup or decode failure. A changed executable produces `MISSING_OR_CHANGED_INPUT`.
 On POSIX the decoder joins the broker's process group. The worker connects to the
 loopback listener opened by the decoder process family. It keeps using Perfetto's
 Python API for parsing and queries.
