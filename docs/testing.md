@@ -78,6 +78,12 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The [profiler cleanup model](../tests/proofs/profiler_cleanup.smt2) checks exception
+precedence across a phase range and its enclosing profiler. Generated CPU schedules
+exercise phase cleanup, trace export, and combined failures with a real PyTorch
+workload. They verify exception identity, phase observations, partial trace retention,
+and expiration of the session handle.
+
 The [rescue parent model](../tests/proofs/rescue_parent.smt2) checks that
 following a directory alias and then traversing real parents reaches the
 selected physical parent. Lexical folding has counterexamples for valid aliases
@@ -137,6 +143,11 @@ The [rescue publication model](../tests/proofs/rescue_publication.smt2) checks t
 a successful rename retains the evidence identity across failed directory syncs. A retry
 requires the recorded bundle to verify and the directory sync to finish before success.
 Generated tests remove the input, expire the analysis, and resume from the rescued handoff.
+
+The [NVBench device model](../tests/proofs/nvbench_device_identity.smt2) checks that
+distinct inventory ordinals make selected device lookup independent of listing order.
+It finds a counterexample for matching states on ordinal alone. Generated comparisons use
+native reports with reordered inventories, different device models, and different SM metadata.
 
 The [native decoder model](../tests/proofs/native_decoder_invocation.smt2) finds two
 counterexamples to byte-only identity and checks that an admitted invocation fixes both the
