@@ -41,6 +41,7 @@ import pytest
         ("converter_workspace", ["sat", "unsat", "unsat", "unsat", "sat", "unsat"]),
         ("provider_activation", ["unsat"] * 2),
         ("process_group_settlement", ["sat", "sat", "unsat", "sat", "unsat"]),
+        ("process_signal_denial", ["sat", "unsat", "unsat", "sat", "sat", "unsat"]),
         ("process_population", ["sat", "sat", "unsat", "unsat", "sat", "unsat"]),
         ("writable_tree", ["sat", "unsat", "sat"]),
         ("scratch_commitment", ["unsat"] * 4),

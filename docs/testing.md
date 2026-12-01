@@ -103,6 +103,13 @@ It also exercises hidden or unreadable members, and recovery when a later probe 
 settlement. The model distinguishes an existing group with incomplete enumeration from an
 authoritative absence or fully observed stopped membership.
 
+The [signal denial model](../tests/proofs/process_signal_denial.smt2) finds how an operating
+system permission error can replace an existing limit failure. It checks receipt selection
+and cleanup completeness from the root, descendant, and group observations. Generated
+workloads exercise a denied group signal with and without permission to signal the root.
+They also simulate PID reuse and require the launch-time identity to match before signalling.
+The model takes operating system observations as inputs.
+
 The [process population model](../tests/proofs/process_population.smt2) checks the
 union of current descendants, process-group membership, and retained identities.
 It finds counterexamples for tree-only sampling and summing overlapping populations.
