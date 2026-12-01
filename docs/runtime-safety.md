@@ -121,7 +121,9 @@ It serializes shared-state phases in a worker thread owned by an AnyIO task grou
 the group joins the worker before releasing state, including direct caller task
 cancellation. Capture admission, finalization, scratch accounting and cleanup use
 the same boundary. Capture subprocesses and provider installation do not hold the
-state lock; provider preparation acquires it only to publish a verified binding.
+state lock. Provider preparation acquires it for final collector verification and
+publication, joins verification on cancellation, and keeps the current binding
+unless publication completes.
 Independent capture workloads can therefore overlap while cache mutations remain
 coordinated. Synchronous Python callers still own serialization of direct runtime
 method calls; those methods are not an independently thread-safe API.
@@ -167,7 +169,9 @@ fills more than half of the session file ceiling still fits. If the cached outpu
 private copy cannot fit together, the runtime reads the cached output in place and verifies it
 was not modified. Filesystem failures while preparing or verifying a private
 converter input report `IO_FAILURE`. Allocating or writing a cached perf output reports the
-same code on filesystem failure.
+same code on filesystem failure. Converter output directories remain request-owned until a
+verified export is retained. A directory allocation failure reports `IO_FAILURE` before launch.
+Filesystem read failures while verifying or decoding the export report the same code.
 Each V8 profile pass verifies the length and digest of the bytes it reads. The pstats and
 Compute Sanitizer workers also verify the admitted input before returning a successful result.
 
