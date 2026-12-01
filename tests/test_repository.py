@@ -38,24 +38,29 @@ from flameox.runtime_contracts import (
 from flameox.source_files import NativeSource
 
 
-@pytest.mark.parametrize("component", ["metadata", "artifact", "evidence"])
+@pytest.mark.parametrize(
+    ("component", "remove_input"),
+    [("metadata", False), ("artifact", False), ("evidence", False), ("evidence", True)],
+    ids=["metadata", "artifact", "evidence", "evidence-without-input"],
+)
 @settings(max_examples=8, deadline=None)
 @given(
     content=st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=24),
     error_number=st.sampled_from([errno.EIO, errno.EACCES]),
 )
 def test_preservation_retries_sync_for_already_visible_components(
-    component: str, content: str, error_number: int
+    component: str, remove_input: bool, content: str, error_number: int
 ) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         source, store = root / "source.txt", root / "store"
-        source.write_text(content + "\n")
+        native = (content + "\n").encode()
+        source.write_bytes(native)
         runtime = AnalysisRuntime(evidence_directory=store)
         try:
             analysis = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
             analysis_id = analysis["analysis_id"]
-            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            digest = hashlib.sha256(native).hexdigest()
             artifact = store / "artifacts" / "sha256" / digest[:2] / digest
             failed_paths = []
 
@@ -71,15 +76,24 @@ def test_preservation_retries_sync_for_already_visible_components(
 
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr(repository_module, "fsync_directory", unavailable)
-                for _ in range(2):
+                for attempt in range(2):
                     with pytest.raises(RuntimeFailure) as failure:
                         runtime.preserve_evidence(analysis_id)
                     assert failure.value.code == "REPOSITORY_IO_FAILURE"
                     assert (store / "repository.json").is_file()
                     if component in {"artifact", "evidence"}:
-                        assert (artifact / "payload").read_bytes() == source.read_bytes()
+                        assert (artifact / "payload").read_bytes() == native
                     if component == "evidence":
-                        assert len(list(failed_paths[0].glob("*/manifest.json"))) == 1
+                        (manifest_path,) = failed_paths[0].glob("*/manifest.json")
+                        if remove_input and attempt == 0:
+                            source.unlink()
+                            data = manifest_path.parent / "data" / "analysis.json"
+                            derived = data.read_bytes()
+                            data.write_bytes(b"!" + derived[1:])
+                            with pytest.raises(RuntimeFailure) as corrupt:
+                                runtime.preserve_evidence(analysis_id)
+                            assert corrupt.value.code == "REPOSITORY_CORRUPTION"
+                            data.write_bytes(derived)
                 assert failed_paths == [failed_paths[0]] * 2
 
             preserved = runtime.preserve_evidence(analysis_id)
@@ -88,7 +102,7 @@ def test_preservation_retries_sync_for_already_visible_components(
         finally:
             runtime.close()
 
-        source.unlink()
+        source.unlink(missing_ok=True)
         reopened = AnalysisRuntime(evidence_directory=store)
         try:
             manifest = reopened.read_evidence(preserved["evidence_id"])

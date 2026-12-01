@@ -78,6 +78,11 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The [capture limit receipt model](../tests/proofs/capture_limit_receipt.smt2) checks that
+the failure code, unit, and measurement availability agree with a retained limit kind.
+Generated workload and oracle output overruns preserve the actual console receipts, then
+exercise the evidence validator with contradictory metadata.
+
 The [rescue lookup model](../tests/proofs/rescue_lookup.smt2) distinguishes a
 known missing destination from a failed lookup. Generated faults exercise both
 parent resolution and the final entry check. They assert that an unavailable
@@ -182,6 +187,8 @@ The [repository publication model](../tests/proofs/repository_publication.smt2) 
 that an entry made visible by a prior attempt cannot satisfy preservation until it
 verifies and the directory sync completes. Generated tests fail consecutive syncs
 while publishing repository metadata, a native artifact, and an evidence manifest.
+The final sync case removes the original input and reports a temporarily damaged
+derived payload as corruption before finishing the recorded publication.
 The model treats sync results as inputs and does not model storage crash behavior.
 
 The [repository read model](../tests/proofs/repository_read.smt2) distinguishes unavailable

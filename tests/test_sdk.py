@@ -6,11 +6,12 @@ import os
 import signal
 import subprocess
 import sys
-from contextlib import ExitStack, closing
+from collections.abc import Iterator
+from contextlib import ExitStack, closing, contextmanager
 from multiprocessing.synchronize import Event
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, BinaryIO, Literal
 from unittest.mock import patch
 
 import pytest
@@ -18,6 +19,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.adapters.torch_profiler import decode_config, encode_config
+from flameox.atomic import atomic_write_json
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import PathSource, RuntimeFailure, TorchProfilerCaptureArguments
 from flameox.sdk import observe, phase, torch_profiler
@@ -28,19 +30,24 @@ def _append_series(
     name: str,
     paused: Event | None,
     release: Event | None,
+    *,
+    sample: int = 1,
 ) -> None:
-    from flameox import sdk
-    from flameox.atomic import atomic_write_json
+    from flameox import benchmark_output
     from flameox.benchmark_samples import BenchmarkSeries
 
-    def pause_before_replacement(path: Path, payload: object) -> None:
+    def pause_before_replacement(path: Path, payload: object, **kwargs: Any) -> None:
         if paused is not None and release is not None:
             paused.set()
             assert release.wait(timeout=30)
-        atomic_write_json(path, payload)
+        atomic_write_json(path, payload, **kwargs)
 
-    with patch("flameox.sdk.atomic_write_json", pause_before_replacement):
-        sdk._append_torch_benchmark_document(
+    with ExitStack() as controls:
+        if paused is not None and release is not None:
+            controls.enter_context(
+                patch.object(benchmark_output, "atomic_write_json", pause_before_replacement)
+            )
+        benchmark_output.append_torch_benchmark_document(
             Path(output),
             producer_version="test",
             benchmarks=(
@@ -49,7 +56,7 @@ def _append_series(
                     unit="ns",
                     measurement_clock="host_monotonic",
                     synchronization="not_required",
-                    samples=(1,),
+                    samples=(sample,),
                 ),
             ),
         )
@@ -259,6 +266,147 @@ def test_invalid_benchmark_configuration_fails_before_the_workload(raw: str) -> 
         assert not output.exists()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Uses native directory aliases and rename")
+@pytest.mark.parametrize("change", ["retarget", "replace-directory"])
+@settings(max_examples=3, deadline=None)
+@given(tag=st.integers(1, 100))
+@example(tag=1)
+def test_benchmark_publication_stays_with_the_directory_locked_before_reading(
+    change: str, tag: int
+) -> None:
+    from flameox import benchmark_output
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        primary, alternate, selected, displaced = (
+            root / name for name in ("primary", "alternate", "selected", "displaced")
+        )
+        primary.mkdir()
+        alternate.mkdir()
+        if change == "retarget":
+            selected.symlink_to(primary, target_is_directory=True)
+            original_root = primary
+        else:
+            selected = primary
+            original_root = displaced
+        name = "samples.json"
+        _append_series(str(primary / name), f"baseline-{tag}", None, None)
+        _append_series(str(alternate / name), f"other-{tag}", None, None)
+        baseline = (primary / name).read_bytes()
+        unrelated = (alternate / name).read_bytes()
+
+        def switch_parent(path: Path, payload: object, **kwargs: Any) -> None:
+            if change == "retarget":
+                selected.unlink()
+                selected.symlink_to(alternate, target_is_directory=True)
+            else:
+                primary.rename(displaced)
+                alternate.rename(primary)
+            atomic_write_json(path, payload, **kwargs)
+
+        with (
+            patch.object(benchmark_output, "atomic_write_json", switch_parent),
+            pytest.raises(OSError),
+        ):
+            _append_series(str(selected / name), f"new-{tag}", None, None)
+        assert (original_root / name).read_bytes() == baseline
+        assert (selected / name).read_bytes() == unrelated
+
+        _append_series(str(selected / name), f"retry-{tag}", None, None)
+        result = json.loads((selected / name).read_bytes())
+        assert [series["name"] for series in result["benchmarks"]] == [
+            f"other-{tag}",
+            f"retry-{tag}",
+        ]
+        assert (original_root / name).read_bytes() == baseline
+
+
+@pytest.mark.process
+@pytest.mark.requires_torch
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Requires native FIFOs")
+def test_benchmark_append_rejects_a_fifo_without_waiting_for_a_writer(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    output = tmp_path / "samples.json"
+    os.mkfifo(output)
+    program = """
+from flameox.sdk import torch_benchmark
+try:
+    torch_benchmark("benchmark", lambda: 1)
+except RuntimeError as error:
+    assert "benchmark output is not a valid benchmark document" in str(error), error
+else:
+    raise AssertionError("Benchmark append accepted the FIFO")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program],
+        env=dict(
+            os.environ,
+            FLAMEOX_TORCH_BENCHMARK_CONFIG='{"min_run_time_seconds":0.01,"max_samples":2}',
+            FLAMEOX_BENCHMARK_OUTPUT=str(output),
+        ),
+        capture_output=True,
+        text=True,
+        timeout=12,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert output.is_fifo()
+
+
+@pytest.mark.parametrize("change", ["rewrite-output", "create-output", "replace-lock"])
+@pytest.mark.parametrize(
+    "during_verification", [False, True], ids=["before-staging", "during-verification"]
+)
+@settings(max_examples=5, deadline=None)
+@given(sample=st.integers(0, 1000))
+def test_benchmark_append_preserves_changes_made_after_reading(
+    change: str, during_verification: bool, sample: int
+) -> None:
+    from flameox import atomic, benchmark_output
+    from flameox.filesystem import owned_binary_stream
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        output, independent = root / "samples.json", root / "independent.json"
+        lock = output.with_name(f".{output.name}.lock")
+        if change != "create-output":
+            _append_series(str(output), "original", None, None)
+        _append_series(str(independent), "independent", None, None)
+        expected = output.read_bytes() if change == "replace-lock" else independent.read_bytes()
+
+        def alter_output() -> None:
+            if change == "replace-lock":
+                lock.rename(root / "retired.lock")
+                lock.touch()
+            else:
+                output.write_bytes(expected)
+
+        def alter_then_write(path: Path, document: object, **kwargs: Any) -> None:
+            alter_output()
+            atomic_write_json(path, document, **kwargs)
+
+        @contextmanager
+        def change_during_readback(
+            descriptor: int, mode: Literal["rb", "wb"]
+        ) -> Iterator[BinaryIO]:
+            with owned_binary_stream(descriptor, mode) as stream:
+                if mode == "rb":
+                    alter_output()
+                yield stream
+
+        mutation = (
+            patch.object(atomic, "owned_binary_stream", change_during_readback)
+            if during_verification
+            else patch.object(benchmark_output, "atomic_write_json", alter_then_write)
+        )
+        with mutation, pytest.raises(OSError):
+            _append_series(str(output), "interrupted", None, None, sample=sample)
+        assert output.read_bytes() == expected
+        _append_series(str(output), "retry", None, None)
+        names = [series["name"] for series in json.loads(output.read_bytes())["benchmarks"]]
+        assert names == ["original" if change == "replace-lock" else "independent", "retry"]
+
+
 def test_provider_profiler_envelope_round_trips_through_the_existing_sdk_format() -> None:
     args = TorchProfilerCaptureArguments(activities=["cpu"], warmup=0)
     expected = json.loads(_LEGACY_PROFILER_CONFIG)
@@ -454,7 +602,7 @@ import sys
 import threading
 from pathlib import Path
 
-from flameox import sdk
+from flameox import benchmark_output
 from flameox.benchmark_samples import BenchmarkSeries
 
 output = Path(sys.argv[1])
@@ -462,7 +610,7 @@ parent_exits = sys.argv[2] == 'True'
 sample = int(sys.argv[3])
 
 def append(name, value):
-    sdk._append_torch_benchmark_document(
+    benchmark_output.append_torch_benchmark_document(
         output,
         producer_version='fixture',
         benchmarks=(BenchmarkSeries(
@@ -472,13 +620,13 @@ def append(name, value):
     )
 
 append('existing', sample)
-commit = sdk.atomic_write_json
+commit = benchmark_output.atomic_write_json
 paused, release = threading.Event(), threading.Event()
-def hold_parent(path, document):
+def hold_parent(path, document, **kwargs):
     paused.set()
     assert release.wait(10)
-    commit(path, document)
-sdk.atomic_write_json = hold_parent
+    commit(path, document, **kwargs)
+benchmark_output.atomic_write_json = hold_parent
 
 writer = threading.Thread(target=append, args=('parent', sample + 1))
 writer.start()
@@ -500,7 +648,7 @@ if child == 0:
         return flock(descriptor, operation)
 
     fcntl.flock = check_parent_still_owns_lock
-    sdk.atomic_write_json = commit
+    benchmark_output.atomic_write_json = commit
     append('child', sample + 2)
     os._exit(0)
 os.close(checked_write)

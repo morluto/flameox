@@ -4,18 +4,16 @@ import contextvars
 import json
 import math
 import os
-import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from flameox.atomic import atomic_write_json
+from flameox.benchmark_output import append_torch_benchmark_document
 from flameox.benchmark_samples import (
     BenchmarkDevice,
-    BenchmarkSamplesV1,
     BenchmarkSeries,
     BenchmarkSeriesLabel,
 )
@@ -35,33 +33,17 @@ _PHASE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     default=None,
 )
 _WRITE_LOCK = threading.Lock()
-# Keep descriptor registration and closure consistent with the fork snapshot.
-_BENCHMARK_FORK_GUARD = threading.Lock()
-_BENCHMARK_LOCK_DESCRIPTORS: set[int] = set()
 _TORCH_BENCHMARK_CONFIG = "FLAMEOX_TORCH_BENCHMARK_CONFIG"
 _TORCH_BENCHMARK_OUTPUT = "FLAMEOX_BENCHMARK_OUTPUT"
 
 
-def _reset_writer_locks_after_fork() -> None:
-    # Threads other than the forking thread do not survive in the child.
+def _reset_observation_lock_after_fork() -> None:
     global _WRITE_LOCK
     _WRITE_LOCK = threading.Lock()
-    try:
-        # A child's copy of a flock descriptor can keep its parent's lock alive.
-        for descriptor in _BENCHMARK_LOCK_DESCRIPTORS:
-            with suppress(OSError):
-                os.close(descriptor)
-        _BENCHMARK_LOCK_DESCRIPTORS.clear()
-    finally:
-        _BENCHMARK_FORK_GUARD.release()
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(
-        before=_BENCHMARK_FORK_GUARD.acquire,
-        after_in_parent=_BENCHMARK_FORK_GUARD.release,
-        after_in_child=_reset_writer_locks_after_fork,
-    )
+    os.register_at_fork(after_in_child=_reset_observation_lock_after_fork)
 
 
 def observe(name: str, **values: Any) -> None:
@@ -206,7 +188,7 @@ def torch_benchmark(
                 samples=event_samples,
             )
         )
-    _append_torch_benchmark_document(
+    append_torch_benchmark_document(
         output,
         producer_version=str(torch.__version__),
         benchmarks=tuple(benchmarks),
@@ -285,70 +267,6 @@ def _cuda_event_samples(
         elapsed_ms = start.elapsed_time(end)
         samples.append(_sample_nanoseconds(elapsed_ms, scale=1_000_000, source="CUDA event timing"))
     return device, tuple(samples)
-
-
-@contextmanager
-def _benchmark_output_lock(output: Path) -> Iterator[None]:
-    # Atomic publication replaces the output inode. Keep a stable lock in request scratch.
-    output.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = output.with_name(f".{output.name}.lock")
-    owner = os.getpid()
-    with _BENCHMARK_FORK_GUARD:
-        descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-        _BENCHMARK_LOCK_DESCRIPTORS.add(descriptor)
-    try:
-        if sys.platform == "win32":
-            import msvcrt
-
-            msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-        yield
-    finally:
-        # The child hook has already closed this descriptor in a forked child.
-        if os.getpid() == owner:
-            with _BENCHMARK_FORK_GUARD:
-                try:
-                    os.close(descriptor)
-                finally:
-                    _BENCHMARK_LOCK_DESCRIPTORS.remove(descriptor)
-
-
-def _append_torch_benchmark_document(
-    output: Path,
-    *,
-    producer_version: str,
-    benchmarks: tuple[BenchmarkSeries, ...],
-) -> None:
-    with _benchmark_output_lock(output):
-        if output.exists():
-            try:
-                existing = BenchmarkSamplesV1.read_file(output)
-            except (OSError, UnicodeDecodeError, ValueError) as exc:
-                raise RuntimeError(
-                    "Flameox benchmark output is not a valid benchmark document"
-                ) from exc
-            if (
-                existing.producer != "torch.utils.benchmark"
-                or existing.producer_version != producer_version
-            ):
-                raise RuntimeError("Flameox benchmark output belongs to another producer")
-            document = BenchmarkSamplesV1(
-                schema_version="flameox.benchmark-samples.v1",
-                producer=existing.producer,
-                producer_version=existing.producer_version,
-                benchmarks=(*existing.benchmarks, *benchmarks),
-            )
-        else:
-            document = BenchmarkSamplesV1(
-                schema_version="flameox.benchmark-samples.v1",
-                producer="torch.utils.benchmark",
-                producer_version=producer_version,
-                benchmarks=benchmarks,
-            )
-        atomic_write_json(output, document.model_dump(mode="json"))
 
 
 @contextmanager
