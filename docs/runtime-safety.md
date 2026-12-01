@@ -41,9 +41,10 @@ launch-time process identity. An unreadable or recycled identity precludes direc
 The forceful shutdown wait is bounded. A denied signal preserves the original failure and
 records incomplete cleanup if the root exit or group settlement cannot be confirmed.
 The broker signals the root, joins any resource sample in progress, and settles
-descendants whose identities became available during that sample. In-progress work cannot be polled or
-resumed after restart. Analysis continuations require available inputs with matching identities
-and analysis arguments; they do not resume execution.
+descendants whose identities became available during that sample. If a retained descendant's
+identity is unreadable at cleanup, the broker leaves that process alone and reports incomplete
+cleanup. In-progress work cannot be polled or resumed after restart. Analysis continuations
+require available inputs with matching identities and analysis arguments. They do not resume execution.
 Post-analysis identity checks use each source’s admitted byte and member counts. Directory
 preview uses the same member bound when enumerating rows.
 
