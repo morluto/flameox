@@ -177,6 +177,7 @@ def _verified_processor(request: PerfettoWorkerRequest) -> Iterator[Any]:
             raise TraceProcessorException(error.message) from error
 
     resolver = ExecutableResolver()
+    binding = None
     previous_path = os.environ.get("PATH")
     try:
         if request.reader.search_path_hex is None:
@@ -206,9 +207,15 @@ def _verified_processor(request: PerfettoWorkerRequest) -> Iterator[Any]:
                 processes.callback(processor.close)
             yield processor
             resolver.revalidate(binding)
-    except (TraceProcessorException, OSError, ValueError, RuntimeError) as exc:
+    except (DomainError, TraceProcessorException, OSError, ValueError, RuntimeError) as exc:
         if isinstance(exc, TraceProcessorException) and isinstance(exc.__cause__, DomainError):
             raise exc.__cause__ from None
+        if binding is not None and (
+            not isinstance(exc, DomainError) or exc.code is not ErrorCode.MISSING_OR_CHANGED_INPUT
+        ):
+            resolver.revalidate(binding)
+        if isinstance(exc, DomainError):
+            raise
         raise DomainError(
             ErrorCode.DECODE_FAILURE,
             f"Perfetto Trace Processor failed: {type(exc).__name__}",

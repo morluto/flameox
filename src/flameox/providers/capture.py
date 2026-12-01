@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import stat
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -34,10 +35,36 @@ from flameox.source_files import NativeSource, directory_files, hash_path_member
 
 
 @dataclass(frozen=True, slots=True)
+class CaptureArtifact:
+    path: Path
+    format_name: str
+    role: str
+
+
+@dataclass(frozen=True, slots=True)
+class CapturedNativeOutput:
+    sources: tuple[NativeSource, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class MissingNativeOutput:
+    role: str
+
+
+@dataclass(frozen=True, slots=True)
+class RejectedNativeOutput:
+    role: str
+    code: str
+
+
+type NativeOutput = CapturedNativeOutput | MissingNativeOutput | RejectedNativeOutput
+
+
+@dataclass(frozen=True, slots=True)
 class CaptureInvocation:
     argv: tuple[str, ...]
     environment: dict[str, str]
-    artifacts: tuple[tuple[Path, str, str], ...]
+    artifact: CaptureArtifact | None
     # Wrapper processes cannot prove the workload's exit without a separate receipt.
     returncode_scope: Literal["workload", "collector"] = "collector"
 
@@ -75,7 +102,7 @@ def _triton(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoca
     return CaptureInvocation(
         tuple(request.target_argv),
         {**request.environment, "TRITON_CACHE_DIR": str(output), "TRITON_CACHE_AUTOTUNING": "1"},
-        ((output, "triton-cache", "autotune"),),
+        CaptureArtifact(output, "triton-cache", "autotune"),
         "workload",
         output_directory=output,
     )
@@ -83,7 +110,7 @@ def _triton(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoca
 
 def _direct(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvocation:
     _arguments(request, EmptyArguments)
-    return CaptureInvocation(tuple(request.target_argv), request.environment, (), "workload")
+    return CaptureInvocation(tuple(request.target_argv), request.environment, None, "workload")
 
 
 def _pyperf(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvocation:
@@ -118,7 +145,9 @@ def _pyperf(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoca
         arguments.name,
         *target,
     )
-    return CaptureInvocation(argv, request.environment, ((output, "pyperf", "benchmark"),))
+    return CaptureInvocation(
+        argv, request.environment, CaptureArtifact(output, "pyperf", "benchmark")
+    )
 
 
 def _py_spy(request: CaptureBuildRequest, managed: ManagedExecutable) -> CaptureInvocation:
@@ -142,7 +171,9 @@ def _py_spy(request: CaptureBuildRequest, managed: ManagedExecutable) -> Capture
         "--",
         *request.target_argv,
     )
-    return CaptureInvocation(argv, request.environment, ((output, "py-spy", "cpu-profile"),))
+    return CaptureInvocation(
+        argv, request.environment, CaptureArtifact(output, "py-spy", "cpu-profile")
+    )
 
 
 def _memray(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvocation:
@@ -157,7 +188,7 @@ def _memray(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoca
     if arguments.native:
         options.append("--native")
     argv = (request.target_argv[0], "-m", "memray", "run", *options, *request.target_argv[1:])
-    return CaptureInvocation(argv, request.environment, ((output, "memray", "memory"),))
+    return CaptureInvocation(argv, request.environment, CaptureArtifact(output, "memray", "memory"))
 
 
 def _node_cpu(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvocation:
@@ -172,7 +203,7 @@ def _node_cpu(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvo
     return CaptureInvocation(
         argv,
         request.environment,
-        ((output, "cpuprofile", "cpu-profile"),),
+        CaptureArtifact(output, "cpuprofile", "cpu-profile"),
         "workload",
         output_directory=output,
     )
@@ -190,7 +221,7 @@ def _node_heap(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInv
     return CaptureInvocation(
         argv,
         request.environment,
-        ((output, "heapprofile", "memory-profile"),),
+        CaptureArtifact(output, "heapprofile", "memory-profile"),
         "workload",
         output_directory=output,
     )
@@ -210,7 +241,10 @@ def _benchmark_samples(request: CaptureBuildRequest, _: ManagedExecutable) -> Ca
             sort_keys=True,
         )
     return CaptureInvocation(
-        tuple(request.target_argv), environment, ((output, "samples", "benchmark"),), "workload"
+        tuple(request.target_argv),
+        environment,
+        CaptureArtifact(output, "samples", "benchmark"),
+        "workload",
     )
 
 
@@ -221,7 +255,7 @@ def _nvbench(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoc
     return CaptureInvocation(
         (*request.target_argv, "--jsonbin", str(output)),
         request.environment,
-        ((output_root, "nvbench", "benchmark"),),
+        CaptureArtifact(output_root, "nvbench", "benchmark"),
         "workload",
         output_directory=output_root,
     )
@@ -241,7 +275,7 @@ def _torch_profiler(request: CaptureBuildRequest, _: ManagedExecutable) -> Captu
     return CaptureInvocation(
         tuple(request.target_argv),
         environment,
-        ((output, "pytorch", "trace"),),
+        CaptureArtifact(output, "pytorch", "trace"),
         "workload",
         output_directory=output_root,
     )
@@ -267,7 +301,7 @@ def _compute_sanitizer(request: CaptureBuildRequest, _: ManagedExecutable) -> Ca
         *request.target_argv,
     )
     return CaptureInvocation(
-        argv, request.environment, ((output, "compute-sanitizer", "sanitizer"),)
+        argv, request.environment, CaptureArtifact(output, "compute-sanitizer", "sanitizer")
     )
 
 
@@ -286,7 +320,9 @@ def _perf(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvocati
         "--",
         *request.target_argv,
     )
-    return CaptureInvocation(argv, request.environment, ((output, "perf-data", "cpu-profile"),))
+    return CaptureInvocation(
+        argv, request.environment, CaptureArtifact(output, "perf-data", "cpu-profile")
+    )
 
 
 def _nsight_systems(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvocation:
@@ -307,7 +343,9 @@ def _nsight_systems(request: CaptureBuildRequest, _: ManagedExecutable) -> Captu
         str(output_stem),
         *request.target_argv,
     )
-    return CaptureInvocation(argv, request.environment, ((output, "nsys-rep", "trace"),))
+    return CaptureInvocation(
+        argv, request.environment, CaptureArtifact(output, "nsys-rep", "trace")
+    )
 
 
 def _nsight_compute(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvocation:
@@ -331,7 +369,7 @@ def _nsight_compute(request: CaptureBuildRequest, _: ManagedExecutable) -> Captu
     return CaptureInvocation(
         ("ncu", *options, *request.target_argv),
         request.environment,
-        ((output, "nsight-compute", "kernel-metrics"),),
+        CaptureArtifact(output, "nsight-compute", "kernel-metrics"),
     )
 
 
@@ -354,7 +392,7 @@ def _rocprof(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoc
     return CaptureInvocation(
         argv,
         request.environment,
-        ((output, "rocprof-pftrace", "trace"),),
+        CaptureArtifact(output, "rocprof-pftrace", "trace"),
         output_directory=output_root,
     )
 
@@ -374,7 +412,7 @@ def _xctrace(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoc
         "--",
         *request.target_argv,
     )
-    return CaptureInvocation(argv, request.environment, ((output, "xctrace", "trace"),))
+    return CaptureInvocation(argv, request.environment, CaptureArtifact(output, "xctrace", "trace"))
 
 
 def _coverage(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvocation:
@@ -430,7 +468,7 @@ def _coverage(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvo
     return CaptureInvocation(
         argv,
         request.environment,
-        ((output, "coverage", "coverage"),),
+        CaptureArtifact(output, "coverage", "coverage"),
         support_files=((config, content),),
     )
 
@@ -442,7 +480,7 @@ def _observations(request: CaptureBuildRequest, _: ManagedExecutable) -> Capture
     return CaptureInvocation(
         tuple(request.target_argv),
         environment,
-        ((output, "observations", "observations"),),
+        CaptureArtifact(output, "observations", "observations"),
         "workload",
     )
 
@@ -464,7 +502,9 @@ def _pytest(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoca
         "--",
         *request.target_argv[3:],
     )
-    return CaptureInvocation(argv, request.environment, ((output, "pytest", "reliability"),))
+    return CaptureInvocation(
+        argv, request.environment, CaptureArtifact(output, "pytest", "reliability")
+    )
 
 
 CAPTURE_BUILDERS: dict[str, CaptureBuilder] = {
@@ -509,6 +549,31 @@ def build_capture_invocation(
     )
 
 
+def collect_capture_artifact(
+    artifact: CaptureArtifact,
+    *,
+    provider_id: str,
+    max_bytes: int,
+    max_files: int,
+) -> NativeOutput:
+    try:
+        sources = resolve_capture_artifacts(
+            artifact.path,
+            format_name=artifact.format_name,
+            role=artifact.role,
+            provider_id=provider_id,
+            max_bytes=max_bytes,
+            max_files=max_files,
+        )
+    except RuntimeFailure as error:
+        return RejectedNativeOutput(artifact.role, error.code)
+    except OSError:
+        return RejectedNativeOutput(artifact.role, "ARTIFACT_IO_FAILURE")
+    if not sources:
+        return MissingNativeOutput(artifact.role)
+    return CapturedNativeOutput(tuple(sources))
+
+
 def resolve_capture_artifacts(
     path: Path,
     *,
@@ -519,13 +584,18 @@ def resolve_capture_artifacts(
     max_files: int,
 ) -> list[NativeSource]:
     """Admit native output, retaining Node's distinct process/thread profile filenames."""
-    if path.is_symlink():
-        raise RuntimeFailure("INVALID_INPUT", "Capture artifact must not be a symlink")
-    if not path.exists():
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
         return []
-    if not path.is_file() and not path.is_dir():
-        raise RuntimeFailure("INVALID_INPUT", "Capture artifact must be a regular file")
-    profiles = provider_id in {"node-cpu-profile", "node-heap-profile"} and path.is_dir()
+    if stat.S_ISLNK(mode):
+        raise RuntimeFailure("INVALID_INPUT", "Capture artifact must not be a symlink")
+    is_directory = stat.S_ISDIR(mode)
+    if not (stat.S_ISREG(mode) or is_directory):
+        raise RuntimeFailure(
+            "INVALID_INPUT", "Capture artifact must be a regular file or directory"
+        )
+    profiles = is_directory and provider_id in {"node-cpu-profile", "node-heap-profile"}
     members = directory_files(path, max_files=max_files) if profiles else [path]
     sources: list[NativeSource] = []
     remaining_bytes = max_bytes
@@ -550,9 +620,6 @@ def resolve_capture_artifacts(
                     format_name,
                     provider_id,
                     f"{role}/{member.name}" if profiles else role,
-                    directory_file_count=(
-                        None if directory_members is None else len(directory_members)
-                    ),
                     directory_members=directory_members,
                 )
             )

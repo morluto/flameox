@@ -63,7 +63,9 @@ raise SystemExit(main())
     ("reader", "operation"),
     [("aiperf", "summarize_inference"), ("memray", "rank_retained_memory")],
 )
-@pytest.mark.parametrize("defect", ["missing", "invalid", "duplicate", "too-long", "io"])
+@pytest.mark.parametrize(
+    "defect", ["missing", "invalid", "duplicate", "too-long", "io", "permission"]
+)
 @settings(max_examples=2, deadline=None)
 @given(tag=st.integers(1, 1000), data=st.binary(min_size=1, max_size=128))
 @example(tag=1, data=b"invalid native bytes")
@@ -81,6 +83,7 @@ def test_worker_checks_reader_metadata_before_vendor_import(
             "duplicate": f"Version: {tag}.0\nVersion: {tag}.1\n",
             "too-long": f"Version: {'0.' * 50}{tag}\n",
             "io": "Version: 1.0\n",
+            "permission": "Version: 1.0\n",
         }
         (distribution / "METADATA").write_text(
             f"Metadata-Version: 2.3\nName: {reader}\n{versions[defect]}"
@@ -94,13 +97,17 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, {str(site)!r})
-if {defect == "io"!r}:
-    find = importlib.metadata.metadata
-    def read_metadata(name):
-        if name == {reader!r}:
+if {defect in ("io", "permission")!r}:
+    # Fail the file read below importlib.metadata, which suppresses PermissionError itself.
+    unreadable = Path({str(distribution / "METADATA")!r})
+    read_text = Path.read_text
+    def read_metadata(self, *args, **kwargs):
+        if self == unreadable:
+            if {defect == "permission"!r}:
+                raise PermissionError(errno.EACCES, 'Test distribution metadata is unreadable')
             raise OSError(errno.EIO, 'Could not read test distribution metadata')
-        return find(name)
-    importlib.metadata.metadata = read_metadata
+        return read_text(self, *args, **kwargs)
+    Path.read_text = read_metadata
 
 class ImportWitness:
     def find_spec(self, fullname, path=None, target=None):
@@ -129,7 +136,7 @@ raise SystemExit(main())
                 runtime.analyze(operation, [PathSource(path=str(artifact), format=reader)], {})
             assert not imported.exists()
             assert failure.value.code == (
-                "IO_FAILURE" if defect == "io" else "UNAVAILABLE_CAPABILITY"
+                "IO_FAILURE" if defect in ("io", "permission") else "UNAVAILABLE_CAPABILITY"
             )
             assert str(root) not in failure.value.message
             assert artifact.read_bytes() == data

@@ -39,6 +39,9 @@ its parent before decoding or executing the workload, then returns the same resc
 `rescued`. The `--preserve` and `--rescue-to` options are mutually exclusive so the publication
 destination is unambiguous.
 
+If a filesystem outage prevents resolving the parent or checking the selected entry,
+preflight and live rescue report `REPOSITORY_IO_FAILURE`.
+
 Each analysis tool exposes `sources`, its operation-specific typed fields, optional `continuation`,
 `limits`, and `page_size` at the top level. Each capture tool exposes `target`, a discriminated `provider`
 object with `kind` and that collector's typed fields, operation-specific fields, `preserve`,
