@@ -11,7 +11,6 @@ import sys
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
@@ -492,89 +491,117 @@ def test_repository_rejects_symlinked_evidence_data(tmp_path: Path, member: str)
         runtime.close()
 
 
-@pytest.mark.parametrize(
-    "existing",
-    [
-        (),
-        *product(
-            (".", "artifacts", "artifacts/sha256"),
-            (".", "evidence", "evidence/sha256"),
-            (".", ".staging", ".staging/owner"),
+@settings(max_examples=20, deadline=None)
+@given(
+    existing=st.one_of(
+        st.just(()),
+        st.tuples(
+            st.sampled_from((".", "artifacts", "artifacts/sha256")),
+            st.sampled_from((".", "evidence", "evidence/sha256")),
+            st.sampled_from((".", ".staging", ".staging/owner")),
         ),
-    ],
+    )
 )
+@example(existing=())
+@example(existing=("artifacts/sha256", "evidence/sha256", ".staging/owner"))
 def test_valid_first_use_layout_stays_unmodified_until_preservation(
-    tmp_path: Path, existing: tuple[str, ...]
+    existing: tuple[str, ...],
 ) -> None:
-    store = tmp_path / "missing" / "parent" / "store"
-    for relative in existing:
-        (store / relative).mkdir(parents=True, exist_ok=True)
-    artifact = tmp_path / "native.txt"
-    artifact.write_text("native evidence")
-    runtime = AnalysisRuntime(evidence_directory=store)
-    try:
-        before = sorted(tmp_path.rglob("*"))
-        assert runtime.query_evidence()["inventory_status"] == "absent"
-        with pytest.raises(RuntimeFailure) as missing:
-            runtime.read_evidence("0" * 64)
-        assert missing.value.code == "MISSING_EVIDENCE"
-        result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-        assert sorted(tmp_path.rglob("*")) == before
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        store = root / "missing" / "parent" / "store"
+        for relative in existing:
+            (store / relative).mkdir(parents=True, exist_ok=True)
+        artifact = root / "native.txt"
+        artifact.write_text("native evidence")
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            before = sorted(root.rglob("*"))
+            assert runtime.query_evidence()["inventory_status"] == "absent"
+            with pytest.raises(RuntimeFailure) as missing:
+                runtime.read_evidence("0" * 64)
+            assert missing.value.code == "MISSING_EVIDENCE"
+            result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
+            assert sorted(root.rglob("*")) == before
 
-        preserved = runtime.preserve_evidence(result["analysis_id"])
-        assert (
-            runtime.read_evidence(preserved["evidence_id"])["body"]["evidence_kind"] == "analysis"
-        )
-    finally:
-        runtime.close()
+            preserved = runtime.preserve_evidence(result["analysis_id"])
+            assert (
+                runtime.read_evidence(preserved["evidence_id"])["body"]["evidence_kind"]
+                == "analysis"
+            )
+        finally:
+            runtime.close()
 
 
-@pytest.mark.parametrize(
-    "relative",
-    [
-        ".",
-        "artifacts",
-        "artifacts/sha256",
-        "evidence",
-        "evidence/sha256",
-        ".staging",
-        "artifacts/unrelated",
-    ],
+@settings(max_examples=24, deadline=None)
+@given(
+    selection=st.one_of(
+        st.tuples(
+            st.sampled_from(
+                (".", "artifacts", "artifacts/sha256", "evidence", "evidence/sha256", ".staging")
+            ),
+            st.sampled_from(("file", "symlink", "dangling")),
+        ),
+        st.tuples(
+            st.sampled_from(
+                (
+                    "artifacts/unrelated",
+                    "evidence/unrelated",
+                    "artifacts/sha256/unrelated",
+                    "evidence/sha256/unrelated",
+                )
+            ),
+            st.sampled_from(("file", "symlink", "dangling", "directory")),
+        ),
+    ),
+    contents=st.binary(max_size=64),
 )
-@pytest.mark.parametrize("kind", ["file", "symlink", "dangling"])
+@example(selection=("artifacts/unrelated", "directory"), contents=b"foreign")
+@example(selection=(".", "file"), contents=b"not a store")
+@example(selection=("evidence/sha256", "dangling"), contents=b"")
 def test_metadata_less_malformed_layout_is_corrupt_for_reads_and_publication(
-    tmp_path: Path, relative: str, kind: str
+    selection: tuple[str, str], contents: bytes
 ) -> None:
-    store = tmp_path / "store"
-    selected = store / relative
-    selected.parent.mkdir(parents=True, exist_ok=True)
-    if kind == "file":
-        selected.write_bytes(b"existing contents")
-    else:
-        outside = tmp_path / "outside"
-        if kind == "symlink":
-            outside.mkdir()
-        selected.symlink_to(outside, target_is_directory=True)
-    artifact = tmp_path / "native.txt"
-    artifact.write_text("native")
-    runtime = AnalysisRuntime(evidence_directory=store)
-    try:
-        result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-        before = sorted(tmp_path.rglob("*"))
-        actions: tuple[Callable[[], object], ...] = (
-            runtime.query_evidence,
-            lambda: runtime.read_evidence("0" * 64),
-            lambda: runtime.preserve_evidence(result["analysis_id"]),
-        )
-        for action in actions:
-            with pytest.raises(RuntimeFailure) as failure:
-                action()
-            assert failure.value.code == "REPOSITORY_CORRUPTION"
-        assert sorted(tmp_path.rglob("*")) == before
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        relative, kind = selection
+        store = root / "store"
+        selected = store / relative
+        selected.parent.mkdir(parents=True, exist_ok=True)
         if kind == "file":
-            assert selected.read_bytes() == b"existing contents"
-    finally:
-        runtime.close()
+            selected.write_bytes(contents)
+        elif kind == "directory":
+            selected.mkdir()
+            (selected / "keep").write_bytes(contents)
+        else:
+            outside = root / "outside"
+            if kind == "symlink":
+                outside.mkdir()
+            selected.symlink_to(outside, target_is_directory=True)
+        artifact = root / "native.txt"
+        artifact.write_text("native")
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
+            before = sorted(root.rglob("*"))
+            actions: tuple[Callable[[], object], ...] = (
+                runtime.query_evidence,
+                lambda: runtime.read_evidence("0" * 64),
+                lambda: runtime.preserve_evidence(result["analysis_id"]),
+            )
+            for action in actions:
+                with pytest.raises(RuntimeFailure) as failure:
+                    action()
+                assert failure.value.code == "REPOSITORY_CORRUPTION"
+            assert sorted(root.rglob("*")) == before
+            if kind == "file":
+                assert selected.read_bytes() == contents
+            elif kind == "directory":
+                assert (selected / "keep").read_bytes() == contents
+            else:
+                assert selected.readlink() == outside
+        finally:
+            runtime.close()
 
 
 @pytest.mark.process
