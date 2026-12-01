@@ -23,6 +23,7 @@ import pytest
         ("scratch_files", ["unsat"]),
         ("capture_output_lookup", ["sat", "unsat", "unsat", "unsat"]),
         ("native_input", ["unsat"] * 4),
+        ("repository_read", ["sat", "sat", "unsat", "unsat"]),
         ("evidence_materialization", ["sat", "unsat", "unsat"]),
         ("rescue_publication", ["sat", "unsat", "unsat", "unsat"]),
         ("nvbench_device_identity", ["sat", "unsat", "unsat"]),
