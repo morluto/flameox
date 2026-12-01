@@ -164,6 +164,13 @@ that a successful copy materializes exactly the admitted inventory and checks th
 file and empty-directory cases. The Nsight property pages multi-table directories and
 verifies reused output from a generated exporter without running it again.
 
+The [converter workspace model](../tests/proofs/converter_workspace.smt2) checks the
+typed failure on allocation and the transfer of an allocated directory after verification.
+Generated faults exercise both the shared conversion root and the exporter job directory,
+along with failures reading export files and enumerating export directories.
+Released state represents running the registered cleanup. The generated cases check that
+failed allocation leaves native input intact and that retry can publish a valid result.
+
 ## Evidence and limits
 
 Perf leaf-attribution properties exercise the Linux decoder’s documented output fields with

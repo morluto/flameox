@@ -36,6 +36,7 @@ import pytest
         ("native_decoder_invocation", ["sat", "sat", "unsat", "unsat", "unsat", "sat"]),
         ("conversion_pagination", ["sat", "sat", "unsat", "unsat", "sat"]),
         ("conversion_cache_admission", ["sat", "unsat", "unsat"]),
+        ("converter_workspace", ["sat", "unsat", "unsat", "unsat", "sat", "unsat"]),
         ("provider_activation", ["unsat"] * 2),
         ("process_group_settlement", ["sat", "sat", "unsat", "sat", "unsat"]),
         ("process_population", ["sat", "sat", "unsat", "unsat", "sat", "unsat"]),
