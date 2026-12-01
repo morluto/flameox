@@ -6,10 +6,12 @@ import os
 import signal
 import subprocess
 import sys
-from contextlib import ExitStack, closing
+from collections.abc import Iterator
+from contextlib import ExitStack, closing, contextmanager
 from multiprocessing.synchronize import Event
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any, BinaryIO, Literal
 from unittest.mock import patch
 
 import pytest
@@ -17,6 +19,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.adapters.torch_profiler import decode_config, encode_config
+from flameox.atomic import atomic_write_json
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import PathSource, RuntimeFailure, TorchProfilerCaptureArguments
 from flameox.sdk import observe, phase, torch_profiler
@@ -27,19 +30,24 @@ def _append_series(
     name: str,
     paused: Event | None,
     release: Event | None,
+    *,
+    sample: int = 1,
 ) -> None:
-    from flameox import sdk
-    from flameox.atomic import atomic_write_json
+    from flameox import benchmark_output
     from flameox.benchmark_samples import BenchmarkSeries
 
-    def pause_before_replacement(path: Path, payload: object) -> None:
+    def pause_before_replacement(path: Path, payload: object, **kwargs: Any) -> None:
         if paused is not None and release is not None:
             paused.set()
             assert release.wait(timeout=30)
-        atomic_write_json(path, payload)
+        atomic_write_json(path, payload, **kwargs)
 
-    with patch("flameox.sdk.atomic_write_json", pause_before_replacement):
-        sdk._append_torch_benchmark_document(
+    with ExitStack() as controls:
+        if paused is not None and release is not None:
+            controls.enter_context(
+                patch.object(benchmark_output, "atomic_write_json", pause_before_replacement)
+            )
+        benchmark_output.append_torch_benchmark_document(
             Path(output),
             producer_version="test",
             benchmarks=(
@@ -48,7 +56,7 @@ def _append_series(
                     unit="ns",
                     measurement_clock="host_monotonic",
                     synchronization="not_required",
-                    samples=(1,),
+                    samples=(sample,),
                 ),
             ),
         )
@@ -126,13 +134,13 @@ def test_forked_workload_records_observations_while_parent_writer_is_active(tmp_
         "destination = Path(os.environ['FLAMEOX_OBSERVATIONS_PATH'])\n"
         "root = os.getpid()\n"
         "paused, release = threading.Event(), threading.Event()\n"
-        "native_open = Path.open\n"
-        "def pause_parent_writer(path, mode):\n"
-        "    if os.getpid() == root and path == destination and mode == 'ab':\n"
+        "native_open = os.open\n"
+        "def pause_parent_writer(path, flags, *args, **kwargs):\n"
+        "    if os.getpid() == root and path == destination and flags & os.O_APPEND:\n"
         "        paused.set()\n"
         "        assert release.wait(5)\n"
-        "    return native_open(path, mode)\n"
-        "Path.open = pause_parent_writer\n"
+        "    return native_open(path, flags, *args, **kwargs)\n"
+        "os.open = pause_parent_writer\n"
         "writer = threading.Thread(target=observe, args=('parent',))\n"
         "writer.start()\n"
         "assert paused.wait(5)\n"
@@ -258,6 +266,152 @@ def test_invalid_benchmark_configuration_fails_before_the_workload(raw: str) -> 
         assert not output.exists()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Uses native directory aliases and rename")
+@pytest.mark.parametrize("change", ["retarget", "replace-directory"])
+@settings(max_examples=3, deadline=None)
+@given(tag=st.integers(1, 100))
+@example(tag=1)
+def test_benchmark_publication_stays_with_the_directory_locked_before_reading(
+    change: str, tag: int
+) -> None:
+    from flameox import benchmark_output
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        primary, alternate, selected, displaced = (
+            root / name for name in ("primary", "alternate", "selected", "displaced")
+        )
+        primary.mkdir()
+        alternate.mkdir()
+        if change == "retarget":
+            selected.symlink_to(primary, target_is_directory=True)
+            original_root = primary
+        else:
+            selected = primary
+            original_root = displaced
+        name = "samples.json"
+        _append_series(str(primary / name), f"baseline-{tag}", None, None)
+        _append_series(str(alternate / name), f"other-{tag}", None, None)
+        baseline = (primary / name).read_bytes()
+        unrelated = (alternate / name).read_bytes()
+
+        def switch_parent(path: Path, payload: object, **kwargs: Any) -> None:
+            if change == "retarget":
+                selected.unlink()
+                selected.symlink_to(alternate, target_is_directory=True)
+            else:
+                primary.rename(displaced)
+                alternate.rename(primary)
+            atomic_write_json(path, payload, **kwargs)
+
+        with (
+            patch.object(benchmark_output, "atomic_write_json", switch_parent),
+            pytest.raises(OSError),
+        ):
+            _append_series(str(selected / name), f"new-{tag}", None, None)
+        assert (original_root / name).read_bytes() == baseline
+        assert (selected / name).read_bytes() == unrelated
+
+        _append_series(str(selected / name), f"retry-{tag}", None, None)
+        result = json.loads((selected / name).read_bytes())
+        assert [series["name"] for series in result["benchmarks"]] == [
+            f"other-{tag}",
+            f"retry-{tag}",
+        ]
+        assert (original_root / name).read_bytes() == baseline
+
+
+@pytest.mark.process
+@pytest.mark.requires_torch
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Requires native FIFOs")
+def test_benchmark_append_rejects_a_fifo_without_waiting_for_a_writer(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    output = tmp_path / "samples.json"
+    os.mkfifo(output)
+    program = """
+from flameox.sdk import torch_benchmark
+try:
+    torch_benchmark("benchmark", lambda: 1)
+except RuntimeError as error:
+    assert "benchmark output is not a valid benchmark document" in str(error), error
+else:
+    raise AssertionError("Benchmark append accepted the FIFO")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program],
+        env=dict(
+            os.environ,
+            FLAMEOX_TORCH_BENCHMARK_CONFIG='{"min_run_time_seconds":0.01,"max_samples":2}',
+            FLAMEOX_BENCHMARK_OUTPUT=str(output),
+        ),
+        capture_output=True,
+        text=True,
+        timeout=12,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert output.is_fifo()
+
+
+@pytest.mark.parametrize("change", ["rewrite-output", "create-output", "replace-lock"])
+@pytest.mark.parametrize(
+    "readback", [0, 1, 2], ids=["before-staging", "first-readback", "final-readback"]
+)
+@settings(max_examples=5, deadline=None)
+@given(sample=st.integers(0, 1000))
+def test_benchmark_append_preserves_changes_made_after_reading(
+    change: str, readback: int, sample: int
+) -> None:
+    from flameox import atomic, benchmark_output
+    from flameox.filesystem import owned_binary_stream
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        output, independent = root / "samples.json", root / "independent.json"
+        lock = output.with_name(f".{output.name}.lock")
+        if change != "create-output":
+            _append_series(str(output), "original", None, None)
+        _append_series(str(independent), "independent", None, None)
+        expected = output.read_bytes() if change == "replace-lock" else independent.read_bytes()
+
+        def alter_output() -> None:
+            if change == "replace-lock":
+                lock.rename(root / "retired.lock")
+                lock.touch()
+            else:
+                output.write_bytes(expected)
+
+        def alter_then_write(path: Path, document: object, **kwargs: Any) -> None:
+            alter_output()
+            atomic_write_json(path, document, **kwargs)
+
+        reads = 0
+
+        @contextmanager
+        def change_during_readback(
+            descriptor: int, mode: Literal["rb", "wb"]
+        ) -> Iterator[BinaryIO]:
+            nonlocal reads
+            with owned_binary_stream(descriptor, mode) as stream:
+                if mode == "rb":
+                    reads += 1
+                    if reads == readback:
+                        alter_output()
+                yield stream
+
+        mutation = (
+            patch.object(atomic, "owned_binary_stream", change_during_readback)
+            if readback
+            else patch.object(benchmark_output, "atomic_write_json", alter_then_write)
+        )
+        with mutation, pytest.raises(OSError):
+            _append_series(str(output), "interrupted", None, None, sample=sample)
+        assert output.read_bytes() == expected
+        _append_series(str(output), "retry", None, None)
+        names = [series["name"] for series in json.loads(output.read_bytes())["benchmarks"]]
+        assert names == ["original" if change == "replace-lock" else "independent", "retry"]
+
+
 def test_provider_profiler_envelope_round_trips_through_the_existing_sdk_format() -> None:
     args = TorchProfilerCaptureArguments(activities=["cpu"], warmup=0)
     expected = json.loads(_LEGACY_PROFILER_CONFIG)
@@ -364,6 +518,89 @@ def test_observation_writer_and_reader_enforce_collection_bounds(
     assert imported.read_bytes() == native_bytes
 
 
+@pytest.mark.process
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Requires POSIX FIFO and symlink support")
+@pytest.mark.parametrize("occupant", ["fifo", "symlink", "fifo-during-open"])
+def test_observation_writer_rejects_nonregular_sinks_and_can_recover(
+    tmp_path: Path, occupant: str
+) -> None:
+    destination = tmp_path / "observations.jsonl"
+    unrelated = tmp_path / "unrelated.jsonl"
+    unrelated.write_bytes(b"existing native bytes\n")
+    if occupant == "fifo":
+        os.mkfifo(destination)
+    elif occupant == "symlink":
+        destination.symlink_to(unrelated)
+    else:
+        destination.write_bytes(b"regular sink\n")
+    script = (
+        "import os\n"
+        "from pathlib import Path\n"
+        "from sys import argv\n"
+        "from unittest.mock import patch\n"
+        "from flameox.sdk import observe\n"
+        "destination = Path(argv[1])\n"
+        "native_open = os.open\n"
+        "def swap_before_open(path, flags, *args, **kwargs):\n"
+        "    if path == destination and argv[2] == 'fifo-during-open':\n"
+        "        destination.unlink()\n"
+        "        os.mkfifo(destination)\n"
+        "    return native_open(path, flags, *args, **kwargs)\n"
+        "try:\n"
+        "    with patch.object(os, 'open', swap_before_open):\n"
+        "        observe('rejected')\n"
+        "except OSError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('observe accepted a nonregular sink')\n"
+        "destination.unlink()\n"
+        "observe('recovered', count=1)\n"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(destination), occupant],
+        env={**os.environ, "FLAMEOX_OBSERVATIONS_PATH": str(destination)},
+        capture_output=True,
+        text=True,
+        timeout=8,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert unrelated.read_bytes() == b"existing native bytes\n"
+    [event] = destination.read_bytes().splitlines()
+    assert json.loads(event)["name"] == "recovered"
+    assert _read_observation_values(destination) == [{"count": 1}]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Requires renaming an open file")
+@given(st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=20))
+def test_observation_writer_rejects_a_sink_replaced_during_open(name: str) -> None:
+    with TemporaryDirectory() as directory:
+        destination = Path(directory) / "observations.jsonl"
+        displaced = destination.with_suffix(".displaced")
+        prior = b"previous observations\n"
+        replacement = b"replacement observations\n"
+        destination.write_bytes(prior)
+        native_open = os.open
+
+        def replace_during_open(path: Path, flags: int, mode: int) -> int:
+            descriptor = native_open(path, flags, mode)
+            assert path == destination
+            destination.rename(displaced)
+            destination.write_bytes(replacement)
+            return descriptor
+
+        with (
+            patch.dict(os.environ, {"FLAMEOX_OBSERVATIONS_PATH": str(destination)}),
+            patch.object(os, "open", replace_during_open),
+            pytest.raises(OSError),
+        ):
+            observe(name)
+        assert displaced.read_bytes() == prior
+        assert destination.read_bytes() == replacement
+
+
 @given(
     st.lists(st.sampled_from(("load", "build", "emit")), max_size=8), st.booleans(), st.booleans()
 )
@@ -453,7 +690,7 @@ import sys
 import threading
 from pathlib import Path
 
-from flameox import sdk
+from flameox import benchmark_output
 from flameox.benchmark_samples import BenchmarkSeries
 
 output = Path(sys.argv[1])
@@ -461,7 +698,7 @@ parent_exits = sys.argv[2] == 'True'
 sample = int(sys.argv[3])
 
 def append(name, value):
-    sdk._append_torch_benchmark_document(
+    benchmark_output.append_torch_benchmark_document(
         output,
         producer_version='fixture',
         benchmarks=(BenchmarkSeries(
@@ -471,13 +708,13 @@ def append(name, value):
     )
 
 append('existing', sample)
-commit = sdk.atomic_write_json
+commit = benchmark_output.atomic_write_json
 paused, release = threading.Event(), threading.Event()
-def hold_parent(path, document):
+def hold_parent(path, document, **kwargs):
     paused.set()
     assert release.wait(10)
-    commit(path, document)
-sdk.atomic_write_json = hold_parent
+    commit(path, document, **kwargs)
+benchmark_output.atomic_write_json = hold_parent
 
 writer = threading.Thread(target=append, args=('parent', sample + 1))
 writer.start()
@@ -499,7 +736,7 @@ if child == 0:
         return flock(descriptor, operation)
 
     fcntl.flock = check_parent_still_owns_lock
-    sdk.atomic_write_json = commit
+    benchmark_output.atomic_write_json = commit
     append('child', sample + 2)
     os._exit(0)
 os.close(checked_write)
@@ -541,89 +778,131 @@ assert os.waitstatus_to_exitcode(status) == 0
 @pytest.mark.optional
 @pytest.mark.requires_torch
 @pytest.mark.parametrize("interrupt", [False, True])
-def test_profiler_handle_expires_on_context_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt: bool
-) -> None:
-    from flameox.sdk import torch_profiler
+@settings(max_examples=6, deadline=None)
+@given(names=st.lists(st.text(alphabet="abc012", min_size=1, max_size=8), min_size=1, max_size=4))
+@example(names=["first", "second"])
+def test_profiler_handle_expires_across_later_sessions(names: list[str], interrupt: bool) -> None:
+    torch = pytest.importorskip("torch")
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        observations = root / "observations.jsonl"
+        config = TorchProfilerCaptureArguments(activities=["cpu"], warmup=0, active=len(names))
+        with patch.dict(
+            os.environ,
+            FLAMEOX_OBSERVATIONS_PATH=str(observations),
+            FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT=str(root / "first"),
+            FLAMEOX_TORCH_PROFILER_CONFIG=encode_config(config),
+        ):
+            with ExitStack() as workload:
+                if interrupt:
+                    workload.enter_context(pytest.raises(ArithmeticError))
+                with torch_profiler() as session:
+                    deferred = []
+                    for name in names:
+                        deferred.append(session.phase(f"deferred-{name}"))
+                        with session.phase(name):
+                            torch.ones(1)
+                        session.step()
+                    if interrupt:
+                        raise ArithmeticError("first workload interrupted")
 
-    observations = tmp_path / "observations.jsonl"
-    monkeypatch.setenv("FLAMEOX_OBSERVATIONS_PATH", str(observations))
-    monkeypatch.setenv("FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT", str(tmp_path))
-    monkeypatch.setenv(
-        "FLAMEOX_TORCH_PROFILER_CONFIG",
-        json.dumps(
-            {
-                "mode": "sdk",
-                "activities": ["cpu"],
-                "schedule": {"wait": 0, "warmup": 0, "active": 1, "repeat": 1, "skip_first": 0},
-                "record_shapes": False,
-                "profile_memory": False,
-                "with_stack": False,
-                "with_flops": False,
-                "with_modules": False,
-            }
-        ),
-    )
+            before = observations.read_bytes()
+            events = [json.loads(line) for line in before.splitlines()]
+            assert [(event["name"], event["phase"]) for event in events] == [
+                (f"flameox.phase.{boundary}", name)
+                for name in names
+                for boundary in ("start", "end")
+            ]
+            with pytest.raises(RuntimeError, match="session is closed"):
+                session.step()
 
-    with ExitStack() as workload:
-        if interrupt:
-            workload.enter_context(pytest.raises(ArithmeticError))
-        with torch_profiler() as session:
-            with session.phase("during"):
-                pass
-            late_phase = session.phase("after")
-            session.step()
-            if interrupt:
-                raise ArithmeticError
-
-    before = observations.read_bytes()
-    assert b"during" in before
-    with pytest.raises(RuntimeError, match="session is closed"), late_phase:
-        pass
-    with pytest.raises(RuntimeError, match="session is closed"):
-        session.step()
-    assert observations.read_bytes() == before
+            replacement_config = TorchProfilerCaptureArguments(activities=["cpu"], warmup=0)
+            with (
+                patch.dict(
+                    os.environ,
+                    FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT=str(root / "second"),
+                    FLAMEOX_TORCH_PROFILER_CONFIG=encode_config(replacement_config),
+                ),
+                torch_profiler() as replacement,
+            ):
+                for delayed in (*deferred, session.phase("created-after-close")):
+                    with pytest.raises(RuntimeError, match="session is closed"), delayed:
+                        pytest.fail("An expired profiler handle was reactivated.")
+                with pytest.raises(RuntimeError, match="session is closed"):
+                    session.step()
+                assert observations.read_bytes() == before
+                with replacement.phase("replacement"):
+                    torch.ones(1)
+                replacement.step()
+            assert b'"phase":"replacement"' in observations.read_bytes()
 
 
 @pytest.mark.integration
 @pytest.mark.optional
 @pytest.mark.requires_torch
 @pytest.mark.serial
-@pytest.mark.parametrize("export_collision", [False, True])
-def test_workload_exception_during_partial_cpu_trace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, export_collision: bool
+@pytest.mark.parametrize("cleanup_fault", ["none", "phase", "export", "both"])
+@settings(max_examples=4, deadline=None)
+@given(active_steps=st.integers(2, 5))
+@example(active_steps=3)
+def test_workload_exception_survives_partial_cpu_trace_cleanup(
+    cleanup_fault: str, active_steps: int
 ) -> None:
     torch = pytest.importorskip("torch")
-    monkeypatch.setenv("FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT", str(tmp_path))
-    monkeypatch.setenv(
-        "FLAMEOX_TORCH_PROFILER_CONFIG",
-        json.dumps(
-            {
-                "mode": "sdk",
-                "activities": ["cpu"],
-                "schedule": {"wait": 0, "warmup": 1, "active": 3, "repeat": 1, "skip_first": 0},
-                "record_shapes": False,
-                "profile_memory": False,
-                "with_stack": False,
-                "with_flops": False,
-                "with_modules": False,
-            }
-        ),
-    )
-    output = tmp_path / "torch-trace-cycle-0000.json"
-    if export_collision:
-        output.write_bytes(b"prior trace")
-    failure = LookupError("workload stopped during recording")
-    with pytest.raises(LookupError) as caught, torch_profiler() as session:
-        session.step()
-        with session.phase("interrupted"):
-            torch.ones(1)
-            raise failure
+    original_exit = torch.profiler.record_function.__exit__
 
-    assert caught.value is failure
-    if export_collision:
-        assert output.read_bytes() == b"prior trace"
-        assert any("profiler" in note and "RuntimeError" in note for note in caught.value.__notes__)
-        return
-    trace = json.loads(output.read_bytes())
-    assert any(event.get("name") == "flameox.phase:interrupted" for event in trace["traceEvents"])
+    def fail_after_closing_range(recording: Any, *exception: Any) -> None:
+        original_exit(recording, *exception)
+        if recording.name == "flameox.phase:interrupted":
+            raise OSError("recording range cleanup failed")
+
+    with TemporaryDirectory() as directory, ExitStack() as resources:
+        root = Path(directory)
+        config = TorchProfilerCaptureArguments(activities=["cpu"], warmup=1, active=active_steps)
+        resources.enter_context(
+            patch.dict(
+                os.environ,
+                FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT=str(root),
+                FLAMEOX_TORCH_PROFILER_CONFIG=encode_config(config),
+                FLAMEOX_OBSERVATIONS_PATH=str(root / "observations.jsonl"),
+            )
+        )
+        output = root / "torch-trace-cycle-0000.json"
+        if cleanup_fault in {"export", "both"}:
+            output.write_bytes(b"prior trace")
+        if cleanup_fault in {"phase", "both"}:
+            resources.enter_context(
+                patch.object(torch.profiler.record_function, "__exit__", fail_after_closing_range)
+            )
+
+        failure = LookupError("workload stopped during recording")
+        with pytest.raises(LookupError) as caught, torch_profiler() as session:
+            session.step()
+            with session.phase("interrupted"):
+                torch.ones(1)
+                raise failure
+
+        assert caught.value is failure
+        notes = getattr(caught.value, "__notes__", [])
+        assert any("phase" in note and "OSError" in note for note in notes) == (
+            cleanup_fault in {"phase", "both"}
+        )
+        assert any("profiler cleanup" in note and "RuntimeError" in note for note in notes) == (
+            cleanup_fault in {"export", "both"}
+        )
+        with pytest.raises(RuntimeError, match="session is closed"):
+            session.step()
+        observations = [
+            json.loads(line) for line in (root / "observations.jsonl").read_bytes().splitlines()
+        ]
+        assert [(event["name"], event["phase"]) for event in observations] == [
+            ("flameox.phase.start", "interrupted"),
+            ("flameox.phase.end", "interrupted"),
+        ]
+        if cleanup_fault in {"export", "both"}:
+            assert output.read_bytes() == b"prior trace"
+        else:
+            trace = json.loads(output.read_bytes())
+            assert any(
+                event.get("name") == "flameox.phase:interrupted" for event in trace["traceEvents"]
+            )

@@ -17,6 +17,11 @@ from flameox.providers.benchmark_scaling import scaling_projection
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.source_files import NativeMember, NativeSource
 
+NVBENCH_OPERATIONS = frozenset(
+    {"summarize_benchmarks", "analyze_benchmark_scaling", "compare_benchmarks"}
+)
+_RESERVED_STATE_KEYS = frozenset({"device", "device_model", "type_config_index", "axis_types"})
+
 _MAX_JSON_BYTES = 64 * 1024 * 1024
 _MAX_BENCHMARKS = 10_000
 _MAX_STATES = 100_000
@@ -49,11 +54,7 @@ class NvbenchProvider:
         *,
         max_rows: int,
     ) -> ProviderAnalysis | None:
-        if operation not in {
-            "summarize_benchmarks",
-            "analyze_benchmark_scaling",
-            "compare_benchmarks",
-        }:
+        if operation not in NVBENCH_OPERATIONS:
             return None
         if not sources or any(source.format != "nvbench" for source in sources):
             return None
@@ -353,6 +354,7 @@ def _state_dimensions(
                 and len(key) <= 120
                 and len(value) <= 200
                 and all(character.isalnum() or character in "._:/-" for character in key)
+                and key not in _RESERVED_STATE_KEYS
                 and key not in dimensions
             ):
                 dimensions[key] = value
@@ -402,9 +404,7 @@ def _native_axes(axes: object) -> dict[str, Any]:
         ):
             raise ProviderFailure("DECODE_FAILURE", "NVBench float64 axis value is invalid")
         # Escape the prefix itself so a user axis can never impersonate an escaped key.
-        if name in ("device", "device_model", "type_config_index", "axis_types") or name.startswith(
-            "axis."
-        ):
+        if name in _RESERVED_STATE_KEYS or name.startswith("axis."):
             name = f"axis.{name}"
         if name in axis_types:
             raise ProviderFailure("DECODE_FAILURE", "NVBench axis_values repeats an axis name")
