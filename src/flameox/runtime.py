@@ -2847,6 +2847,7 @@ class AnalysisRuntime:
                 else error.code.value
                 if error.code
                 in {
+                    ErrorCode.EXECUTION_FAILURE,
                     ErrorCode.LIMIT_EXCEEDED,
                     ErrorCode.MISSING_OR_CHANGED_INPUT,
                     ErrorCode.IO_FAILURE,
