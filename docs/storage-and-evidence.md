@@ -156,7 +156,9 @@ instead, its destination is independently validated before reuse.
 
 Concurrent identical publications converge on one destination and validate it.
 An existing payload or manifest that differs from its content identity is
-repository corruption. Repeating `preserve_evidence` for the same session
+repository corruption. A visible entry can outlive a failed directory sync.
+Publication verifies reused entries and completes their directory sync before
+reporting success. Repeating `preserve_evidence` for the same session
 analysis revalidates the immutable bundle and returns the same evidence reference.
 
 Every bundle is independently valid and retained. There are no generations,

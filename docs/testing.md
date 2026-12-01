@@ -173,6 +173,12 @@ requested count. Filesystem tests exercise size changes between the descriptor c
 read, and verify that later writes leave the consumer's byte snapshot unchanged. The snapshot
 accounting checks that all retained bytes fit the admitted bundle total.
 
+The [repository publication model](../tests/proofs/repository_publication.smt2) checks
+that an entry made visible by a prior attempt cannot satisfy preservation until it
+verifies and the directory sync completes. Generated tests fail consecutive syncs
+while publishing repository metadata, a native artifact, and an evidence manifest.
+The model treats sync results as inputs and does not model storage crash behavior.
+
 The [repository read model](../tests/proofs/repository_read.smt2) distinguishes unavailable
 filesystem reads, missing evidence, and invalid saved contents. Generated inspection, query,
 and replay calls inject file status and read failures at the inventory, metadata, payload,

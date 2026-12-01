@@ -27,6 +27,7 @@ import pytest
         ("capture_output_lookup", ["sat", "unsat", "unsat", "unsat"]),
         ("native_output_receipt", ["sat", "unsat", "unsat", "unsat"]),
         ("native_input", ["unsat"] * 4),
+        ("repository_publication", ["sat", "unsat", "unsat", "unsat"]),
         ("repository_read", ["sat", "sat", "unsat", "unsat"]),
         ("evidence_materialization", ["sat", "unsat", "unsat"]),
         ("rescue_publication", ["sat", "unsat", "unsat", "unsat"]),
