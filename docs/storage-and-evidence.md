@@ -155,8 +155,9 @@ If a directory gains enough files to exceed that count, publication reports
 
 Artifact and evidence directories are assembled beneath the same-filesystem
 `.staging` tree. Files are flushed and fsynced, the complete staged bundle is
-validated, then its directory is renamed into its content-addressed destination.
-The manifest therefore becomes visible only with complete data.
+validated, then its directory is renamed into an unoccupied content-addressed destination.
+A filesystem that cannot rename a directory without replacing an existing entry fails publication.
+The manifest becomes visible only with complete data.
 Renaming our validated stage does not require hashing it again. If a concurrent publisher wins
 instead, its destination is independently validated before reuse.
 
@@ -173,8 +174,8 @@ original inputs disappear. The pending reference expires with the session analys
 Every bundle is independently valid and retained. There are no generations,
 HEAD refs, commits, mutable indexes, catalog locks, trash manifests, or general
 GC. Startup may remove another staging owner only when its recorded process ID
-is provably dead. Each cleaner claims the directory by renaming it under its own process ID
-before removing it. A later cleanup can reclaim this directory if the cleaner exits early.
+is provably dead. Each cleaner claims the directory under an unoccupied name containing its own
+process ID before removing it. A later cleanup can reclaim this directory if the cleaner exits early.
 
 ## Queries and inspection
 

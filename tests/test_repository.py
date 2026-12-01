@@ -15,8 +15,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
 from typing import Any
+from uuid import UUID
 
 import anyio
+import psutil
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
@@ -24,7 +26,7 @@ from hypothesis import strategies as st
 from flameox import repository as repository_module
 from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
-from flameox.filesystem import BoundedFileSystem
+from flameox.filesystem import BoundedFileSystem, rename_exclusive
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     CaptureTarget,
@@ -36,6 +38,47 @@ from flameox.runtime_contracts import (
     RuntimeFailure,
 )
 from flameox.source_files import NativeSource
+
+
+@pytest.mark.parametrize("component", ["artifacts", "evidence"])
+@settings(max_examples=6, deadline=None)
+@given(content=st.binary(max_size=64))
+def test_repository_keeps_an_occupied_bundle_destination(component: str, content: bytes) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        source = root / "input.txt"
+        source.write_bytes(b"native\n" + content.hex().encode())
+        store = root / "store"
+        occupied: Path | None = None
+        original: os.stat_result | None = None
+
+        def create_destination(stage: Path, destination: Path) -> None:
+            nonlocal occupied, original
+            if destination.is_relative_to(store / component) and occupied is None:
+                destination.mkdir()
+                occupied, original = destination, destination.stat()
+            rename_exclusive(stage, destination)
+
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            analysis = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+            patch.setattr(repository_module, "rename_exclusive", create_destination)
+            with pytest.raises(RuntimeFailure) as failed:
+                runtime.preserve_evidence(analysis["analysis_id"])
+            assert failed.value.code == "REPOSITORY_CORRUPTION"
+            assert occupied is not None and original is not None
+            assert os.path.samestat(occupied.stat(), original)
+            assert not list(occupied.iterdir())
+            occupied.rmdir()
+            receipt = runtime.preserve_evidence(analysis["analysis_id"])
+            assert runtime.preserve_evidence(analysis["analysis_id"]) == receipt
+            manifest = runtime.read_evidence(receipt["evidence_id"])
+            assert (
+                manifest["body"]["artifacts"][0]["sha256"]
+                == hashlib.sha256(source.read_bytes()).hexdigest()
+            )
+        finally:
+            runtime.close()
 
 
 @pytest.mark.parametrize(
@@ -426,14 +469,13 @@ def test_interrupted_evidence_publication_never_exposes_partial_manifest(
     artifact.write_text('[{"value":1}]')
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-    original = os.rename
 
     def interrupt_evidence(stage: Path, destination: Path) -> None:
-        if "evidence" in Path(os.fsdecode(destination)).parts:
+        if "evidence" in destination.parts:
             raise OSError(errno.EIO, "injected evidence publication interruption")
-        original(stage, destination)
+        rename_exclusive(stage, destination)
 
-    monkeypatch.setattr(os, "rename", interrupt_evidence)
+    monkeypatch.setattr(repository_module, "rename_exclusive", interrupt_evidence)
     try:
         with pytest.raises(RuntimeFailure) as failure:
             runtime.preserve_evidence(result["analysis_id"])
@@ -861,6 +903,40 @@ AnalysisRuntime(evidence_directory=root).repository.cleanup_abandoned_staging()
         assert set(staging.iterdir()) == existing
     finally:
         runtime.close()
+
+
+@settings(max_examples=6, deadline=None)
+@given(claim_id=st.uuids(), native=st.binary(max_size=32))
+def test_cleanup_preserves_an_occupied_claim(claim_id: UUID, native: bytes) -> None:
+    with TemporaryDirectory() as folder, pytest.MonkeyPatch.context() as patch:
+        runtime = AnalysisRuntime(evidence_directory=Path(folder) / "store")
+        try:
+            runtime.repository.initialize()
+            staging = runtime.repository.root / ".staging"
+            owner = staging / "2147483647-abandoned"
+            owner.mkdir()
+            (owner / "payload").write_bytes(native)
+            claimed = staging / f"{runtime.session_id}-cleanup-{claim_id.hex}"
+            claimed.mkdir()
+            identity = claimed.stat()
+            pid_exists = psutil.pid_exists
+            patch.setattr(repository_module, "uuid4", lambda: claim_id)
+            patch.setattr(
+                psutil,
+                "pid_exists",
+                lambda pid: pid != 2147483647 and pid_exists(pid),
+            )
+
+            runtime.repository.cleanup_abandoned_staging()
+
+            assert os.path.samestat(identity, claimed.stat())
+            assert not list(claimed.iterdir())
+            assert (owner / "payload").read_bytes() == native
+            claimed.rmdir()
+            runtime.repository.cleanup_abandoned_staging()
+            assert not owner.exists()
+        finally:
+            runtime.close()
 
 
 @pytest.mark.parametrize("owner", ["999999999999999999999-owner", "²-owner"])
