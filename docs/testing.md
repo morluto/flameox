@@ -83,6 +83,12 @@ the failure code, unit, and measurement availability agree with a retained limit
 Generated workload and oracle output overruns preserve the actual console receipts, then
 exercise the evidence validator with contradictory metadata.
 
+The [profiler cleanup model](../tests/proofs/profiler_cleanup.smt2) checks exception
+precedence across a phase range and its enclosing profiler. Generated CPU schedules
+exercise phase cleanup, trace export, and combined failures with a real PyTorch
+workload. They verify exception identity, phase observations, partial trace retention,
+and expiration of the session handle.
+
 The [rescue parent model](../tests/proofs/rescue_parent.smt2) checks that
 following a directory alias and then traversing real parents reaches the
 selected physical parent. Lexical folding has counterexamples for valid aliases
@@ -137,6 +143,11 @@ and at the one-byte EOF probe. The model assumes each descriptor read returns at
 requested count. Filesystem tests exercise size changes between the descriptor check and the first
 read, and verify that later writes leave the consumer's byte snapshot unchanged. The snapshot
 accounting checks that all retained bytes fit the admitted bundle total.
+
+The [NVBench device model](../tests/proofs/nvbench_device_identity.smt2) checks that
+distinct inventory ordinals make selected device lookup independent of listing order.
+It finds a counterexample for matching states on ordinal alone. Generated comparisons use
+native reports with reordered inventories, different device models, and different SM metadata.
 
 The [native decoder model](../tests/proofs/native_decoder_invocation.smt2) finds two
 counterexamples to byte-only identity and checks that an admitted invocation fixes both the
