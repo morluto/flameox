@@ -223,7 +223,9 @@ validated, atomic evidence publication without changing the active configured re
 session can also rescue an already-preserved bundle whose store metadata becomes unusable: its
 recorded evidence ID pins the independently verified manifest, derived data, and native artifacts.
 An existing rescue destination is verified against the session’s recorded evidence ID, even if
-the original store is offline. Publishing a new destination releases directory copies acquired
+the original store is offline. The session records the identity and continuation after renaming
+the rescue directory. If the parent-directory sync fails, retry verifies that publication and
+retries the sync using the recorded identity, even after the analysis expires. Publishing a new destination releases directory copies acquired
 for the rescue on success and failure. Live analyses keep their scratch inputs. Switching
 stores does not recover evidence that was not preserved or rescued. Do not delete existing data or
 synthesize replacement metadata.
