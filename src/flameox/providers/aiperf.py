@@ -59,6 +59,7 @@ class AIPerfProvider:
                 ),
                 max_rows=max_rows,
                 max_line_bytes=1024 * 1024,
+                max_projection_bytes=maximum_output_bytes,
             ),
             timeout_seconds=timeout_seconds,
             maximum_rss_bytes=maximum_rss_bytes,
