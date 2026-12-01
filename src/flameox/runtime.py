@@ -12,7 +12,7 @@ import tempfile
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager, closing, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
@@ -21,16 +21,15 @@ from enum import Enum, auto
 from functools import partial
 from io import BytesIO
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import anyio
 import ijson
 from packaging.specifiers import SpecifierSet
-from packaging.version import InvalidVersion, Version
+from packaging.version import Version
 
 from flameox import __version__
 from flameox.adapters.artifact_preview import iter_preview_rows
-from flameox.adapters.text_preview import iter_text_fragments
 from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
 from flameox.capture_outcome import (
@@ -58,8 +57,8 @@ from flameox.execution import (
     SubprocessBroker,
 )
 from flameox.experiments import experiment_blocks
-from flameox.filesystem import open_binary, resolve_directory
-from flameox.pagination import analysis_continuation, analysis_offset
+from flameox.filesystem import open_binary, owned_binary_stream, resolve_directory
+from flameox.pagination import analysis_continuation, analysis_position
 from flameox.paths import default_data_directory
 from flameox.process_models import ProcessResult, process_exit_code
 from flameox.providers.aiperf import AIPerfProvider
@@ -83,7 +82,8 @@ from flameox.providers.cpu import CpuProfileProvider
 from flameox.providers.inference_exports import InferenceExportProvider
 from flameox.providers.kernel_evidence import KernelEvidenceProvider
 from flameox.providers.memray import MemrayProvider
-from flameox.providers.nsight_compute import NsightComputeProvider
+from flameox.providers.native_conversion import BoundNativeDecoder, ConversionKey
+from flameox.providers.nsight_compute import NsightComputeProvider, NsightComputeReader
 from flameox.providers.nsight_systems import NsightSystemsParquetProvider
 from flameox.providers.nvbench import NvbenchProvider
 from flameox.providers.otlp import OtlpProvider
@@ -125,14 +125,17 @@ from flameox.runtime_contracts import (
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.scratch_usage import ScratchCommitment, ScratchReservation, scratch_commitment
 from flameox.source_files import (
+    DirectoryReadFailure,
     NativeMember,
     NativeSource,
     copy_verified_file,
+    copy_verified_source,
     hash_path_members,
     sha256_file,
     verify_source_identity,
 )
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
+from flameox.workers.perfetto_contract import PerfettoReader
 
 MAX_SESSION_ANALYSES = 64
 MAX_SESSION_PROJECTIONS = 16
@@ -146,6 +149,12 @@ _EXPIRED_ANALYSIS_REMEDIATION = (
     "analysis or capture from its source artifacts. The analysis_id alone cannot recover "
     "expired session data.",
 )
+
+
+def _projection_bytes(analysis: ProviderAnalysis) -> bytes:
+    return canonical_bytes(
+        {field.name: getattr(analysis, field.name) for field in fields(analysis)}
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,6 +171,7 @@ class CachedAnalysis:
     replay_sources: list[dict[str, Any]]
     analysis_source_indices: list[int] | None = None
     preserved: dict[str, Any] | None = None
+    capture_reader: NsightComputeReader | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +186,7 @@ class BoundCapture:
     collector_binding: ResolvedExecutable
     workload_binding: ResolvedExecutable
     oracle_binding: ResolvedExecutable | None
+    ncu_reader: NsightComputeReader | None
 
     def provenance(self, cwd: Path) -> dict[str, Any]:
         return {
@@ -203,6 +214,16 @@ class AdmittedCapture:
 @dataclass(frozen=True, slots=True)
 class _CaptureSettled:
     """The root stays pinned while finalization reads its captured artifacts."""
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedConversion:
+    path: Path
+    output: NativeSource
+
+
+type _ScratchKey = tuple[str, str] | ConversionKey
+type _ScratchArtifact = NativeSource | _CachedConversion
 
 
 class _SessionState(Enum):
@@ -264,7 +285,7 @@ class AnalysisRuntime:
         self.analyses: OrderedDict[str, CachedAnalysis] = OrderedDict()
         self.projections: OrderedDict[str, tuple[ProviderAnalysis, int]] = OrderedDict()
         self.rescues: OrderedDict[tuple[str, str], RescueReceipt] = OrderedDict()
-        self.scratch_artifacts: OrderedDict[tuple[str, str], Path] = OrderedDict()
+        self.scratch_artifacts: OrderedDict[_ScratchKey, _ScratchArtifact] = OrderedDict()
         self._protected_sources: set[Path] = set()
         self._active_capture_scratch: dict[Path, ScratchReservation | _CaptureSettled] = {}
         self._request_lock = anyio.Lock()
@@ -351,9 +372,7 @@ class AnalysisRuntime:
     def _cache_projection(self, key: str, analysis: ProviderAnalysis) -> None:
         projections = self.projections
         copied = deepcopy(analysis)
-        size = len(
-            canonical_bytes({field.name: getattr(copied, field.name) for field in fields(copied)})
-        )
+        size = len(_projection_bytes(copied))
         if size > MAX_SESSION_PROJECTION_BYTES:
             return
         projections[key] = (copied, size)
@@ -405,8 +424,8 @@ class AnalysisRuntime:
                 for path in self._protected_sources | self._active_capture_scratch.keys()
             ):
                 shutil.rmtree(root, ignore_errors=True)
-                for key, path in list(self.scratch_artifacts.items()):
-                    if path.is_relative_to(root):
+                for key, entry in list(self.scratch_artifacts.items()):
+                    if entry.path.is_relative_to(root):
                         del self.scratch_artifacts[key]
 
     def _analysis_retains_scratch(self, root: Path) -> bool:
@@ -419,13 +438,13 @@ class AnalysisRuntime:
 
     @staticmethod
     def _remove_scratch_artifact(path: Path) -> None:
-        if path.is_dir():
+        if path.is_dir() and not path.is_symlink():
             shutil.rmtree(path, ignore_errors=True)
         else:
             path.unlink(missing_ok=True)
 
-    def _cache_scratch_artifact(self, key: tuple[str, str], path: Path) -> None:
-        self.scratch_artifacts[key] = path
+    def _retain_conversion(self, key: ConversionKey, path: Path, output: NativeSource) -> None:
+        self.scratch_artifacts[key] = _CachedConversion(path, output)
         self.scratch_artifacts.move_to_end(key)
         try:
             self._prune_scratch(protected_root=path)
@@ -467,8 +486,8 @@ class AnalysisRuntime:
             removable = next(
                 (
                     key
-                    for key, path in self.scratch_artifacts.items()
-                    if not any(self._scratch_paths_overlap(path, root) for root in protected)
+                    for key, entry in self.scratch_artifacts.items()
+                    if not any(self._scratch_paths_overlap(entry.path, root) for root in protected)
                 ),
                 None,
             )
@@ -476,7 +495,7 @@ class AnalysisRuntime:
                 raise RuntimeFailure(
                     "LIMIT_EXCEEDED", "Request exceeded the session scratch ceiling"
                 )
-            self._remove_scratch_artifact(self.scratch_artifacts.pop(removable))
+            self._remove_scratch_artifact(self.scratch_artifacts.pop(removable).path)
             usage = self._scratch_commitment()
 
     def analyze(
@@ -497,7 +516,7 @@ class AnalysisRuntime:
     def _analysis_scope(self) -> Iterator[None]:
         self._require_active_session()
         protected = self._protected_sources.copy()
-        retained_artifacts = set(self.scratch_artifacts)
+        retained_artifacts = dict(self.scratch_artifacts)
         try:
             yield
         except BaseException:
@@ -506,11 +525,10 @@ class AnalysisRuntime:
         finally:
             self._protected_sources = protected
 
-    def _discard_unretained_scratch(self, previous: set[tuple[str, str]]) -> None:
-        for key in self.scratch_artifacts.keys() - previous:
-            path = self.scratch_artifacts[key]
-            if not self._analysis_retains_scratch(path):
-                self._remove_scratch_artifact(self.scratch_artifacts.pop(key))
+    def _discard_unretained_scratch(self, previous: Mapping[_ScratchKey, _ScratchArtifact]) -> None:
+        for key, entry in tuple(self.scratch_artifacts.items()):
+            if previous.get(key) != entry and not self._analysis_retains_scratch(entry.path):
+                self._remove_scratch_artifact(self.scratch_artifacts.pop(key).path)
 
     def _analyze(  # noqa: C901 - validation and bounded projection remain one transaction
         self,
@@ -521,6 +539,7 @@ class AnalysisRuntime:
         limits: RequestLimits | None = None,
         continuation: str | None = None,
         capture_request: dict[str, Any] | None = None,
+        capture_reader: NsightComputeReader | None = None,
     ) -> dict[str, Any]:
         spec = OPERATION_BY_NAME.get(operation)
         if spec is None:
@@ -594,7 +613,37 @@ class AnalysisRuntime:
             validated = validated.model_copy(update={"source_root": str(resolved[0].path.parent)})
         if isinstance(validated, CpuHotspotArguments):
             validated.validate_formats(item.format for item in resolved)
+        native_decoder = self._bind_native_decoder(operation, resolved)
+        perfetto_reader = self._bind_perfetto_reader(operation, resolved)
         implementation = self._projection_runtime_identity(operation, resolved)
+        if native_decoder is not None:
+            implementation[native_decoder.decoder] = native_decoder.projection_identity
+        if perfetto_reader is not None:
+            implementation["perfetto"] = perfetto_reader.projection_identity
+        nsight_reader = None
+        if (
+            len(resolved) == 1
+            and resolved[0].format == "nsight-compute"
+            and operation
+            in {
+                "inspect_gpu_kernel_metrics",
+                "compare_kernel_validation",
+            }
+        ):
+            if capture_reader is None and continuation is not None:
+                capture_reader = next(
+                    (
+                        item.capture_reader
+                        for item in reversed(self.analyses.values())
+                        if item.capture_reader is not None
+                        and item.result.get("continuation") == continuation
+                    ),
+                    None,
+                )
+            if capture_reader is not None:
+                capture_reader = self._revalidate_nsight_reader(capture_reader)
+            nsight_reader = capture_reader or self._bind_nsight_reader()
+            implementation["nsight-compute"] = nsight_reader.identity
         identity: dict[str, Any] = {
             "operation": operation,
             "inputs": [
@@ -615,12 +664,24 @@ class AnalysisRuntime:
         projection_key = hashlib.sha256(canonical_bytes(identity)).hexdigest()
 
         def project() -> ProviderAnalysis | None:
+            if nsight_reader is not None:
+                return self._provider_projection(
+                    projection_key,
+                    lambda: self._nsight_compute_projection(
+                        resolved[0], nsight_reader, selected_limits
+                    ),
+                )
             return self._provider_projection(
                 projection_key,
-                operation=operation,
-                sources=resolved,
-                arguments=validated.model_dump(mode="python"),
-                limits=selected_limits,
+                lambda: self._provider_analysis(
+                    operation,
+                    resolved,
+                    validated.model_dump(mode="python"),
+                    max_rows=MAX_ROWS + 1,
+                    limits=selected_limits,
+                    native_decoder=native_decoder,
+                    perfetto_reader=perfetto_reader,
+                ),
             )
 
         # SARIF resolves source paths against the live workspace. The same native
@@ -633,7 +694,10 @@ class AnalysisRuntime:
                 "projection_implementation": {**implementation, "candidate_population": population},
             }
         default_offset = validated.offset if isinstance(validated, PreviewArguments) else 0
-        offset = analysis_offset(continuation, identity, default_offset)
+        position = analysis_position(
+            continuation, identity, default_offset, bind_projection=native_decoder is not None
+        )
+        offset = position.offset
         analysis_request = {**identity, "offset": offset}
         replay_sources = [
             requested.model_dump(mode="json", exclude_none=True)
@@ -648,9 +712,11 @@ class AnalysisRuntime:
             }
             for requested, item in zip(sources, resolved, strict=True)
         ]
+        analysis_key: list[object] = [analysis_request, replay_sources, capture_request]
+        if position.projection_digest is not None:
+            analysis_key.append(position.projection_digest)
         analysis_id = hashlib.sha256(
-            self.session_id.encode()
-            + canonical_bytes([analysis_request, replay_sources, capture_request])
+            self.session_id.encode() + canonical_bytes(analysis_key)
         ).hexdigest()
         if cached := self.analyses.get(analysis_id):
             self.analyses.move_to_end(analysis_id)
@@ -662,6 +728,7 @@ class AnalysisRuntime:
                 "UNSUPPORTED_FORMAT",
                 f"No typed {operation} provider accepts the supplied inputs",
             )
+        projection_digest = None
         if provider_analysis is None:
             try:
                 rows, observed, complete = self._read_rows(
@@ -707,14 +774,17 @@ class AnalysisRuntime:
             provider_rows = provider_analysis.blocks[-1]["rows"]
             if not isinstance(provider_rows, list):
                 raise RuntimeFailure("DECODE_FAILURE", "Provider table block is invalid")
-            if continuation is not None and offset >= len(provider_rows):
-                raise RuntimeFailure(
-                    "INVALID_INPUT", "Continuation offset is beyond the available evidence"
-                )
             rows = provider_rows[offset : offset + selected_limits.max_rows]
             observed = provider_analysis.rows_observed
             next_offset = offset + len(rows)
             continuation_available = next_offset < len(provider_rows)
+            if native_decoder is not None and (continuation_available or continuation is not None):
+                projection_digest = hashlib.sha256(_projection_bytes(provider_analysis)).hexdigest()
+                position.verify_projection(projection_digest)
+            if continuation is not None and offset >= len(provider_rows):
+                raise RuntimeFailure(
+                    "INVALID_INPUT", "Continuation offset is beyond the available evidence"
+                )
             if continuation_available:
                 truncation_reason = "row_limit"
             elif not provider_analysis.complete:
@@ -746,7 +816,9 @@ class AnalysisRuntime:
             "continuation": None,
         }
         if continuation_available:
-            result["continuation"] = analysis_continuation(identity, offset + len(rows))
+            result["continuation"] = analysis_continuation(
+                identity, offset + len(rows), projection_digest=projection_digest
+            )
         if truncation_reason is not None:
             result["truncation"] = {
                 "reason": truncation_reason,
@@ -784,33 +856,44 @@ class AnalysisRuntime:
                 body,
                 replay_sources=replay_sources,
                 analysis_source_indices=list(range(len(resolved))),
+                capture_reader=capture_reader,
             ),
         )
         return self._copy_result(validated_result)
 
+    def _nsight_compute_projection(
+        self, source: NativeSource, reader: NsightComputeReader, limits: RequestLimits
+    ) -> ProviderAnalysis:
+        worker_bytes, worker_files = self.nsight_compute.worker_scratch_budget(
+            limits.max_output_bytes
+        )
+        self._prune_scratch(
+            reserved_bytes=source.size_bytes + worker_bytes, reserved_files=1 + worker_files
+        )
+        try:
+            return self.nsight_compute.analyze(
+                source,
+                reader=reader,
+                max_rows=MAX_ROWS + 1,
+                timeout_seconds=limits.timeout_seconds,
+                maximum_rss_bytes=limits.max_memory_bytes,
+                maximum_output_bytes=limits.max_output_bytes,
+            )
+        except OSError as error:
+            raise RuntimeFailure(
+                "IO_FAILURE", "Could not stage or read the admitted Nsight Compute report."
+            ) from error
+
     def _provider_projection(
         self,
         projection_key: str,
-        *,
-        operation: str,
-        sources: list[NativeSource],
-        arguments: Mapping[str, Any],
-        limits: RequestLimits,
+        decode: Callable[[], ProviderAnalysis | None],
     ) -> ProviderAnalysis | None:
         cached = self._cached_projection(projection_key)
         if cached is not None:
             return cached
         try:
-            projected = canonical_provider_projection(
-                self._provider_analysis(
-                    operation,
-                    sources,
-                    arguments,
-                    # Every page slices the same bounded provider population.
-                    max_rows=MAX_ROWS + 1,
-                    limits=limits,
-                )
-            )
+            return canonical_provider_projection(decode())
         except ProviderFailure as error:
             raise RuntimeFailure(
                 error.code,
@@ -819,7 +902,65 @@ class AnalysisRuntime:
                 details=error.details,
                 remediation=error.remediation,
             ) from error
-        return projected
+        except DomainError as error:
+            raise RuntimeFailure(
+                error.code.value,
+                error.message,
+                retryable=error.retryable,
+                remediation=error.remediation,
+            ) from error
+
+    def _bind_nsight_reader(self, executable: Path | None = None) -> NsightComputeReader:
+        try:
+            return self.nsight_compute.bind_reader(executable)
+        except ProviderFailure as error:
+            raise RuntimeFailure(
+                error.code, error.message, details=error.details, remediation=error.remediation
+            ) from error
+
+    def _revalidate_nsight_reader(self, reader: NsightComputeReader) -> NsightComputeReader:
+        try:
+            return self.nsight_compute.revalidate_reader(reader)
+        except ProviderFailure as error:
+            raise RuntimeFailure(
+                error.code, error.message, details=error.details, remediation=error.remediation
+            ) from error
+
+    def _bind_native_decoder(
+        self, operation: str, sources: Sequence[NativeSource]
+    ) -> BoundNativeDecoder | None:
+        if len(sources) != 1:
+            return None
+        source = sources[0]
+        decoder: TraceExport | Literal["perf"] | None
+        if source.format == "perf-data" and operation == "rank_cpu_hotspots":
+            decoder = "perf"
+        else:
+            decoder = TraceExport.for_projection(source.format, operation)
+        if decoder is None:
+            return None
+        cwd = source.path.parent
+        search_path = os.environ.get("PATH")
+        executable = self._require_host_tool(
+            decoder, cwd=cwd, environment={} if search_path is None else {"PATH": search_path}
+        )
+        return BoundNativeDecoder(decoder, executable, source, search_path)
+
+    def _bind_perfetto_reader(
+        self, operation: str, sources: Sequence[NativeSource]
+    ) -> PerfettoReader | None:
+        if len(sources) != 1 or not self.perfetto.supports(operation, sources[0].format):
+            return None
+        try:
+            return self.perfetto.bind_reader()
+        except ProviderFailure as error:
+            raise RuntimeFailure(
+                error.code, error.message, details=error.details, remediation=error.remediation
+            ) from error
+        except (OSError, RuntimeError, DomainError) as error:
+            raise RuntimeFailure(
+                "UNAVAILABLE_CAPABILITY", "Could not identify the selected external trace reader"
+            ) from error
 
     def _projection_runtime_identity(
         self, operation: str, sources: Sequence[NativeSource]
@@ -837,50 +978,6 @@ class AnalysisRuntime:
             source.format in {"nsys-parquet", "nsys-rep"} for source in sources
         ):
             identity["nsys_table_order"] = "filename-v1"
-        required_tools: list[tuple[str, NativeSource]] = []
-        for source in sources:
-            if source.format == "perf-data" and operation in {
-                "rank_cpu_hotspots",
-                "inspect_cpu_callers",
-            }:
-                required_tools.append(("perf", source))
-            elif exporter := TraceExport.for_projection(source.format, operation):
-                required_tools.append((exporter.value, source))
-        for executable, source in required_tools:
-            binding = self._require_host_tool(
-                executable,
-                cwd=source.path.parent,
-                environment=dict(os.environ),
-            )
-            identity[executable] = binding.identity.sha256
-        try:
-            if any(
-                source.format in {"perfetto", "chrome-trace", "pytorch", "rocprof-pftrace"}
-                for source in sources
-            ) and operation in {
-                "summarize_trace",
-                "inspect_trace_call_graph",
-                "summarize_pytorch_trace",
-                "inspect_trace_window",
-            }:
-                identity["perfetto"] = self.perfetto.projection_identity()
-            if any(source.format == "nsight-compute" for source in sources) and operation in {
-                "inspect_gpu_kernel_metrics",
-                "compare_kernel_validation",
-            }:
-                identity["nsight-compute"] = self.nsight_compute.projection_identity()
-        except ProviderFailure as error:
-            raise RuntimeFailure(
-                error.code,
-                error.message,
-                retryable=error.retryable,
-                details=error.details,
-                remediation=error.remediation,
-            ) from error
-        except (OSError, RuntimeError, DomainError) as error:
-            raise RuntimeFailure(
-                "UNAVAILABLE_CAPABILITY", "Could not identify the selected external trace reader"
-            ) from error
         return identity
 
     async def capture_and_analyze(
@@ -990,19 +1087,11 @@ class AnalysisRuntime:
                         environment={**os.environ, **invocation.environment},
                         provider_id=target.provider_id,
                     )
-                    if (
-                        target.provider_id == "nsight-compute"
-                        and self.nsight_compute.resolve_interface(collector_binding.invocation_path)
-                        is None
-                    ):
-                        raise RuntimeFailure(
-                            "UNAVAILABLE_CAPABILITY",
-                            "The official Nsight Compute ncu_report.py interface is missing.",
-                            details={
-                                "provider_id": target.provider_id,
-                            },
-                            remediation=(SYSTEM_PROVIDER_GUIDANCE[target.provider_id],),
-                        )
+                    ncu_reader = (
+                        self._bind_nsight_reader(collector_binding.invocation_path)
+                        if target.provider_id == "nsight-compute"
+                        else None
+                    )
                     self.dependencies.verify_capture_binding(target.provider_id, collector_binding)
                     oracle_binding = None
                     if experiment is not None and experiment.semantic_oracle is not None:
@@ -1023,6 +1112,7 @@ class AnalysisRuntime:
                             collector_binding,
                             workload_binding,
                             oracle_binding,
+                            ncu_reader,
                         )
                     )
                 receipts = [
@@ -1308,6 +1398,9 @@ class AnalysisRuntime:
                             limits=selected_limits,
                             capture_request=self._capture_request_body(
                                 target, mode, experiment, executions
+                            ),
+                            capture_reader=(
+                                admitted.executions[0].ncu_reader if admitted.executions else None
                             ),
                         )
                 except RuntimeFailure as error:
@@ -1703,15 +1796,15 @@ class AnalysisRuntime:
                 )
             )
             version = probe.stdout.decode("utf-8", errors="replace").strip()
-            available = (
-                process_exit_code(probe.process.termination) == 0
-                and bool(version)
-                and Version(version) in SpecifierSet(supported_versions)
-            )
-        except (DomainError, InvalidVersion, OSError, UnicodeError):
-            available = False
-        if available:
-            return
+        except (DomainError, OSError, UnicodeError):
+            pass
+        else:
+            if process_exit_code(probe.process.termination) == 0 and version:
+                try:
+                    if Version(version) in SpecifierSet(supported_versions):
+                        return
+                except ValueError:
+                    pass
         raise RuntimeFailure(
             "UNAVAILABLE_CAPABILITY",
             (
@@ -1922,7 +2015,7 @@ class AnalysisRuntime:
         cached = self.analyses.get(analysis_id)
         alternate = EvidenceRepository(selected, f"{self.session_id}-rescue")
         protected = self._protected_sources.copy()
-        retained_artifacts = set(self.scratch_artifacts)
+        retained_artifacts = dict(self.scratch_artifacts)
         try:
             exists = os.path.lexists(selected)
             if previous_id is not None and exists:
@@ -2319,7 +2412,6 @@ class AnalysisRuntime:
                         source.format or self._sniff(path),
                         source.producer,
                         "input" if len(sources) == 1 else f"input-{source_index + 1:04d}",
-                        directory_file_count=None if members is None else len(members),
                         directory_members=members,
                     )
                 )
@@ -2417,18 +2509,18 @@ class AnalysisRuntime:
             raise RuntimeFailure(
                 "IO_FAILURE", "Could not materialize the preserved directory in session scratch."
             ) from error
-        self.scratch_artifacts[key] = destination
-        self.scratch_artifacts.move_to_end(key)
-        return NativeSource(
+        materialized = NativeSource(
             destination,
             source.sha256,
             source.size_bytes,
             source.format,
             source.producer,
             source.role,
-            directory_file_count=len(members),
             directory_members=members,
         )
+        self.scratch_artifacts[key] = materialized
+        self.scratch_artifacts.move_to_end(key)
+        return materialized
 
     def _stage_evidence_bundle(
         self, selection: EvidenceSelection, destination: Path
@@ -2480,6 +2572,40 @@ class AnalysisRuntime:
             return members
         return None
 
+    @contextmanager
+    def _preview_rows(
+        self, source: NativeSource, *, text_fragment_chars: int | None
+    ) -> Iterator[Iterator[dict[str, Any]]]:
+        if source.directory_members is not None:
+            yield (
+                {"path": member.relative_path, "size_bytes": member.size_bytes}
+                for member in source.directory_members
+            )
+        elif source.path.is_dir():
+            raise RuntimeFailure(
+                "MISSING_OR_CHANGED_INPUT", f"Input changed before preview: {source.path}"
+            )
+        elif source.format == "parquet":
+            from flameox.adapters.parquet import open_parquet
+
+            # The Arrow reader seeks, so give it a verified private snapshot.
+            self._prune_scratch(reserved_bytes=source.size_bytes, reserved_files=1)
+            with tempfile.TemporaryDirectory(prefix="parquet-preview-", dir=self.scratch) as job:
+                snapshot = Path(job) / "input.parquet"
+                copy_verified_file(source, snapshot)
+                with open_parquet(snapshot, batch_size=256) as parquet:
+                    yield parquet.rows
+        else:
+            with (
+                source.open_verified() as stream,
+                closing(
+                    iter_preview_rows(
+                        stream, source.format, text_fragment_chars=text_fragment_chars
+                    )
+                ) as rows,
+            ):
+                yield rows
+
     def _read_rows(
         self,
         sources: list[NativeSource],
@@ -2491,20 +2617,16 @@ class AnalysisRuntime:
         rows: list[dict[str, Any]] = []
         observed = 0
         for source in sources:
-            source_rows = (
-                iter_text_fragments(source.path, text_fragment_chars)
-                if text_fragment_chars is not None
-                else iter_preview_rows(source)
-            )
-            for row in source_rows:
-                if observed >= offset and len(rows) < limit:
-                    normalized = canonical_result_value(row)
-                    if "input_sha256" in normalized:
-                        normalized = {"value": normalized}
-                    rows.append({**normalized, "input_sha256": source.sha256})
-                observed += 1
-                if observed >= offset + limit + 1:
-                    return rows, observed, False
+            with self._preview_rows(source, text_fragment_chars=text_fragment_chars) as source_rows:
+                for row in source_rows:
+                    if observed >= offset and len(rows) < limit:
+                        normalized = canonical_result_value(row)
+                        if "input_sha256" in normalized:
+                            normalized = {"value": normalized}
+                        rows.append({**normalized, "input_sha256": source.sha256})
+                    observed += 1
+                    if observed >= offset + limit + 1:
+                        return rows, observed, False
         return rows, observed, True
 
     def _provider_analysis(
@@ -2515,9 +2637,15 @@ class AnalysisRuntime:
         *,
         max_rows: int,
         limits: RequestLimits,
+        native_decoder: BoundNativeDecoder | None,
+        perfetto_reader: PerfettoReader | None,
     ) -> ProviderAnalysis | None:
         try:
-            if cpu_profile := self._cpu_profile(operation, sources, arguments, limits, max_rows):
+            if native_conversion := self._native_conversion_analysis(
+                operation, sources, max_rows=max_rows, limits=limits, native_decoder=native_decoder
+            ):
+                return native_conversion
+            if cpu_profile := self._cpu_profile(operation, sources, arguments, max_rows):
                 return cpu_profile
             if kernel_evidence := self.kernel_evidence.analyze(
                 operation,
@@ -2629,17 +2757,8 @@ class AnalysisRuntime:
                 and sources[0].format == "nsight-compute"
                 and operation in {"inspect_gpu_kernel_metrics", "compare_kernel_validation"}
             ):
-                return self.nsight_compute.analyze(
-                    sources[0].path,
-                    max_rows=max_rows,
-                    timeout_seconds=limits.timeout_seconds,
-                    maximum_rss_bytes=limits.max_memory_bytes,
-                    maximum_output_bytes=limits.max_output_bytes,
-                )
-            if platform_trace := self._platform_trace_analysis(
-                operation, sources, max_rows=max_rows, limits=limits
-            ):
-                return platform_trace
+                reader = self._bind_nsight_reader()
+                return self._nsight_compute_projection(sources[0], reader, limits)
             if structured := self.structured_workers.analyze(
                 operation,
                 sources,
@@ -2650,23 +2769,13 @@ class AnalysisRuntime:
                 maximum_output_bytes=limits.max_output_bytes,
             ):
                 return structured
-            if (
-                len(sources) != 1
-                or operation
-                not in {
-                    "summarize_trace",
-                    "inspect_trace_call_graph",
-                    "summarize_pytorch_trace",
-                    "inspect_trace_window",
-                }
-                or sources[0].format
-                not in {"perfetto", "chrome-trace", "pytorch", "rocprof-pftrace"}
-            ):
+            if perfetto_reader is None:
                 return None
             return self.perfetto.analyze(
                 operation,
                 sources[0],
                 arguments,
+                reader=perfetto_reader,
                 max_rows=max_rows,
                 timeout_seconds=limits.timeout_seconds,
                 maximum_rss_bytes=limits.max_memory_bytes,
@@ -2683,7 +2792,12 @@ class AnalysisRuntime:
                 else "EXECUTION_FAILURE"
                 if isinstance(error, ProcessExecutionError)
                 else error.code.value
-                if error.code in {ErrorCode.LIMIT_EXCEEDED, ErrorCode.MISSING_OR_CHANGED_INPUT}
+                if error.code
+                in {
+                    ErrorCode.LIMIT_EXCEEDED,
+                    ErrorCode.MISSING_OR_CHANGED_INPUT,
+                    ErrorCode.IO_FAILURE,
+                }
                 else "DECODE_FAILURE"
             )
             raise RuntimeFailure(
@@ -2706,7 +2820,13 @@ class AnalysisRuntime:
         limits: RequestLimits,
     ) -> ProviderAnalysis | None:
         if operation == "summarize_coverage" and source.format == "coverage":
-            self._prune_scratch(reserved_bytes=source.size_bytes, reserved_files=1)
+            worker_bytes, worker_files = self.source_evidence.coverage_scratch_budget(
+                limits.max_output_bytes
+            )
+            self._prune_scratch(
+                reserved_bytes=source.size_bytes + worker_bytes,
+                reserved_files=1 + worker_files,
+            )
             return self.source_evidence.coverage(
                 source,
                 max_rows=max_rows,
@@ -2715,113 +2835,209 @@ class AnalysisRuntime:
                 maximum_output_bytes=limits.max_output_bytes,
             )
         if operation == "inspect_performance_candidates" and source.format == "sarif":
-            return self.source_evidence.sarif(source.path, arguments, max_rows=max_rows)
+            return self.source_evidence.sarif(source, arguments, max_rows=max_rows)
         if source.format in {"pytest", "observations"} and operation in {
             "summarize_failures",
             "inspect_pytest_fixtures",
             "summarize_coverage",
             "inspect_performance_candidates",
         }:
-            return self.reliability.analyze(
-                operation, source.path, source.format, max_rows=max_rows
-            )
+            return self.reliability.analyze(operation, source, max_rows=max_rows)
         return None
 
-    def _platform_trace_analysis(
+    def _native_conversion_analysis(
         self,
         operation: str,
         sources: list[NativeSource],
         *,
         max_rows: int,
         limits: RequestLimits,
+        native_decoder: BoundNativeDecoder | None,
     ) -> ProviderAnalysis | None:
+        if native_decoder is not None:
+            if native_decoder.decoder == "perf":
+                return self._perf_data_hotspots(native_decoder, limits, max_rows=max_rows)
+            return self._export_trace(
+                native_decoder.decoder,
+                native_decoder,
+                limits,
+                operation=operation,
+                max_rows=max_rows,
+            )
         if len(sources) != 1:
             return None
         source = sources[0]
-        exporter = TraceExport.for_projection(source.format, operation)
-        if exporter is not None:
-            path, provider_version = self._export_trace(exporter, source, limits)
-            if exporter is TraceExport.XCTRACE_TOC:
-                return self.xctrace.analyze(
-                    path, max_rows=max_rows, provider_version=provider_version
-                )
-        elif source.format == "nsys-parquet" and operation in NSYS_OPERATIONS:
-            path, provider_version = source.path, "parquetdir-v1"
-        else:
-            return None
-        return self.nsight_systems.analyze(
-            path, operation=operation, max_rows=max_rows, provider_version=provider_version
-        )
+        if source.format == "nsys-parquet" and operation in NSYS_OPERATIONS:
+            with self._native_snapshot(source, "input.parquetdir") as staged:
+                return self.nsight_systems.analyze(staged, operation=operation, max_rows=max_rows)
+        return None
 
     def _cpu_profile(
         self,
         operation: str,
         sources: list[NativeSource],
         arguments: Mapping[str, Any],
-        limits: RequestLimits,
         max_rows: int,
     ) -> ProviderAnalysis | None:
         if len(sources) != 1 or operation not in {"rank_cpu_hotspots", "inspect_cpu_callers"}:
             return None
         source = sources[0]
-        if source.format == "perf-data" and operation == "rank_cpu_hotspots":
-            return self._perf_data_hotspots(source, limits, max_rows=max_rows)
-        return self.cpu_profiles.analyze(
-            operation, source.path, source.format, arguments, max_rows=max_rows
+        return self.cpu_profiles.analyze(operation, source, arguments, max_rows=max_rows)
+
+    def _ensure_native_source_unchanged(
+        self, source: NativeSource, path: Path | None = None
+    ) -> None:
+        staged = source.path if path is None else path
+        admitted_members = source.directory_members
+        input_files = 1 if admitted_members is None else len(admitted_members)
+        try:
+            digest, size, members = hash_path_members(
+                staged, max_bytes=source.size_bytes, max_files=input_files
+            )
+        except (DirectoryReadFailure, OSError) as error:
+            raise RuntimeFailure(
+                "IO_FAILURE", "Could not verify the private native input."
+            ) from error
+        except RuntimeFailure as error:
+            raise RuntimeFailure(
+                "DECODE_FAILURE", "Reader modified its private native input."
+            ) from error
+        unchanged = (
+            members is None and digest == source.sha256
+            if admitted_members is None
+            else members is not None and set(members) == set(admitted_members)
+        )
+        if not unchanged or size != source.size_bytes:
+            raise RuntimeFailure("DECODE_FAILURE", "Reader modified its private native input.")
+
+    @contextmanager
+    def _native_snapshot(
+        self, source: NativeSource, input_name: str, *, output_bytes: int = 0
+    ) -> Iterator[Path]:
+        admitted_members = source.directory_members
+        input_files = 1 if admitted_members is None else len(admitted_members)
+        self._prune_scratch(
+            protected_root=source.path,
+            reserved_bytes=source.size_bytes + output_bytes,
+            reserved_files=input_files + int(output_bytes > 0),
+        )
+        with ExitStack() as scope:
+            try:
+                if (
+                    shutil.disk_usage(self.scratch).free - source.size_bytes
+                    < MINIMUM_FREE_STORAGE_BYTES
+                ):
+                    raise RuntimeFailure(
+                        "LIMIT_EXCEEDED", "Insufficient space to stage a native input."
+                    )
+                directory = scope.enter_context(
+                    tempfile.TemporaryDirectory(prefix="native-input-", dir=self.scratch)
+                )
+                staged = Path(directory) / input_name
+                copy_verified_source(source, staged)
+            except OSError as error:
+                raise RuntimeFailure(
+                    "IO_FAILURE", "Could not stage the admitted native input."
+                ) from error
+            yield staged
+            self._ensure_native_source_unchanged(source, staged)
+
+    def _conversion_resource_policy(self, root: Path, limits: RequestLimits) -> ResourcePolicy:
+        file_budget = MAX_SESSION_SCRATCH_FILES - self._scratch_commitment().file_count
+        if file_budget < 1:
+            raise RuntimeFailure("LIMIT_EXCEEDED", "No scratch files are available for conversion.")
+        return ResourcePolicy(
+            filesystem_path=self.scratch,
+            staging_root=self.scratch,
+            writable_roots=(root,),
+            minimum_free_bytes=MINIMUM_FREE_STORAGE_BYTES,
+            maximum_rss_bytes=limits.max_memory_bytes,
+            maximum_writable_growth_bytes=limits.max_output_bytes,
+            max_observed_files=file_budget,
         )
 
-    @staticmethod
-    def _conversion_key(
-        source: NativeSource, decoder: str, limits: RequestLimits
-    ) -> tuple[str, str]:
-        # A warm session must enforce the same decoder budgets as a cold request.
-        return (
-            source.sha256,
-            f"{decoder}:{limits.timeout_seconds}:{limits.max_memory_bytes}:{limits.max_output_bytes}",
-        )
+    def _reuse_conversion(
+        self, key: ConversionKey, project: Callable[[Path], ProviderAnalysis]
+    ) -> ProviderAnalysis | None:
+        cached = self.scratch_artifacts.get(key)
+        if not isinstance(cached, _CachedConversion):
+            return None
+        with ExitStack() as snapshots:
+            try:
+                staged = snapshots.enter_context(self._native_snapshot(cached.output, "converted"))
+            except RuntimeFailure as error:
+                if error.code == "MISSING_OR_CHANGED_INPUT":
+                    self._remove_scratch_artifact(self.scratch_artifacts.pop(key).path)
+                    return None
+                if error.code != "LIMIT_EXCEEDED":
+                    raise
+                # A pinned cache entry and its copy can exceed the file ceiling.
+                # Confirm the owned output is still intact before reading it in place.
+                # Use the member-aware check: converted traces record directory_members
+                # without directory_file_count, which verify_source_identity treats as 1.
+                try:
+                    self._ensure_native_source_unchanged(cached.output)
+                except RuntimeFailure as verify_error:
+                    if verify_error.code == "IO_FAILURE":
+                        raise
+                    self._remove_scratch_artifact(self.scratch_artifacts.pop(key).path)
+                    return None
+                result = project(cached.output.path)
+                try:
+                    self._ensure_native_source_unchanged(cached.output)
+                except RuntimeFailure:
+                    self._remove_scratch_artifact(self.scratch_artifacts.pop(key).path)
+                    raise
+                self.scratch_artifacts.move_to_end(key)
+                return result
+            self.scratch_artifacts.move_to_end(key)
+            return project(staged)
 
     def _perf_data_hotspots(
-        self, source: NativeSource, limits: RequestLimits, *, max_rows: int
+        self,
+        decoder: BoundNativeDecoder,
+        limits: RequestLimits,
+        *,
+        max_rows: int,
     ) -> ProviderAnalysis:
-        binding = ExecutableResolver().require_host_tool(
-            "perf", cwd=source.path.parent, environment=dict(os.environ)
-        )
+        binding = decoder.executable
         provider_version = binding.identity.sha256
-        key = self._conversion_key(
-            source, f"perf-script:{PERF_SCRIPT_FIELDS}:{provider_version}", limits
-        )
-        cached = self.scratch_artifacts.get(key)
-        if cached is not None and cached.is_file():
-            self.scratch_artifacts.move_to_end(key)
-            with open_binary(cached) as stream:
+        key = decoder.conversion_key(limits)
+
+        def project(path: Path) -> ProviderAnalysis:
+            with open_binary(path) as stream:
                 return rank_script_output(stream, max_rows=max_rows, version=provider_version)
+
+        if reused := self._reuse_conversion(key, project):
+            return reused
+        cwd = decoder.working_directory
         conversion_root = self.scratch / "conversions"
         conversion_root.mkdir(exist_ok=True)
-        request = ExecutionRequest(
-            argv=(
-                str(binding.invocation_path),
-                "script",
-                "--fields",
-                PERF_SCRIPT_FIELDS,
-                "--input",
-                str(source.path),
-            ),
-            executable_binding=binding,
-            cwd=source.path.parent,
-            environment_allowlist=("PATH",),
-            allowed_working_roots=(source.path.parent,),
-            timeout_seconds=limits.timeout_seconds,
-            max_output_bytes=limits.max_output_bytes,
-            resource_policy=ResourcePolicy(
-                filesystem_path=self.scratch,
-                staging_root=self.scratch,
-                writable_roots=(conversion_root,),
-                minimum_free_bytes=MINIMUM_FREE_STORAGE_BYTES,
-                maximum_rss_bytes=limits.max_memory_bytes,
-                maximum_writable_growth_bytes=limits.max_output_bytes,
-            ),
-        )
-        outcome = self.broker.run_sync(request)
+        with (
+            self._native_snapshot(
+                decoder.source, "perf.data", output_bytes=limits.max_output_bytes
+            ) as staged,
+            tempfile.TemporaryDirectory(prefix="perf-", dir=conversion_root) as writable,
+        ):
+            request = ExecutionRequest(
+                argv=(
+                    str(binding.invocation_path),
+                    "script",
+                    "--fields",
+                    PERF_SCRIPT_FIELDS,
+                    "--input",
+                    str(staged),
+                ),
+                executable_binding=binding,
+                cwd=cwd,
+                environment_allowlist=(),
+                environment_overrides=decoder.environment,
+                allowed_working_roots=(cwd,),
+                timeout_seconds=limits.timeout_seconds,
+                max_output_bytes=limits.max_output_bytes,
+                resource_policy=self._conversion_resource_policy(Path(writable), limits),
+            )
+            outcome = self.broker.run_sync(request)
         exit_code = process_exit_code(outcome.process.termination)
         if exit_code != 0:
             retained_stderr = outcome.stderr[:4096]
@@ -2847,55 +3063,70 @@ class AnalysisRuntime:
         descriptor, name = tempfile.mkstemp(dir=conversion_root, prefix="perf-")
         output = Path(name)
         try:
-            with os.fdopen(descriptor, "wb") as saved:
+            with owned_binary_stream(descriptor, "wb") as saved:
                 saved.write(outcome.stdout)
-            self._cache_scratch_artifact(key, output)
+            converted = NativeSource(
+                output,
+                hashlib.sha256(outcome.stdout).hexdigest(),
+                len(outcome.stdout),
+                "perf-script",
+                "perf",
+                "converted",
+            )
+            self._retain_conversion(key, output, converted)
         except BaseException:
             output.unlink(missing_ok=True)
             raise
         return result
 
     def _export_trace(
-        self, exporter: TraceExport, source: NativeSource, limits: RequestLimits
-    ) -> tuple[Path, str]:
-        binding = ExecutableResolver().require_host_tool(
-            exporter.value, cwd=source.path.parent, environment=dict(os.environ)
-        )
+        self,
+        exporter: TraceExport,
+        decoder: BoundNativeDecoder,
+        limits: RequestLimits,
+        *,
+        operation: str,
+        max_rows: int,
+    ) -> ProviderAnalysis:
+        binding = decoder.executable
         version = binding.identity.sha256
-        key = self._conversion_key(source, f"{exporter.value}:{version}", limits)
-        cached = self.scratch_artifacts.get(key)
-        if cached is not None:
-            exported = exporter.output(cached)
-            if exported is not None:
-                self.scratch_artifacts.move_to_end(key)
-                return exported, version
-            self._remove_scratch_artifact(self.scratch_artifacts.pop(key))
+        key = decoder.conversion_key(limits)
+        project: Callable[[Path], ProviderAnalysis]
+        if exporter is TraceExport.XCTRACE_TOC:
+            project = partial(self.xctrace.analyze, max_rows=max_rows, provider_version=version)
+        else:
+            project = partial(
+                self.nsight_systems.analyze,
+                operation=operation,
+                max_rows=max_rows,
+                provider_version=version,
+            )
+        if reused := self._reuse_conversion(key, project):
+            return reused
+        cwd = decoder.working_directory
 
         conversions = self.scratch / "conversions"
         conversions.mkdir(exist_ok=True)
         conversion_root = Path(tempfile.mkdtemp(prefix=f"{exporter.value}-", dir=conversions))
         try:
-            request = ExecutionRequest(
-                argv=(
-                    str(binding.invocation_path),
-                    *exporter.arguments(source.path, conversion_root),
-                ),
-                executable_binding=binding,
-                cwd=source.path.parent,
-                environment_allowlist=("PATH",),
-                allowed_working_roots=(source.path.parent,),
-                timeout_seconds=limits.timeout_seconds,
-                max_output_bytes=min(limits.max_output_bytes, 1024 * 1024),
-                resource_policy=ResourcePolicy(
-                    filesystem_path=self.scratch,
-                    staging_root=self.scratch,
-                    writable_roots=(conversion_root,),
-                    minimum_free_bytes=MINIMUM_FREE_STORAGE_BYTES,
-                    maximum_rss_bytes=limits.max_memory_bytes,
-                    maximum_writable_growth_bytes=limits.max_output_bytes,
-                ),
-            )
-            outcome = self.broker.run_sync(request)
+            with self._native_snapshot(
+                decoder.source, exporter.input_name, output_bytes=limits.max_output_bytes
+            ) as staged:
+                request = ExecutionRequest(
+                    argv=(
+                        str(binding.invocation_path),
+                        *exporter.arguments(staged, conversion_root),
+                    ),
+                    executable_binding=binding,
+                    cwd=cwd,
+                    environment_allowlist=(),
+                    environment_overrides=decoder.environment,
+                    allowed_working_roots=(cwd,),
+                    timeout_seconds=limits.timeout_seconds,
+                    max_output_bytes=min(limits.max_output_bytes, 1024 * 1024),
+                    resource_policy=self._conversion_resource_policy(conversion_root, limits),
+                )
+                outcome = self.broker.run_sync(request)
             if process_exit_code(outcome.process.termination) != 0:
                 raise RuntimeFailure("DECODE_FAILURE", f"{exporter.value} trace export failed")
             output = exporter.output(conversion_root)
@@ -2903,8 +3134,24 @@ class AnalysisRuntime:
                 raise RuntimeFailure(
                     "EXECUTION_FAILURE", f"{exporter.value} did not create its trace export"
                 )
-            self._cache_scratch_artifact(key, conversion_root)
-            return output, version
+            digest, size, members = hash_path_members(
+                output, max_bytes=limits.max_output_bytes, max_files=MAX_SESSION_SCRATCH_FILES
+            )
+            converted = NativeSource(
+                output,
+                digest,
+                size,
+                "trace-export",
+                exporter.value,
+                "converted",
+                directory_members=members,
+            )
+            # Fresh output is already session-owned; a second full copy can exceed
+            # the file ceiling when a multi-file export fills more than half of it.
+            result = project(output)
+            self._ensure_native_source_unchanged(converted)
+            self._retain_conversion(key, conversion_root, converted)
+            return result
         except BaseException:
             shutil.rmtree(conversion_root, ignore_errors=True)
             raise

@@ -41,7 +41,7 @@ from flameox.console_output import (
 from flameox.environment_policy import (
     is_dangerous_environment_name,
     is_safe_control_override,
-    is_valid_environment_entry,
+    is_valid_filesystem_environment_entry,
 )
 from flameox.executable_models import ResolvedExecutable
 from flameox.filesystem import resolve_directory
@@ -1615,7 +1615,7 @@ class SubprocessBroker:
                     ErrorCode.INVALID_INPUT,
                     "An environment override name is blocked by policy.",
                 )
-            if not is_valid_environment_entry(name, value):
+            if not is_valid_filesystem_environment_entry(name, value):
                 raise DomainError(
                     ErrorCode.INVALID_INPUT,
                     "Environment overrides contain invalid data.",
