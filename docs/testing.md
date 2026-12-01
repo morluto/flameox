@@ -78,6 +78,12 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The [rescue parent model](../tests/proofs/rescue_parent.smt2) checks that
+following a directory alias and then traversing real parents reaches the
+selected physical parent. Lexical folding has counterexamples for valid aliases
+and untraversable parents. The generated filesystem test checks both paths
+against the host and replays the resulting bundle after the live session closes.
+
 The [group settlement model](../tests/proofs/process_group_settlement.smt2) checks
 that a graceful root exit or a pending signal alone cannot yield complete cleanup.
 The broker test reparents a group member between polls and generates root exit statuses.

@@ -57,7 +57,7 @@ from flameox.execution import (
     SubprocessBroker,
 )
 from flameox.experiments import experiment_blocks
-from flameox.filesystem import open_binary, resolve_directory
+from flameox.filesystem import open_binary, owned_binary_stream, resolve_directory
 from flameox.pagination import analysis_continuation, analysis_position
 from flameox.paths import default_data_directory
 from flameox.process_models import ProcessResult, process_exit_code
@@ -133,7 +133,6 @@ from flameox.source_files import (
     NativeSource,
     copy_verified_file,
     copy_verified_source,
-    directory_files,
     hash_path_members,
     sha256_file,
     verify_source_identity,
@@ -2408,7 +2407,6 @@ class AnalysisRuntime:
                         source.format or self._sniff(path),
                         source.producer,
                         "input" if len(sources) == 1 else f"input-{source_index + 1:04d}",
-                        directory_file_count=None if members is None else len(members),
                         directory_members=members,
                     )
                 )
@@ -2513,7 +2511,6 @@ class AnalysisRuntime:
             source.format,
             source.producer,
             source.role,
-            directory_file_count=len(members),
             directory_members=members,
         )
         self.scratch_artifacts[key] = materialized
@@ -2578,21 +2575,6 @@ class AnalysisRuntime:
             yield (
                 {"path": member.relative_path, "size_bytes": member.size_bytes}
                 for member in source.directory_members
-            )
-        elif source.directory_file_count is not None:
-            try:
-                members = directory_files(source.path, max_files=source.directory_file_count)
-            except RuntimeFailure as error:
-                raise RuntimeFailure(
-                    "MISSING_OR_CHANGED_INPUT",
-                    f"Directory changed before preview: {source.path}",
-                ) from error
-            yield (
-                {
-                    "path": item.relative_to(source.path).as_posix(),
-                    "size_bytes": item.stat().st_size,
-                }
-                for item in members
             )
         elif source.path.is_dir():
             raise RuntimeFailure(
@@ -3076,7 +3058,7 @@ class AnalysisRuntime:
         descriptor, name = tempfile.mkstemp(dir=conversion_root, prefix="perf-")
         output = Path(name)
         try:
-            with os.fdopen(descriptor, "wb") as saved:
+            with owned_binary_stream(descriptor, "wb") as saved:
                 saved.write(outcome.stdout)
             converted = NativeSource(
                 output,
