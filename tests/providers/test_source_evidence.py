@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -362,14 +363,23 @@ def test_sarif_malformed_collections_never_claim_complete_empty_evidence(
 
 
 @pytest.mark.parametrize("change", ["unchanged", "renamed", "excluded"])
+@pytest.mark.parametrize("lifetime", ["same-session", "restarted"])
+@settings(max_examples=4, deadline=None)
+@given(tag=st.integers(1, 1_000))
 def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
-    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
     change: str,
+    lifetime: str,
+    tag: int,
 ) -> None:
+    tmp_path = tmp_path_factory.mktemp("live-sarif")
     (tmp_path / "src").mkdir()
     alias = tmp_path / "generated"
     alias.symlink_to(tmp_path / "src", target_is_directory=True)
     artifact = tmp_path / "native.sarif"
+    first_name, second_name, third_name = (
+        f"{name}-{tag}.py" for name in ("first", "second", "third")
+    )
     artifact.write_text(
         json.dumps(
             {
@@ -388,15 +398,20 @@ def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
                                     }
                                 ],
                             }
-                            for name in ("generated/first.py", "src/second.py", "src/third.py")
+                            for name in (
+                                f"generated/{first_name}",
+                                f"src/{second_name}",
+                                f"src/{third_name}",
+                            )
                         ],
                     }
                 ],
             }
         )
     )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
+    with ExitStack() as runtimes:
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+        runtimes.callback(runtime.close)
         first = runtime.analyze(
             "inspect_performance_candidates",
             [PathSource(path=str(artifact))],
@@ -407,38 +422,48 @@ def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
         handoff = runtime.next_analysis_request(first)
         assert handoff is not None
         assert handoff["options"]["source_root"] == str(tmp_path.resolve())
-    finally:
-        runtime.close()
-    artifact.unlink()
-    if change != "unchanged":
-        target = tmp_path / ("src/renamed" if change == "renamed" else "excluded")
-        target.mkdir()
-        alias.unlink()
-        alias.symlink_to(target, target_is_directory=True)
-    reopened = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
+        artifact.unlink()
+        sources = [EvidenceSource.model_validate(item) for item in handoff["sources"]]
+        limits = RequestLimits.model_validate(handoff["limits"])
 
-        def resume(token: str) -> dict[str, Any]:
-            return reopened.analyze(
+        def resume(active: AnalysisRuntime, token: str | None) -> dict[str, Any]:
+            return active.analyze(
                 handoff["operation"],
-                [EvidenceSource.model_validate(item) for item in handoff["sources"]],
+                sources,
                 handoff["options"],
-                limits=RequestLimits.model_validate(handoff["limits"]),
+                limits=limits,
                 continuation=token,
             )
 
+        token = handoff["continuation"]
+        if lifetime == "same-session":
+            warmed = resume(runtime, token)
+            assert warmed["blocks"][1]["rows"][0]["relative_path"] == f"src/{second_name}"
+            active = runtime
+        else:
+            runtime.close()
+            active = AnalysisRuntime(evidence_directory=tmp_path / "store")
+            runtimes.callback(active.close)
+
+        if change != "unchanged":
+            target = tmp_path / ("src/renamed" if change == "renamed" else "excluded")
+            target.mkdir()
+            alias.unlink()
+            alias.symlink_to(target, target_is_directory=True)
+
         if change == "unchanged":
-            second = resume(handoff["continuation"])
-            assert second["blocks"][1]["rows"][0]["relative_path"] == "src/second.py"
-            third = resume(second["continuation"])
-            assert third["blocks"][1]["rows"][0]["relative_path"] == "src/third.py"
+            second = resume(active, token)
+            assert second["blocks"][1]["rows"][0]["relative_path"] == f"src/{second_name}"
+            third = resume(active, second["continuation"])
+            assert third["blocks"][1]["rows"][0]["relative_path"] == f"src/{third_name}"
             assert third["coverage"]["complete"] is True
         else:
             with pytest.raises(RuntimeFailure) as error:
-                resume(handoff["continuation"])
+                resume(active, token)
             assert error.value.code == "INVALID_INPUT"
-    finally:
-        reopened.close()
+            fresh = resume(active, None)
+            expected = f"src/renamed/{first_name}" if change == "renamed" else f"src/{second_name}"
+            assert fresh["blocks"][1]["rows"][0]["relative_path"] == expected
 
 
 def test_sarif_candidate_coordinates_resolve_within_each_native_run(tmp_path: Path) -> None:

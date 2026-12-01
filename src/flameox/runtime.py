@@ -690,7 +690,11 @@ class AnalysisRuntime:
             "limits": selected_limits.model_dump(mode="json"),
             "projection_implementation": implementation,
         }
-        projection_key = hashlib.sha256(canonical_bytes(identity)).hexdigest()
+        # SARIF resolves paths against the live workspace before its population can be bound.
+        live_source_paths = isinstance(validated, StaticArguments)
+        projection_key = (
+            None if live_source_paths else hashlib.sha256(canonical_bytes(identity)).hexdigest()
+        )
 
         def project() -> ProviderAnalysis | None:
             if nsight_reader is not None:
@@ -713,9 +717,7 @@ class AnalysisRuntime:
                 ),
             )
 
-        # SARIF resolves source paths against the live workspace. The same native
-        # report and filters can select different rows when a symlink changes.
-        provider_analysis = project() if isinstance(validated, StaticArguments) else None
+        provider_analysis = project() if live_source_paths else None
         if provider_analysis is not None:
             population = hashlib.sha256(canonical_bytes(provider_analysis.blocks)).hexdigest()
             identity = {
@@ -881,7 +883,11 @@ class AnalysisRuntime:
         validated_result = AnalysisResult.model_validate(result).model_dump(
             mode="json", exclude_none=False
         )
-        if provider_analysis is not None and projection_key not in self.projections:
+        if (
+            provider_analysis is not None
+            and projection_key is not None
+            and projection_key not in self.projections
+        ):
             self._cache_projection(projection_key, provider_analysis)
         self._cache_analysis(
             analysis_id,
@@ -921,10 +927,10 @@ class AnalysisRuntime:
 
     def _provider_projection(
         self,
-        projection_key: str,
+        projection_key: str | None,
         decode: Callable[[], ProviderAnalysis | None],
     ) -> ProviderAnalysis | None:
-        cached = self._cached_projection(projection_key)
+        cached = self._cached_projection(projection_key) if projection_key is not None else None
         if cached is not None:
             return cached
         try:
