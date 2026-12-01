@@ -32,6 +32,8 @@ from flameox.adapters.artifact_preview import iter_preview_rows
 from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
 from flameox.capture_outcome import (
+    ArtifactFailure,
+    CaptureFailureReason,
     CaptureProcessAttempt,
     CaptureSucceeded,
     assess_capture,
@@ -103,7 +105,7 @@ from flameox.repository import (
     RepositoryError,
     evidence_source,
 )
-from flameox.request_work import run_joined_thread
+from flameox.request_work import run_joined_thread, run_required_cleanup
 from flameox.runtime_contracts import (
     MAX_INPUTS,
     MAX_ROWS,
@@ -1221,6 +1223,7 @@ class AnalysisRuntime:
                     analysis_sources.extend(output_sources)
                 missing_artifact_roles: list[str] = []
                 artifact_rejections: list[dict[str, str]] = []
+                artifact_failure: ArtifactFailure | None = None
                 if (artifact := invocation.artifact) is not None:
                     native_output = await self.run_in_request(
                         partial(
@@ -1238,8 +1241,10 @@ class AnalysisRuntime:
                                 captured.append(captured_native)
                                 analysis_sources.append(captured_native)
                         case MissingNativeOutput(role):
+                            artifact_failure = CaptureFailureReason.MISSING
                             missing_artifact_roles.append(role)
                         case RejectedNativeOutput(role, code):
+                            artifact_failure = CaptureFailureReason.REJECTED
                             artifact_rejections.append(artifact_rejection(role, code))
                             await self.run_in_request(
                                 partial(
@@ -1253,8 +1258,7 @@ class AnalysisRuntime:
                 verdict = assess_capture(
                     returncode,
                     attempt.failure_code,
-                    missing_artifacts=bool(missing_artifact_roles),
-                    rejected_artifacts=bool(artifact_rejections),
+                    artifact_failure=artifact_failure,
                 )
                 oracle: dict[str, Any] | None = None
                 if (
@@ -3270,8 +3274,14 @@ class AnalysisRuntime:
             yield root
             failed = False
         finally:
-            with anyio.CancelScope(shield=True):
-                await self.run_in_request(partial(self._release_capture_scope, root, failed))
+
+            async def settle() -> None:
+                async with self._request_lock:
+                    # Shutdown can own scratch if cancellation prevented capture admission.
+                    if self._session_state is _SessionState.ACTIVE:
+                        await run_joined_thread(partial(self._release_capture_scope, root, failed))
+
+            await run_required_cleanup(settle)
 
     def _release_capture_scope(self, root: Path, failed: bool) -> None:
         if failed:

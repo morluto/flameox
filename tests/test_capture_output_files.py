@@ -3,9 +3,12 @@ from __future__ import annotations
 import hashlib
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import anyio
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from flameox.canonical import canonical_bytes
 from flameox.runtime import AnalysisRuntime
@@ -158,64 +161,99 @@ def test_capture_failure_preserves_stream_prefix_and_marks_sink_incomplete(
 
 
 @pytest.mark.process
-@pytest.mark.anyio
 @pytest.mark.parametrize(
-    "corruption", ["workload_size", "oracle_size", "excerpt_limit", "excerpt_text"]
+    "corruption",
+    [
+        "workload_size",
+        "oracle_size",
+        "excerpt_limit",
+        "excerpt_text",
+        "missing_workload_receipt",
+        "missing_oracle_receipt",
+        "missing_oracle",
+        "orphan_workload",
+        "orphan_oracle",
+    ],
 )
-async def test_persisted_console_receipts_match_native_bytes(
-    tmp_path: Path, corruption: str
-) -> None:
-    store = tmp_path / "store"
-    runtime = AnalysisRuntime(evidence_directory=store)
-    # Both valid Unicode and replacement characters originate in these native bytes.
-    command = [
-        sys.executable,
-        "-c",
-        "import os; os.write(1, bytes.fromhex('c3a9 f09f92')); os.write(2, b'err')",
-    ]
-    try:
-        result = await runtime.capture_and_analyze(
-            CaptureTarget(
-                argv=command,
-                cwd=str(tmp_path),
-                provider_id="direct",
-                console_output="diagnostics" if corruption.startswith("excerpt") else "full",
-            ),
-            "preview_artifact",
-            experiment=_experiment(command),
-            preserve=True,
-        )
-        saved = result["preserved"]["evidence_id"]
-        manifest = runtime.read_evidence(saved)
-        execution = manifest["body"]["capture_request"]["executions"][-1]
-        oracle = execution["semantic_oracle"]
-        if corruption == "workload_size":
-            execution["output_streams"]["stdout_bytes"] += 1
-        elif corruption == "oracle_size":
-            oracle["output_streams"]["stderr_bytes"] += 1
-        else:
-            diagnostics = oracle["console_diagnostics"]
-            assert diagnostics["stdout"] == "é�"
-            assert diagnostics["stdout_retained_bytes"] == 5
-            if corruption == "excerpt_text":
-                diagnostics["stdout"] = "é"
-            else:
-                diagnostics.update(
-                    stdout="�" * 4096, stdout_observed_bytes=4097, stdout_retained_bytes=4097
+@settings(max_examples=3, deadline=None)
+@given(prefix_length=st.integers(0, 16))
+def test_persisted_console_receipts_match_native_bytes(corruption: str, prefix_length: int) -> None:
+    async def exercise(root: Path) -> None:
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        prefix = "q" * prefix_length
+        native = prefix.encode() + bytes.fromhex("c3a9 f09f92")
+        command = [
+            sys.executable,
+            "-c",
+            f"import os; os.write(1, {native!r}); os.write(2, b'err')",
+        ]
+        try:
+            result = await runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=command,
+                    cwd=str(root),
+                    provider_id="direct",
+                    console_output="diagnostics" if corruption.startswith("excerpt") else "full",
+                ),
+                "preview_artifact",
+                experiment=_experiment(command),
+                preserve=True,
+            )
+            saved = result["preserved"]["evidence_id"]
+            manifest = runtime.read_evidence(saved)
+            body = manifest["body"]
+            executions = body["capture_request"]["executions"]
+            execution = executions[-1]
+            oracle = execution["semantic_oracle"]
+            if corruption == "workload_size":
+                execution["output_streams"]["stdout_bytes"] += 1
+            elif corruption == "oracle_size":
+                oracle["output_streams"]["stderr_bytes"] += 1
+            elif corruption == "missing_workload_receipt":
+                execution["output_streams"] = None
+            elif corruption == "missing_oracle_receipt":
+                oracle["output_streams"] = None
+            elif corruption == "missing_oracle":
+                execution.update(
+                    semantic_oracle=None, status="failed", failure_code="EXECUTION_FAILURE"
                 )
+            elif corruption.startswith("orphan_"):
+                receipt = oracle if corruption.endswith("oracle") else execution
+                receipt["output_streams"] = None
+                stream_prefix = "oracle_" if receipt is oracle else ""
+                attempt = len(executions)
+                for source in (*body["source_layout"]["sources"], *body["artifacts"]):
+                    for stream in ("stdout", "stderr"):
+                        suffix = stream_prefix + stream
+                        if source["role"] == f"capture-{attempt:04d}/{suffix}":
+                            source["role"] = f"capture-{attempt + 1:04d}/{suffix}"
+            else:
+                diagnostics = oracle["console_diagnostics"]
+                assert diagnostics["stdout"] == prefix + "é�"
+                assert diagnostics["stdout_retained_bytes"] == len(native)
+                if corruption == "excerpt_text":
+                    diagnostics["stdout"] = prefix + "é"
+                else:
+                    diagnostics.update(
+                        stdout="�" * 4096, stdout_observed_bytes=4097, stdout_retained_bytes=4097
+                    )
 
-        changed_id = hashlib.sha256(canonical_bytes(manifest["body"])).hexdigest()
-        manifest["evidence_id"] = changed_id
-        inventory = store / "evidence" / "sha256"
-        changed = inventory / changed_id[:2] / changed_id
-        changed.parent.mkdir(exist_ok=True)
-        (inventory / saved[:2] / saved).rename(changed)
-        (changed / "manifest.json").write_bytes(canonical_bytes(manifest))
+            changed_id = hashlib.sha256(canonical_bytes(body)).hexdigest()
+            manifest["evidence_id"] = changed_id
+            inventory = store / "evidence" / "sha256"
+            changed = inventory / changed_id[:2] / changed_id
+            changed.parent.mkdir(exist_ok=True)
+            (inventory / saved[:2] / saved).rename(changed)
+            (changed / "manifest.json").write_bytes(canonical_bytes(manifest))
 
-        with pytest.raises(RuntimeFailure) as query:
-            runtime.query_evidence()
-        with pytest.raises(RuntimeFailure) as inspect:
-            runtime.read_evidence_agent_projection(changed_id)
-        assert query.value.code == inspect.value.code == "REPOSITORY_CORRUPTION"
-    finally:
-        runtime.close()
+            with pytest.raises(RuntimeFailure) as query:
+                runtime.query_evidence()
+            with pytest.raises(RuntimeFailure) as inspect:
+                runtime.read_evidence_agent_projection(changed_id)
+            assert query.value.code == inspect.value.code == "REPOSITORY_CORRUPTION"
+        finally:
+            runtime.close()
+
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory))

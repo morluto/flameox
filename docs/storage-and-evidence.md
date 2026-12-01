@@ -116,13 +116,18 @@ that were outside the requested analysis.
 
 Published capture executions carry terminal verdicts. A recorded exit includes elapsed wall
 time. Workload and oracle limit receipts distinguish an observed value, including zero, from an
-unavailable measurement. Capture and oracle verdicts must agree
+unavailable measurement. Retained workload and oracle console files require their
+matching full-output receipts, and those receipts must account for both stream files.
+Canonical console roles must identify a recorded execution.
+Capture and oracle verdicts must agree
 with their process outcomes, required artifacts and retained failure reasons. Experiment receipts
 are recorded in ascending block order, preserving the observed case order within each block. Each workload argv
 must match the case override or the target default. An oracle receipt must identify the declared
 oracle command, and every successful execution with a declared oracle must have its receipt.
 An expected native output is missing when its lookup reports absence. Other lookup errors
 reject the native output bundle and preserve the available console evidence.
+Each execution records at most one missing or rejected native output. The two outcomes are
+mutually exclusive even when the execution also recorded a process failure.
 
 Format 4 requires one reference to `data/analysis.json` with media type
 `application/vnd.flameox.evidence+json;version=4`. Declared data paths are unique, and each
