@@ -187,6 +187,8 @@ The [repository publication model](../tests/proofs/repository_publication.smt2) 
 that an entry made visible by a prior attempt cannot satisfy preservation until it
 verifies and the directory sync completes. Generated tests fail consecutive syncs
 while publishing repository metadata, a native artifact, and an evidence manifest.
+The final sync case removes the original input and reports a temporarily damaged
+derived payload as corruption before finishing the recorded publication.
 The model treats sync results as inputs and does not model storage crash behavior.
 
 The [repository read model](../tests/proofs/repository_read.smt2) distinguishes unavailable

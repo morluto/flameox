@@ -30,7 +30,7 @@ import pytest
         ("native_output_receipt", ["sat", "unsat", "unsat", "unsat"]),
         ("capture_source_ownership", ["sat", "unsat", "unsat", "unsat"]),
         ("native_input", ["unsat"] * 4),
-        ("repository_publication", ["sat", "unsat", "unsat", "unsat"]),
+        ("repository_publication", ["sat", "unsat", "unsat", "unsat", "sat", "unsat", "unsat"]),
         ("repository_read", ["sat", "sat", "unsat", "unsat"]),
         ("evidence_materialization", ["sat", "unsat", "unsat"]),
         ("rescue_publication", ["sat", "unsat", "unsat", "unsat"]),

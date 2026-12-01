@@ -166,6 +166,9 @@ repository corruption. A visible entry can outlive a failed directory sync.
 Publication verifies reused entries and completes their directory sync before
 reporting success. Repeating `preserve_evidence` for the same session
 analysis revalidates the immutable bundle and returns the same evidence reference.
+If the final evidence directory sync failed, the active analysis retains the
+exact evidence ID. A retry can verify and sync that published bundle after the
+original inputs disappear. The pending reference expires with the session analysis.
 
 Every bundle is independently valid and retained. There are no generations,
 HEAD refs, commits, mutable indexes, catalog locks, trash manifests, or general
