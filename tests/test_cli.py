@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import os
 import sys
@@ -127,40 +129,48 @@ def test_cli_rejects_repeated_json_members_in_the_same_object(
         assert not marker.exists()
 
 
-@pytest.mark.parametrize(
-    "destination_options",
-    [
-        ["--preserve", "--rescue-to", "{root}/rescue"],
-        ["--rescue-to", "relative/rescue"],
-        ["--rescue-to", "~/rescue"],
-        ["--rescue-to", "~flameox-unknown-user/rescue"],
-    ],
-)
+@pytest.mark.parametrize("spelling", ["conflicting-options", "relative", "home", "named-home"])
+@settings(max_examples=8, deadline=None)
+@given(parts=st.lists(st.text(alphabet="abc012 ", min_size=1, max_size=7), min_size=1, max_size=4))
+@example(parts=["with space", "nested"])
 def test_capture_rejects_invalid_destinations_before_running_target(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, destination_options: list[str]
+    spelling: str, parts: list[str]
 ) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path))
-    marker = tmp_path / "executed"
-    result = CliRunner().invoke(
-        app,
-        [
-            "capture",
-            "--provider",
-            "direct",
-            "--cwd",
-            str(tmp_path),
-            *(option.format(root=tmp_path) for option in destination_options),
-            "--",
-            sys.executable,
-            "-c",
-            f"from pathlib import Path; Path({str(marker)!r}).touch()",
-        ],
-    )
-
-    assert result.exit_code == 1
-    assert json.loads(result.stderr)["code"] == "INVALID_INPUT"
-    assert not marker.exists()
-    assert not (tmp_path / "rescue").exists()
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as environment:
+        root = Path(directory).resolve()
+        store = root / "primary"
+        environment.setenv("FLAMEOX_DATA_DIR", str(store))
+        environment.setenv("HOME", str(root))
+        suffix = Path(*(f"part-{part}-x" for part in parts))
+        destination = root / suffix
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        marker = root / "executed"
+        options = {
+            "conflicting-options": ["--preserve", "--rescue-to", str(destination)],
+            "relative": ["--rescue-to", str(suffix)],
+            "home": ["--rescue-to", str(Path("~") / suffix)],
+            "named-home": ["--rescue-to", str(Path("~flameox-unknown-user") / suffix)],
+        }[spelling]
+        result = CliRunner().invoke(
+            app,
+            [
+                "capture",
+                "--provider",
+                "direct",
+                "--cwd",
+                str(root),
+                *options,
+                "--",
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(marker)!r}).touch()",
+            ],
+        )
+        assert result.exit_code == 1
+        assert json.loads(result.stderr)["code"] == "INVALID_INPUT"
+        assert not marker.exists()
+        assert not destination.exists()
+        assert not store.exists()
 
 
 @given(
@@ -278,16 +288,141 @@ def test_client_configuration_decode_errors_have_a_cli_diagnostic(
     assert configuration.read_bytes() == b'{"bad":"\xff"}'
 
 
-def test_cli_analyze_without_a_complete_handoff_names_subset_replay(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.process
+@settings(max_examples=4, deadline=None)
+@given(label=st.text(alphabet="ab01é中", min_size=1, max_size=12), seed=st.integers(0, 255))
+def test_cli_replay_verifies_only_selected_native_inputs(label: str, seed: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        store = root / "store"
+        env = {"FLAMEOX_DATA_DIR": str(store)}
+        runner = CliRunner()
+        workload = [sys.executable, "-c", "import sys; print(sys.argv[1])"]
+        lines = {"baseline": f"first-{label}", "candidate": f"second-{label}"}
+        oracle_line = f"oracle-{label}"
+        design = {
+            "cases": [
+                {"name": "baseline"},
+                {"name": "candidate", "argv": [*workload, lines["candidate"]]},
+            ],
+            "seed": seed,
+            "blocks": 1,
+            "metric": "wall_time_ns",
+            "estimand": "mean_difference",
+            "practical_threshold": 0,
+            "semantic_oracle": [*workload, oracle_line],
+        }
+        captured = runner.invoke(
+            app,
+            [
+                "capture",
+                "--provider",
+                "direct",
+                "--cwd",
+                str(root),
+                "--console-output",
+                "full",
+                "--experiment",
+                json.dumps(design),
+                "--preserve",
+                "--",
+                *workload,
+                lines["baseline"],
+            ],
+            env=env,
+        )
+        assert captured.exit_code == 0, captured.output
+        capture = json.loads(captured.stdout)
+        expected = [lines[item["case"]] for item in capture["capture"]["executions"]]
+        evidence_id = capture["preserved"]["evidence_id"]
+        bundle = store / "evidence" / "sha256" / evidence_id[:2] / evidence_id
+
+        def payload(line: str) -> Path:
+            digest = hashlib.sha256(f"{line}\n".encode()).hexdigest()
+            return store / "artifacts" / "sha256" / digest[:2] / digest / "payload"
+
+        replay = [
+            "analyze",
+            "preview_artifact",
+            "--evidence",
+            evidence_id,
+            "--limits",
+            '{"max_rows":1}',
+        ]
+        for damaged in (bundle / "data" / "analysis.json", payload(oracle_line)):
+            original = damaged.read_bytes()
+            try:
+                damaged.write_bytes(b"damaged")
+                inspected = runner.invoke(app, ["evidence", "show", evidence_id], env=env)
+                assert inspected.exit_code == 1
+                assert json.loads(inspected.stderr)["code"] == "REPOSITORY_CORRUPTION"
+
+                page = runner.invoke(app, replay, env=env)
+                assert page.exit_code == 0, page.output
+                first = json.loads(page.stdout)
+                resumed = runner.invoke(app, first["next_page"]["argv"], env=env)
+                assert resumed.exit_code == 0, resumed.output
+                second = json.loads(resumed.stdout)
+                assert [
+                    item["blocks"][1]["rows"][0]["text"] for item in (first, second)
+                ] == expected
+                assert "next_page" not in second
+            finally:
+                damaged.write_bytes(original)
+
+        payload(expected[0]).write_bytes(b"damaged")
+        rejected = runner.invoke(app, replay, env=env)
+        assert rejected.exit_code == 1
+        assert json.loads(rejected.stderr)["code"] == "REPOSITORY_CORRUPTION"
+
+
+@pytest.mark.parametrize("error", [PermissionError, IsADirectoryError, OSError])
+def test_cli_replay_source_lookup_failures_are_structured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[OSError]
 ) -> None:
-    from flameox.runtime import AnalysisRuntime
+    from flameox.repository import EvidenceRepository
 
-    def empty_handoff(self: AnalysisRuntime, evidence_id: str) -> dict[str, object]:
-        return {"analysis_sources": []}
+    def unavailable(self: EvidenceRepository, evidence_id: str) -> object:
+        raise error(errno.EACCES, "injected evidence lookup failure", evidence_id)
 
-    monkeypatch.setattr(AnalysisRuntime, "read_evidence_agent_projection", empty_handoff)
+    monkeypatch.setenv("FLAMEOX_DATA_DIR", str(tmp_path / "store"))
+    monkeypatch.setattr(EvidenceRepository, "replay_sources", unavailable)
     result = CliRunner().invoke(app, ["analyze", "preview_artifact", "--evidence", "ev-test"])
+
+    assert result.exit_code == 1
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    payload = json.loads(result.stderr)
+    assert payload["code"] == "REPOSITORY_IO_FAILURE"
+    assert "injected" not in result.stderr
+
+
+@pytest.mark.process
+def test_cli_analyze_without_a_complete_handoff_names_subset_replay(tmp_path: Path) -> None:
+    runner = CliRunner()
+    captured = runner.invoke(
+        app,
+        [
+            "capture",
+            "--provider",
+            "observations",
+            "--operation",
+            "summarize_failures",
+            "--cwd",
+            str(tmp_path),
+            "--console-output",
+            "full",
+            "--preserve",
+            "--",
+            sys.executable,
+            "-c",
+            "print('diagnostic only')",
+        ],
+    )
+    assert captured.exit_code == 1
+    capture = json.loads(captured.stdout)
+    assert capture["analysis_failure"]["details"]["analysis_source_count"] == 0
+    evidence_id = capture["preserved"]["evidence_id"]
+    result = runner.invoke(app, ["analyze", "preview_artifact", "--evidence", evidence_id])
     assert result.exit_code == 1
     payload = json.loads(result.stderr)
     assert payload["code"] == "INVALID_INPUT"
