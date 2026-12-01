@@ -174,13 +174,16 @@ def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
             with os.scandir(pending.pop()) as entries:
                 for entry in entries:
                     item = Path(entry.path)
-                    if entry.is_symlink():
+                    # lstat the member: DirEntry.is_* report False for a member that vanished
+                    # while its type was unknown, which would misreport it as a special file.
+                    mode = entry.stat(follow_symlinks=False).st_mode
+                    if stat.S_ISLNK(mode):
                         raise InvalidDirectoryMember(
                             "INVALID_INPUT", f"Directory sources cannot contain symlinks: {item}"
                         )
-                    if entry.is_dir(follow_symlinks=False):
+                    if stat.S_ISDIR(mode):
                         pending.append(item)
-                    elif entry.is_file(follow_symlinks=False):
+                    elif stat.S_ISREG(mode):
                         normalized_relative_path(item.relative_to(path).as_posix())
                         files.append(item)
                         if max_files is not None and len(files) > max_files:

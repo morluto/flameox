@@ -942,6 +942,66 @@ def test_native_source_failures_remain_typed_at_operation_boundaries(
             runtime.close()
 
 
+class _UntypedVanishedEntry:
+    """A directory entry whose type was not cached and whose member is gone at inspection."""
+
+    def __init__(self, entry: os.DirEntry[str], failure_errno: int) -> None:
+        self.path, self.name = entry.path, entry.name
+        self._errno = failure_errno
+
+    def is_symlink(self) -> bool:
+        return False
+
+    def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+        return False
+
+    def is_file(self, *, follow_symlinks: bool = True) -> bool:
+        return False
+
+    def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+        raise OSError(self._errno, "directory member lookup failed", self.path)
+
+
+@pytest.mark.parametrize(
+    ("failure_errno", "code"),
+    [
+        (errno.ENOENT, "MISSING_OR_CHANGED_INPUT"),
+        (errno.ENOTDIR, "MISSING_OR_CHANGED_INPUT"),
+        (errno.EIO, "IO_FAILURE"),
+        (errno.EACCES, "IO_FAILURE"),
+    ],
+)
+def test_directory_member_inspection_failures_are_not_special_files(
+    tmp_path: Path, failure_errno: int, code: str
+) -> None:
+    native = tmp_path / "input"
+    native.mkdir()
+    (native / "member").write_text("one\n")
+    source = PathSource(path=str(native), format="text")
+    real_scandir = os.scandir
+
+    @contextmanager
+    def scan(path: Any) -> Iterator[list[Any]]:
+        with real_scandir(path) as entries:
+            yield [
+                _UntypedVanishedEntry(entry, failure_errno)
+                if Path(entry.path) == native / "member"
+                else entry
+                for entry in entries
+            ]
+
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(os, "scandir", scan)
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze("preview_artifact", [source], {})
+        assert failure.value.code == code
+        assert runtime.analyze("preview_artifact", [source], {})["coverage"]["rows_returned"]
+    finally:
+        runtime.close()
+
+
 @pytest.mark.parametrize("disappears", [False, True], ids=["unreadable", "disappears"])
 @settings(max_examples=5, deadline=None)
 @given(data=st.binary(max_size=64))
