@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import secrets
 import stat
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Buffer, Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from hashlib import sha256
@@ -19,6 +20,7 @@ __all__ = [
     "PublicationBusy",
     "PublicationDirectory",
     "PublicationDirectoryChanged",
+    "PublicationLimitExceeded",
     "PublicationStagingChanged",
     "atomic_write_bytes",
     "atomic_write_json",
@@ -42,6 +44,10 @@ class PublicationDirectoryChanged(OSError):
 
 class PublicationStagingChanged(OSError):
     """The staged publication file disappeared or no longer holds the intended data."""
+
+
+class PublicationLimitExceeded(OSError):
+    """A write would exceed the admitted length of a publication."""
 
 
 @dataclass(frozen=True)
@@ -189,13 +195,15 @@ def fsync_directory(path: Path, *, missing_ok: bool = True) -> None:
         os.close(descriptor)
 
 
-class AtomicWriter:
+class AtomicWriter(io.BufferedIOBase):
     """Record the exact bytes written to a stage without keeping them in memory."""
 
-    def __init__(self, stream: BinaryIO) -> None:
+    def __init__(self, stream: BinaryIO, maximum_bytes: int | None) -> None:
+        super().__init__()
         self._stream = stream
         self._digest = sha256()
         self._byte_length = 0
+        self._maximum_bytes = maximum_bytes
 
     @property
     def byte_length(self) -> int:
@@ -205,11 +213,28 @@ class AtomicWriter:
     def sha256(self) -> str:
         return self._digest.hexdigest()
 
-    def write(self, data: bytes) -> None:
-        if self._stream.write(data) != len(data):
+    @property
+    def closed(self) -> bool:
+        return super().closed or self._stream.closed
+
+    def writable(self) -> bool:
+        return not self.closed
+
+    def tell(self) -> int:
+        return self._byte_length
+
+    def write(self, data: Buffer) -> int:
+        if self.closed:
+            raise ValueError("Cannot write to a closed publication stage")
+        chunk = memoryview(data)
+        total = self._byte_length + chunk.nbytes
+        if self._maximum_bytes is not None and total > self._maximum_bytes:
+            raise PublicationLimitExceeded("The staged payload exceeds its byte budget")
+        if self._stream.write(chunk) != chunk.nbytes:
             raise OSError("Could not write the complete staged payload")
-        self._digest.update(data)
-        self._byte_length += len(data)
+        self._digest.update(chunk)
+        self._byte_length = total
+        return chunk.nbytes
 
 
 @contextmanager
@@ -219,6 +244,7 @@ def atomic_write_stream(
     mode: int = 0o600,
     replace_existing: bool = True,
     create_parent: bool = True,
+    maximum_bytes: int | None = None,
     before_publish: Callable[[], None] | None = None,
     publication: PublicationDirectory | None = None,
 ) -> Iterator[AtomicWriter]:
@@ -237,7 +263,7 @@ def atomic_write_stream(
             if os.name != "nt":
                 os.fchmod(descriptor, 0o600)
             with os.fdopen(descriptor, "wb", closefd=False) as stream:
-                writer = AtomicWriter(stream)
+                writer = AtomicWriter(stream, maximum_bytes)
                 yield writer
                 stream.flush()
                 os.fsync(descriptor)

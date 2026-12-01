@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import heapq
 import importlib.metadata
 from collections.abc import Iterable
@@ -12,6 +11,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from flameox.atomic import PublicationLimitExceeded, atomic_write_stream
 from flameox.canonical import digest_model, sha256_id
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.workers.memray_contract import (
@@ -320,32 +320,32 @@ def _write_table(
     root: Path,
     name: str,
     rows: list[dict[str, Any]],
+    *,
+    maximum_bytes: int,
 ) -> WorkerOutputFile:
     schema = SCHEMAS[name]
     path = root / f"{name}.parquet"
-    with pq.ParquetWriter(
-        path,
-        schema,
-        compression="zstd",
-        version="2.6",
-        write_statistics=True,
-    ) as writer:
+    with (
+        atomic_write_stream(
+            path, replace_existing=False, create_parent=False, maximum_bytes=maximum_bytes
+        ) as storage,
+        pq.ParquetWriter(
+            pa.PythonFile(storage, mode="w"),
+            schema,
+            compression="zstd",
+            version="2.6",
+            write_statistics=True,
+        ) as writer,
+    ):
         for start in range(0, len(rows), 16_384):
-            table = pa.Table.from_pylist(
-                rows[start : start + 16_384],
-                schema=schema,
-            )
+            table = pa.Table.from_pylist(rows[start : start + 16_384], schema=schema)
             writer.write_table(table, row_group_size=16_384)
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(1024 * 1024):
-            digest.update(chunk)
     return WorkerOutputFile(
         role=name,
         relative_path=path.name,
         media_type="application/vnd.apache.parquet",
-        byte_length=path.stat().st_size,
-        sha256=sha256_id(digest.hexdigest()),
+        byte_length=storage.byte_length,
+        sha256=sha256_id(storage.sha256),
     )
 
 
@@ -446,23 +446,23 @@ def _handle(request: MemrayWorkerRequest, job_root: Path) -> MemrayWorkerResult:
     ]
     frame_rows = projection.frame_rows
     files: list[WorkerOutputFile] = []
-    output_bytes = 0
+    remaining_bytes = request.limits.max_output_bytes
     for name, rows in (
         ("frames", frame_rows),
         ("frame_measurements", frame_measurements),
     ):
         try:
-            output = _write_table(job_root, name, rows)
+            output = _write_table(job_root, name, rows, maximum_bytes=remaining_bytes)
+        except PublicationLimitExceeded as error:
+            raise DomainError(
+                ErrorCode.LIMIT_EXCEEDED,
+                "Memray normalized evidence exceeds the extraction output-byte limit.",
+            ) from error
         except OSError as error:
             raise DomainError(
                 ErrorCode.IO_FAILURE, f"Could not write or verify the Memray {name} table."
             ) from error
-        output_bytes += output.byte_length
-        if output_bytes > request.limits.max_output_bytes:
-            raise DomainError(
-                ErrorCode.LIMIT_EXCEEDED,
-                "Memray normalized evidence exceeds the extraction output-byte limit.",
-            )
+        remaining_bytes -= output.byte_length
         files.append(output)
     return MemrayWorkerResult(
         reader_version=importlib.metadata.version("memray"),
