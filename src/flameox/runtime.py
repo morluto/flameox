@@ -12,7 +12,7 @@ import tempfile
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import ExitStack, asynccontextmanager, closing, contextmanager
+from contextlib import ExitStack, asynccontextmanager, closing, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
@@ -1961,8 +1961,10 @@ class AnalysisRuntime:
         if preserved_sources is not None:
             sources = preserved_sources
         elif isinstance(preserved, Mapping):
-            projection = self.read_evidence_agent_projection(str(preserved["evidence_id"]))
-            sources = projection["analysis_sources"]
+            sources = [
+                source.model_dump(mode="json")
+                for source in self.evidence_replay_sources(str(preserved["evidence_id"]))
+            ]
         else:
             sources = cached.replay_sources
         return self._page_request(cached.manifest_body, sources, continuation)
@@ -2324,6 +2326,18 @@ class AnalysisRuntime:
             raise RuntimeFailure(
                 "REPOSITORY_IO_FAILURE", "The requested evidence projection could not be read."
             ) from exc
+
+    def evidence_replay_sources(self, evidence_id: str) -> list[EvidenceSource]:
+        """Resolve a complete ordered handoff from the manifest before verifying payloads."""
+        self._require_active_session()
+        try:
+            return self.repository.replay_sources(evidence_id)
+        except RepositoryError as error:
+            raise self._repository_failure(error) from error
+        except OSError as error:
+            raise RuntimeFailure(
+                "REPOSITORY_IO_FAILURE", "The requested evidence replay sources could not be read."
+            ) from error
 
     def _repository_failure(
         self,
@@ -3066,7 +3080,12 @@ class AnalysisRuntime:
             BytesIO(outcome.stdout), max_rows=max_rows, version=provider_version
         )
         # Only validated decoder output may become a reusable session artifact.
-        descriptor, name = tempfile.mkstemp(dir=conversion_root, prefix="perf-")
+        try:
+            descriptor, name = tempfile.mkstemp(dir=conversion_root, prefix="perf-")
+        except OSError as error:
+            raise RuntimeFailure(
+                "IO_FAILURE", "Could not allocate a cached perf output."
+            ) from error
         output = Path(name)
         try:
             with owned_binary_stream(descriptor, "wb") as saved:
@@ -3080,8 +3099,13 @@ class AnalysisRuntime:
                 "converted",
             )
             self._retain_conversion(key, output, converted)
-        except BaseException:
-            output.unlink(missing_ok=True)
+        except BaseException as error:
+            with suppress(OSError):
+                output.unlink(missing_ok=True)
+            if isinstance(error, OSError):
+                raise RuntimeFailure(
+                    "IO_FAILURE", "Could not write the cached perf output."
+                ) from error
             raise
         return result
 
