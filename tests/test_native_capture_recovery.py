@@ -485,3 +485,65 @@ def test_capture_preserves_the_settled_native_output_state(
                 assert runtime.read_evidence(original.name)["evidence_id"] == evidence_id
         finally:
             runtime.close()
+
+
+@pytest.mark.process
+@settings(max_examples=3, deadline=None)
+@given(
+    label=st.text(alphabet="abc012", min_size=1, max_size=12),
+    failure=st.sampled_from([errno.EIO, errno.EACCES]),
+)
+def test_capture_preservation_read_failure_keeps_the_capture_for_retry(
+    label: str, failure: int
+) -> None:
+    from flameox import repository, source_files
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        workload_runs = root / "runs"
+        hash_file = source_files.sha256_file
+        failed: list[Path] = []
+
+        def unreadable_once(path: Path, *args: Any, **kwargs: Any) -> tuple[str, int]:
+            if not failed:
+                failed.append(path)
+                raise OSError(failure, "native input became unreadable while saving")
+            return hash_file(path, *args, **kwargs)
+
+        async def capture() -> dict[str, Any]:
+            return await runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=[
+                        sys.executable,
+                        "-c",
+                        "import sys; from pathlib import Path; from flameox.sdk import observe; "
+                        "Path(sys.argv[2]).open('a').write('run\\n'); observe(sys.argv[1])",
+                        label,
+                        str(workload_runs),
+                    ],
+                    cwd=str(root),
+                    provider_id="observations",
+                    console_output="full",
+                ),
+                "summarize_failures",
+                preserve=True,
+            )
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(repository, "sha256_file", unreadable_once)
+                with pytest.raises(RuntimeFailure) as rejected:
+                    anyio.run(capture)
+            assert failed
+            assert rejected.value.code == "IO_FAILURE"
+            analysis_id = rejected.value.details["analysis_id"]
+            assert any("Retry publication" in step for step in rejected.value.remediation)
+            assert workload_runs.read_text().splitlines() == ["run"]
+
+            preserved = runtime.preserve_evidence(analysis_id)
+            manifest = runtime.read_evidence(preserved["evidence_id"])
+            assert manifest["body"]["capture_request"]["executions"][0]["status"] == "succeeded"
+            assert workload_runs.read_text().splitlines() == ["run"]
+        finally:
+            runtime.close()

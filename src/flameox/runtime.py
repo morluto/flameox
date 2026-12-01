@@ -1452,7 +1452,9 @@ class AnalysisRuntime:
                     try:
                         result["preserved"] = self.preserve_evidence(str(result["analysis_id"]))
                     except RuntimeFailure as error:
-                        if error.code not in {
+                        # A native read failure while saving keeps IO_FAILURE, but the capture
+                        # itself completed and must stay available for a publication retry.
+                        if not isinstance(error, NativeSourceIOError) and error.code not in {
                             "REPOSITORY_CORRUPTION",
                             "UNSUPPORTED_REPOSITORY_FORMAT",
                             "REPOSITORY_IO_FAILURE",
