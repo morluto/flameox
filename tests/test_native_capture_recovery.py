@@ -360,8 +360,19 @@ def test_rejected_native_symlink_does_not_delete_external_target(tmp_path: Path)
 @pytest.mark.process
 @pytest.mark.parametrize(
     "lookup_error",
-    [None, errno.EIO, errno.EACCES, errno.ESTALE],
-    ids=["absent", "io", "permission", "stale"],
+    [
+        pytest.param(None, id="absent"),
+        pytest.param(errno.EIO, id="io"),
+        pytest.param(errno.EACCES, id="permission"),
+        # Windows has no ESTALE; keep the remaining lookup cases on every platform.
+        pytest.param(
+            getattr(errno, "ESTALE", None),
+            id="stale",
+            marks=pytest.mark.skipif(
+                not hasattr(errno, "ESTALE"), reason="ESTALE is unavailable on this platform"
+            ),
+        ),
+    ],
 )
 @settings(max_examples=3, deadline=None)
 @given(label=st.text(alphabet="abc012", min_size=1, max_size=12))
