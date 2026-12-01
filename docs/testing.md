@@ -78,6 +78,12 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The [profiler cleanup model](../tests/proofs/profiler_cleanup.smt2) checks exception
+precedence across a phase range and its enclosing profiler. Generated CPU schedules
+exercise phase cleanup, trace export, and combined failures with a real PyTorch
+workload. They verify exception identity, phase observations, partial trace retention,
+and expiration of the session handle.
+
 The [rescue parent model](../tests/proofs/rescue_parent.smt2) checks that
 following a directory alias and then traversing real parents reaches the
 selected physical parent. Lexical folding has counterexamples for valid aliases
@@ -140,6 +146,16 @@ requested count. Filesystem tests exercise size changes between the descriptor c
 read, and verify that later writes leave the consumer's byte snapshot unchanged. The snapshot
 accounting checks that all retained bytes fit the admitted bundle total.
 
+The [rescue publication model](../tests/proofs/rescue_publication.smt2) checks that
+a successful rename retains the evidence identity across failed directory syncs. A retry
+requires the recorded bundle to verify and the directory sync to finish before success.
+Generated tests remove the input, expire the analysis, and resume from the rescued handoff.
+
+The [NVBench device model](../tests/proofs/nvbench_device_identity.smt2) checks that
+distinct inventory ordinals make selected device lookup independent of listing order.
+It finds a counterexample for matching states on ordinal alone. Generated comparisons use
+native reports with reordered inventories, different device models, and different SM metadata.
+
 The [native decoder model](../tests/proofs/native_decoder_invocation.smt2) finds two
 counterexamples to byte-only identity and checks that an admitted invocation fixes both the
 executed program and its forwarded `PATH`. The cache argument assumes collision-free
@@ -154,6 +170,13 @@ that file admission uses the same member count as the verified copy. The model a
 that a successful copy materializes exactly the admitted inventory and checks the regular
 file and empty-directory cases. The Nsight property pages multi-table directories and
 verifies reused output from a generated exporter without running it again.
+
+The [converter workspace model](../tests/proofs/converter_workspace.smt2) checks the
+typed failure on allocation and the transfer of an allocated directory after verification.
+Generated faults exercise both the shared conversion root and the exporter job directory,
+along with failures reading export files and enumerating export directories.
+Released state represents running the registered cleanup. The generated cases check that
+failed allocation leaves native input intact and that retry can publish a valid result.
 
 ## Evidence and limits
 
@@ -186,6 +209,8 @@ Real uvx preparation and native-client loading require separate matching host ch
 On POSIX asyncio, broker tests cancel the request before launch and during pipe connection after
 a real workload has spawned a child. They check the reported termination and verify that both
 processes have stopped. Windows subprocess transport acquisition requires a matching host check.
+The console acquisition properties exercise staged publication and retry on POSIX filesystems
+with hard-link support. Windows staged publication and rollback require a matching host check.
 
 The V8 worker tests exercise exact and one-over node and sample limits in CPU and heap profiles
 whose nodes aggregate to a single frame. They use lowered worker budgets.

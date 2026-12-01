@@ -12,7 +12,7 @@ import tempfile
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import ExitStack, asynccontextmanager, closing, contextmanager
+from contextlib import ExitStack, asynccontextmanager, closing, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
@@ -151,6 +151,11 @@ _EXPIRED_ANALYSIS_REMEDIATION = (
 )
 
 
+class _RescueState(Enum):
+    AWAITING_SYNC = auto()
+    VERIFIED = auto()
+
+
 def _projection_bytes(analysis: ProviderAnalysis) -> bytes:
     return canonical_bytes(
         {field.name: getattr(analysis, field.name) for field in fields(analysis)}
@@ -158,9 +163,10 @@ def _projection_bytes(analysis: ProviderAnalysis) -> bytes:
 
 
 @dataclass(frozen=True, slots=True)
-class RescueReceipt:
+class _RescuePublication:
     evidence_id: str
     continuation: str | None
+    state: _RescueState
 
 
 @dataclass(slots=True)
@@ -284,7 +290,7 @@ class AnalysisRuntime:
         )
         self.analyses: OrderedDict[str, CachedAnalysis] = OrderedDict()
         self.projections: OrderedDict[str, tuple[ProviderAnalysis, int]] = OrderedDict()
-        self.rescues: OrderedDict[tuple[str, str], RescueReceipt] = OrderedDict()
+        self.rescues: OrderedDict[tuple[str, str], _RescuePublication] = OrderedDict()
         self.scratch_artifacts: OrderedDict[_ScratchKey, _ScratchArtifact] = OrderedDict()
         self._protected_sources: set[Path] = set()
         self._active_capture_scratch: dict[Path, ScratchReservation | _CaptureSettled] = {}
@@ -1955,8 +1961,10 @@ class AnalysisRuntime:
         if preserved_sources is not None:
             sources = preserved_sources
         elif isinstance(preserved, Mapping):
-            projection = self.read_evidence_agent_projection(str(preserved["evidence_id"]))
-            sources = projection["analysis_sources"]
+            sources = [
+                source.model_dump(mode="json")
+                for source in self.evidence_replay_sources(str(preserved["evidence_id"]))
+            ]
         else:
             sources = cached.replay_sources
         return self._page_request(cached.manifest_body, sources, continuation)
@@ -2009,17 +2017,18 @@ class AnalysisRuntime:
                 "REPOSITORY_IO_FAILURE", "Session evidence could not be rescued."
             ) from exc
         rescue_key = (analysis_id, str(selected))
-        rescues = self.rescues
-        previous = rescues.get(rescue_key)
-        previous_id = previous.evidence_id if previous else None
+        previous = self.rescues.get(rescue_key)
         cached = self.analyses.get(analysis_id)
         alternate = EvidenceRepository(selected, f"{self.session_id}-rescue")
         protected = self._protected_sources.copy()
         retained_artifacts = dict(self.scratch_artifacts)
         try:
             exists = os.path.lexists(selected)
-            if previous_id is not None and exists:
-                result, body = self._verified_rescue(alternate, previous_id)
+            if previous is not None and exists:
+                continuation = previous.continuation
+                result, body = self._verified_rescue(alternate, previous.evidence_id)
+                if previous.state is _RescueState.AWAITING_SYNC:
+                    fsync_directory(selected.parent, missing_ok=False)
             elif cached is None:
                 raise RuntimeFailure(
                     "EXPIRED_SESSION_ANALYSIS",
@@ -2027,6 +2036,7 @@ class AnalysisRuntime:
                     remediation=_EXPIRED_ANALYSIS_REMEDIATION,
                 )
             else:
+                continuation = cached.result.get("continuation")
                 if exists and not alternate.exists:
                     raise RuntimeFailure(
                         "INVALID_INPUT", "Rescue destination must be a new path that does not exist"
@@ -2052,7 +2062,8 @@ class AnalysisRuntime:
                         selected=selected,
                         cached=cached,
                         durable=durable,
-                        previous_id=previous_id,
+                        rescue_key=rescue_key,
+                        previous_id=previous.evidence_id if previous else None,
                     )
         except RepositoryError as exc:
             raise self._repository_failure(
@@ -2070,21 +2081,16 @@ class AnalysisRuntime:
         evidence_id = result["evidence_id"]
         if cached is not None:
             self.analyses.move_to_end(analysis_id)
-            receipt = RescueReceipt(evidence_id, cached.result.get("continuation"))
-        else:
-            assert previous is not None  # Only a verified retry can outlive its analysis.
-            receipt = previous
-        rescues[rescue_key] = receipt
-        rescues.move_to_end(rescue_key)
-        while len(rescues) > MAX_SESSION_RESCUES:
-            rescues.popitem(last=False)
-        if receipt.continuation is None:
+        self._remember_rescue(
+            rescue_key, _RescuePublication(evidence_id, continuation, _RescueState.VERIFIED)
+        )
+        if continuation is None:
             return result, None
         sources = [
             evidence_source(evidence_id, "logical", i)
             for i in body["source_layout"]["analysis_sources"]
         ]
-        return result, self._page_request(body, sources, receipt.continuation)
+        return result, self._page_request(body, sources, continuation)
 
     def _preserved_rescue_sources(self, cached: CachedAnalysis) -> list[NativeSource]:
         """Recover publication sources without imposing analysis-reader cardinality or limits."""
@@ -2162,12 +2168,19 @@ class AnalysisRuntime:
             or physical_second.is_relative_to(physical_first)
         )
 
+    def _remember_rescue(self, key: tuple[str, str], publication: _RescuePublication) -> None:
+        self.rescues[key] = publication
+        self.rescues.move_to_end(key)
+        while len(self.rescues) > MAX_SESSION_RESCUES:
+            self.rescues.popitem(last=False)
+
     def _publish_rescue_stage(
         self,
         *,
         selected: Path,
         cached: CachedAnalysis,
         durable: Mapping[str, Any],
+        rescue_key: tuple[str, str],
         previous_id: str | None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         stage_name = f".flameox-rescue-{secrets.token_hex(12)}"
@@ -2180,16 +2193,23 @@ class AnalysisRuntime:
                 analysis_source_indices=cached.analysis_source_indices,
                 analysis=durable,
             )
-            if previous_id is not None and rescued["evidence_id"] != previous_id:
+            evidence_id = str(rescued["evidence_id"])
+            if previous_id is not None and evidence_id != previous_id:
                 raise RuntimeFailure(
                     "EXPIRED_SESSION_ANALYSIS",
                     "The original rescued analysis episode is no longer available.",
                     remediation=_EXPIRED_ANALYSIS_REMEDIATION,
                 )
             stage.rename(selected)
-            fsync_directory(selected.parent)
+            self._remember_rescue(
+                rescue_key,
+                _RescuePublication(
+                    evidence_id, cached.result.get("continuation"), _RescueState.AWAITING_SYNC
+                ),
+            )
+            fsync_directory(selected.parent, missing_ok=False)
             alternate = EvidenceRepository(selected, f"{self.session_id}-rescue")
-            return self._verified_rescue(alternate, str(rescued["evidence_id"]))
+            return self._verified_rescue(alternate, evidence_id)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
 
@@ -2318,6 +2338,18 @@ class AnalysisRuntime:
             raise RuntimeFailure(
                 "REPOSITORY_IO_FAILURE", "The requested evidence projection could not be read."
             ) from exc
+
+    def evidence_replay_sources(self, evidence_id: str) -> list[EvidenceSource]:
+        """Resolve a complete ordered handoff from the manifest before verifying payloads."""
+        self._require_active_session()
+        try:
+            return self.repository.replay_sources(evidence_id)
+        except RepositoryError as error:
+            raise self._repository_failure(error) from error
+        except OSError as error:
+            raise RuntimeFailure(
+                "REPOSITORY_IO_FAILURE", "The requested evidence replay sources could not be read."
+            ) from error
 
     def _repository_failure(
         self,
@@ -2942,6 +2974,18 @@ class AnalysisRuntime:
             yield staged
             self._ensure_native_source_unchanged(source, staged)
 
+    def _allocate_conversion_workspace(self, name: str, cleanup: ExitStack) -> Path:
+        parent = self.scratch / "conversions"
+        try:
+            parent.mkdir(exist_ok=True)
+            workspace = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=parent))
+        except OSError as error:
+            raise RuntimeFailure(
+                "IO_FAILURE", "Could not allocate native converter output."
+            ) from error
+        cleanup.callback(shutil.rmtree, workspace, ignore_errors=True)
+        return workspace
+
     def _conversion_resource_policy(self, root: Path, limits: RequestLimits) -> ResourcePolicy:
         file_budget = MAX_SESSION_SCRATCH_FILES - self._scratch_commitment().file_count
         if file_budget < 1:
@@ -3011,14 +3055,13 @@ class AnalysisRuntime:
         if reused := self._reuse_conversion(key, project):
             return reused
         cwd = decoder.working_directory
-        conversion_root = self.scratch / "conversions"
-        conversion_root.mkdir(exist_ok=True)
-        with (
-            self._native_snapshot(
-                decoder.source, "perf.data", output_bytes=limits.max_output_bytes
-            ) as staged,
-            tempfile.TemporaryDirectory(prefix="perf-", dir=conversion_root) as writable,
-        ):
+        with ExitStack() as cleanup:
+            writable = self._allocate_conversion_workspace("perf", cleanup)
+            staged = cleanup.enter_context(
+                self._native_snapshot(
+                    decoder.source, "perf.data", output_bytes=limits.max_output_bytes
+                )
+            )
             request = ExecutionRequest(
                 argv=(
                     str(binding.invocation_path),
@@ -3035,7 +3078,7 @@ class AnalysisRuntime:
                 allowed_working_roots=(cwd,),
                 timeout_seconds=limits.timeout_seconds,
                 max_output_bytes=limits.max_output_bytes,
-                resource_policy=self._conversion_resource_policy(Path(writable), limits),
+                resource_policy=self._conversion_resource_policy(writable, limits),
             )
             outcome = self.broker.run_sync(request)
         exit_code = process_exit_code(outcome.process.termination)
@@ -3060,7 +3103,12 @@ class AnalysisRuntime:
             BytesIO(outcome.stdout), max_rows=max_rows, version=provider_version
         )
         # Only validated decoder output may become a reusable session artifact.
-        descriptor, name = tempfile.mkstemp(dir=conversion_root, prefix="perf-")
+        try:
+            descriptor, name = tempfile.mkstemp(dir=writable.parent, prefix="perf-")
+        except OSError as error:
+            raise RuntimeFailure(
+                "IO_FAILURE", "Could not allocate a cached perf output."
+            ) from error
         output = Path(name)
         try:
             with owned_binary_stream(descriptor, "wb") as saved:
@@ -3074,8 +3122,13 @@ class AnalysisRuntime:
                 "converted",
             )
             self._retain_conversion(key, output, converted)
-        except BaseException:
-            output.unlink(missing_ok=True)
+        except BaseException as error:
+            with suppress(OSError):
+                output.unlink(missing_ok=True)
+            if isinstance(error, OSError):
+                raise RuntimeFailure(
+                    "IO_FAILURE", "Could not write the cached perf output."
+                ) from error
             raise
         return result
 
@@ -3105,10 +3158,8 @@ class AnalysisRuntime:
             return reused
         cwd = decoder.working_directory
 
-        conversions = self.scratch / "conversions"
-        conversions.mkdir(exist_ok=True)
-        conversion_root = Path(tempfile.mkdtemp(prefix=f"{exporter.value}-", dir=conversions))
-        try:
+        with ExitStack() as cleanup:
+            conversion_root = self._allocate_conversion_workspace(exporter.value, cleanup)
             with self._native_snapshot(
                 decoder.source, exporter.input_name, output_bytes=limits.max_output_bytes
             ) as staged:
@@ -3134,9 +3185,14 @@ class AnalysisRuntime:
                 raise RuntimeFailure(
                     "EXECUTION_FAILURE", f"{exporter.value} did not create its trace export"
                 )
-            digest, size, members = hash_path_members(
-                output, max_bytes=limits.max_output_bytes, max_files=MAX_SESSION_SCRATCH_FILES
-            )
+            try:
+                digest, size, members = hash_path_members(
+                    output, max_bytes=limits.max_output_bytes, max_files=MAX_SESSION_SCRATCH_FILES
+                )
+            except (DirectoryReadFailure, OSError) as error:
+                raise RuntimeFailure(
+                    "IO_FAILURE", "Could not read the native converter output."
+                ) from error
             converted = NativeSource(
                 output,
                 digest,
@@ -3148,13 +3204,22 @@ class AnalysisRuntime:
             )
             # Fresh output is already session-owned; a second full copy can exceed
             # the file ceiling when a multi-file export fills more than half of it.
-            result = project(output)
+            try:
+                result = project(output)
+            except ProviderFailure as error:
+                # Providers fold read errors into decode failures; a system error reading
+                # session-owned output is storage, not a malformed export.
+                storage = error.__cause__
+                if isinstance(storage, OSError) and storage.errno is not None:
+                    raise RuntimeFailure(
+                        "IO_FAILURE", "Could not read the native converter output."
+                    ) from error
+                raise
             self._ensure_native_source_unchanged(converted)
             self._retain_conversion(key, conversion_root, converted)
+            # The cache now owns the verified output directory.
+            cleanup.pop_all()
             return result
-        except BaseException:
-            shutil.rmtree(conversion_root, ignore_errors=True)
-            raise
 
     def _capture_resource_policy(
         self, limits: RequestLimits, *, budget: WorkloadBudget, writable_root: Path

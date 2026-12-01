@@ -62,7 +62,9 @@ def request(tmp_path: Path, *arguments: str, **overrides: object) -> ExecutionRe
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("failure_stage", ["stderr-conflict", "descriptor-wrap", "replaced-stdout"])
+@pytest.mark.parametrize(
+    "failure_stage", ["stderr-conflict", "descriptor-wrap", "replaced-stdout", "identity-read"]
+)
 @settings(max_examples=4, deadline=None)
 @given(existing=st.binary(min_size=1, max_size=32))
 async def test_failed_console_acquisition_leaves_room_for_retry(
@@ -87,7 +89,17 @@ async def test_failed_console_acquisition_leaves_room_for_retry(
         if failure_stage == "stderr-conflict":
             stderr.write_bytes(existing)
         wrap_descriptor = os.fdopen
+        describe_descriptor = os.fstat
         failed_descriptors: list[int] = []
+
+        def refuse_identity(descriptor: int) -> os.stat_result:
+            identity = describe_descriptor(descriptor)
+            if not failed_descriptors and any(
+                os.path.samestat(identity, path.stat()) for path in output.rglob("stdout")
+            ):
+                failed_descriptors.append(descriptor)
+                raise OSError(errno.EIO, "fixture cannot establish stdout identity")
+            return identity
 
         def refuse_stderr(descriptor: int, *args: Any, **kwargs: Any) -> Any:
             if stderr.exists() and os.path.samestat(os.fstat(descriptor), stderr.stat()):
@@ -100,7 +112,9 @@ async def test_failed_console_acquisition_leaves_room_for_retry(
 
         broker = SubprocessBroker()
         with pytest.MonkeyPatch.context() as patch:
-            if failure_stage != "stderr-conflict":
+            if failure_stage == "identity-read":
+                patch.setattr(os, "fstat", refuse_identity)
+            elif failure_stage != "stderr-conflict":
                 patch.setattr(os, "fdopen", refuse_stderr)
             with pytest.raises(ProcessExecutionError) as failure:
                 await broker.run(execution)
@@ -124,6 +138,8 @@ async def test_failed_console_acquisition_leaves_room_for_retry(
                 with pytest.raises(OSError) as closed:
                     os.fstat(descriptor)
                 assert closed.value.errno == errno.EBADF
+            remaining = ["retired-stdout"] if failure_stage == "replaced-stdout" else []
+            assert sorted(path.name for path in output.iterdir()) == remaining
         finally:
             for descriptor in failed_descriptors:
                 with suppress(OSError):
