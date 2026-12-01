@@ -136,17 +136,26 @@ class AsyncOutputSink:
         self.stdout_path = directory / "stdout"
         self.stderr_path = directory / "stderr"
         self._streams: dict[str, IO[bytes]] = {}
+        created: list[tuple[Path, os.stat_result]] = []
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         try:
             for name, path in (("stdout", self.stdout_path), ("stderr", self.stderr_path)):
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                if hasattr(os, "O_NOFOLLOW"):
-                    flags |= os.O_NOFOLLOW
                 descriptor = os.open(path, flags, 0o600)
-                self._streams[name] = os.fdopen(descriptor, "wb", buffering=0)
+                try:
+                    created.append((path, os.fstat(descriptor)))
+                    self._streams[name] = os.fdopen(descriptor, "wb", buffering=0)
+                except BaseException:
+                    with suppress(OSError):
+                        os.close(descriptor)
+                    raise
         except BaseException:
             for stream in self._streams.values():
                 with suppress(OSError):
                     stream.close()
+            for path, identity in reversed(created):
+                with suppress(OSError):
+                    if os.path.samestat(path.lstat(), identity):
+                        path.unlink()
             raise
         self._bytes = {"stdout": 0, "stderr": 0}
         self._preview_bytes = {"stdout": 0, "stderr": 0}

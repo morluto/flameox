@@ -66,7 +66,8 @@ process reaches broker-owned cleanup; an explicitly configured deadline remains 
 Cancellation before acquisition returns a cleanup receipt with an unreported
 termination, not a fabricated exit code. If the operating system cannot start an admitted executable,
 the capture records a failed attempt with an unreported return code and incomplete console streams.
-If the output sink cannot open, the attempt never starts and has no console receipt. Earlier
+If the output sink cannot open, the attempt never starts and has no console receipt. The sink
+closes acquired descriptors and removes the partial stream files it still owns. Earlier
 cases retain their native output. A failed oracle records its own launch error alongside the
 workload’s observed exit code.
 Capture records the launch scope for any acquired process, including a timeout or an output
@@ -159,8 +160,14 @@ Failed analyses use the same bounded handle cache as successful analyses.
 Provider projections have a separate least-recently-used cache bounded by entry count and serialized
 bytes. Continuation pages reuse the same immutable bounded projection, while every request still
 binds the projection to the Flameox implementation and any external decoder executable digest, and
-resolves and hashes its sources before and after analysis. Cached perf, xctrace, and Nsight conversions are reused only when the decoder’s timeout, RSS,
-and output ceilings match. Page size changes can reuse the conversion. Eviction changes latency only.
+resolves and hashes its sources before and after analysis. Cached perf, xctrace, and Nsight
+conversions are reused only when the decoder’s timeout, RSS, and output ceilings match.
+Page size changes can reuse the conversion. Fresh converter output is
+admitted and read in place, then retained as the cached output, so a multi-file export that
+fills more than half of the session file ceiling still fits. If the cached output and its
+private copy cannot fit together, the runtime reads the cached output in place and verifies it
+was not modified. Filesystem failures while preparing or verifying a private
+converter input report `IO_FAILURE`.
 Each V8 profile pass verifies the length and digest of the bytes it reads. The pstats and
 Compute Sanitizer workers also verify the admitted input before returning a successful result.
 

@@ -187,11 +187,21 @@ Across open objects, the streaming reader
 retains up to 65,536 names and object scopes and 1,048,576 characters of member names. Closing an
 object releases its names. A document that exceeds either bound returns `LIMIT_EXCEEDED`.
 
+Pytest and SDK observation projections finish verifying the admitted stream before
+reporting an event decoding failure. Malformed admitted records produce a decode error.
+A changed stream produces `MISSING_OR_CHANGED_INPUT`.
+
 ## Input and output ownership
 
 perf script, Nsight Systems export, and xctrace export read verified private copies of the
 admitted native inputs. Conversion outputs become reusable only after the staged input is
-rechecked. Direct Nsight Systems Parquet analysis also uses a verified private directory
+rechecked. Reuse takes a verified snapshot of the cached output. The admitted member inventory supplies
+the file budget for copying and verifying each directory snapshot. When an admitted output has
+changed or disappeared, the runtime discards it and rebuilds the conversion from native input.
+Admission binds the converter bytes, invocation and target paths, and forwarded `PATH`.
+Projection identity and conversion reuse use that same binding. The conversion key also
+binds the native digest and kind, the working directory, and decoder ceilings.
+Direct Nsight Systems Parquet analysis also uses a verified private directory
 because its table readers seek.
 
 Kernel validation, Triton and inference exports use the admitted length and digest when reading
@@ -224,7 +234,8 @@ Trace windows include instants at the start and exclude instants at the end. Pos
 spans and slices match when their intervals overlap. Perfetto counts matching rows before paging. The worker
 verifies the length and digest of the native trace as it streams it to Trace Processor.
 Trace Processor selection and its forwarded `PATH` are bound at admission. The worker
-checks the admitted executable before launch and again before accepting query results.
+checks the admitted executable before launch, before accepting query results, and after a
+startup or decode failure. A changed executable produces `MISSING_OR_CHANGED_INPUT`.
 On POSIX the decoder joins the broker's process group. The worker connects to the
 loopback listener opened by the decoder process family. It keeps using Perfetto's
 Python API for parsing and queries.
