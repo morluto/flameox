@@ -78,6 +78,18 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The [profiler cleanup model](../tests/proofs/profiler_cleanup.smt2) checks exception
+precedence across a phase range and its enclosing profiler. Generated CPU schedules
+exercise phase cleanup, trace export, and combined failures with a real PyTorch
+workload. They verify exception identity, phase observations, partial trace retention,
+and expiration of the session handle.
+
+The [rescue parent model](../tests/proofs/rescue_parent.smt2) checks that
+following a directory alias and then traversing real parents reaches the
+selected physical parent. Lexical folding has counterexamples for valid aliases
+and untraversable parents. The generated filesystem test checks both paths
+against the host and replays the resulting bundle after the live session closes.
+
 The [group settlement model](../tests/proofs/process_group_settlement.smt2) checks
 that a graceful root exit or a pending signal alone cannot yield complete cleanup.
 The broker test reparents a group member between polls and generates root exit statuses.
@@ -127,6 +139,11 @@ requested count. Filesystem tests exercise size changes between the descriptor c
 read, and verify that later writes leave the consumer's byte snapshot unchanged. The snapshot
 accounting checks that all retained bytes fit the admitted bundle total.
 
+The [NVBench device model](../tests/proofs/nvbench_device_identity.smt2) checks that
+distinct inventory ordinals make selected device lookup independent of listing order.
+It finds a counterexample for matching states on ordinal alone. Generated comparisons use
+native reports with reordered inventories, different device models, and different SM metadata.
+
 The [native decoder model](../tests/proofs/native_decoder_invocation.smt2) finds two
 counterexamples to byte-only identity and checks that an admitted invocation fixes both the
 executed program and its forwarded `PATH`. The cache argument assumes collision-free
@@ -173,6 +190,8 @@ Real uvx preparation and native-client loading require separate matching host ch
 On POSIX asyncio, broker tests cancel the request before launch and during pipe connection after
 a real workload has spawned a child. They check the reported termination and verify that both
 processes have stopped. Windows subprocess transport acquisition requires a matching host check.
+The console acquisition properties exercise staged publication and retry on POSIX filesystems
+with hard-link support. Windows staged publication and rollback require a matching host check.
 
 The V8 worker tests exercise exact and one-over node and sample limits in CPU and heap profiles
 whose nodes aggregate to a single frame. They use lowered worker budgets.

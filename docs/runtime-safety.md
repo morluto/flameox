@@ -66,7 +66,9 @@ process reaches broker-owned cleanup; an explicitly configured deadline remains 
 Cancellation before acquisition returns a cleanup receipt with an unreported
 termination, not a fabricated exit code. If the operating system cannot start an admitted executable,
 the capture records a failed attempt with an unreported return code and incomplete console streams.
-If the output sink cannot open, the attempt never starts and has no console receipt. Earlier
+If the output sink cannot open, the attempt never starts and has no console receipt. The sink
+establishes stream identities in private staging before publishing the filenames. It closes
+acquired descriptors and removes partial stream files whose identities still match. Earlier
 cases retain their native output. A failed oracle records its own launch error alongside the
 workload’s observed exit code.
 Capture records the launch scope for any acquired process, including a timeout or an output
@@ -164,7 +166,8 @@ admitted and read in place, then retained as the cached output, so a multi-file 
 fills more than half of the session file ceiling still fits. If the cached output and its
 private copy cannot fit together, the runtime reads the cached output in place and verifies it
 was not modified. Filesystem failures while preparing or verifying a private
-converter input report `IO_FAILURE`.
+converter input report `IO_FAILURE`. Allocating or writing a cached perf output reports the
+same code on filesystem failure.
 Each V8 profile pass verifies the length and digest of the bytes it reads. The pstats and
 Compute Sanitizer workers also verify the admitted input before returning a successful result.
 

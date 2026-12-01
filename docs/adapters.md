@@ -234,7 +234,8 @@ Trace windows include instants at the start and exclude instants at the end. Pos
 spans and slices match when their intervals overlap. Perfetto counts matching rows before paging. The worker
 verifies the length and digest of the native trace as it streams it to Trace Processor.
 Trace Processor selection and its forwarded `PATH` are bound at admission. The worker
-checks the admitted executable before launch and again before accepting query results.
+checks the admitted executable before launch, before accepting query results, and after a
+startup or decode failure. A changed executable produces `MISSING_OR_CHANGED_INPUT`.
 On POSIX the decoder joins the broker's process group. The worker connects to the
 loopback listener opened by the decoder process family. It keeps using Perfetto's
 Python API for parsing and queries.
@@ -393,8 +394,8 @@ With the PyTorch profiler SDK, call `session.step()` after each scheduled worklo
 Closing the context early can flush a partial native trace. Flameox retains that trace for
 inspection and reports an incomplete schedule as a workload failure. Selecting only
 `cuda_if_available` records CPU activity when CUDA is unavailable.
-If the workload and partial trace export both fail, the SDK raises the workload exception
-with a note identifying the secondary profiler failure.
+If the workload fails while closing a phase range or exporting a partial trace also fails,
+the SDK raises the workload exception with notes identifying the secondary failures.
 The PyTorch SDK session is active inside the `torch_profiler()` context. After exit,
 `step()` and entering a session phase raise `RuntimeError`, including after a workload exception.
 The PyTorch profiler SDK validates its environment before creating the output directory or

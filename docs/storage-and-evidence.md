@@ -195,7 +195,8 @@ declares its file/directory kind, exact artifact indices, relative member paths,
 with an ordered mapping for
 the original analysis inputs. Empty directories retain their metadata without inventing a native
 payload, and re-preserving a selected member retains its file identity. Readers validate membership,
-digests, sizes, and analysis mappings. Layouts and relative paths are required; readers never infer
+digests, sizes, and analysis mappings. Each analysis input has its own logical source position,
+even for repeated inputs with identical bytes. Layouts and relative paths are required; readers never infer
 membership from role strings. Omitting the selector chooses the sole recorded analysis input.
 Records with zero or several analysis inputs require an explicit selector from `inspect_evidence`.
 
@@ -208,10 +209,10 @@ a drive, root, backslash, or parent traversal. Analysis rejects a native directo
 A bundle cannot contain both a file `a` and another file `a/b`. Readers reject impossible
 layouts as repository corruption before materialization.
 
-Analysis first selects manifest metadata and admits the aggregate input and scratch budgets.
-Only then does it verify the selected payloads and materialize directory members. Unselected
-payloads and derived analysis data are not read by source selection; full evidence/inspection reads
-still verify the complete bundle. Materialization uses bounded copies into session-owned staging
+CLI replay and preserved continuations select the recorded inputs from manifest metadata.
+Analysis admits the aggregate input and scratch budgets before verifying the selected payloads
+and materializing directory members. Full evidence inspection verifies the complete bundle,
+including other payloads and derived analysis data. Materialization uses bounded copies into session-owned staging
 and never writes more native bytes than admitted.
 
 Corruption remains fail-closed. Runtime errors include the selected configuration source, a

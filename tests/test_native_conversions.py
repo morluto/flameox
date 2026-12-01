@@ -5,7 +5,7 @@ import os
 import shutil
 import sys
 import tempfile
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -207,6 +207,147 @@ else:
             result = runtime.analyze(operation, sources, {})
             assert result["coverage"]["rows_returned"] > 0
         finally:
+            runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Uses a local converter executable")
+@pytest.mark.parametrize("stage", ["allocate", "attach", "write", "flush"])
+@settings(max_examples=4, deadline=None)
+@given(samples=st.integers(1, 12))
+def test_perf_cache_publication_failure_releases_files_and_descriptors(
+    stage: str, samples: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as settings:
+        root = Path(directory).resolve()
+        native = root / "perf.data"
+        original = b"native samples"
+        native.write_bytes(original)
+        perf = root / "perf"
+        output = " 1 leaf+0x0\n" * samples
+        perf.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.write({output!r})\n")
+        perf.chmod(0o755)
+        settings.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        sources = [PathSource(path=str(native), format="perf-data")]
+        mkstemp, fdopen = tempfile.mkstemp, os.fdopen
+        descriptor: int | None = None
+
+        def create_file(
+            suffix: str | None = None,
+            prefix: str | None = None,
+            dir: str | Path | None = None,
+            text: bool = False,
+        ) -> tuple[int, str]:
+            nonlocal descriptor
+            if prefix != "perf-":
+                return mkstemp(suffix, prefix, dir, text)
+            if stage == "allocate":
+                raise OSError(errno.ENOSPC, "test perf output allocation failed")
+            descriptor, filename = mkstemp(suffix, prefix, dir, text)
+            return descriptor, filename
+
+        class FaultyStream:
+            """Fail the perf output write itself, or the buffered flush when the stream closes."""
+
+            def __init__(self, stream: Any) -> None:
+                self.stream = stream
+
+            def __enter__(self) -> FaultyStream:
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                try:
+                    if stage == "flush" and exc[0] is None:
+                        raise OSError(errno.ENOSPC, "test perf output flush failed")
+                finally:
+                    self.stream.close()
+
+            def write(self, data: bytes) -> int:
+                if stage == "write":
+                    raise OSError(errno.EIO, "test perf output write failed")
+                return int(self.stream.write(data))
+
+        def open_file(fd: int, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+            if fd == descriptor and mode == "wb":
+                if stage == "attach":
+                    raise OSError(errno.EIO, "test perf output stream attachment failed")
+                return FaultyStream(fdopen(fd, mode, *args, **kwargs))
+            return fdopen(fd, mode, *args, **kwargs)
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(tempfile, "mkstemp", create_file)
+                patch.setattr(os, "fdopen", open_file)
+                with pytest.raises(RuntimeFailure) as rejected:
+                    runtime.analyze("rank_cpu_hotspots", sources, {})
+                if stage != "allocate":
+                    assert descriptor is not None
+                    with pytest.raises(OSError) as closed:
+                        os.fstat(descriptor)
+                    assert closed.value.errno == errno.EBADF
+                    descriptor = None
+                assert rejected.value.code == "IO_FAILURE"
+
+            assert not list((runtime.scratch / "conversions").iterdir())
+            assert native.read_bytes() == original
+            result = runtime.analyze("rank_cpu_hotspots", sources, {})
+            assert result["blocks"][0]["values"]["sample_count"] == samples
+        finally:
+            if descriptor is not None:
+                with suppress(OSError):
+                    os.close(descriptor)
+            runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Uses a local converter executable")
+@settings(max_examples=4, deadline=None)
+@given(samples=st.integers(1, 20), reason=st.sampled_from([errno.EIO, errno.ENOSPC]))
+def test_perf_conversion_releases_staged_descriptor_when_stream_creation_fails(
+    samples: int, reason: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as environment:
+        root = Path(directory)
+        perf = root / "perf"
+        line = " 1 leaf+0x0\n"
+        perf.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.write({line!r} * {samples})")
+        perf.chmod(0o755)
+        environment.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])
+        native = root / "perf.data"
+        native.write_bytes(b"native profile")
+        sources = [PathSource(path=str(native), format="perf-data")]
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        conversions = runtime.scratch / "conversions"
+        descriptors: list[int] = []
+        fdopen = os.fdopen
+
+        def reject_conversion_stream(descriptor: int, mode: str, **kwargs: Any) -> Any:
+            if mode == "wb" and any(
+                os.path.samestat(os.fstat(descriptor), path.stat())
+                for path in conversions.glob("perf-*")
+            ):
+                descriptors.append(descriptor)
+                raise OSError(reason, "Cannot wrap the staged conversion")
+            return fdopen(descriptor, mode, **kwargs)
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(os, "fdopen", reject_conversion_stream)
+                with pytest.raises(RuntimeFailure):
+                    runtime.analyze("rank_cpu_hotspots", sources, {})
+            (descriptor,) = descriptors
+            with pytest.raises(OSError) as closed:
+                os.fstat(descriptor)
+            assert closed.value.errno == errno.EBADF
+            assert not list(conversions.iterdir())
+            assert native.read_bytes() == b"native profile"
+            retry = runtime.analyze("rank_cpu_hotspots", sources, {})
+            assert retry["blocks"][0]["values"]["sample_count"] == samples
+        finally:
+            for descriptor in descriptors:
+                with suppress(OSError):
+                    os.close(descriptor)
             runtime.close()
 
 
