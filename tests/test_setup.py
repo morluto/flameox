@@ -17,6 +17,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox import __version__
+from flameox.atomic import publication_lock_path
 from flameox.providers.environment import SetupFailure
 from flameox.setup import (
     SetupClient,
@@ -28,11 +29,12 @@ from flameox.setup import (
 
 def _sync_was_for_stage(descriptor: int, destination: Path) -> bool:
     identity = os.fstat(descriptor)
-    for stage in destination.parent.glob(f".{destination.name}.*.tmp"):
-        files = stage.iterdir() if stage.is_dir() else (stage,)
-        if any(os.path.samestat(path.stat(), identity) for path in files):
-            return True
-    return False
+    return any(
+        os.path.samestat(path.stat(), identity)
+        for directory in destination.parent.iterdir()
+        if directory.is_dir()
+        for path in directory.iterdir()
+    )
 
 
 @pytest.mark.process
@@ -190,7 +192,10 @@ def test_setup_creation_preserves_a_configuration_published_concurrently(
             apply_client_setup([plan])
         assert published
         assert plan.path.read_bytes() == competing
-        assert not list(plan.path.parent.glob(f".{plan.path.name}.*.tmp"))
+        assert set(plan.path.parent.iterdir()) <= {
+            plan.path,
+            publication_lock_path(plan.path.parent),
+        }
 
 
 @pytest.mark.parametrize("client", [SetupClient.CURSOR, SetupClient.CODEX])
@@ -228,7 +233,10 @@ def test_setup_rejects_edits_to_an_existing_configuration_during_staging(
             apply_client_setup([plan])
         assert edited
         assert destination.read_text() == edit
-        assert not list(destination.parent.glob(f".{destination.name}.*.tmp"))
+        assert set(destination.parent.iterdir()) <= {
+            destination,
+            publication_lock_path(destination.parent),
+        }
 
 
 @pytest.mark.skipif(os.name != "posix", reason="The fixture renames an open directory")

@@ -17,11 +17,59 @@ from flameox.atomic import (
     PublicationDirectoryChanged,
     PublicationStagingChanged,
     atomic_write_bytes,
+    atomic_write_stream,
     lock_publication_directory,
     open_windows_publication_lock,
     publication_lock_path,
     windows_publication_lock_unavailable,
 )
+
+
+@pytest.mark.skipif(not hasattr(os, "pathconf"), reason="Requires a native filename limit")
+@given(slack=st.integers(min_value=0, max_value=7), replace_existing=st.booleans())
+def test_atomic_publication_accepts_an_admitted_destination_name(
+    slack: int, replace_existing: bool
+) -> None:
+    with TemporaryDirectory() as folder:
+        parent = Path(folder)
+        name_limit = os.pathconf(parent, "PC_NAME_MAX")
+        if name_limit < 16:
+            pytest.skip("Requires a finite native filename limit")
+        destination = parent / ("n" * (name_limit - slack))
+        destination.write_bytes(b"old bytes")
+        if not replace_existing:
+            destination.unlink()
+
+        atomic_write_bytes(destination, b"new bytes", replace_existing=replace_existing)
+
+        assert destination.read_bytes() == b"new bytes"
+        assert list(parent.iterdir()) == [destination]
+
+
+@settings(max_examples=8, deadline=None)
+@given(token=st.binary(min_size=4, max_size=4), uppercase=st.booleans())
+def test_atomic_stage_allocation_avoids_the_output_and_occupied_names(
+    token: bytes, uppercase: bool
+) -> None:
+    with TemporaryDirectory() as folder, pytest.MonkeyPatch.context() as patch:
+        parent = Path(folder)
+        destination_name = f".{token.hex()}.tmp"
+        destination = parent / (destination_name.upper() if uppercase else destination_name)
+        other_tokens = [bytes([token[0] ^ mask, *token[1:]]).hex() for mask in (1, 2)]
+        occupied = parent / f".{other_tokens[0]}.tmp"
+        occupied.mkdir()
+        unrelated = occupied / "payload"
+        unrelated.write_bytes(b"independent stage")
+        candidates = iter([token.hex(), *other_tokens])
+        patch.setattr("flameox.atomic.secrets.token_hex", lambda _size: next(candidates))
+
+        with atomic_write_stream(destination, replace_existing=False) as staged:
+            assert not destination.exists()
+            staged.write(b"published")
+
+        assert destination.read_bytes() == b"published"
+        assert unrelated.read_bytes() == b"independent stage"
+        assert set(parent.iterdir()) == {destination, occupied}
 
 
 @settings(max_examples=8, deadline=None)
@@ -83,7 +131,7 @@ def test_atomic_publication_cleans_failed_staging_acquisition(
 def test_publication_rejects_changed_staged_payload(
     locked: bool, change: str, payload: bytes, replaces_existing: bool
 ) -> None:
-    with TemporaryDirectory() as directory:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
         root = Path(directory)
         destination = root / "settings"
         previous, intended = b"previous:" + payload, b"intended:" + payload
@@ -93,9 +141,17 @@ def test_publication_rejects_changed_staged_payload(
         detached = root / "detached"
         replacement: Path | None = None
         interrupted = False
+        coarse_metadata: os.stat_result | None = None
+        native_stat = os.stat
+
+        def reported_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            current = native_stat(path, *args, **kwargs)
+            if coarse_metadata is not None and os.path.samestat(current, coarse_metadata):
+                return coarse_metadata
+            return current
 
         def interfere_after_write() -> None:
-            nonlocal interrupted, replacement
+            nonlocal interrupted, replacement, coarse_metadata
             (stage,) = (
                 entry
                 for entry in root.rglob("*")
@@ -106,9 +162,13 @@ def test_publication_rejects_changed_staged_payload(
             if change == "replace-entry":
                 stage.rename(detached)
                 replacement = stage
+            else:
+                # This file can keep the same metadata on a filesystem with coarse timestamps.
+                coarse_metadata = stage.stat()
             stage.write_bytes(changed)
             interrupted = True
 
+        patch.setattr(os, "stat", reported_stat)
         lock = lock_publication_directory(root) if locked else nullcontext(None)
         with lock as publication, pytest.raises(PublicationStagingChanged):
             atomic_write_bytes(
@@ -119,6 +179,7 @@ def test_publication_rejects_changed_staged_payload(
                 publication=publication,
             )
         assert interrupted
+        coarse_metadata = None
         if replaces_existing:
             assert destination.read_bytes() == previous
         else:

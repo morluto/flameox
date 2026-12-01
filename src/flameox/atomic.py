@@ -252,7 +252,8 @@ def atomic_write_stream(
 ) -> Iterator[AtomicWriter]:
     """Publish the written stream after a normal exit and bounded readback.
 
-    Check caller-owned state after readback and verify the staged file again before commit.
+    A before_publish guard validates external state and may run more than once.
+    Recheck both stage bytes and external state after the first guard returns.
     """
     with (
         _admit_publication_directory(path.parent, publication, create_parent) as owner,
@@ -282,8 +283,9 @@ def atomic_write_stream(
             if before_publish is not None:
                 before_publish()
                 owner.require_current()
-                # Metadata alone can miss a same-size rewrite when timestamps are coarse.
+                # Metadata alone can miss a rewrite when filesystem timestamps are coarse.
                 verified = stage.verify(writer, mode)
+                before_publish()
             owner.require_current()
             stage.require_unchanged(verified)
             _publish_staged_file(stage, path, owner.descriptor, replace_existing=replace_existing)
@@ -410,16 +412,18 @@ class _PublicationStage:
 
 
 def _create_staging_directory(path: Path, directory_fd: int | None) -> str:
-    prefix = f".{path.name}."
-    if directory_fd is None:
-        return tempfile.mkdtemp(dir=path.parent, prefix=prefix, suffix=".tmp")
+    destination_name = path.name.casefold()
     for _ in range(tempfile.TMP_MAX):
-        name = f"{prefix}{secrets.token_hex(8)}.tmp"
+        # A stage uses 13 ASCII bytes even when the destination uses the full name limit.
+        name = f".{secrets.token_hex(4)}.tmp"
+        if name == destination_name:
+            continue
+        location = str(path.parent / name) if directory_fd is None else name
         try:
-            os.mkdir(name, 0o700, dir_fd=directory_fd)
+            os.mkdir(location, 0o700, dir_fd=directory_fd)
         except FileExistsError:
             continue
-        return name
+        return location
     raise FileExistsError("Could not allocate a private staging directory")
 
 

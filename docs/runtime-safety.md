@@ -60,15 +60,15 @@ child has settled, including when the owning request is cancelled or the consumi
 The worker harness has one synchronous session boundary; asynchronous requests
 enter it through the runtime's request-owned worker thread. Worker request preparation,
 response publication, response reads, and reads of declared worker outputs report storage errors
-as `IO_FAILURE`.
+as `IO_FAILURE`. Private file publication uses a bounded staging name independent of the
+requested destination name. When publication checks external state, it rechecks the staged bytes
+and validates the destination again before committing. The worker verifies the staged reply and
+publishes it only while its response path is absent inside the existing job directory.
 Native source lookup, directory reads, and hashing report storage failures as `IO_FAILURE`
 during analysis and verification. Capture records these failures as `ARTIFACT_IO_FAILURE`
 on the rejected native output receipt.
 If saving a completed capture hits such a failure, the error keeps `IO_FAILURE` and returns
 the `analysis_id`, so publication can be retried without repeating the capture.
-
-as `IO_FAILURE`. The worker verifies the staged reply and publishes it only while its response
-path is absent inside the existing job directory.
 For worker-produced data files,
 the harness verifies bounded byte snapshots before exposing them to the provider. The provider
 reads those snapshots even if the original worker files change. Their combined declared bytes
