@@ -573,6 +573,65 @@ def test_capture_preservation_read_failure_keeps_the_capture_for_retry(
 
 
 @pytest.mark.process
+@settings(max_examples=3, deadline=None)
+@given(label=st.text(alphabet="abc012", min_size=1, max_size=12))
+def test_capture_preservation_copy_read_failure_keeps_the_capture_for_retry(label: str) -> None:
+    from flameox import repository
+    from flameox.source_files import NativeSourceIOError, copy_verified_file
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        workload_runs = root / "runs"
+        copy_file = copy_verified_file
+        failed: list[Path] = []
+
+        def unreadable_once(source: Any, target: Path) -> None:
+            if not failed:
+                failed.append(target)
+                raise NativeSourceIOError("native input became unreadable while copying")
+            copy_file(source, target)
+
+        async def capture() -> dict[str, Any]:
+            return await runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=[
+                        sys.executable,
+                        "-c",
+                        "import sys; from pathlib import Path; from flameox.sdk import observe; "
+                        "Path(sys.argv[2]).open('a').write('run\\n'); observe(sys.argv[1])",
+                        label,
+                        str(workload_runs),
+                    ],
+                    cwd=str(root),
+                    provider_id="observations",
+                    console_output="full",
+                ),
+                "summarize_failures",
+                preserve=True,
+            )
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(repository, "copy_verified_file", unreadable_once)
+                with pytest.raises(RuntimeFailure) as rejected:
+                    anyio.run(capture)
+            assert failed
+            assert isinstance(rejected.value, NativeSourceIOError)
+            assert rejected.value.code == "IO_FAILURE"
+            analysis_id = rejected.value.details["analysis_id"]
+            assert any("Retry publication" in step for step in rejected.value.remediation)
+            assert workload_runs.read_text().splitlines() == ["run"]
+
+            preserved = runtime.preserve_evidence(analysis_id)
+            manifest = runtime.read_evidence(preserved["evidence_id"])
+            assert manifest["body"]["capture_request"]["executions"][0]["status"] == "succeeded"
+            assert workload_runs.read_text().splitlines() == ["run"]
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
 @pytest.mark.parametrize("conflict", ["missing", "rejected", "unowned", "producer", "oracle-alias"])
 @settings(max_examples=3, deadline=None)
 @given(label=st.text(alphabet="abc012é", min_size=1, max_size=12))
