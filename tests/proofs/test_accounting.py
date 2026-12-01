@@ -19,6 +19,7 @@ import pytest
         ("profiler_cleanup", ["sat", "unsat", "unsat", "unsat"]),
         ("rescue_parent", ["sat", "sat", "unsat", "unsat", "unsat"]),
         ("scratch_files", ["unsat"]),
+        ("capture_output_lookup", ["sat", "unsat", "unsat", "unsat"]),
         ("native_input", ["unsat"] * 4),
         ("nvbench_device_identity", ["sat", "unsat", "unsat"]),
         ("converter_inventory_bound", ["sat", "unsat", "unsat"]),
