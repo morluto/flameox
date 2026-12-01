@@ -41,7 +41,7 @@ from flameox.evidence_models import (
     VersionHeader,
 )
 from flameox.evidence_query import EvidenceQueryFilters, creation_bounds_reversed
-from flameox.filesystem import BoundedFileSystem
+from flameox.filesystem import BoundedFileSystem, rename_exclusive
 from flameox.pagination import decode_page_token, encode_page_token, page_offset
 from flameox.paths import resolve_parent_traversal
 from flameox.runtime_contracts import (
@@ -833,8 +833,8 @@ class EvidenceRepository:
             # claim under our PID if this process exits before deletion finishes.
             claimed = staging / f"{self.session_id}-cleanup-{uuid4().hex}"
             try:
-                owner.rename(claimed)
-            except FileNotFoundError:
+                rename_exclusive(owner, claimed)
+            except (FileNotFoundError, FileExistsError):
                 continue
             shutil.rmtree(claimed)
 
@@ -883,7 +883,7 @@ class EvidenceRepository:
         self._assert_no_symlink_path(destination.parent)
         fsync_directory(stage, missing_ok=False)
         try:
-            stage.rename(destination)
+            rename_exclusive(stage, destination)
         except OSError as error:
             if error.errno not in {errno.EEXIST, errno.ENOTEMPTY}:
                 raise

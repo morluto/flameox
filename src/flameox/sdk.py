@@ -18,6 +18,7 @@ from flameox.benchmark_samples import (
     BenchmarkSeriesLabel,
 )
 from flameox.canonical import unique_json_object
+from flameox.event_output import append_event
 from flameox.observations import (
     MAX_OBSERVATION_EVENT_BYTES,
     bounded_observation_value,
@@ -63,11 +64,8 @@ def observe(name: str, **values: Any) -> None:
     ).encode()
     if len(encoded) > MAX_OBSERVATION_EVENT_BYTES:
         raise ValueError("observation exceeds the 16 KiB event limit")
-    destination = Path(path)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with _WRITE_LOCK, destination.open("ab") as stream:
-        stream.write(encoded)
-        stream.flush()
+    with _WRITE_LOCK:
+        append_event(Path(path), encoded, creation_mode=0o666)
 
 
 @contextmanager
