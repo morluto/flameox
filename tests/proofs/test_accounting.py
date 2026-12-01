@@ -30,7 +30,7 @@ import pytest
         ("repository_read", ["sat", "sat", "unsat", "unsat"]),
         ("evidence_materialization", ["sat", "unsat", "unsat"]),
         ("rescue_publication", ["sat", "unsat", "unsat", "unsat"]),
-        ("nvbench_device_identity", ["sat", "unsat", "unsat"]),
+        ("nvbench_device_identity", ["sat", "unsat", "unsat", "sat", "unsat"]),
         ("converter_inventory_bound", ["sat", "unsat", "unsat"]),
         ("trace_window", ["unsat"] * 2),
         ("analysis_source_mapping", ["sat", "unsat", "unsat"]),
