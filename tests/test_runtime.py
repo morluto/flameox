@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import sys
@@ -172,41 +173,45 @@ def test_experiment_environment_limit_applies_after_overrides_are_merged(
 
 @pytest.mark.process
 @pytest.mark.parametrize("with_oracle", [False, True])
-@pytest.mark.parametrize("padding", ["x" * 1_500, '"' * 750], ids=["plain", "escaped"])
+@settings(max_examples=5, deadline=None)
+@given(symbol=st.sampled_from(("x", '"', "\\", "é", "界")), bytes_target=st.integers(1_400, 1_700))
+@example(symbol='"', bytes_target=1_500)
 def test_capture_admits_terminal_provenance_before_running_workloads(
-    tmp_path: Path, with_oracle: bool, padding: str
+    with_oracle: bool, symbol: str, bytes_target: int
 ) -> None:
     from flameox.canonical import canonical_bytes
 
-    marker = tmp_path / "ran"
-    workload = [sys.executable, "-c", "from pathlib import Path; Path('ran').touch()"]
-    failure_script = (
-        "from pathlib import Path; import os, sys; "
-        "fail = Path('fail').exists(); os.write(1, bytes(2048) if fail else b''); "
-        "sys.exit(int(fail))"
-    )
-    if not with_oracle:
-        workload[2] += "; " + failure_script
-    target = CaptureTarget(
-        argv=workload if with_oracle else [*workload, padding],
-        cwd=str(tmp_path),
-        provider_id="direct",
-    )
-    experiment = (
-        ExperimentDesign(
-            cases=[ExperimentCase(name="one"), ExperimentCase(name="two")],
-            blocks=1,
-            seed=0,
-            metric="wall_time_ns",
-            estimand="mean_difference",
-            practical_threshold=0,
-            semantic_oracle=[sys.executable, "-c", failure_script, padding],
-        )
-        if with_oracle
-        else None
-    )
+    padding = symbol * (bytes_target // len(symbol.encode()))
 
-    async def exercise() -> None:
+    async def exercise(tmp_path: Path) -> None:
+        marker = tmp_path / "ran"
+        workload = [sys.executable, "-c", "from pathlib import Path; Path('ran').touch()"]
+        failure_script = (
+            "from pathlib import Path; import os, sys; "
+            "fail = Path('fail').exists(); os.write(1, bytes(2048) if fail else b''); "
+            "sys.exit(int(fail))"
+        )
+        if not with_oracle:
+            workload[2] += "; " + failure_script
+        target = CaptureTarget(
+            argv=workload if with_oracle else [*workload, padding],
+            cwd=str(tmp_path),
+            provider_id="direct",
+        )
+        experiment = (
+            ExperimentDesign(
+                cases=[ExperimentCase(name="one"), ExperimentCase(name="two")],
+                blocks=1,
+                seed=0,
+                metric="wall_time_ns",
+                estimand="mean_difference",
+                practical_threshold=0,
+                semantic_oracle=[sys.executable, "-c", failure_script, padding],
+            )
+            if with_oracle
+            else None
+        )
+
         runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
         try:
             first = await runtime.capture_and_analyze(
@@ -252,7 +257,8 @@ def test_capture_admits_terminal_provenance_before_running_workloads(
         finally:
             runtime.close()
 
-    anyio.run(exercise)
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory))
 
 
 def test_session_analysis_cache_expires_least_recently_used_handles(tmp_path: Path) -> None:
@@ -846,14 +852,87 @@ def test_unreadable_directory_members_prevent_analysis_and_preservation(tmp_path
         hidden.chmod(0)
         with pytest.raises(RuntimeFailure) as analysis_failure:
             runtime.analyze("preview_artifact", [source], {})
-        assert analysis_failure.value.code == "INVALID_INPUT"
+        assert analysis_failure.value.code == "IO_FAILURE"
         with pytest.raises(RuntimeFailure) as preservation_failure:
             runtime.preserve_evidence(readable["analysis_id"])
-        assert preservation_failure.value.code == "INVALID_INPUT"
+        assert preservation_failure.value.code == "IO_FAILURE"
         assert not list(store.rglob("*.json"))
     finally:
         hidden.chmod(0o700)
         runtime.close()
+
+
+@pytest.mark.parametrize("boundary", ["resolve", "hash", "directory", "verify", "preserve"])
+@settings(max_examples=4, deadline=None)
+@given(
+    contents=st.binary(max_size=64),
+    # Windows has no ESTALE; keep EIO coverage on every platform.
+    failure_errno=st.sampled_from(
+        (errno.EIO,) + ((errno.ESTALE,) if hasattr(errno, "ESTALE") else ())
+    ),
+)
+def test_native_source_io_failures_remain_typed_at_operation_boundaries(
+    boundary: str, contents: bytes, failure_errno: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        native = root / "input"
+        if boundary == "directory":
+            native.mkdir()
+            (native / "member").write_bytes(contents)
+        else:
+            native.write_bytes(contents)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        source = PathSource(path=str(native), format="text")
+        real_resolve, real_stat, real_scandir = Path.resolve, os.stat, os.scandir
+        read_rows = runtime._read_rows
+        active = boundary in {"directory", "preserve"}
+
+        def resolve(path: Path, *args: Any, **kwargs: Any) -> Path:
+            nonlocal active
+            if path == native and boundary == "resolve":
+                raise OSError(failure_errno, "native path lookup failed")
+            result = real_resolve(path, *args, **kwargs)
+            if path == native and boundary == "hash":
+                active = True
+            return result
+
+        def lookup(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if active and boundary != "directory" and str(path) == str(native):
+                raise OSError(failure_errno, "native metadata read failed")
+            return real_stat(path, *args, **kwargs)
+
+        def scan(path: Any) -> Any:
+            if active and boundary == "directory" and str(path) == str(native):
+                raise OSError(failure_errno, "native directory read failed")
+            return real_scandir(path)
+
+        def read_then_interrupt(*args: Any, **kwargs: Any) -> Any:
+            nonlocal active
+            result = read_rows(*args, **kwargs)
+            active = True
+            return result
+
+        try:
+            if boundary == "preserve":
+                saved_handle = runtime.analyze("preview_artifact", [source], {})["analysis_id"]
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(Path, "resolve", resolve)
+                patch.setattr(os, "stat", lookup)
+                patch.setattr(os, "scandir", scan)
+                if boundary == "verify":
+                    patch.setattr(runtime, "_read_rows", read_then_interrupt)
+                with pytest.raises(RuntimeFailure) as failure:
+                    if boundary == "preserve":
+                        runtime.preserve_evidence(saved_handle)
+                    else:
+                        runtime.analyze("preview_artifact", [source], {})
+            assert failure.value.code == "IO_FAILURE"
+            assert not list((root / "store").rglob("manifest.json"))
+            readable = runtime.analyze("preview_artifact", [source], {})
+            assert runtime.preserve_evidence(readable["analysis_id"])["evidence_id"]
+        finally:
+            runtime.close()
 
 
 @pytest.mark.parametrize("disappears", [False, True], ids=["unreadable", "disappears"])
