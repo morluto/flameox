@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
 from pydantic import (
@@ -18,6 +17,8 @@ from pydantic import (
 from flameox.canonical import unique_json_object
 from flameox.models import ContractModel
 from flameox.sample_sum import SampleSum
+
+BENCHMARK_SAMPLES_FILENAME = "benchmark-samples.json"
 
 BenchmarkSampleSum = SampleSum
 
@@ -120,11 +121,6 @@ class BenchmarkSamplesV1(ContractModel):
     producer: Annotated[str, StringConstraints(min_length=1, max_length=200)]
     producer_version: Annotated[str, StringConstraints(max_length=200)] | None = None
     benchmarks: Annotated[tuple[BenchmarkSeries, ...], Field(min_length=1, max_length=1_000)]
-
-    @classmethod
-    def read_file(cls, path: Path) -> Self:
-        """Reject ambiguous native evidence before import or append."""
-        return cls.decode(path.read_text(encoding="utf-8"))
 
     @classmethod
     def decode(cls, text: str) -> Self:
