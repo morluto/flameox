@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import shutil
+import stat
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Never
 
 from flameox.filesystem import BoundedFileSystem
 from flameox.native_input import open_verified_file
@@ -18,8 +20,11 @@ from flameox.runtime_contracts import RuntimeFailure
 from flameox.runtime_errors import DomainError, ErrorCode
 
 
-class DirectoryReadFailure(RuntimeFailure):
-    """Filesystem I/O failed while enumerating directory members."""
+class NativeSourceIOError(RuntimeFailure):
+    """A filesystem failure prevented reading native input."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("IO_FAILURE", message)
 
 
 class InvalidDirectoryMember(RuntimeFailure):
@@ -189,10 +194,36 @@ def directory_files(path: Path, *, max_files: int | None = None) -> list[Path]:
             "INVALID_INPUT", "Could not enumerate the complete source directory"
         ) from error
     except OSError as error:
-        raise DirectoryReadFailure(
-            "INVALID_INPUT", "Could not enumerate the complete source directory"
-        ) from error
+        raise NativeSourceIOError("Could not read the source directory.") from error
     return sorted(files, key=lambda member: PurePosixPath(member.relative_to(path).as_posix()))
+
+
+def _raise_native_lookup_error(error: OSError, message: str) -> Never:
+    if error.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+        raise RuntimeFailure(
+            "MISSING_OR_CHANGED_INPUT", "Native input is no longer available."
+        ) from error
+    raise NativeSourceIOError(message) from error
+
+
+def resolve_native_source(path: Path) -> Path:
+    if not path.is_absolute():
+        raise RuntimeFailure("INVALID_INPUT", f"Source path must be absolute: {path}")
+    try:
+        return path.resolve(strict=True)
+    except RuntimeError as error:
+        raise RuntimeFailure(
+            "MISSING_OR_CHANGED_INPUT", "Native input is no longer available."
+        ) from error
+    except OSError as error:
+        _raise_native_lookup_error(error, "Could not resolve the native input path.")
+
+
+def native_source_mode(path: Path) -> int:
+    try:
+        return path.stat().st_mode
+    except OSError as error:
+        _raise_native_lookup_error(error, "Could not inspect the native input.")
 
 
 def hash_path_members(
@@ -203,27 +234,30 @@ def hash_path_members(
     expected_sha256: str | None = None,
 ) -> tuple[str, int, tuple[NativeMember, ...] | None]:
     """Return the digest, size, and admitted member identities (None for a regular file)."""
-    if path.is_file():
-        if max_files is not None and max_files < 1:
-            raise RuntimeFailure("LIMIT_EXCEEDED", "Input exceeds max_input_files")
-        digest, size = sha256_file(path, max_bytes=max_bytes)
-        return digest, size, None
-    if not path.is_dir():
-        raise RuntimeFailure("INVALID_INPUT", f"Source is not a regular file or directory: {path}")
-    members: list[NativeMember] = []
-    size = 0
-    files = directory_files(path, max_files=max_files)
-    for item in files:
-        digest, item_size = sha256_file(
-            item, max_bytes=None if max_bytes is None else max_bytes - size
+    mode = native_source_mode(path)
+    try:
+        if stat.S_ISREG(mode):
+            if max_files is not None and max_files < 1:
+                raise RuntimeFailure("LIMIT_EXCEEDED", "Input exceeds max_input_files")
+            digest, size = sha256_file(path, max_bytes=max_bytes)
+            return digest, size, None
+        if not stat.S_ISDIR(mode):
+            raise RuntimeFailure("INVALID_INPUT", "Source must be a regular file or directory.")
+        members: list[NativeMember] = []
+        size = 0
+        for item in directory_files(path, max_files=max_files):
+            digest, item_size = sha256_file(
+                item, max_bytes=None if max_bytes is None else max_bytes - size
+            )
+            members.append(NativeMember(item.relative_to(path).as_posix(), digest, item_size))
+            size += item_size
+        digest = bundle_digest(
+            ((member.relative_path, member.sha256) for member in members),
+            expected=expected_sha256,
         )
-        members.append(NativeMember(item.relative_to(path).as_posix(), digest, item_size))
-        size += item_size
-    digest = bundle_digest(
-        ((member.relative_path, member.sha256) for member in members),
-        expected=expected_sha256,
-    )
-    return digest, size, tuple(members)
+        return digest, size, tuple(members)
+    except OSError as error:
+        raise NativeSourceIOError("Could not hash the native input.") from error
 
 
 def verify_source_identity(source: NativeSource) -> None:
@@ -237,6 +271,8 @@ def verify_source_identity(source: NativeSource) -> None:
             max_files=member_limit,
             expected_sha256=source.sha256,
         )
+    except NativeSourceIOError:
+        raise
     except RuntimeFailure as error:
         raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed) from error
     except OSError as error:

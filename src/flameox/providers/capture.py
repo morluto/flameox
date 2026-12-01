@@ -31,7 +31,12 @@ from flameox.runtime_contracts import (
     TorchProfilerCaptureArguments,
     XctraceCaptureArguments,
 )
-from flameox.source_files import NativeSource, directory_files, hash_path_members
+from flameox.source_files import (
+    NativeSource,
+    NativeSourceIOError,
+    directory_files,
+    hash_path_members,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -565,10 +570,10 @@ def collect_capture_artifact(
             max_bytes=max_bytes,
             max_files=max_files,
         )
+    except (NativeSourceIOError, OSError):
+        return RejectedNativeOutput(artifact.role, "ARTIFACT_IO_FAILURE")
     except RuntimeFailure as error:
         return RejectedNativeOutput(artifact.role, error.code)
-    except OSError:
-        return RejectedNativeOutput(artifact.role, "ARTIFACT_IO_FAILURE")
     if not sources:
         return MissingNativeOutput(artifact.role)
     return CapturedNativeOutput(tuple(sources))
