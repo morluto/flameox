@@ -12,7 +12,7 @@ import tempfile
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import ExitStack, asynccontextmanager, closing, contextmanager
+from contextlib import ExitStack, asynccontextmanager, closing, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
@@ -3060,7 +3060,12 @@ class AnalysisRuntime:
             BytesIO(outcome.stdout), max_rows=max_rows, version=provider_version
         )
         # Only validated decoder output may become a reusable session artifact.
-        descriptor, name = tempfile.mkstemp(dir=conversion_root, prefix="perf-")
+        try:
+            descriptor, name = tempfile.mkstemp(dir=conversion_root, prefix="perf-")
+        except OSError as error:
+            raise RuntimeFailure(
+                "IO_FAILURE", "Could not allocate a cached perf output."
+            ) from error
         output = Path(name)
         try:
             with owned_binary_stream(descriptor, "wb") as saved:
@@ -3074,8 +3079,13 @@ class AnalysisRuntime:
                 "converted",
             )
             self._retain_conversion(key, output, converted)
-        except BaseException:
-            output.unlink(missing_ok=True)
+        except BaseException as error:
+            with suppress(OSError):
+                output.unlink(missing_ok=True)
+            if isinstance(error, OSError):
+                raise RuntimeFailure(
+                    "IO_FAILURE", "Could not write the cached perf output."
+                ) from error
             raise
         return result
 
