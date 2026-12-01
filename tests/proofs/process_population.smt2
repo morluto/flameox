@@ -54,6 +54,7 @@
       (and joins-sample observed-by-pending-sample retained-member)))
 
 ; A child can reparent and leave the group after its identity is sampled.
+(push)
 (assert (not (or tree-member group-member known-at-shutdown)))
 (assert (and observed-by-pending-sample retained-member))
 (push)
@@ -64,3 +65,28 @@
 ; Join before final selection so the matching identity is settled.
 (assert (not (selected-for-cleanup true)))
 (check-sat)
+(pop)
+
+(declare-const identity-access-denied Bool)
+(declare-const admitted-members-settled Bool)
+(declare-const group-and-root-settled Bool)
+(assert (=> identity-access-denied
+            (and retained-pid (not observed-birth-time) (not (or tree-member group-member)))))
+(define-fun old-cleanup-complete () Bool
+  (and admitted-members-settled group-and-root-settled))
+(define-fun cleanup-complete () Bool
+  (and old-cleanup-complete (not identity-access-denied)))
+
+; A retained process can be missing from the admitted set while still unverified.
+(push)
+(assert identity-access-denied)
+(assert old-cleanup-complete)
+(check-sat)
+(pop)
+
+; Settlement also requires a definitive result for each retained identity.
+(push)
+(assert identity-access-denied)
+(assert cleanup-complete)
+(check-sat)
+(pop)

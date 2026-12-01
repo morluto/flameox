@@ -4,8 +4,11 @@ import json
 import os
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import json5
 import pytest
@@ -21,6 +24,349 @@ from flameox.setup import (
     plan_client_setup,
     read_client_installations,
 )
+
+
+def _sync_was_for_stage(descriptor: int, destination: Path) -> bool:
+    identity = os.fstat(descriptor)
+    for stage in destination.parent.glob(f".{destination.name}.*.tmp"):
+        files = stage.iterdir() if stage.is_dir() else (stage,)
+        if any(os.path.samestat(path.stat(), identity) for path in files):
+            return True
+    return False
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("shared_directory", [False, True], ids=["independent", "contended"])
+@settings(max_examples=3, deadline=None)
+@given(second_operation=st.sampled_from(["setup", "update"]))
+def test_configuration_publication_serializes_cooperating_processes(
+    shared_directory: bool, second_operation: str
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        first_home = root / "first"
+        second_home = first_home if shared_directory else root / "second"
+        for home in {first_home, second_home}:
+            apply_client_setup(plan_client_setup([SetupClient.CURSOR], [], home=home))
+        first_path = SetupClient.CURSOR.config_path(first_home)
+        original = first_path.read_bytes()
+        ready = root / "ready"
+        release = root / "release"
+        publisher = """
+import json, os, sys, time
+from pathlib import Path
+from flameox.providers.environment import SetupFailure
+from flameox.setup import (
+    SetupClient, apply_client_setup, plan_client_setup, read_client_installations,
+)
+
+operation, home, ready, release = sys.argv[1:]
+home, ready, release = map(Path, (home, ready, release))
+client = SetupClient.CURSOR
+if operation == 'paused':
+    commit = os.replace
+    target = client.config_path(home)
+    parent_identity = target.parent.stat()
+
+    def hold_first(source, destination, *args, **kwargs):
+        directory = kwargs.get('dst_dir_fd')
+        writes_target = (
+            Path(destination) == target if directory is None else
+            destination == target.name and os.path.samestat(os.fstat(directory), parent_identity)
+        )
+        if writes_target:
+            ready.touch()
+            deadline = time.monotonic() + 15
+            while not release.exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('publication fixture was never released')
+                time.sleep(.01)
+        return commit(source, destination, *args, **kwargs)
+
+    os.replace = hold_first
+if operation == 'update':
+    (installation,) = read_client_installations([client], home=home)
+    plans = [installation.plan_update('1.2.3').setup]
+else:
+    provider = 'memray' if operation == 'paused' else 'py-spy'
+    plans = plan_client_setup([client], [provider], home=home)
+try:
+    (result,) = apply_client_setup(plans)
+except SetupFailure as error:
+    print(json.dumps({'failure': str(error)}))
+else:
+    print(json.dumps({'action': result.action}))
+"""
+
+        def command(operation: str, home: Path) -> list[str]:
+            return [sys.executable, "-c", publisher, operation, str(home), str(ready), str(release)]
+
+        with subprocess.Popen(
+            command("paused", first_home), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        ) as first:
+            try:
+                deadline = time.monotonic() + 8
+                while not ready.exists() and first.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert ready.exists(), "the first process did not reach its publication boundary"
+                second = subprocess.run(
+                    command(second_operation, second_home),
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    check=True,
+                )
+                outcome = json.loads(second.stdout)
+                bytes_before_release = first_path.read_bytes()
+            finally:
+                release.touch()
+                try:
+                    stdout, stderr = first.communicate(timeout=8)
+                except subprocess.TimeoutExpired:
+                    first.kill()
+                    first.communicate()
+                    raise
+
+        assert first.returncode == 0, stderr
+        assert json.loads(stdout) == {"action": "updated"}
+        assert bytes_before_release == original
+        if shared_directory:
+            assert "Another Flameox command" in outcome["failure"]
+            retry = subprocess.run(
+                command(second_operation, second_home),
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=True,
+            )
+            assert json.loads(retry.stdout) == {"action": "updated"}
+        else:
+            assert outcome == {"action": "updated"}
+        remaining = {path.name for path in first_path.parent.iterdir()} - {first_path.name}
+        if os.name == "nt":
+            assert remaining == {".flameox-publication.lock"}
+        else:
+            assert remaining == set()
+
+
+@pytest.mark.parametrize("client", [SetupClient.CURSOR, SetupClient.CODEX])
+@settings(max_examples=5, deadline=None)
+@given(preference=st.integers(0, 1024))
+def test_setup_creation_preserves_a_configuration_published_concurrently(
+    client: SetupClient, preference: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        patch.delenv("CODEX_HOME", raising=False)
+        (plan,) = plan_client_setup([client], [], home=Path(directory).resolve())
+        assert plan.original is None
+        competing = (
+            f"preference = {preference}\n"
+            if client is SetupClient.CODEX
+            else json.dumps({"preference": preference})
+        ).encode()
+        published = False
+
+        def publish(destination: Path) -> None:
+            nonlocal published
+            if destination == plan.path and not published:
+                with destination.open("xb") as stream:
+                    stream.write(competing)
+                published = True
+
+        def competing_publication(operation: Callable[..., None]) -> Callable[..., None]:
+            def attempt(source: str, destination: Path | str, *args: Any, **kwargs: Any) -> None:
+                directory = kwargs.get("dst_dir_fd")
+                if directory is None:
+                    publish(Path(destination))
+                elif os.path.samestat(os.fstat(directory), plan.path.parent.stat()):
+                    publish(plan.path.parent / destination)
+                operation(source, destination, *args, **kwargs)
+
+            return attempt
+
+        for operation in ("replace", "rename", "link"):
+            patch.setattr(os, operation, competing_publication(getattr(os, operation)))
+        with pytest.raises(SetupFailure, match="configuration changed"):
+            apply_client_setup([plan])
+        assert published
+        assert plan.path.read_bytes() == competing
+        assert not list(plan.path.parent.glob(f".{plan.path.name}.*.tmp"))
+
+
+@pytest.mark.parametrize("client", [SetupClient.CURSOR, SetupClient.CODEX])
+@settings(max_examples=5, deadline=None)
+@given(preference=st.integers(0, 1024))
+def test_setup_rejects_edits_to_an_existing_configuration_during_staging(
+    client: SetupClient, preference: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        patch.delenv("CODEX_HOME", raising=False)
+        home = Path(directory)
+        destination = client.config_path(home)
+        destination.parent.mkdir(parents=True)
+        original, edit = [
+            f"preference = {value}\n"
+            if client is SetupClient.CODEX
+            else json.dumps({"preference": value})
+            for value in (preference, preference + 1)
+        ]
+        destination.write_text(original)
+        (plan,) = plan_client_setup([client], [], home=home)
+        assert plan.original == original and plan.action == "create"
+        synced = os.fsync
+        edited = False
+
+        def edit_after_staging(descriptor: int) -> None:
+            nonlocal edited
+            synced(descriptor)
+            if not edited and _sync_was_for_stage(descriptor, destination):
+                destination.write_text(edit)
+                edited = True
+
+        patch.setattr(os, "fsync", edit_after_staging)
+        with pytest.raises(SetupFailure, match="configuration changed"):
+            apply_client_setup([plan])
+        assert edited
+        assert destination.read_text() == edit
+        assert not list(destination.parent.glob(f".{destination.name}.*.tmp"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="The fixture renames an open directory")
+@pytest.mark.parametrize("existing", [False, True], ids=["create", "replace"])
+@pytest.mark.parametrize("boundary", ["file-sync", "commit"])
+@settings(max_examples=5, deadline=None)
+@given(preference=st.integers(0, 1024))
+def test_publication_keeps_its_stage_in_the_locked_directory(
+    existing: bool, boundary: str, preference: int
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        client = SetupClient.CURSOR
+        destination = client.config_path(root)
+        profile = destination.parent
+        displaced = root / "displaced-profile"
+        original = json.dumps({"preference": preference}).encode()
+        profile.mkdir()
+        if existing:
+            destination.write_bytes(original)
+        (plan,) = plan_client_setup([client], [], home=root)
+
+        def displace_profile() -> None:
+            profile.rename(displaced)
+            profile.mkdir()
+            if existing:
+                destination.write_bytes(original)
+
+        if boundary == "file-sync":
+            fsync = os.fsync
+
+            def sync_staged_file(descriptor: int) -> None:
+                fsync(descriptor)
+                if not displaced.exists() and _sync_was_for_stage(descriptor, destination):
+                    displace_profile()
+
+            patch.setattr(os, "fsync", sync_staged_file)
+            with pytest.raises(SetupFailure, match="configuration location changed"):
+                apply_client_setup([plan])
+            assert sorted(path.name for path in displaced.iterdir()) == (
+                [destination.name] if existing else []
+            )
+            if existing:
+                assert (displaced / destination.name).read_bytes() == original
+        else:
+            operation = "replace" if existing else "link"
+            commit = getattr(os, operation)
+
+            def commit_staged_file(source: str, target: str | Path, **kwargs: Any) -> None:
+                directory_fd = kwargs.get("dst_dir_fd")
+                expected = destination if directory_fd is None else Path(destination.name)
+                if Path(target) == expected:
+                    displace_profile()
+                commit(source, target, **kwargs)
+
+            patch.setattr(os, operation, commit_staged_file)
+            apply_client_setup([plan])
+            assert [path.name for path in displaced.iterdir()] == [destination.name]
+            assert (displaced / destination.name).read_text() == plan.content
+        assert [path.name for path in profile.iterdir()] == ([destination.name] if existing else [])
+        if existing:
+            assert destination.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    ("operation", "change"),
+    [
+        ("setup", "preferred-file"),
+        ("update", "preferred-file"),
+        ("setup", "profile-alias"),
+        ("update", "profile-alias"),
+        ("setup", "create-through-alias"),
+    ],
+)
+@settings(max_examples=4, deadline=None)
+@given(preference=st.integers(0, 1024))
+def test_publication_rechecks_the_active_client_configuration_selection(
+    operation: str, change: str, preference: int
+) -> None:
+    if change != "preferred-file" and os.name == "nt":
+        pytest.skip("The directory alias fixture requires POSIX symlinks")
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        current = root / "current" / "config"
+        alternative = root / "alternative" / "config"
+        current.mkdir(parents=True)
+        alternative.mkdir(parents=True)
+        alias = root / "profile"
+        if change != "preferred-file":
+            alias.symlink_to(current.parent, target_is_directory=True)
+        profile = current if change == "preferred-file" else alias / "config"
+
+        client = SetupClient.OPENCODE
+        patch.setenv("OPENCODE_CONFIG_DIR", str(profile))
+        (template,) = plan_client_setup([client], [], home=root)
+        original = json.dumps({**json.loads(template.content), "preference": preference})
+        creates_file = change == "create-through-alias"
+        selected = current / ("opencode.jsonc" if creates_file else "opencode.json")
+        if not creates_file:
+            selected.write_text(original)
+        if operation == "setup":
+            (planned,) = plan_client_setup([client], ["memray"], home=root)
+        else:
+            (installed,) = read_client_installations([client], home=root)
+            planned = installed.plan_update("1.2.3").setup
+        assert planned.path == profile / selected.name
+
+        def retarget() -> None:
+            alias.unlink()
+            alias.symlink_to(alternative.parent, target_is_directory=True)
+
+        if change == "profile-alias":
+            inactive = alternative / selected.name
+            inactive.write_text(original)
+            retarget()
+        else:
+            inactive = (alternative if creates_file else current) / "opencode.jsonc"
+            fsync = os.fsync
+
+            def prefer_new_file(descriptor: int) -> None:
+                fsync(descriptor)
+                if _sync_was_for_stage(descriptor, selected):
+                    if creates_file:
+                        retarget()
+                    else:
+                        inactive.write_text(original)
+
+            patch.setattr(os, "fsync", prefer_new_file)
+
+        with pytest.raises(SetupFailure, match="configuration location changed"):
+            apply_client_setup([planned])
+        if creates_file:
+            assert planned.original is None
+            assert not selected.exists() and not inactive.exists()
+        else:
+            assert selected.read_text() == inactive.read_text() == original
+        assert not list(current.glob(".*.tmp"))
+        assert not list(alternative.glob(".*.tmp"))
 
 
 @pytest.mark.process
@@ -222,6 +568,7 @@ def test_unlaunchable_or_duplicate_environment_is_rejected_during_planning(
     assert plan.path.read_text() == source
 
 
+@settings(deadline=None)
 @given(comment=st.text(alphabet="abc 123é", min_size=1, max_size=24))
 def test_codex_toml_setup_preserves_comments_and_unrelated_settings(comment: str) -> None:
     with TemporaryDirectory() as directory:

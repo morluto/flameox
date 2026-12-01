@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import venv
@@ -12,9 +13,10 @@ from typing import Any
 
 import anyio
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from flameox import pytest_runner
 from flameox.mcp.request_contracts import capture_example
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
@@ -373,6 +375,63 @@ def test_pytest_capture_produces_analyzable_session_evidence(tmp_path: Path) -> 
     }
     assert result["inputs"][0]["format"] == "pytest"
     assert not (tmp_path / ".flameox").exists()
+
+
+def _run_pytest_recorder(root: Path, destination: Path) -> subprocess.CompletedProcess[str]:
+    (root / "test_workload.py").write_text("def test_workload(): pass\n")
+    return subprocess.run(
+        [sys.executable, pytest_runner.__file__, "--output", str(destination), "--", "-q"],
+        cwd=root,
+        env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        capture_output=True,
+        text=True,
+        timeout=8,
+        check=False,
+    )
+
+
+@pytest.mark.process
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Requires POSIX FIFO and symlink support")
+@pytest.mark.parametrize("occupant", ["fifo", "symlink"])
+def test_pytest_recorder_rejects_a_nonregular_event_output(tmp_path: Path, occupant: str) -> None:
+    destination = tmp_path / "events.jsonl"
+    unrelated = tmp_path / "unrelated.jsonl"
+    unrelated.write_bytes(b"previous native bytes\n")
+    if occupant == "fifo":
+        os.mkfifo(destination)
+    else:
+        destination.symlink_to(unrelated)
+
+    result = _run_pytest_recorder(tmp_path, destination)
+
+    assert unrelated.read_bytes() == b"previous native bytes\n"
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "regular file" in result.stdout + result.stderr
+
+
+@pytest.mark.process
+@settings(max_examples=6, deadline=None)
+@given(prefix_size=st.integers(min_value=1, max_value=24))
+def test_pytest_recorder_fails_when_an_event_is_only_partly_written(prefix_size: int) -> None:
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        destination = root / "events.jsonl"
+        (root / "conftest.py").write_text(
+            "import os\n"
+            "native_write = os.write\n"
+            "def write_prefix(descriptor, data):\n"
+            '    if data.startswith(b\'{"event":"run_started"\'):\n'
+            f"        return native_write(descriptor, data[:{prefix_size}])\n"
+            "    return native_write(descriptor, data)\n"
+            "os.write = write_prefix\n"
+        )
+        result = _run_pytest_recorder(root, destination)
+
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert "partially written" in result.stdout + result.stderr
+        assert (
+            destination.read_bytes()[:prefix_size] == b'{"event":"run_started","run'[:prefix_size]
+        )
 
 
 @pytest.fixture
@@ -1087,8 +1146,11 @@ def test_pytest_completion_model_reaches_a_fixed_point() -> None:
 
 
 @pytest.mark.parametrize("format_name", ["pytest", "observations"])
+@pytest.mark.parametrize("malformed", [False, True], ids=["valid", "malformed"])
 @given(value=st.integers(2, 99))
-def test_reliability_reads_admitted_event_bytes(format_name: str, value: int) -> None:
+def test_reliability_reads_admitted_event_bytes(
+    format_name: str, malformed: bool, value: int
+) -> None:
     def report(digit: int) -> bytes:
         events: list[dict[str, object]]
         if format_name == "pytest":
@@ -1108,6 +1170,12 @@ def test_reliability_reads_admitted_event_bytes(format_name: str, value: int) ->
         root = Path(directory)
         artifact = root / "native.jsonl"
         admitted, revised = report(value), report(value ^ 1)
+        if malformed:
+            if format_name == "pytest":
+                nodeid = json.dumps(f"native.py::test_{value}").encode()
+                revised = admitted.replace(nodeid, b"0".ljust(len(nodeid)), 1)
+            else:
+                revised = admitted.replace(b'"phase": null', b'"phase": true', 1)
         assert len(admitted) == len(revised) and admitted != revised
         artifact.write_bytes(admitted)
         runtime = AnalysisRuntime(evidence_directory=root / "store")
@@ -1127,7 +1195,15 @@ def test_reliability_reads_admitted_event_bytes(format_name: str, value: int) ->
                 with pytest.raises(RuntimeFailure) as failure:
                     runtime.analyze("summarize_failures", source, {})
                 assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
-            for payload, expected in ((admitted, value), (revised, value ^ 1)):
+            cases = [(admitted, value)]
+            if malformed:
+                artifact.write_bytes(revised)
+                with pytest.raises(RuntimeFailure) as invalid:
+                    runtime.analyze("summarize_failures", source, {})
+                assert invalid.value.code == "DECODE_FAILURE"
+            else:
+                cases.append((revised, value ^ 1))
+            for payload, expected in cases:
                 artifact.write_bytes(payload)
                 result = runtime.analyze("summarize_failures", source, {})
                 [row] = result["blocks"][1]["rows"]
