@@ -523,9 +523,17 @@ class ManifestBody(EvidenceModel):
                 raise ValueError("Retained capture sources must belong to a recorded execution")
             if source.producer != capture.target.provider_id:
                 raise ValueError("Retained capture source producer differs from its capture target")
-            if role not in _CAPTURE_CONSOLE_ROLES and (
-                execution.missing_artifact_roles or execution.artifact_rejections
-            ):
+            if role in _CAPTURE_CONSOLE_ROLES:
+                # A console name is only a console file when its execution retained that stream.
+                oracle = execution.semantic_oracle
+                receipt = (
+                    (oracle.output_streams if oracle is not None else None)
+                    if role.startswith("oracle_")
+                    else execution.output_streams
+                )
+                if receipt is None or source.is_directory or source.format != "text":
+                    raise ValueError("Capture console source lacks its retained stream receipt")
+            elif execution.missing_artifact_roles or execution.artifact_rejections:
                 raise ValueError("Capture source contradicts its recorded native output failure")
         return self
 

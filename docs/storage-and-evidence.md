@@ -127,6 +127,8 @@ Each execution records at most one missing or rejected native output. The two ou
 mutually exclusive even when the execution also recorded a process failure.
 Each retained capture source identifies a recorded execution and its capture provider.
 An execution with a missing or rejected native output can still retain its console files.
+A source with a console name must be a text file backed by that execution's retained stream
+receipt, or by its oracle's receipt for oracle streams.
 
 Format 4 requires one reference to `data/analysis.json` with media type
 `application/vnd.flameox.evidence+json;version=4`. Declared data paths are unique, and each

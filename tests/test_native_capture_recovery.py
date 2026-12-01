@@ -482,7 +482,7 @@ def test_capture_preserves_the_settled_native_output_state(
 
 
 @pytest.mark.process
-@pytest.mark.parametrize("conflict", ["missing", "rejected", "unowned", "producer"])
+@pytest.mark.parametrize("conflict", ["missing", "rejected", "unowned", "producer", "oracle-alias"])
 @settings(max_examples=3, deadline=None)
 @given(label=st.text(alphabet="abc012é", min_size=1, max_size=12))
 def test_preserved_native_source_requires_its_recorded_capture_owner(
@@ -542,6 +542,17 @@ def test_preserved_native_source_requires_its_recorded_capture_owner(
                             }
                         ],
                     )
+                case "oracle-alias":
+                    # Hide missing native output behind an oracle console name. This execution
+                    # has no oracle, so no stream receipt can back the renamed source.
+                    execution.update(
+                        status="failed",
+                        failure_code="CAPTURE_ARTIFACT_MISSING",
+                        missing_artifact_roles=["observations"],
+                    )
+                    source["role"] = "capture-0001/oracle_stdout"
+                    for index in source["artifact_indices"]:
+                        body["artifacts"][index]["role"] = source["role"]
                 case "unowned":
                     source["role"] = "capture-0002/observations"
                     for index in source["artifact_indices"]:
