@@ -11,7 +11,6 @@ import sys
 import tempfile
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
-from concurrent.futures import Future
 from contextlib import ExitStack, asynccontextmanager, closing, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, fields, replace
@@ -68,9 +67,12 @@ from flameox.providers.availability import (
 )
 from flameox.providers.benchmarks import BenchmarkProvider
 from flameox.providers.capture import (
+    CapturedNativeOutput,
     CaptureInvocation,
+    MissingNativeOutput,
+    RejectedNativeOutput,
     build_capture_invocation,
-    resolve_capture_artifacts,
+    collect_capture_artifact,
 )
 from flameox.providers.contracts import (
     ProviderAnalysis,
@@ -101,6 +103,7 @@ from flameox.repository import (
     RepositoryError,
     evidence_source,
 )
+from flameox.request_work import run_joined_thread
 from flameox.runtime_contracts import (
     MAX_INPUTS,
     MAX_ROWS,
@@ -311,22 +314,9 @@ class AnalysisRuntime:
 
     async def run_in_request[T](self, operation: Callable[[], T]) -> T:
         """Join blocking state work before releasing its ownership to another request."""
-        result: Future[T] = Future()
-
-        async def execute() -> None:
-            try:
-                async with self._request_lock:
-                    self._require_active_session()
-                    result.set_result(await anyio.to_thread.run_sync(operation))
-            except BaseException as error:
-                # Preserve domain exceptions without adding an ExceptionGroup envelope.
-                result.set_exception(error)
-
-        # The child owns the thread wait. Cancelling the caller cancels this group
-        # and joins that wait, rather than abandoning shared state on Task.cancel().
-        async with anyio.create_task_group() as group:
-            group.start_soon(execute)
-        return result.result()
+        async with self._request_lock:
+            self._require_active_session()
+            return await run_joined_thread(operation)
 
     @contextmanager
     def _prepare_in_session(self) -> Iterator[None]:
@@ -1126,7 +1116,9 @@ class AnalysisRuntime:
                     | terminal_metadata_envelope(
                         full_output=full_output,
                         max_output_bytes=selected_limits.max_output_bytes,
-                        artifact_roles=[role for _, _, role in item.invocation.artifacts],
+                        artifact_role=artifact.role
+                        if (artifact := item.invocation.artifact) is not None
+                        else None,
                         workload_returncode=item.invocation.returncode_scope == "workload",
                         oracle_argv=experiment.semantic_oracle if experiment else None,
                         full_oracle_output=full_oracle_output,
@@ -1223,43 +1215,33 @@ class AnalysisRuntime:
                     analysis_sources.extend(output_sources)
                 missing_artifact_roles: list[str] = []
                 artifact_rejections: list[dict[str, str]] = []
-                resolved_artifacts: list[NativeSource] = []
-                for path, format_name, role in invocation.artifacts:
-                    try:
-                        natives = await self.run_in_request(
-                            partial(
-                                resolve_capture_artifacts,
-                                path,
-                                format_name=format_name,
-                                role=role,
-                                provider_id=target.provider_id,
-                                max_bytes=MAX_SESSION_SCRATCH_BYTES,
-                                max_files=MAX_SESSION_SCRATCH_FILES,
-                            )
-                        )
-                    except RuntimeFailure as error:
-                        artifact_rejections.append(artifact_rejection(role, error.code))
-                        break
-                    except OSError:
-                        artifact_rejections.append(artifact_rejection(role, "ARTIFACT_IO_FAILURE"))
-                        break
-                    if not natives:
-                        missing_artifact_roles.append(role)
-                        continue
-                    resolved_artifacts.extend(natives)
-                if artifact_rejections:
-                    await self.run_in_request(
+                if (artifact := invocation.artifact) is not None:
+                    native_output = await self.run_in_request(
                         partial(
-                            self._discard_rejected_capture_directory,
-                            directory,
-                            request_scratch,
+                            collect_capture_artifact,
+                            artifact,
+                            provider_id=target.provider_id,
+                            max_bytes=MAX_SESSION_SCRATCH_BYTES,
+                            max_files=MAX_SESSION_SCRATCH_FILES,
                         )
                     )
-                else:
-                    for native in resolved_artifacts:
-                        captured_native = replace(native, role=role_prefix + native.role)
-                        captured.append(captured_native)
-                        analysis_sources.append(captured_native)
+                    match native_output:
+                        case CapturedNativeOutput(sources):
+                            for native in sources:
+                                captured_native = replace(native, role=role_prefix + native.role)
+                                captured.append(captured_native)
+                                analysis_sources.append(captured_native)
+                        case MissingNativeOutput(role):
+                            missing_artifact_roles.append(role)
+                        case RejectedNativeOutput(role, code):
+                            artifact_rejections.append(artifact_rejection(role, code))
+                            await self.run_in_request(
+                                partial(
+                                    self._discard_rejected_capture_directory,
+                                    directory,
+                                    request_scratch,
+                                )
+                            )
                 process = attempt.process
                 returncode = attempt.returncode
                 verdict = assess_capture(
@@ -1861,9 +1843,9 @@ class AnalysisRuntime:
         reserved_files = 2 * stream_pairs
         for capture in captures:
             invocation = capture.invocation
-            if invocation.artifacts:
+            if invocation.artifact is not None:
                 reserved_bytes += limits.max_output_bytes
-                reserved_files += len(invocation.artifacts)
+                reserved_files += 1
             reserved_bytes += sum(len(content) for _, content in invocation.support_files)
             reserved_files += len(invocation.support_files)
         self._prune_scratch(reserved_bytes=reserved_bytes, reserved_files=reserved_files)
@@ -2530,10 +2512,8 @@ class AnalysisRuntime:
             if destination.exists():
                 members = self._matching_bundle_members(destination, selection)
                 if members is None:
-                    raise self._repository_failure(
-                        RepositoryError(
-                            "REPOSITORY_CORRUPTION", "Evidence materialization is invalid."
-                        )
+                    raise RuntimeFailure(
+                        "IO_FAILURE", "Cached evidence directory differs from its saved inventory."
                     )
             else:
                 members = self._stage_evidence_bundle(selection, destination)
@@ -2593,8 +2573,8 @@ class AnalysisRuntime:
                 expected_sha256=source.sha256,
             )
         except RuntimeFailure as error:
-            raise self._repository_failure(
-                RepositoryError("REPOSITORY_CORRUPTION", "Evidence materialization is invalid.")
+            raise RuntimeFailure(
+                "IO_FAILURE", "Could not verify the preserved directory in session scratch."
             ) from error
         if (
             (digest, size) == (source.sha256, source.size_bytes)

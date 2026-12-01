@@ -78,6 +78,12 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The [collector publication model](../tests/proofs/collector_publication.smt2) checks
+that an in-flight verification owns session scratch and a cancelled preparation
+cannot commit a binding. The generated request test pauses the real executable
+verification, cancels via the caller task or scope, and checks shutdown and the
+preserved prior binding.
+
 The [profiler cleanup model](../tests/proofs/profiler_cleanup.smt2) checks exception
 precedence across a phase range and its enclosing profiler. Generated CPU schedules
 exercise phase cleanup, trace export, and combined failures with a real PyTorch
@@ -148,6 +154,11 @@ and at the one-byte EOF probe. The model assumes each descriptor read returns at
 requested count. Filesystem tests exercise size changes between the descriptor check and the first
 read, and verify that later writes leave the consumer's byte snapshot unchanged. The snapshot
 accounting checks that all retained bytes fit the admitted bundle total.
+
+The [evidence materialization model](../tests/proofs/evidence_materialization.smt2) checks
+that a scratch failure after repository verification cannot produce a repository-corruption error.
+Generated cold replay, warm replay, and rescue cases verify the preserved bundle during the
+fault and check that the operation succeeds after the scratch read recovers.
 
 The [rescue publication model](../tests/proofs/rescue_publication.smt2) checks that
 a successful rename retains the evidence identity across failed directory syncs. A retry

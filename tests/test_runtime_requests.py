@@ -263,3 +263,76 @@ async def test_request_cancellation_joins_worker_before_releasing_state(
         with anyio.CancelScope(shield=True):
             await asyncio.gather(active, return_exceptions=True)
         runtime.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cancellation", ["task", "scope"])
+@settings(max_examples=5, deadline=None)
+@given(contents=st.text(alphabet="abcXYZ012", min_size=1, max_size=24))
+async def test_cancelled_provider_verification_keeps_session_until_the_thread_settles(
+    cancellation: str, contents: str
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        runtime = AnalysisRuntime(evidence_directory=root / "evidence")
+        executable = root / "py-spy"
+        executable.write_text(f"#!{sys.executable}\nprint({contents!r})\n")
+        executable.chmod(0o755)
+        binding = ExecutableResolver().require_host_tool(str(executable))
+        previous = ExecutableResolver().require_host_tool(sys.executable)
+        preparations = iter((previous, binding))
+        started = threading.Event()
+        released = threading.Event()
+        settled = threading.Event()
+        observed_scratch: list[bool] = []
+        scopes: list[anyio.CancelScope] = []
+        bind = runtime.dependencies._bind
+
+        async def prepared(_timeout: int) -> tuple[ResolvedExecutable, list[str]]:
+            return next(preparations), []
+
+        def verify(candidate: str) -> ResolvedExecutable:
+            started.set()
+            try:
+                if not released.wait(5):
+                    raise TimeoutError("The verification fixture was not released.")
+                observed_scratch.append(runtime.scratch.is_dir())
+                return bind(candidate)
+            finally:
+                settled.set()
+
+        async def prepare() -> None:
+            with anyio.CancelScope() as scope:
+                scopes.append(scope)
+                await runtime.dependencies.prepare(["py-spy"])
+
+        patch.setattr(runtime.dependencies, "_prepare_py_spy", prepared)
+        await runtime.dependencies.prepare(["py-spy"])
+        patch.setattr(runtime.dependencies, "_bind", verify)
+        task = asyncio.create_task(prepare())
+        try:
+            assert await anyio.to_thread.run_sync(started.wait, 5)
+            if cancellation == "task":
+                task.cancel()
+            else:
+                scopes[0].cancel()
+            await asyncio.sleep(0)
+            with pytest.raises(RuntimeFailure) as busy:
+                runtime.close()
+            assert busy.value.code == "SESSION_BUSY"
+            assert runtime.scratch.is_dir()
+        finally:
+            released.set()
+            await asyncio.gather(task, return_exceptions=True)
+            try:
+                if started.is_set():
+                    assert await anyio.to_thread.run_sync(settled.wait, 5)
+                patch.setattr(runtime.dependencies, "_bind", bind)
+                if runtime.scratch.is_dir():
+                    assert runtime.dependencies.py_spy_executable() == str(previous.invocation_path)
+            finally:
+                runtime.close()
+        if cancellation == "task":
+            assert task.cancelled()
+        assert observed_scratch == [True]
+        assert not runtime.scratch.exists()
