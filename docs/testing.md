@@ -231,6 +231,10 @@ failed allocation leaves native input intact and that retry can publish a valid 
 ## Evidence and limits
 
 Setup publication properties exercise replacement and rewriting before the commit check. The
+final identity check and filesystem commit are separate operations. A failed initial payload
+metadata read cleans up the file within the owned staging directory. An unavailable directory
+identity can leave an empty staging directory. Windows staged publication needs a host check.
+
 final identity check and filesystem commit are separate operations. An initial metadata failure
 can leave an empty staging file when its ownership cannot be established. Windows staged
 publication requires a matching host check.

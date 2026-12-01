@@ -460,8 +460,8 @@ A plan for an absent file publishes only while that path remains absent, preserv
 created by another writer. Setup and update serialize cooperating commands in each client
 directory on the same host. A concurrent command reports the busy directory and can retry with a
 fresh plan. Release preparation and dry runs take place before acquiring the publication lock.
-Setup and update verify the staged file's identity and bytes and recheck the locked directory
-before publication. On POSIX, staging,
+Setup and update prepare each file in its own staging directory, verify its identity and bytes,
+and recheck the locked directory before publication. On POSIX, staging,
 publication, and cleanup use the open directory, so reusing its former path cannot redirect them.
 Setup and update share the broker execution boundary, including
 output limits and descendant cleanup. System and
