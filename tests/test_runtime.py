@@ -864,7 +864,13 @@ def test_unreadable_directory_members_prevent_analysis_and_preservation(tmp_path
 
 @pytest.mark.parametrize("boundary", ["resolve", "hash", "directory", "verify", "preserve"])
 @settings(max_examples=4, deadline=None)
-@given(contents=st.binary(max_size=64), failure_errno=st.sampled_from((errno.EIO, errno.ESTALE)))
+@given(
+    contents=st.binary(max_size=64),
+    # Windows has no ESTALE; keep EIO coverage on every platform.
+    failure_errno=st.sampled_from(
+        (errno.EIO,) + ((errno.ESTALE,) if hasattr(errno, "ESTALE") else ())
+    ),
+)
 def test_native_source_io_failures_remain_typed_at_operation_boundaries(
     boundary: str, contents: bytes, failure_errno: int
 ) -> None:
