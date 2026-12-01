@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import sys
+import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -52,6 +53,65 @@ def test_capture_unwinds_scratch_when_progress_fails(tmp_path: Path, cancelled: 
             runtime.close()
 
     anyio.run(exercise)
+
+
+@pytest.mark.parametrize("fail_close", [False, True])
+@settings(max_examples=5, deadline=None)
+@given(row_limit=st.integers(1, 8))
+def test_capture_cancelled_before_admission_keeps_cancellation_during_shutdown(
+    fail_close: bool, row_limit: int
+) -> None:
+    async def exercise(root: Path) -> None:
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        marker = root / "started"
+        target = CaptureTarget(
+            argv=[
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(marker)!r}).touch()",
+            ],
+            cwd=str(root),
+            provider_id="direct",
+        )
+        loop = asyncio.get_running_loop()
+        shutdown_result: asyncio.Future[None] = loop.create_future()
+
+        def interrupt_cleanup(_directory: TemporaryDirectory[str]) -> None:
+            raise OSError("shutdown cleanup interrupted")
+
+        def shutdown() -> None:
+            try:
+                with pytest.MonkeyPatch.context() as patch:
+                    if fail_close:
+                        patch.setattr(TemporaryDirectory, "cleanup", interrupt_cleanup)
+                    runtime.close()
+            except BaseException as failure:
+                shutdown_result.set_exception(failure)
+            else:
+                shutdown_result.set_result(None)
+
+        try:
+            with anyio.CancelScope() as caller:
+                caller.cancel()
+                loop.call_soon(shutdown)
+                await runtime.capture_and_analyze(
+                    target, "preview_artifact", limits=RequestLimits(max_rows=row_limit)
+                )
+                pytest.fail("Cancelled capture unexpectedly returned a result.")
+            assert caller.cancelled_caught
+            if fail_close:
+                with pytest.raises(OSError, match="shutdown cleanup interrupted"):
+                    await shutdown_result
+            else:
+                await shutdown_result
+            assert not marker.exists()
+        finally:
+            await asyncio.gather(shutdown_result, return_exceptions=True)
+            runtime.close()
+        assert not runtime.scratch.exists()
+
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory))
 
 
 @pytest.mark.process
@@ -137,45 +197,71 @@ def test_unfulfillable_reservation_preserves_prior_native_capture(max_output_byt
 
 
 @pytest.mark.process
-def test_live_capture_keeps_capacity_reserved_until_unwind(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("flameox.runtime.MAX_SESSION_SCRATCH_BYTES", 1024)
-
-    async def exercise() -> None:
-        runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+@settings(max_examples=5, deadline=None)
+@given(cancellations=st.integers(1, 4))
+@example(cancellations=2)
+def test_live_capture_keeps_capacity_reserved_until_unwind(cancellations: int) -> None:
+    async def exercise(root: Path) -> None:
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
         started = asyncio.Event()
-        release = asyncio.Event()
+        request_started = threading.Event()
+        release_request = threading.Event()
         target = CaptureTarget(
-            argv=[sys.executable, "-c", "print(1)"], cwd=str(tmp_path), provider_id="direct"
+            argv=[sys.executable, "-c", "print(1)"], cwd=str(root), provider_id="direct"
         )
         limits = RequestLimits(max_output_bytes=1024)
 
-        async def hold(current: int, total: int, message: str) -> None:
+        async def hold_capture(_current: int, _total: int, _message: str) -> None:
             started.set()
-            await release.wait()
+            await anyio.sleep_forever()
+
+        def hold_request() -> None:
+            request_started.set()
+            if not release_request.wait(5):
+                raise TimeoutError("The competing request was not released.")
 
         first = asyncio.create_task(
-            runtime.capture_and_analyze(target, "preview_artifact", limits=limits, progress=hold)
+            runtime.capture_and_analyze(
+                target, "preview_artifact", limits=limits, progress=hold_capture
+            )
         )
+        competing = None
         try:
-            await asyncio.wait_for(started.wait(), 2)
+            with anyio.fail_after(5):
+                await started.wait()
             with pytest.raises(RuntimeFailure) as busy:
                 runtime.close()
             assert busy.value.code == "SESSION_BUSY"
             with pytest.raises(RuntimeFailure) as failure:
                 await runtime.capture_and_analyze(target, "preview_artifact", limits=limits)
             assert failure.value.code == "LIMIT_EXCEEDED"
-            first.cancel()
-            await asyncio.gather(first, return_exceptions=True)
+
+            competing = asyncio.create_task(runtime.run_in_request(hold_request))
+            assert await anyio.to_thread.run_sync(request_started.wait, 5)
+            for _ in range(cancellations):
+                first.cancel()
+                await anyio.wait_all_tasks_blocked()
+            assert not first.done()
+
+            release_request.set()
+            await competing
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert not list(runtime.scratch.glob("capture-*"))
             result = await runtime.capture_and_analyze(target, "preview_artifact", limits=limits)
             assert result["capture"]["outcome"]["status"] == "succeeded"
         finally:
-            first.cancel()
-            await asyncio.gather(first, return_exceptions=True)
-            runtime.close()
+            release_request.set()
+            if not first.done():
+                first.cancel()
+            requests = [first] if competing is None else [first, competing]
+            await asyncio.gather(*requests, return_exceptions=True)
+        runtime.close()
+        assert not runtime.scratch.exists()
 
-    anyio.run(exercise)
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        patch.setattr("flameox.runtime.MAX_SESSION_SCRATCH_BYTES", 1024)
+        anyio.run(exercise, Path(directory))
 
 
 @pytest.mark.integration

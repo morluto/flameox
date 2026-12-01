@@ -59,6 +59,10 @@ class NativeSource:
     directory_members: tuple[NativeMember, ...] | None = None
 
     @property
+    def directory_file_count(self) -> int | None:
+        return None if self.directory_members is None else len(self.directory_members)
+
+    @property
     def is_directory(self) -> bool:
         return self.directory_members is not None
 
@@ -265,7 +269,7 @@ def verify_source_identity(source: NativeSource, *, path: Path | None = None) ->
     """Recheck an admitted input within its original byte and member bounds."""
     changed = f"Input changed during analysis: {source.path}"
     try:
-        digest, size, members = hash_path_members(
+        current = hash_path_members(
             source.path if path is None else path,
             max_bytes=source.size_bytes,
             max_files=source.file_count,
@@ -275,5 +279,7 @@ def verify_source_identity(source: NativeSource, *, path: Path | None = None) ->
         raise
     except RuntimeFailure as error:
         raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed) from error
-    if (digest, size, members) != (source.sha256, source.size_bytes, source.directory_members):
+    except OSError as error:
+        raise RuntimeFailure("IO_FAILURE", "Could not verify the admitted input.") from error
+    if current != (source.sha256, source.size_bytes, source.directory_members):
         raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", changed)
