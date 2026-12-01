@@ -100,6 +100,50 @@ def test_repository_rejects_replaced_publication_parent(
             runtime.close()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Swaps a POSIX directory for a symlink")
+@pytest.mark.parametrize("component", ["artifacts", "evidence"])
+@settings(max_examples=5, deadline=None)
+@given(content=st.binary(max_size=32))
+def test_repository_publication_never_follows_a_replaced_intermediate_directory(
+    component: str, content: bytes
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        source = root / "input.txt"
+        source.write_bytes(b"native\n" + content.hex().encode())
+        store, outside = root / "store", root / "outside"
+        outside.mkdir()
+        validate = repository_module.EvidenceRepository._assert_no_symlink_path
+        swapped: list[Path] = []
+
+        def replace_after_last_check(repository: Any, path: Path) -> None:
+            intermediate = store / component / "sha256"
+            if swapped and path.is_relative_to(intermediate):
+                return  # The replacement lands after the final path check.
+            validate(repository, path)
+            if path.is_relative_to(intermediate) and path != intermediate and not swapped:
+                if intermediate.exists():
+                    intermediate.rename(root / "displaced")
+                intermediate.symlink_to(outside, target_is_directory=True)
+                swapped.append(path)
+
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            analysis = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+            patch.setattr(
+                repository_module.EvidenceRepository,
+                "_assert_no_symlink_path",
+                replace_after_last_check,
+            )
+            with pytest.raises(RuntimeFailure) as failed:
+                runtime.preserve_evidence(analysis["analysis_id"])
+            assert swapped
+            assert failed.value.code == "REPOSITORY_CORRUPTION", failed.value.message
+            assert not [entry for entry in outside.rglob("*") if entry.is_file()]
+        finally:
+            runtime.close()
+
+
 @pytest.mark.parametrize("component", ["artifacts", "evidence"])
 @settings(max_examples=6, deadline=None)
 @given(content=st.binary(max_size=64))

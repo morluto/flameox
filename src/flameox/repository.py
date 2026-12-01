@@ -12,7 +12,8 @@ import shutil
 import stat
 import tempfile
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -842,18 +843,57 @@ class EvidenceRepository:
 
     def _install_staged_bundle(self, stage: Path, destination: Path) -> _BundlePlacement:
         """Place a validated stage or report that another publisher installed the bundle."""
-        self._assert_no_symlink_path(destination.parent)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        self._assert_no_symlink_path(destination.parent)
-        parent_identity = destination.parent.lstat()
-        fsync_directory(stage, missing_ok=False)
         try:
-            rename_exclusive(stage, destination, expected_destination_parent=parent_identity)
+            with self._store_directory(destination.parent) as parent_fd:
+                if parent_fd is None:
+                    parent_identity = destination.parent.lstat()
+                    bound: dict[str, int] = {}
+                else:
+                    parent_identity = os.fstat(parent_fd)
+                    bound = {"destination_parent_fd": parent_fd}
+                fsync_directory(stage, missing_ok=False)
+                rename_exclusive(
+                    stage, destination, expected_destination_parent=parent_identity, **bound
+                )
         except OSError as error:
             if error.errno not in {errno.EEXIST, errno.ENOTEMPTY}:
                 raise
             return _BundlePlacement.CONCURRENT_BUNDLE
         return _BundlePlacement.INSTALLED
+
+    @contextmanager
+    def _store_directory(self, path: Path) -> Iterator[int | None]:
+        """Create and open a store directory one checked component at a time.
+
+        Each component is opened relative to the already-checked descriptor without
+        following symlinks, so a replaced intermediate directory cannot redirect publication
+        outside the store. Windows keeps the path-based symlink checks.
+        """
+        self._assert_no_symlink_path(path)
+        if os.name == "nt":
+            path.mkdir(parents=True, exist_ok=True)
+            self._assert_no_symlink_path(path)
+            yield None
+            return
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        descriptor = os.open(self.root, flags)
+        try:
+            for part in path.relative_to(self.root).parts:
+                with suppress(FileExistsError):
+                    os.mkdir(part, dir_fd=descriptor)
+                try:
+                    child = os.open(part, flags, dir_fd=descriptor)
+                except OSError as error:
+                    if error.errno in {errno.ELOOP, errno.ENOTDIR}:
+                        raise RepositoryError(
+                            "REPOSITORY_CORRUPTION", "Repository paths must not contain symlinks."
+                        ) from error
+                    raise
+                os.close(descriptor)
+                descriptor = child
+            yield descriptor
+        finally:
+            os.close(descriptor)
 
     def _new_stage(self, kind: str) -> Path:
         root = self.root / ".staging" / self.session_id

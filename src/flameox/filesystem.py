@@ -31,11 +31,20 @@ def rename_exclusive(
     destination: Path,
     *,
     expected_destination_parent: os.stat_result | None = None,
+    destination_parent_fd: int | None = None,
 ) -> None:
-    """Atomically rename into an unoccupied destination, optionally binding its parent."""
+    """Atomically rename into an unoccupied destination, optionally binding its parent.
+
+    A caller that already holds a checked descriptor for the parent passes it so that
+    publication never re-resolves intermediate path components.
+    """
     if os.name != "nt" and sys.platform not in {"darwin", "linux"}:
         raise OSError(errno.ENOTSUP, "Atomic rename without replacement is unavailable")
-    with _exclusive_destination(destination, expected_destination_parent) as (target, parent_fd):
+    if destination_parent_fd is not None and expected_destination_parent is None:
+        raise ValueError("A bound parent descriptor needs its expected identity")
+    with _exclusive_destination(
+        destination, expected_destination_parent, destination_parent_fd
+    ) as (target, parent_fd):
         if os.name == "nt":
             os.rename(source, target)
         else:
@@ -44,7 +53,7 @@ def rename_exclusive(
 
 @contextmanager
 def _exclusive_destination(
-    destination: Path, expected_parent: os.stat_result | None
+    destination: Path, expected_parent: os.stat_result | None, bound_parent_fd: int | None = None
 ) -> Iterator[tuple[Path, int | None]]:
     if expected_parent is None:
         yield destination, None
@@ -60,11 +69,16 @@ def _exclusive_destination(
     try:
         if os.name == "nt":
             require_parent(parent.lstat())
+        elif bound_parent_fd is not None:
+            require_parent(os.fstat(bound_parent_fd))
+            # The path must still name the bound directory before anything is renamed into it.
+            require_parent(parent.lstat())
         else:
             parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             require_parent(os.fstat(parent_fd))
+        target_fd = bound_parent_fd if parent_fd is None and os.name != "nt" else parent_fd
         try:
-            yield (destination if parent_fd is None else Path(destination.name)), parent_fd
+            yield (destination if target_fd is None else Path(destination.name)), target_fd
         finally:
             require_parent(parent.lstat())
     finally:
