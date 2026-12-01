@@ -3172,7 +3172,17 @@ class AnalysisRuntime:
             )
             # Fresh output is already session-owned; a second full copy can exceed
             # the file ceiling when a multi-file export fills more than half of it.
-            result = project(output)
+            try:
+                result = project(output)
+            except ProviderFailure as error:
+                # Providers fold read errors into decode failures; a system error reading
+                # session-owned output is storage, not a malformed export.
+                storage = error.__cause__
+                if isinstance(storage, OSError) and storage.errno is not None:
+                    raise RuntimeFailure(
+                        "IO_FAILURE", "Could not read the native converter output."
+                    ) from error
+                raise
             self._ensure_native_source_unchanged(converted)
             self._retain_conversion(key, conversion_root, converted)
             # The cache now owns the verified output directory.

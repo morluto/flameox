@@ -168,7 +168,7 @@ was not modified. Filesystem failures while preparing or verifying a private
 converter input report `IO_FAILURE`. Allocating or writing a cached perf output reports the
 same code on filesystem failure. Converter output directories remain request-owned until a
 verified export is retained. A directory allocation failure reports `IO_FAILURE` before launch.
-Filesystem read failures during export verification report the same code.
+Filesystem read failures while verifying or decoding the export report the same code.
 Each V8 profile pass verifies the length and digest of the bytes it reads. The pstats and
 Compute Sanitizer workers also verify the admitted input before returning a successful result.
 

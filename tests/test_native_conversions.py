@@ -110,6 +110,14 @@ def test_native_export_failure_discards_partial_files_and_retry_reuses_success(
         runtime.close()
 
 
+def _seen_before(seen: set[Path], path: Path, root: Path) -> bool:
+    if not path.is_relative_to(root):
+        return False
+    repeated = path in seen
+    seen.add(path)
+    return repeated
+
+
 @pytest.mark.process
 @pytest.mark.skipif(os.name != "posix", reason="Uses a local converter executable")
 @pytest.mark.parametrize(
@@ -126,6 +134,8 @@ def test_native_export_failure_discards_partial_files_and_retry_reuses_success(
         ("output-directory", "xcrun"),
         ("read-export-file", "xcrun"),
         ("read-export-directory", "nsys"),
+        ("reread-export-file", "xcrun"),
+        ("reread-export-directory", "nsys"),
     ],
 )
 @settings(max_examples=3, deadline=None)
@@ -201,11 +211,17 @@ else:
             return any(parent.name.startswith("native-input-") for parent in path.parents)
 
         source_opens = 0
+        hashed_exports: set[Path] = set()
 
         def open_file(
             fs: BoundedFileSystem, path: Path, **kwargs: Any
         ) -> AbstractContextManager[int]:
             nonlocal source_opens
+            # Let the initial export hash succeed, then fail a later verified read.
+            if stage.startswith("reread-export-") and _seen_before(
+                hashed_exports, path, output_root
+            ):
+                raise fault
             if stage == "copy-source" and path.resolve() == native.resolve():
                 source_opens += 1
                 if source_opens > 1:
@@ -237,7 +253,8 @@ else:
                 with pytest.raises(RuntimeFailure) as failure:
                     runtime.analyze(operation, sources, {})
                 assert failure.value.code == "IO_FAILURE"
-            assert ran.exists() == stage.startswith(("verify-", "read-export-"))
+            assert ran.exists() == stage.startswith(("verify-", "read-export-", "reread-export-"))
+            assert hashed_exports or not stage.startswith("reread-export-")
             assert native.read_bytes() == payload
             assert not list(runtime.scratch.glob("native-input-*"))
             assert not output_root.exists() or not list(output_root.iterdir())
