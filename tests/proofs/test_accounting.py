@@ -27,6 +27,7 @@ import pytest
         ("scratch_files", ["unsat"]),
         ("capture_output_lookup", ["sat", "unsat", "unsat", "unsat"]),
         ("native_output_receipt", ["sat", "unsat", "unsat", "unsat"]),
+        ("capture_source_ownership", ["sat", "unsat", "unsat", "unsat"]),
         ("native_input", ["unsat"] * 4),
         ("native_source_lookup", ["sat", "unsat", "unsat", "unsat"]),
         ("repository_publication", ["sat", "unsat", "unsat", "unsat"]),
