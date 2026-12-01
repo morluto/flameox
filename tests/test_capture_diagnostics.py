@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Literal
 
 import anyio
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
@@ -98,70 +101,80 @@ def test_capture_default_diagnostics_bound_noisy_native_capture_and_preservation
 
 
 @pytest.mark.process
-def test_native_capture_can_explicitly_preserve_full_console_output(tmp_path: Path) -> None:
-    stdout, stderr = b"out-" * 8_000, b"err-" * 8_000
-    workload = tmp_path / "workload.py"
-    workload.write_text(
-        "import os; os.write(1, b'out-' * 8000); os.write(2, b'err-' * 8000)",
-        encoding="utf-8",
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "evidence")
-    try:
-
-        async def capture() -> dict[str, Any]:
-            return await runtime.capture_and_analyze(
-                CaptureTarget(
-                    argv=[sys.executable, str(workload)],
-                    cwd=str(tmp_path),
-                    provider_id="coverage",
-                    console_output="full",
-                ),
-                "summarize_coverage",
-                limits=RequestLimits(max_output_bytes=1_000_000),
-                preserve=True,
-            )
-
-        result = anyio.run(capture)
-        execution = result["capture"]["executions"][0]
-        assert execution["output_streams"] == {
-            "stdout_bytes": len(stdout),
-            "stderr_bytes": len(stderr),
-            "stdout_complete": True,
-            "stderr_complete": True,
-            "io_error": False,
-        }
-        evidence_id = result["preserved"]["evidence_id"]
-        replay = runtime.analyze(
-            "summarize_coverage", [EvidenceSource(kind="evidence", evidence_id=evidence_id)], {}
+@settings(max_examples=5, deadline=None)
+@given(stdout_repeats=st.integers(1, 8_500), stderr_repeats=st.integers(1, 8_500))
+@example(stdout_repeats=8_000, stderr_repeats=8_000)
+def test_bare_evidence_replays_the_sole_analysis_input_despite_retained_console_files(
+    stdout_repeats: int, stderr_repeats: int
+) -> None:
+    stdout, stderr = b"out-" * stdout_repeats, b"err-" * stderr_repeats
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        workload = root / "workload.py"
+        workload.write_text(
+            f"import os; os.write(1, b'out-' * {stdout_repeats}); "
+            f"os.write(2, b'err-' * {stderr_repeats})",
+            encoding="utf-8",
         )
-        assert replay["blocks"] == result["blocks"]
+        runtime = AnalysisRuntime(evidence_directory=root / "evidence")
+        try:
 
-        projection = runtime.read_evidence_agent_projection(evidence_id)
-        streams = [
-            EvidenceSource.model_validate(artifact["source"])
-            for artifact in projection["body"]["artifacts"]
-            if artifact["format"] == "text"
-        ]
-        observed = []
-        for stream in streams:
-            selected = runtime.analyze("preview_artifact", [stream], {})
-            saved = runtime.preserve_evidence(selected["analysis_id"])
-            default = EvidenceSource(kind="evidence", evidence_id=saved["evidence_id"])
-            (row,) = runtime.analyze("preview_artifact", [default], {})["blocks"][1]["rows"]
-            observed.append(row["text"].encode())
-        assert sorted(observed) == sorted([stdout, stderr])
+            async def capture() -> dict[str, Any]:
+                return await runtime.capture_and_analyze(
+                    CaptureTarget(
+                        argv=[sys.executable, str(workload)],
+                        cwd=str(root),
+                        provider_id="coverage",
+                        console_output="full",
+                    ),
+                    "summarize_coverage",
+                    limits=RequestLimits(max_output_bytes=1_000_000),
+                    preserve=True,
+                )
 
-        both = runtime.analyze("preview_artifact", streams, {})
-        saved = runtime.preserve_evidence(both["analysis_id"])
-        with pytest.raises(RuntimeFailure) as ambiguous:
-            runtime.analyze(
-                "preview_artifact",
-                [EvidenceSource(kind="evidence", evidence_id=saved["evidence_id"])],
-                {},
+            result = anyio.run(capture)
+            execution = result["capture"]["executions"][0]
+            assert execution["output_streams"] == {
+                "stdout_bytes": len(stdout),
+                "stderr_bytes": len(stderr),
+                "stdout_complete": True,
+                "stderr_complete": True,
+                "io_error": False,
+            }
+            evidence_id = result["preserved"]["evidence_id"]
+            runtime.close()
+            runtime = AnalysisRuntime(evidence_directory=root / "evidence")
+            replay = runtime.analyze(
+                "summarize_coverage", [EvidenceSource(kind="evidence", evidence_id=evidence_id)], {}
             )
-        assert ambiguous.value.code == "INVALID_INPUT"
-    finally:
-        runtime.close()
+            assert replay["blocks"] == result["blocks"]
+
+            projection = runtime.read_evidence_agent_projection(evidence_id)
+            streams = [
+                EvidenceSource.model_validate(artifact["source"])
+                for artifact in projection["body"]["artifacts"]
+                if artifact["format"] == "text"
+            ]
+            observed = []
+            for stream in streams:
+                selected = runtime.analyze("preview_artifact", [stream], {})
+                saved = runtime.preserve_evidence(selected["analysis_id"])
+                default = EvidenceSource(kind="evidence", evidence_id=saved["evidence_id"])
+                (row,) = runtime.analyze("preview_artifact", [default], {})["blocks"][1]["rows"]
+                observed.append(row["text"].encode())
+            assert sorted(observed) == sorted([stdout, stderr])
+
+            both = runtime.analyze("preview_artifact", streams, {})
+            saved = runtime.preserve_evidence(both["analysis_id"])
+            with pytest.raises(RuntimeFailure) as ambiguous:
+                runtime.analyze(
+                    "preview_artifact",
+                    [EvidenceSource(kind="evidence", evidence_id=saved["evidence_id"])],
+                    {},
+                )
+            assert ambiguous.value.code == "INVALID_INPUT"
+        finally:
+            runtime.close()
 
 
 @pytest.mark.process

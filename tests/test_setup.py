@@ -576,6 +576,7 @@ def test_unlaunchable_or_duplicate_environment_is_rejected_during_planning(
     assert plan.path.read_text() == source
 
 
+@settings(deadline=None)
 @given(comment=st.text(alphabet="abc 123é", min_size=1, max_size=24))
 def test_codex_toml_setup_preserves_comments_and_unrelated_settings(comment: str) -> None:
     with TemporaryDirectory() as directory:
