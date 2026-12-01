@@ -78,6 +78,11 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The [capture limit receipt model](../tests/proofs/capture_limit_receipt.smt2) checks that
+the failure code, unit, and measurement availability agree with a retained limit kind.
+Generated workload and oracle output overruns preserve the actual console receipts, then
+exercise the evidence validator with contradictory metadata.
+
 The [rescue lookup model](../tests/proofs/rescue_lookup.smt2) distinguishes a
 known missing destination from a failed lookup. Generated faults exercise both
 parent resolution and the final entry check. They assert that an unavailable

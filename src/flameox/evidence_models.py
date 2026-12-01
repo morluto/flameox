@@ -21,6 +21,7 @@ from pydantic import (
 
 from flameox.canonical import canonical_bytes
 from flameox.capture_outcome import (
+    CAPTURE_LIMITS,
     ArtifactFailure,
     CaptureFailureReason,
     CaptureSucceeded,
@@ -125,17 +126,24 @@ class DataReference(EvidenceModel):
 
 class ExecutionLimit(EvidenceModel):
     kind: str
-    configured: int | float
-    observed: int | float | None
+    configured: int | float = Field(gt=0)
+    observed: int | float | None = Field(ge=0)
     unit: str
     observation_available: bool
     recovery: str
 
     @model_validator(mode="after")
-    def observation_matches_availability(self) -> ExecutionLimit:
+    def coherent_observation(self) -> ExecutionLimit:
+        semantics = CAPTURE_LIMITS.get(self.kind)
+        if semantics is None or self.unit != semantics.unit:
+            raise ValueError("Limit kind and measurement unit must agree")
         if self.observation_available != (self.observed is not None):
             raise ValueError("Limit observation availability contradicts the recorded value")
         return self
+
+    def validate_failure_code(self, failure_code: str | None) -> None:
+        if failure_code != CAPTURE_LIMITS[self.kind].failure_code:
+            raise ValueError("Process failure code must agree with the limit kind")
 
 
 class OutputStreams(EvidenceModel):
@@ -200,8 +208,8 @@ class OracleOutcome(ExecutionConsole):
 
     @model_validator(mode="after")
     def verdict(self) -> OracleOutcome:
-        if self.limit is not None and self.failure_code is None:
-            raise ValueError("An oracle terminated by a limit requires a failure code")
+        if self.limit is not None:
+            self.limit.validate_failure_code(self.failure_code)
         if self.status != oracle_status(self.returncode, self.failure_code):
             raise ValueError("Oracle status contradicts the observed process outcome")
         return self
@@ -266,8 +274,8 @@ class CaptureExecution(ExecutionConsole):
         elif self.artifact_rejections:
             artifact_failure = CaptureFailureReason.REJECTED
         process_failure = None if self.failure_code in CaptureFailureReason else self.failure_code
-        if self.limit is not None and process_failure is None:
-            raise ValueError("A process terminated by a limit requires a failure code")
+        if self.limit is not None:
+            self.limit.validate_failure_code(process_failure)
         verdict = assess_capture(
             self.returncode,
             process_failure,
