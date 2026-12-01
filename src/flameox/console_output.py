@@ -9,6 +9,7 @@ from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import IO, Literal
 
 import anyio
@@ -136,17 +137,54 @@ class AsyncOutputSink:
         self.stdout_path = directory / "stdout"
         self.stderr_path = directory / "stderr"
         self._streams: dict[str, IO[bytes]] = {}
+        destinations = (("stdout", self.stdout_path), ("stderr", self.stderr_path))
+        published: dict[Path, os.stat_result] = {}
+        flags = (
+            os.O_WRONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
         try:
-            for name, path in (("stdout", self.stdout_path), ("stderr", self.stderr_path)):
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                if hasattr(os, "O_NOFOLLOW"):
-                    flags |= os.O_NOFOLLOW
-                descriptor = os.open(path, flags, 0o600)
-                self._streams[name] = os.fdopen(descriptor, "wb", buffering=0)
+            with TemporaryDirectory(prefix=".console-", dir=directory) as temporary:
+                stage = Path(temporary)
+                identities: dict[Path, os.stat_result] = {}
+                for name, path in destinations:
+                    descriptor = os.open(stage / name, flags | os.O_CREAT | os.O_EXCL, 0o600)
+                    try:
+                        identities[path] = os.fstat(descriptor)
+                    finally:
+                        os.close(descriptor)
+
+                for name, path in destinations:
+                    if os.name == "nt":
+                        (stage / name).rename(path)
+                    else:
+                        os.link(stage / name, path)
+                    published[path] = identities[path]
+
+                for name, path in destinations:
+                    descriptor = os.open(path, flags)
+                    try:
+                        if not os.path.samestat(os.fstat(descriptor), published[path]):
+                            raise OSError(f"Console stream {name} changed during acquisition")
+                        self._streams[name] = os.fdopen(descriptor, "wb", buffering=0)
+                    except BaseException:
+                        with suppress(OSError):
+                            os.close(descriptor)
+                        raise
+            if any(
+                not os.path.samestat(path.lstat(), identity) for path, identity in published.items()
+            ):
+                raise OSError("A console stream changed during acquisition")
         except BaseException:
             for stream in self._streams.values():
                 with suppress(OSError):
                     stream.close()
+            for path, identity in reversed(published.items()):
+                with suppress(OSError):
+                    if os.path.samestat(path.lstat(), identity):
+                        path.unlink()
             raise
         self._bytes = {"stdout": 0, "stderr": 0}
         self._preview_bytes = {"stdout": 0, "stderr": 0}
