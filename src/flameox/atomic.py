@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from flameox.filesystem import owned_binary_stream
+
 __all__ = [
     "PublicationBusy",
     "PublicationDirectory",
@@ -194,7 +196,7 @@ def atomic_write_bytes(
     directory_fd = publication.descriptor if publication is not None else None
     descriptor, temporary_path = _open_staged_file(path, directory_fd)
     try:
-        with os.fdopen(descriptor, "wb") as stream:
+        with owned_binary_stream(descriptor, "wb") as stream:
             if directory_fd is None:
                 os.chmod(temporary_path, mode)
             else:

@@ -15,7 +15,7 @@ from flameox.executable_models import (
     ExecutableTrustPolicy,
     ResolvedExecutable,
 )
-from flameox.filesystem import resolve_directory
+from flameox.filesystem import owned_binary_stream, resolve_directory
 from flameox.runtime_errors import DomainError, ErrorCode
 
 
@@ -200,7 +200,7 @@ def _search_directories(value: str | None, cwd: Path) -> tuple[Path, ...]:
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    with os.fdopen(descriptor, "rb") as stream:
+    with owned_binary_stream(descriptor, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise DomainError(
                 ErrorCode.MISSING_OR_CHANGED_INPUT, "Executable target is not a regular file."
