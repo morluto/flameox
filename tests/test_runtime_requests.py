@@ -109,6 +109,61 @@ async def test_closing_runtime_cannot_start_new_requests(retry_outages: int | No
             remove(runtime.scratch, ignore_errors=True)
 
 
+@settings(max_examples=6, deadline=None)
+@given(
+    failure=st.sampled_from([errno.EACCES, errno.EPERM, errno.EIO]),
+    outages=st.integers(1, 3),
+)
+@example(failure=errno.EACCES, outages=1)
+def test_unreadable_final_scratch_lookup_keeps_the_session_closing(
+    failure: int, outages: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        artifact = root / "sample.txt"
+        artifact.write_text("one\n")
+        source = PathSource(path=str(artifact))
+        analysis = runtime.analyze("preview_artifact", [source], {})
+        lstat = os.lstat
+        remaining = outages
+
+        def unreadable(path: Any, /, *args: Any, **kwargs: Any) -> os.stat_result:
+            nonlocal remaining
+            # Fail only the post-removal probe, after cleanup has already deleted scratch.
+            if (
+                remaining
+                and isinstance(path, (str, Path))
+                and Path(path) == runtime.scratch
+                and not os.path.exists(path)
+            ):
+                remaining -= 1
+                raise OSError(failure, "scratch lookup is unreadable")
+            return lstat(path, *args, **kwargs)
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(os, "lstat", unreadable)
+                for _ in range(outages):
+                    with pytest.raises(OSError, match="scratch lookup is unreadable"):
+                        runtime.close()
+                    with pytest.raises(RuntimeFailure) as refused:
+                        runtime.analyze("preview_artifact", [source], {})
+                    assert refused.value.code == "SESSION_CLOSED"
+                    with pytest.raises(RuntimeFailure) as resumed:
+                        runtime.next_analysis_request(analysis)
+                    assert resumed.value.code == "SESSION_CLOSED"
+                assert remaining == 0
+                runtime.close()
+            runtime.close()
+            assert not runtime.scratch.exists()
+            with pytest.raises(RuntimeFailure) as closed:
+                runtime.query_evidence()
+            assert closed.value.code == "SESSION_CLOSED"
+        finally:
+            shutil.rmtree(runtime.scratch, ignore_errors=True)
+
+
 @pytest.mark.anyio
 @given(outcomes=st.lists(st.sampled_from(["cancel", "finish", "fail"]), min_size=1, max_size=5))
 @example(outcomes=["cancel", "fail", "finish"])
