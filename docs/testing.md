@@ -78,6 +78,12 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The [rescue parent model](../tests/proofs/rescue_parent.smt2) checks that
+following a directory alias and then traversing real parents reaches the
+selected physical parent. Lexical folding has counterexamples for valid aliases
+and untraversable parents. The generated filesystem test checks both paths
+against the host and replays the resulting bundle after the live session closes.
+
 The [group settlement model](../tests/proofs/process_group_settlement.smt2) checks
 that a graceful root exit or a pending signal alone cannot yield complete cleanup.
 The broker test reparents a group member between polls and generates root exit statuses.
@@ -131,6 +137,21 @@ The [repository read model](../tests/proofs/repository_read.smt2) distinguishes 
 filesystem reads, missing evidence, and invalid saved contents. Generated inspection, query,
 and replay calls inject file status and read failures at the inventory, metadata, payload,
 and derived-data boundaries, then reopen the same saved evidence.
+
+The [native decoder model](../tests/proofs/native_decoder_invocation.smt2) finds two
+counterexamples to byte-only identity and checks that an admitted invocation fixes both the
+executed program and its forwarded `PATH`. The cache argument assumes collision-free
+digests and unchanged dependencies of the invoked program. Generated tests exercise
+installation changes, symlink retargeting, and a `PATH` change after admission.
+The [converter continuation model](../tests/proofs/conversion_pagination.smt2) checks
+that a cursor cannot admit a page with a different projection, including on a warm
+analysis-cache hit. Generated tests cover relocated native inputs and changed decoder dependencies.
+
+The [converter inventory model](../tests/proofs/converter_inventory_bound.smt2) checks
+that file admission uses the same member count as the verified copy. The model assumes
+that a successful copy materializes exactly the admitted inventory and checks the regular
+file and empty-directory cases. The Nsight property pages multi-table directories and
+verifies reused output from a generated exporter without running it again.
 
 ## Evidence and limits
 

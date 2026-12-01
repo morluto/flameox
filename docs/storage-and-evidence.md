@@ -194,7 +194,8 @@ declares its file/directory kind, exact artifact indices, relative member paths,
 with an ordered mapping for
 the original analysis inputs. Empty directories retain their metadata without inventing a native
 payload, and re-preserving a selected member retains its file identity. Readers validate membership,
-digests, sizes, and analysis mappings. Layouts and relative paths are required; readers never infer
+digests, sizes, and analysis mappings. Each analysis input has its own logical source position,
+even for repeated inputs with identical bytes. Layouts and relative paths are required; readers never infer
 membership from role strings. Omitting the selector chooses the sole recorded analysis input.
 Records with zero or several analysis inputs require an explicit selector from `inspect_evidence`.
 

@@ -419,30 +419,14 @@ class EvidenceRepository:
         indices = list(
             analysis_source_indices if analysis_source_indices is not None else range(len(sources))
         )
-        if len(indices) != len(request.inputs):
+        try:
+            layout = SourceLayout(sources=logical, analysis_sources=indices)
+            layout.bind_analysis_inputs(request.inputs)
+        except ValueError as error:
             raise RepositoryError(
-                "MISSING_OR_CHANGED_INPUT",
-                "Analysis source mapping does not match the analyzed input count.",
-            )
-        for item, source_index in zip(request.inputs, indices, strict=True):
-            if not 0 <= source_index < len(sources):
-                raise RepositoryError(
-                    "MISSING_OR_CHANGED_INPUT", "Analysis source mapping is out of range."
-                )
-            source = sources[source_index]
-            if item.is_directory != source.is_directory:
-                raise RepositoryError(
-                    "MISSING_OR_CHANGED_INPUT", "Analysis input kind changed before preservation."
-                )
-            if (source.sha256, source.format, source.producer) != (
-                item.sha256,
-                item.format,
-                item.producer,
-            ):
-                raise RepositoryError(
-                    "MISSING_OR_CHANGED_INPUT", "Analysis input is absent from preserved sources."
-                )
-        return artifacts, SourceLayout(sources=logical, analysis_sources=indices)
+                "MISSING_OR_CHANGED_INPUT", "Analysis inputs could not bind to preserved sources."
+            ) from error
+        return artifacts, layout
 
     def read(self, evidence_id: str) -> dict[str, Any]:
         return self._read_manifest(evidence_id).model_dump(mode="json", exclude_unset=True)

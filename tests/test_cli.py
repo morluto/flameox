@@ -67,6 +67,67 @@ def test_mcp_inspect_exposes_flat_named_tool_discovery() -> None:
 
 
 @pytest.mark.parametrize(
+    ("command", "option"),
+    [
+        ("analyze", "--arguments"),
+        ("analyze", "--limits"),
+        ("capture", "--analysis-arguments"),
+        ("capture", "--capture-arguments"),
+        ("capture", "--experiment"),
+        ("capture", "--limits"),
+        ("capture", "--workload-budget"),
+    ],
+)
+@settings(max_examples=5, deadline=None)
+@given(
+    suffix=st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=8),
+    nesting=st.integers(0, 4),
+    escaped=st.booleans(),
+)
+@example(suffix="offset", nesting=0, escaped=False)
+@example(suffix="key", nesting=2, escaped=True)
+def test_cli_rejects_repeated_json_members_in_the_same_object(
+    command: str, option: str, suffix: str, nesting: int, escaped: bool
+) -> None:
+    key = json.dumps(f"private_{suffix}")
+    other_spelling = rf'"\u0070rivate_{suffix}"' if escaped else key
+    repeated = f'{{{key}:"private-option-value",{other_spelling}:2}}'
+    for _ in range(nesting):
+        repeated = f'{{"nested":[{repeated}]}}'
+    separate = f'{{"unexpected":[{{{key}:1}},{{{other_spelling}:2}}]}}'
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        artifact = root / "input.txt"
+        artifact.write_text("one\n")
+        marker = root / "executed"
+        if command == "analyze":
+            arguments = [command, "preview_artifact", str(artifact)]
+            workload = []
+        else:
+            arguments = [command, "--provider", "direct", "--cwd", str(root)]
+            workload = [
+                "--",
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(marker)!r}).touch()",
+            ]
+
+        runner = CliRunner()
+        denied = runner.invoke(app, [*arguments, option, repeated, *workload])
+        assert denied.exit_code == 2, denied.output
+        diagnostic = unstyle(denied.stderr)
+        assert option in diagnostic
+        assert "keys must be unique" in diagnostic
+        assert "private-option-value" not in diagnostic
+
+        parsed = runner.invoke(app, [*arguments, option, separate, *workload])
+        assert parsed.exit_code == 1, parsed.output
+        assert json.loads(parsed.stderr)["code"] == "INVALID_INPUT"
+        assert not marker.exists()
+
+
+@pytest.mark.parametrize(
     "destination_options",
     [
         ["--preserve", "--rescue-to", "{root}/rescue"],
