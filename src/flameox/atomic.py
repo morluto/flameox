@@ -412,8 +412,6 @@ def _staging_location(path: Path, directory_fd: int | None) -> Iterator[tuple[st
     name = _create_staging_directory(path, directory_fd)
     identity = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
     try:
-        if os.name != "nt" and stat.S_IMODE(identity.st_mode) != 0o700:
-            os.chmod(name, 0o700, dir_fd=directory_fd)
         if os.name == "nt":
             yield str(Path(name) / "payload"), None
         else:
@@ -423,6 +421,10 @@ def _staging_location(path: Path, directory_fd: int | None) -> Iterator[tuple[st
             with owned_descriptor(descriptor):
                 if not os.path.samestat(os.fstat(descriptor), identity):
                     raise PublicationStagingChanged("The private staging directory changed")
+                # Tighten the checked directory itself; a path-based chmod would follow a
+                # symlink swapped in after the identity read.
+                if stat.S_IMODE(identity.st_mode) != 0o700:
+                    os.fchmod(descriptor, 0o700)
                 yield "payload", descriptor
     except BaseException:
         with suppress(OSError):
