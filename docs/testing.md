@@ -83,6 +83,11 @@ known missing destination from a failed lookup. Generated faults exercise both
 parent resolution and the final entry check. They assert that an unavailable
 lookup prevents publication and that the same analysis can be rescued after recovery.
 
+The [session close model](../tests/proofs/session_close.smt2) checks the transition
+from closing to closed using a definitive scratch lookup. Generated shutdown tests
+interrupt native directory removal, block subsequent path lookups, and verify that
+work stays refused until a later cleanup removes scratch.
+
 The [collector publication model](../tests/proofs/collector_publication.smt2) checks
 that an in-flight verification owns session scratch and a cancelled preparation
 cannot commit a binding. The generated request test pauses the real executable

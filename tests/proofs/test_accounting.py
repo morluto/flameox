@@ -17,6 +17,7 @@ import pytest
         ("request_limits", ["unsat"]),
         ("query_pagination", ["unsat"] * 2),
         ("rescue_lookup", ["sat", "sat", "unsat", "unsat", "unsat"]),
+        ("session_close", ["sat", "unsat", "unsat", "unsat", "unsat"]),
         ("collector_publication", ["sat", "sat", "unsat", "unsat", "unsat"]),
         ("replay_admission", ["sat", "unsat", "unsat", "unsat"]),
         ("profiler_cleanup", ["sat", "unsat", "unsat", "unsat"]),
