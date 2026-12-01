@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import sys
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -528,60 +529,95 @@ def test_preview_json_empty_object_and_malformed_boundaries(tmp_path: Path, cont
         runtime.close()
 
 
-@pytest.mark.parametrize("alias", [False, True])
-def test_rescue_store_survives_session_cleanup(tmp_path: Path, alias: bool) -> None:
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    source = tmp_path / "rows.txt"
-    source.write_text("one\ntwo\n")
-    parent = tmp_path / "selected"
-    child = parent / "child"
-    child.mkdir(parents=True)
-    safe = parent / "durable"
-    destination = safe
-    if alias:
-        link = tmp_path / "link"
-        link.symlink_to(child, target_is_directory=True)
-        destination = link / ".." / safe.name
-    try:
-        handle = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})[
-            "analysis_id"
-        ]
-        scratch = runtime.scratch
-        if alias:
-            scratch = tmp_path / "scratch-link"
-            scratch.symlink_to(runtime.scratch, target_is_directory=True)
-        for operation, parent_error in (
-            (runtime.preflight_rescue_destination, "INVALID_INPUT"),
-            (
-                lambda destination: runtime.rescue_evidence(handle, destination),
-                "REPOSITORY_IO_FAILURE",
-            ),
-        ):
-            with pytest.raises(RuntimeFailure) as overlap:
-                operation(str(scratch / "rescue"))
-            assert overlap.value.code == "INVALID_INPUT"
-            if not alias:
-                for invalid_parent in (tmp_path / "missing", source):
-                    with pytest.raises(RuntimeFailure) as failure:
-                        operation(str(invalid_parent / ".." / "rescue"))
-                    assert failure.value.code == parent_error
-        assert not (tmp_path / "rescue").exists()
-        assert Path(runtime.preflight_rescue_destination(str(destination))) == safe.resolve()
-        receipt = runtime.rescue_evidence(handle, str(destination))
-        assert safe.is_dir()
-        assert not (tmp_path / safe.name).exists()
-        assert runtime.rescue_evidence(handle, str(safe)) == receipt
-        safe.rename(tmp_path / "moved")
-        assert runtime.rescue_evidence(handle, str(destination)) == receipt
-    finally:
-        runtime.close()
-    reopened = AnalysisRuntime(evidence_directory=safe)
-    try:
-        assert reopened.read_evidence(receipt["evidence_id"])["body"]["artifacts"][0]["sha256"] == (
-            hashlib.sha256(source.read_bytes()).hexdigest()
-        )
-    finally:
-        reopened.close()
+@pytest.mark.skipif(os.name != "posix", reason="Uses native POSIX symlink traversal")
+@settings(max_examples=8, deadline=None)
+@given(depth=st.integers(1, 6))
+@example(depth=1)
+def test_rescue_publishes_at_the_physical_parent_and_survives_session_cleanup(
+    depth: int,
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        source = root / "rows.txt"
+        source.write_text("one\ntwo\n")
+        selected = root / "selected"
+        nested = selected.joinpath(*(f"level-{index}" for index in range(depth)))
+        nested.mkdir(parents=True)
+        alias = root / "alias"
+        alias.symlink_to(nested, target_is_directory=True)
+        destination = alias.joinpath(*(".." for _ in range(depth)), "durable")
+        expected = selected / "durable"
+        primary = root / "store"
+        with closing(AnalysisRuntime(evidence_directory=primary)) as runtime:
+            result = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+            handle = result["analysis_id"]
+            assert Path(runtime.preflight_rescue_destination(str(destination))) == expected
+            receipt = runtime.rescue_evidence(handle, str(destination))
+            assert Path(receipt["next_action"]["environment"]["FLAMEOX_DATA_DIR"]) == expected
+            assert expected.is_dir()
+            assert not (root / expected.name).exists()
+            assert runtime.rescue_evidence(handle, str(expected)) == receipt
+            expected.rename(root / "moved")
+            assert runtime.rescue_evidence(handle, str(destination)) == receipt
+        assert not primary.exists()
+        source.unlink()
+        with closing(AnalysisRuntime(evidence_directory=expected)) as reopened:
+            replayed = reopened.analyze(
+                "preview_artifact",
+                [EvidenceSource(kind="evidence", evidence_id=receipt["evidence_id"])],
+                {},
+            )
+            assert [row["text"] for row in replayed["blocks"][1]["rows"]] == ["one", "two"]
+
+
+@settings(max_examples=8, deadline=None)
+@given(depth=st.integers(1, 6))
+@example(depth=1)
+def test_rescue_rejects_untraversable_parents_and_scratch_overlap(depth: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        source = root / "rows.txt"
+        source.write_text("one\n")
+        nested = root.joinpath(*(f"level-{index}" for index in range(depth - 1)))
+        nested.mkdir(parents=True, exist_ok=True)
+        regular_file = nested / "regular-file"
+        regular_file.write_bytes(b"present")
+        primary = root / "store"
+        with closing(AnalysisRuntime(evidence_directory=primary)) as runtime:
+            result = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+            handle = result["analysis_id"]
+            unavailable = [regular_file, nested / "missing"]
+            parents = unavailable.copy()
+            if os.name == "posix":
+                loop = nested / "loop"
+                loop.symlink_to(loop)
+                parents.append(loop)
+            for parent in parents:
+                destination = str(parent.joinpath(*(".." for _ in range(depth)), "rejected"))
+                with pytest.raises(RuntimeFailure) as preflight:
+                    runtime.preflight_rescue_destination(destination)
+                assert preflight.value.code == "INVALID_INPUT"
+                assert str(root) not in preflight.value.message
+                if parent in unavailable:
+                    with pytest.raises(RuntimeFailure) as rescue:
+                        runtime.rescue_evidence(handle, destination)
+                    assert rescue.value.code == "REPOSITORY_IO_FAILURE"
+            scratch_paths = [runtime.scratch]
+            if os.name == "posix":
+                alias = root / "scratch-alias"
+                alias.symlink_to(runtime.scratch, target_is_directory=True)
+                scratch_paths.append(alias)
+            for scratch in scratch_paths:
+                destination = str(scratch / "rejected")
+                with pytest.raises(RuntimeFailure) as preflight:
+                    runtime.preflight_rescue_destination(destination)
+                assert preflight.value.code == "INVALID_INPUT"
+                with pytest.raises(RuntimeFailure) as rescue:
+                    runtime.rescue_evidence(handle, destination)
+                assert rescue.value.code == "INVALID_INPUT"
+            assert not (runtime.scratch / "rejected").exists()
+        assert not (root / "rejected").exists()
+        assert not primary.exists()
 
 
 @given(
