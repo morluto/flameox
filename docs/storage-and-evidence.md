@@ -211,7 +211,8 @@ CLI replay and preserved continuations select the recorded inputs from manifest 
 Analysis admits the aggregate input and scratch budgets before verifying the selected payloads
 and materializing directory members. Full evidence inspection verifies the complete bundle,
 including other payloads and derived analysis data. Materialization uses bounded copies into session-owned staging
-and never writes more native bytes than admitted.
+and never writes more native bytes than admitted. A failure to verify the scratch copy reports
+`IO_FAILURE`. Authoritative manifest and payload checks determine repository integrity.
 
 Corruption remains fail-closed. Runtime errors include the selected configuration source, a
 path-free store identifier, and recovery instructions. `flameox evidence location` prints the

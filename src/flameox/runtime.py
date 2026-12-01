@@ -2530,10 +2530,8 @@ class AnalysisRuntime:
             if destination.exists():
                 members = self._matching_bundle_members(destination, selection)
                 if members is None:
-                    raise self._repository_failure(
-                        RepositoryError(
-                            "REPOSITORY_CORRUPTION", "Evidence materialization is invalid."
-                        )
+                    raise RuntimeFailure(
+                        "IO_FAILURE", "Cached evidence directory differs from its saved inventory."
                     )
             else:
                 members = self._stage_evidence_bundle(selection, destination)
@@ -2593,8 +2591,8 @@ class AnalysisRuntime:
                 expected_sha256=source.sha256,
             )
         except RuntimeFailure as error:
-            raise self._repository_failure(
-                RepositoryError("REPOSITORY_CORRUPTION", "Evidence materialization is invalid.")
+            raise RuntimeFailure(
+                "IO_FAILURE", "Could not verify the preserved directory in session scratch."
             ) from error
         if (
             (digest, size) == (source.sha256, source.size_bytes)
