@@ -6,39 +6,10 @@ from collections.abc import Sequence
 from typing import Any
 
 from flameox.canonical import canonical_bytes
-from flameox.capture_outcome import CaptureFailureReason
+from flameox.capture_outcome import CAPTURE_LIMITS, CaptureFailureReason
 from flameox.execution import ProcessContainment
 from flameox.runtime_contracts import MAX_SAFE_JSON_INTEGER
 from flameox.runtime_errors import ErrorCode
-
-_LIMIT_GUIDANCE = {
-    "timeout": (
-        "seconds",
-        "Adjust target.budget.timeout_seconds if the workload duration is expected.",
-    ),
-    "output_limit": (
-        "bytes",
-        "Reduce target output or raise limits.max_output_bytes within the server ceiling. "
-        "A higher server ceiling requires restart or reconnect with --limits.",
-    ),
-    "memory_limit_exceeded": (
-        "bytes",
-        "Adjust target.budget.max_memory_bytes only if the workload is trusted.",
-    ),
-    "writable_file_limit_exceeded": (
-        "files",
-        "Reduce the number of regular files produced in each writable root.",
-    ),
-    "writable_limit_exceeded": (
-        "bytes",
-        "Reduce capture artifacts or raise limits.max_output_bytes within the server ceiling. "
-        "A higher server ceiling requires restart or reconnect with --limits.",
-    ),
-    "storage_reserve_exceeded": (
-        "bytes_free",
-        "Free storage before retrying; do not lower the reserve blindly.",
-    ),
-}
 
 _MAX_FAILURE_CODE = max((*ErrorCode, *CaptureFailureReason, "ARTIFACT_IO_FAILURE"), key=len)
 
@@ -46,14 +17,14 @@ _MAX_FAILURE_CODE = max((*ErrorCode, *CaptureFailureReason, "ARTIFACT_IO_FAILURE
 def limit_receipt(
     kind: str, configured: int | float | None, observed: int | float | None
 ) -> dict[str, Any]:
-    unit, recovery = _LIMIT_GUIDANCE[kind]
+    semantics = CAPTURE_LIMITS[kind]
     return {
         "kind": kind,
         "configured": configured,
         "observed": observed,
-        "unit": unit,
+        "unit": semantics.unit,
         "observation_available": observed is not None,
-        "recovery": recovery,
+        "recovery": semantics.recovery,
     }
 
 
@@ -98,7 +69,7 @@ def terminal_metadata_envelope(
     *,
     full_output: bool,
     max_output_bytes: int,
-    artifact_roles: Sequence[str],
+    artifact_role: str | None,
     workload_returncode: bool,
     oracle_argv: Sequence[str] | None,
     full_oracle_output: bool,
@@ -108,7 +79,7 @@ def terminal_metadata_envelope(
     # at most five leading fractional zeroes before switching to exponent form.
     widest_number = 0.0000012345678901234567
     largest_limit = max(
-        (limit_receipt(kind, widest_number, widest_number) for kind in _LIMIT_GUIDANCE),
+        (limit_receipt(kind, widest_number, widest_number) for kind in CAPTURE_LIMITS),
         key=lambda item: len(canonical_bytes(item)),
     )
     status = {
@@ -123,18 +94,16 @@ def terminal_metadata_envelope(
         "wall_time_ns": MAX_SAFE_JSON_INTEGER,
         "workload_returncode": status["returncode"] if workload_returncode else None,
         "containment": max(ProcessContainment, key=len),
-        "missing_artifact_roles": list(artifact_roles),
+        "missing_artifact_roles": [artifact_role] if artifact_role is not None else [],
         "artifact_rejections": [],
         "semantic_oracle": None,
         **_console_envelope(full_output, max_output_bytes),
     }
-    if artifact_roles:
-        # Rejection stops artifact inspection, so at most one rejection is recorded.
+    if artifact_role is not None:
         capture["artifact_rejections"] = [
             max(
                 (
-                    artifact_rejection(role, code)
-                    for role in artifact_roles
+                    artifact_rejection(artifact_role, code)
                     for code in ("LIMIT_EXCEEDED", "ARTIFACT_IO_FAILURE", _MAX_FAILURE_CODE)
                 ),
                 key=lambda item: len(canonical_bytes(item)),

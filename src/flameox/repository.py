@@ -48,15 +48,18 @@ from flameox.runtime_contracts import (
     LOWERCASE_SHA256_PATTERN,
     MAX_INPUTS,
     MAX_SAFE_JSON_INTEGER,
+    EvidenceSource,
     RuntimeFailure,
 )
 from flameox.runtime_errors import DomainError
 from flameox.source_files import (
     InvalidDirectoryMember,
     NativeSource,
+    NativeSourceIOError,
     bundle_digest,
     copy_verified_file,
     directory_files,
+    native_source_mode,
     sha256_file,
 )
 
@@ -95,6 +98,25 @@ def _manifest_integer(token: str) -> int | float:
     if math.isfinite(value) and Decimal(canonical_bytes(value).decode("ascii")) == number:
         return value
     return number
+
+
+@contextmanager
+def _verify_repository_component(invalid_message: str) -> Iterator[None]:
+    try:
+        yield
+    except (
+        FileNotFoundError,
+        NotADirectoryError,
+        DomainError,
+        RuntimeFailure,
+        ValueError,
+        RecursionError,
+    ) as error:
+        raise RepositoryError("REPOSITORY_CORRUPTION", invalid_message) from error
+    except OSError as error:
+        raise RepositoryError(
+            "REPOSITORY_IO_FAILURE", "Could not read the evidence repository."
+        ) from error
 
 
 def artifact_selector(evidence_id: str, collection: str, index: int) -> str:
@@ -160,7 +182,13 @@ class EvidenceRepository:
 
     @property
     def exists(self) -> bool:
-        return (self.root / "repository.json").is_file()
+        with _verify_repository_component("Repository metadata path is invalid."):
+            try:
+                return stat.S_ISREG((self.root / "repository.json").stat().st_mode)
+            except OSError as error:
+                if error.errno not in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+                    raise
+        return False
 
     def _metadata_missing_is_corruption(self) -> bool:
         if self.root.is_symlink():
@@ -331,14 +359,15 @@ class EvidenceRepository:
 
     @staticmethod
     def _publication_files(source: NativeSource) -> list[Path]:
-        if source.path.is_dir() != source.is_directory:
+        mode = native_source_mode(source.path)
+        if not (stat.S_ISDIR(mode) if source.is_directory else stat.S_ISREG(mode)):
             raise RepositoryError(
                 "MISSING_OR_CHANGED_INPUT", "Input kind changed before preservation."
             )
-        if source.directory_file_count is None:
+        if not source.is_directory:
             return [source.path]
         try:
-            return directory_files(source.path, max_files=source.directory_file_count)
+            return directory_files(source.path, max_files=source.file_count)
         except InvalidDirectoryMember as error:
             raise RepositoryError(
                 "MISSING_OR_CHANGED_INPUT", "Directory membership changed before preservation."
@@ -365,6 +394,10 @@ class EvidenceRepository:
             for path in files:
                 try:
                     digest, size = sha256_file(path, max_bytes=remaining)
+                except OSError as error:
+                    raise NativeSourceIOError(
+                        "Could not read the native input for preservation."
+                    ) from error
                 except RuntimeFailure as error:
                     raise RepositoryError(
                         "MISSING_OR_CHANGED_INPUT", "Input changed before preservation."
@@ -427,54 +460,58 @@ class EvidenceRepository:
         indices = list(
             analysis_source_indices if analysis_source_indices is not None else range(len(sources))
         )
-        if len(indices) != len(request.inputs):
+        try:
+            layout = SourceLayout(sources=logical, analysis_sources=indices)
+            layout.bind_analysis_inputs(request.inputs)
+        except ValueError as error:
             raise RepositoryError(
-                "MISSING_OR_CHANGED_INPUT",
-                "Analysis source mapping does not match the analyzed input count.",
-            )
-        for item, source_index in zip(request.inputs, indices, strict=True):
-            if not 0 <= source_index < len(sources):
-                raise RepositoryError(
-                    "MISSING_OR_CHANGED_INPUT", "Analysis source mapping is out of range."
-                )
-            source = sources[source_index]
-            if item.is_directory != source.is_directory:
-                raise RepositoryError(
-                    "MISSING_OR_CHANGED_INPUT", "Analysis input kind changed before preservation."
-                )
-            if (source.sha256, source.format, source.producer) != (
-                item.sha256,
-                item.format,
-                item.producer,
-            ):
-                raise RepositoryError(
-                    "MISSING_OR_CHANGED_INPUT", "Analysis input is absent from preserved sources."
-                )
-        return artifacts, SourceLayout(sources=logical, analysis_sources=indices)
+                "MISSING_OR_CHANGED_INPUT", "Analysis inputs could not bind to preserved sources."
+            ) from error
+        return artifacts, layout
 
     def read(self, evidence_id: str) -> dict[str, Any]:
         return self._read_manifest(evidence_id).model_dump(mode="json", exclude_unset=True)
 
     def _require_evidence_path(self, evidence_id: str) -> Path:
-        self._validate_id(evidence_id)
-        if self._inspect_state() is _RepositoryState.UNINITIALIZED:
-            raise RepositoryError("MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist.")
-        path = self._evidence_path(evidence_id)
-        for component in (path.parent, path):
-            try:
-                mode = component.lstat().st_mode
-            except FileNotFoundError as error:
-                raise RepositoryError(
-                    "MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist."
-                ) from error
-            if not stat.S_ISDIR(mode):
-                raise RepositoryError(
-                    "REPOSITORY_CORRUPTION", "Evidence inventory path must be a directory."
-                )
-        return path
+        with _verify_repository_component("Evidence inventory path is invalid."):
+            self._validate_id(evidence_id)
+            if self._inspect_state() is _RepositoryState.UNINITIALIZED:
+                raise RepositoryError("MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist.")
+            path = self._evidence_path(evidence_id)
+            for component in (path.parent, path):
+                try:
+                    mode = component.lstat().st_mode
+                except FileNotFoundError as error:
+                    raise RepositoryError(
+                        "MISSING_EVIDENCE", f"Evidence {evidence_id} does not exist."
+                    ) from error
+                if not stat.S_ISDIR(mode):
+                    raise RepositoryError(
+                        "REPOSITORY_CORRUPTION", "Evidence inventory path must be a directory."
+                    )
+            return path
 
     def _read_manifest(self, evidence_id: str) -> EvidenceManifest:
         return self._validate_evidence(self._require_evidence_path(evidence_id))
+
+    def replay_sources(self, evidence_id: str) -> list[EvidenceSource]:
+        manifest = self._parse_evidence(self._require_evidence_path(evidence_id))
+        return self._analysis_source_references(manifest)
+
+    @staticmethod
+    def _analysis_source_references(manifest: EvidenceManifest) -> list[EvidenceSource]:
+        indices = manifest.body.source_layout.analysis_sources
+        if len(indices) > MAX_INPUTS:
+            return []
+        evidence_id = manifest.evidence_id
+        return [
+            EvidenceSource(
+                kind="evidence",
+                evidence_id=evidence_id,
+                artifact_selector=artifact_selector(evidence_id, "logical", index),
+            )
+            for index in indices
+        ]
 
     def select_source(self, evidence_id: str, *, selector: str | None) -> EvidenceSelection:
         """Resolve validated metadata without reading payloads before runtime admission."""
@@ -601,15 +638,13 @@ class EvidenceRepository:
             "offset": analysis.offset,
             "failure": {"code": analysis.failure.code} if analysis.failure is not None else None,
         }
-        indices = body.source_layout.analysis_sources
         return {
             "format_version": manifest.format_version,
             "evidence_id": manifest.evidence_id,
             "analysis_sources": [
-                evidence_source(evidence_id, "logical", index) for index in indices
-            ]
-            if len(indices) <= MAX_INPUTS
-            else [],
+                source.model_dump(mode="json")
+                for source in self._analysis_source_references(manifest)
+            ],
             "logical_sources": [
                 {"sha256": item.sha256, "size_bytes": item.size_bytes, "format": item.format}
                 | {"source": evidence_source(evidence_id, "logical", index)}
@@ -903,8 +938,8 @@ class EvidenceRepository:
         return Path(tempfile.mkdtemp(prefix=f"{kind}-{uuid4().hex}-", dir=root))
 
     def _read_document[M: BaseModel](self, path: Path, model: type[M]) -> M:
-        self._assert_no_symlink_path(path)
-        try:
+        with _verify_repository_component("Evidence metadata is invalid."):
+            self._assert_no_symlink_path(path)
             with (
                 BoundedFileSystem((self.root,)).open_regular(path) as descriptor,
                 os.fdopen(descriptor, "rb", closefd=False) as stream,
@@ -920,18 +955,14 @@ class EvidenceRepository:
                     "UNSUPPORTED_REPOSITORY_FORMAT", "The evidence format is unsupported."
                 )
             return model.model_validate(value)
-        except (OSError, ValueError, RecursionError, DomainError) as exc:
-            raise RepositoryError(
-                "REPOSITORY_CORRUPTION", "Evidence metadata is unreadable or invalid."
-            ) from exc
 
     def _validate_repository(self) -> None:
         self._read_document(self.root / "repository.json", RepositoryMetadata)
         self._validate_repository_layout()
 
     def _validate_artifact(self, path: Path, expected: Mapping[str, Any]) -> None:
-        self._assert_no_symlink_path(path)
-        try:
+        with _verify_repository_component("Artifact bundle is incomplete."):
+            self._assert_no_symlink_path(path)
             entries = {item.name for item in path.iterdir()}
             if entries != {"artifact.json", "payload"} or any(
                 item.is_symlink() for item in path.iterdir()
@@ -941,12 +972,6 @@ class EvidenceRepository:
                 mode="json"
             )
             digest, size = sha256_file(path / "payload", max_bytes=expected["size_bytes"])
-        except RepositoryError:
-            raise
-        except (OSError, RuntimeFailure) as exc:
-            raise RepositoryError(
-                "REPOSITORY_CORRUPTION", "Artifact bundle is incomplete."
-            ) from exc
         if metadata != expected or digest != expected["sha256"] or size != expected["size_bytes"]:
             raise RepositoryError("REPOSITORY_CORRUPTION", "Artifact bundle digest mismatch.")
 
@@ -974,14 +999,10 @@ class EvidenceRepository:
     ) -> EvidenceManifest:
         manifest = self._parse_evidence(path, expected)
         for item in manifest.body.data_files:
-            try:
+            with _verify_repository_component("Evidence data is missing or invalid."):
                 data_path = path / item.path
                 self._assert_no_symlink_path(data_path)
                 digest, size = sha256_file(data_path, max_bytes=item.size_bytes)
-            except RepositoryError:
-                raise
-            except (OSError, RuntimeFailure) as exc:
-                raise RepositoryError("REPOSITORY_CORRUPTION", "Evidence data is missing.") from exc
             if (digest, size) != (item.sha256, item.size_bytes):
                 raise RepositoryError("REPOSITORY_CORRUPTION", "Evidence data digest mismatch.")
         for artifact in manifest.body.artifacts:
@@ -996,38 +1017,41 @@ class EvidenceRepository:
         return manifest
 
     def _validate_repository_layout(self) -> None:
-        for relative in _INITIAL_DIRECTORIES:
-            path = self.root / relative
-            self._assert_no_symlink_path(path)
-            if not path.is_dir():
-                raise RepositoryError(
-                    "REPOSITORY_CORRUPTION", "Evidence repository layout is incomplete."
-                )
+        with _verify_repository_component("Evidence repository layout is incomplete."):
+            for relative in _INITIAL_DIRECTORIES:
+                path = self.root / relative
+                self._assert_no_symlink_path(path)
+                if not stat.S_ISDIR(path.stat().st_mode):
+                    raise RepositoryError(
+                        "REPOSITORY_CORRUPTION", "Evidence repository layout is incomplete."
+                    )
 
     def _validate_inventory_layout(self, evidence_root: Path) -> list[Path]:
         manifests: list[Path] = []
-        for prefix in evidence_root.iterdir():
-            self._assert_no_symlink_path(prefix)
-            if (
-                not prefix.is_dir()
-                or len(prefix.name) != 2
-                or any(character not in "0123456789abcdef" for character in prefix.name)
-            ):
-                raise RepositoryError(
-                    "REPOSITORY_CORRUPTION", "Evidence inventory prefix is invalid."
-                )
-            for bundle in prefix.iterdir():
-                self._assert_no_symlink_path(bundle)
+        with _verify_repository_component("Evidence inventory is incomplete."):
+            for prefix in evidence_root.iterdir():
+                self._assert_no_symlink_path(prefix)
                 if (
-                    not bundle.is_dir()
-                    or not _is_digest(bundle.name)
-                    or bundle.name[:2] != prefix.name
-                    or not (bundle / "manifest.json").is_file()
+                    not stat.S_ISDIR(prefix.stat().st_mode)
+                    or len(prefix.name) != 2
+                    or any(character not in "0123456789abcdef" for character in prefix.name)
                 ):
                     raise RepositoryError(
-                        "REPOSITORY_CORRUPTION", "Evidence inventory bundle is invalid."
+                        "REPOSITORY_CORRUPTION", "Evidence inventory prefix is invalid."
                     )
-                manifests.append(bundle / "manifest.json")
+                for bundle in prefix.iterdir():
+                    self._assert_no_symlink_path(bundle)
+                    manifest = bundle / "manifest.json"
+                    if (
+                        not stat.S_ISDIR(bundle.stat().st_mode)
+                        or not _is_digest(bundle.name)
+                        or bundle.name[:2] != prefix.name
+                        or not stat.S_ISREG(manifest.stat().st_mode)
+                    ):
+                        raise RepositoryError(
+                            "REPOSITORY_CORRUPTION", "Evidence inventory bundle is invalid."
+                        )
+                    manifests.append(manifest)
         return manifests
 
     def _assert_no_symlink_path(self, path: Path) -> None:

@@ -25,6 +25,7 @@ from flameox.runtime_contracts import (
     RequestLimits,
     RuntimeFailure,
 )
+from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.source_files import NativeSource, sha256_file
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
 from flameox.workers.memray_contract import (
@@ -36,11 +37,21 @@ from flameox.workers.memray_contract import (
 
 @pytest.mark.process
 @pytest.mark.requires_memray
-@pytest.mark.parametrize("table", ["frames", "frame_measurements"])
+@pytest.mark.parametrize(
+    ("table", "fault"),
+    [
+        ("frames", "writer"),
+        ("frame_measurements", "writer"),
+        ("frames", "occupied"),
+        ("frame_measurements", "occupied"),
+        ("frames", "size"),
+    ],
+)
 @settings(max_examples=4, deadline=None)
 @given(pages=st.integers(1, 8), failure_errno=st.sampled_from([errno.ENOSPC, errno.EACCES]))
+@example(pages=2, failure_errno=errno.ENOSPC)
 def test_memray_table_publication_failure_preserves_input_and_allows_retry(
-    table: str, pages: int, failure_errno: int
+    table: str, fault: str, pages: int, failure_errno: int
 ) -> None:
     memray = pytest.importorskip("memray")
     with TemporaryDirectory() as directory:
@@ -49,26 +60,47 @@ def test_memray_table_publication_failure_preserves_input_and_allows_retry(
         with memray.Tracker(artifact):
             retained = bytearray(pages * 8_192)
         original = artifact.read_bytes()
-        pending = root / "pending"
+        pending, previous = root / "pending", root / "previous"
         pending.touch()
         worker = f"""
+import json
+import sys
 from pathlib import Path
 import pyarrow.parquet as parquet
 from flameox.workers.memray import main
+from flameox.workers.parquet_schemas import SCHEMAS
 
+job = Path(sys.argv[sys.argv.index("--response") + 1]).parent
+table = {table!r}
+fault = {fault!r}
+target = job / f"{{table}}.parquet"
 real_writer = parquet.ParquetWriter
 
-def open_writer(where, *args, **kwargs):
-    path = Path(where)
-    if path.name == {table + ".parquet"!r}:
-        if {table == "frame_measurements"!r}:
-            assert path.with_name("frames.parquet").is_file()
+def open_writer(where, schema, *args, **kwargs):
+    if schema == SCHEMAS[table]:
+        if table == "frame_measurements":
+            assert (job / "frames.parquet").is_file()
         Path({str(pending)!r}).unlink()
         raise OSError({failure_errno}, "test Memray table creation failure")
-    return real_writer(where, *args, **kwargs)
+    return real_writer(where, schema, *args, **kwargs)
 
-parquet.ParquetWriter = open_writer
-raise SystemExit(main())
+if fault == "occupied":
+    target.write_bytes(b'earlier worker table')
+    Path({str(pending)!r}).unlink()
+elif fault == "size":
+    request = Path(sys.argv[sys.argv.index("--request") + 1])
+    payload = json.loads(request.read_bytes())
+    payload["payload"]["limits"]["max_output_bytes"] = 1
+    request.write_text(json.dumps(payload))
+    Path({str(pending)!r}).unlink()
+else:
+    parquet.ParquetWriter = open_writer
+code = main()
+if fault == "occupied":
+    Path({str(previous)!r}).write_bytes(target.read_bytes())
+elif fault == "size":
+    Path({str(previous)!r}).write_text("published" if target.exists() else "absent")
+raise SystemExit(code)
 """
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         sources = [PathSource(path=str(artifact), format="memray")]
@@ -88,7 +120,11 @@ raise SystemExit(main())
                 with pytest.raises(RuntimeFailure) as failure:
                     runtime.analyze("rank_retained_memory", sources, {})
                 assert not pending.exists()
-                assert failure.value.code == "IO_FAILURE"
+                assert failure.value.code == ("LIMIT_EXCEEDED" if fault == "size" else "IO_FAILURE")
+                if fault == "occupied":
+                    assert previous.read_bytes() == b"earlier worker table"
+                if fault == "size":
+                    assert previous.read_text() == "absent"
             assert artifact.read_bytes() == original
             assert not list((runtime.scratch / "artifact-workers").iterdir())
             result = runtime.analyze("rank_retained_memory", sources, {})
@@ -250,7 +286,25 @@ def test_memray_worker_emits_only_frames_referenced_by_bounded_measurements(
         assert 0 < len(measurements) <= row_limit
         assert {row["frame_id"] for row in frames} == {row["frame_id"] for row in measurements}
         assert result.coverage.frame_contributions_dropped > 0
+        total_bytes = sum(item.byte_length for item in result.files)
     assert not job_root.exists()
+
+    def with_budget(maximum_bytes: int) -> MemrayWorkerRequest:
+        return request.model_copy(
+            update={"limits": request.limits.model_copy(update={"max_output_bytes": maximum_bytes})}
+        )
+
+    with harness.run_staged_input_session(MEMRAY_WORKER, with_budget(total_bytes), source) as (
+        exact,
+        _,
+    ):
+        assert sum(item.byte_length for item in exact.files) == total_bytes
+    with (
+        pytest.raises(DomainError) as rejected,
+        harness.run_staged_input_session(MEMRAY_WORKER, with_budget(total_bytes - 1), source),
+    ):
+        pytest.fail("Memray admitted the combined tables over budget")
+    assert rejected.value.code is ErrorCode.LIMIT_EXCEEDED
 
 
 @pytest.mark.process
