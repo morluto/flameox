@@ -78,6 +78,12 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The [profiler cleanup model](../tests/proofs/profiler_cleanup.smt2) checks exception
+precedence across a phase range and its enclosing profiler. Generated CPU schedules
+exercise phase cleanup, trace export, and combined failures with a real PyTorch
+workload. They verify exception identity, phase observations, partial trace retention,
+and expiration of the session handle.
+
 The [rescue parent model](../tests/proofs/rescue_parent.smt2) checks that
 following a directory alias and then traversing real parents reaches the
 selected physical parent. Lexical folding has counterexamples for valid aliases
@@ -186,6 +192,8 @@ Real uvx preparation and native-client loading require separate matching host ch
 On POSIX asyncio, broker tests cancel the request before launch and during pipe connection after
 a real workload has spawned a child. They check the reported termination and verify that both
 processes have stopped. Windows subprocess transport acquisition requires a matching host check.
+The console acquisition properties exercise staged publication and retry on POSIX filesystems
+with hard-link support. Windows staged publication and rollback require a matching host check.
 
 The V8 worker tests exercise exact and one-over node and sample limits in CPU and heap profiles
 whose nodes aggregate to a single frame. They use lowered worker budgets.
