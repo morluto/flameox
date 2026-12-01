@@ -436,5 +436,18 @@ def test_capture_distinguishes_missing_native_output_from_lookup_failure(
                 "capture-0001/stdout",
                 "capture-0001/stderr",
             }
+            store = runtime.repository.root / "artifacts" / "sha256"
+            consoles = {
+                item["role"]: (store / item["sha256"][:2] / item["sha256"] / "payload").read_bytes()
+                for item in evidence["body"]["artifacts"]
+            }
+            assert consoles == {
+                "capture-0001/stdout": (label + "\n").encode(),
+                "capture-0001/stderr": b"",
+            }
+            for item in evidence["body"]["artifacts"]:
+                payload = consoles[item["role"]]
+                assert item["size_bytes"] == len(payload)
+                assert item["sha256"] == hashlib.sha256(payload).hexdigest()
         finally:
             runtime.close()
