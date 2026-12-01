@@ -19,8 +19,10 @@ binding, selected output ceiling,
 explicit workload timeout,
 resource observation, process-group cleanup, and descendant cleanup behavior. The target remains a
 trusted local process with the operating-system permissions of Flameox; `cwd` is context, not a
-sandbox. Executable bindings retain the filesystem's signed modification time in nanoseconds,
-including dates before the Unix epoch. Changing that time invalidates the binding.
+sandbox. Executable bindings take metadata and digest from the same open file. They verify
+that its identity and metadata still agree with the named file after hashing. Bindings retain
+the filesystem's signed modification time in nanoseconds, including dates before the Unix epoch.
+Changing that time invalidates the binding.
 
 ## Request-owned work
 
@@ -34,10 +36,15 @@ that group. Zombie processes count as settled when the broker can establish grou
 If the group still exists and enumeration is incomplete or finds no members, cleanup remains
 unconfirmed until a later sample establishes settlement. An incomplete cleanup retains the
 root's observed termination and console output.
+When the operating system denies a group signal, the broker tries the root directly using its
+launch-time process identity. An unreadable or recycled identity precludes direct signalling.
+The forceful shutdown wait is bounded. A denied signal preserves the original failure and
+records incomplete cleanup if the root exit or group settlement cannot be confirmed.
 The broker signals the root, joins any resource sample in progress, and settles
-descendants whose identities became available during that sample. In-progress work cannot be polled or
-resumed after restart. Analysis continuations require available inputs with matching identities
-and analysis arguments; they do not resume execution.
+descendants whose identities became available during that sample. If a retained descendant's
+identity is unreadable at cleanup, the broker leaves that process alone and reports incomplete
+cleanup. In-progress work cannot be polled or resumed after restart. Analysis continuations
+require available inputs with matching identities and analysis arguments. They do not resume execution.
 Post-analysis identity checks use each source’s admitted byte and member counts. Directory
 preview uses the same member bound when enumerating rows.
 
@@ -53,7 +60,8 @@ child has settled, including when the owning request is cancelled or the consumi
 The worker harness has one synchronous session boundary; asynchronous requests
 enter it through the runtime's request-owned worker thread. Worker request preparation,
 response publication, response reads, and reads of declared worker outputs report storage errors
-as `IO_FAILURE`.
+as `IO_FAILURE`. The worker verifies the staged reply and publishes it only while its response
+path is absent inside the existing job directory.
 For worker-produced data files,
 the harness verifies bounded byte snapshots before exposing them to the provider. The provider
 reads those snapshots even if the original worker files change. Their combined declared bytes
@@ -66,7 +74,9 @@ process reaches broker-owned cleanup; an explicitly configured deadline remains 
 Cancellation before acquisition returns a cleanup receipt with an unreported
 termination, not a fabricated exit code. If the operating system cannot start an admitted executable,
 the capture records a failed attempt with an unreported return code and incomplete console streams.
-If the output sink cannot open, the attempt never starts and has no console receipt. Earlier
+If the output sink cannot open, the attempt never starts and has no console receipt. The sink
+establishes stream identities in private staging before publishing the filenames. It closes
+acquired descriptors and removes partial stream files whose identities still match. Earlier
 cases retain their native output. A failed oracle records its own launch error alongside the
 workload’s observed exit code.
 Capture records the launch scope for any acquired process, including a timeout or an output
@@ -119,7 +129,9 @@ It serializes shared-state phases in a worker thread owned by an AnyIO task grou
 the group joins the worker before releasing state, including direct caller task
 cancellation. Capture admission, finalization, scratch accounting and cleanup use
 the same boundary. Capture subprocesses and provider installation do not hold the
-state lock; provider preparation acquires it only to publish a verified binding.
+state lock. Provider preparation acquires it for final collector verification and
+publication, joins verification on cancellation, and keeps the current binding
+unless publication completes.
 Independent capture workloads can therefore overlap while cache mutations remain
 coordinated. Synchronous Python callers still own serialization of direct runtime
 method calls; those methods are not an independently thread-safe API.
@@ -140,7 +152,10 @@ session capacity for the private input and their worker protocol files together.
 also reserves capacity for its derived tables. When new and active reservations alone exceed a
 session ceiling, admission fails before evicting any analysis or native scratch. Active capture
 roots cannot be evicted. The capture scope releases the reservation and removes unretained scratch
-on every exit, including cancellation and progress-callback failure.
+on every exit, including cancellation and progress-callback failure. Its cleanup stays owned while
+waiting for the state lock, even if the caller is cancelled again during that wait.
+When cancellation wins before admission and shutdown has already taken ownership of scratch,
+the capture propagates cancellation and leaves scratch removal to shutdown.
 
 Before a workload or semantic oracle starts, the runtime counts regular files in the writable
 case directory as part of session usage. The broker scans that entire directory, so its file
@@ -157,8 +172,17 @@ Failed analyses use the same bounded handle cache as successful analyses.
 Provider projections have a separate least-recently-used cache bounded by entry count and serialized
 bytes. Continuation pages reuse the same immutable bounded projection, while every request still
 binds the projection to the Flameox implementation and any external decoder executable digest, and
-resolves and hashes its sources before and after analysis. Cached perf, xctrace, and Nsight conversions are reused only when the decoder’s timeout, RSS,
-and output ceilings match. Page size changes can reuse the conversion. Eviction changes latency only.
+resolves and hashes its sources before and after analysis. Cached perf, xctrace, and Nsight
+conversions are reused only when the decoder’s timeout, RSS, and output ceilings match.
+Page size changes can reuse the conversion. Fresh converter output is
+admitted and read in place, then retained as the cached output, so a multi-file export that
+fills more than half of the session file ceiling still fits. If the cached output and its
+private copy cannot fit together, the runtime reads the cached output in place and verifies it
+was not modified. Filesystem failures while preparing or verifying a private
+converter input report `IO_FAILURE`. Allocating or writing a cached perf output reports the
+same code on filesystem failure. Converter output directories remain request-owned until a
+verified export is retained. A directory allocation failure reports `IO_FAILURE` before launch.
+Filesystem read failures while verifying or decoding the export report the same code.
 Each V8 profile pass verifies the length and digest of the bytes it reads. The pstats and
 Compute Sanitizer workers also verify the admitted input before returning a successful result.
 

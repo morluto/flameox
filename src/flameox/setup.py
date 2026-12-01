@@ -8,6 +8,7 @@ from collections.abc import MutableMapping
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, Never
 
@@ -19,7 +20,13 @@ from tomlkit.exceptions import TOMLKitError
 from tomlkit.items import InlineTable
 
 from flameox import __version__
-from flameox.atomic import atomic_write_text
+from flameox.atomic import (
+    PublicationBusy,
+    PublicationDirectoryChanged,
+    PublicationStagingChanged,
+    atomic_write_text,
+    lock_publication_directory,
+)
 from flameox.canonical import unique_json_object
 from flameox.client_json import update_mcp_entry
 from flameox.command_binding import ExecutableResolver
@@ -150,13 +157,44 @@ SETUP_CLIENTS = tuple(SetupClient)
 
 
 @dataclass(frozen=True, slots=True)
+class _ClientConfigurationLocation:
+    home: Path
+    path: Path
+    destination: Path
+
+    @classmethod
+    def select(cls, client: SetupClient, home: Path) -> _ClientConfigurationLocation:
+        try:
+            home = home.absolute()
+            path = client.active_config_path(home)
+            destination = path.parent.resolve() / path.name
+        except SetupFailure:
+            raise
+        except (OSError, ValueError, RuntimeError) as error:
+            raise SetupFailure(
+                f"Could not inspect {client.display_name} configuration: {home}"
+            ) from error
+        return cls(home, path, destination)
+
+    def require_current(self, client: SetupClient) -> None:
+        if self.select(client, self.home) != self:
+            raise SetupFailure(
+                f"{client.display_name} configuration location changed during setup: {self.path}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class ClientSetupPlan:
     client: SetupClient
-    path: Path
+    location: _ClientConfigurationLocation
     action: Literal["create", "update", "already_current"]
     detected: bool
     original: str | None
     content: str
+
+    @property
+    def path(self) -> Path:
+        return self.location.path
 
     @property
     def release_environment(self) -> tuple[Requirement, dict[str, str]]:
@@ -189,12 +227,16 @@ class ClientUpdatePlan:
 @dataclass(frozen=True, slots=True)
 class ClientInstallation:
     client: SetupClient
-    path: Path
+    location: _ClientConfigurationLocation
     original: str
     document: MutableMapping[str, Any]
     command_line: list[str]
     requirement: Requirement
     environment: dict[str, str]
+
+    @property
+    def path(self) -> Path:
+        return self.location.path
 
     @property
     def version(self) -> str:
@@ -232,7 +274,7 @@ class ClientInstallation:
                 self.original, section_path, fields, self.client.decode_configuration
             )
         return ClientUpdatePlan(
-            ClientSetupPlan(self.client, self.path, action, True, self.original, content),
+            ClientSetupPlan(self.client, self.location, action, True, self.original, content),
             self.version,
             requirement,
             self.environment,
@@ -524,7 +566,7 @@ def client_configuration_writes(plans: list[ClientSetupPlan]) -> list[ClientSetu
         if plan.action == "already_current":
             continue
         try:
-            key = _client_write_destination(plan.path)
+            key = _client_write_destination(plan.location.destination)
             for parent in plan.path.parents:
                 if parent.is_dir():
                     break
@@ -564,13 +606,15 @@ def plan_client_setup(
     args = [*launcher_args, "mcp", "serve"]
     plans: list[ClientSetupPlan] = []
     for client in clients:
-        path = client.active_config_path(root)
+        location = _ClientConfigurationLocation.select(client, root)
+        path = location.path
         if client is SetupClient.CODEX:
             original, content, action = _codex_plan(path, command, args)
         else:
             original, content, action = _json_plan(client, path, command, args)
+        location.require_current(client)
         plans.append(
-            ClientSetupPlan(client, path, action, client.is_detected(root), original, content)
+            ClientSetupPlan(client, location, action, client.is_detected(root), original, content)
         )
     client_configuration_writes(plans)
     return plans
@@ -583,8 +627,10 @@ def read_client_installations(
     root = home or Path.home()
     installations: list[ClientInstallation] = []
     for client in clients:
-        path = client.active_config_path(root)
+        location = _ClientConfigurationLocation.select(client, root)
+        path = location.path
         original, document = _read_client_configuration(client, path)
+        location.require_current(client)
         _, section = _registration_section(client, document, path)
         if "flameox" not in section:
             continue
@@ -598,7 +644,7 @@ def read_client_installations(
         installations.append(
             ClientInstallation(
                 client,
-                path,
+                location,
                 original,
                 document,
                 command_line,
@@ -662,12 +708,14 @@ def _installed_launcher_requirement(command_line: object, path: Path) -> Require
 
 
 def _verify_client_original(plan: ClientSetupPlan) -> None:
+    plan.location.require_current(plan.client)
+    destination = plan.location.destination
     try:
-        if plan.path.is_symlink():
+        if destination.is_symlink():
             raise SetupFailure(
                 f"Refusing to replace symbolic-link client configuration: {plan.path}"
             )
-        current = _read_configuration(plan.path) if plan.path.exists() else None
+        current = _read_configuration(destination) if destination.exists() else None
     except (OSError, UnicodeError, DomainError) as error:
         raise SetupFailure(
             f"Could not read {plan.client.display_name} configuration: {plan.path}"
@@ -678,6 +726,36 @@ def _verify_client_original(plan: ClientSetupPlan) -> None:
         )
 
 
+def _publish_client_configuration(plan: ClientSetupPlan) -> None:
+    destination = plan.location.destination
+    try:
+        with lock_publication_directory(destination.parent) as publication:
+            atomic_write_text(
+                destination,
+                plan.content,
+                replace_existing=plan.original is not None,
+                before_publish=partial(_verify_client_original, plan),
+                publication=publication,
+            )
+    except PublicationBusy as error:
+        raise SetupFailure(
+            f"Another Flameox command is publishing in the configuration directory for "
+            f"{plan.path}. Retry after it finishes."
+        ) from error
+    except PublicationDirectoryChanged as error:
+        raise SetupFailure(
+            f"{plan.client.display_name} configuration location changed during setup: {plan.path}"
+        ) from error
+    except PublicationStagingChanged as error:
+        raise SetupFailure(
+            f"Staged {plan.client.display_name} configuration changed during setup: {plan.path}"
+        ) from error
+    except FileExistsError as error:
+        raise SetupFailure(
+            f"{plan.client.display_name} configuration changed during setup: {plan.path}"
+        ) from error
+
+
 def apply_client_setup(plans: list[ClientSetupPlan]) -> list[ClientSetupResult]:
     writes = client_configuration_writes(plans)
     # Detect edits made during preparation before publishing the first client.
@@ -685,8 +763,7 @@ def apply_client_setup(plans: list[ClientSetupPlan]) -> list[ClientSetupResult]:
         _verify_client_original(plan)
     for index, plan in enumerate(writes):
         try:
-            _verify_client_original(plan)
-            atomic_write_text(plan.path, plan.content)
+            _publish_client_configuration(plan)
         except SetupFailure as error:
             if index:
                 raise SetupFailure(
