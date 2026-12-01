@@ -45,6 +45,17 @@ def is_valid_environment_entry(name: str, value: str) -> bool:
     return True
 
 
+def is_valid_filesystem_environment_entry(name: str, value: str) -> bool:
+    if not name or "=" in name or "\x00" in name or "\x00" in value:
+        return False
+    try:
+        os.fsencode(name)
+        os.fsencode(value)
+    except (UnicodeEncodeError, ValueError, OSError):
+        return False
+    return True
+
+
 def is_dangerous_environment_name(name: str) -> bool:
     normalized = name.upper()
     return (

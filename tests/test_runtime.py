@@ -172,41 +172,45 @@ def test_experiment_environment_limit_applies_after_overrides_are_merged(
 
 @pytest.mark.process
 @pytest.mark.parametrize("with_oracle", [False, True])
-@pytest.mark.parametrize("padding", ["x" * 1_500, '"' * 750], ids=["plain", "escaped"])
+@settings(max_examples=5, deadline=None)
+@given(symbol=st.sampled_from(("x", '"', "\\", "é", "界")), bytes_target=st.integers(1_400, 1_700))
+@example(symbol='"', bytes_target=1_500)
 def test_capture_admits_terminal_provenance_before_running_workloads(
-    tmp_path: Path, with_oracle: bool, padding: str
+    with_oracle: bool, symbol: str, bytes_target: int
 ) -> None:
     from flameox.canonical import canonical_bytes
 
-    marker = tmp_path / "ran"
-    workload = [sys.executable, "-c", "from pathlib import Path; Path('ran').touch()"]
-    failure_script = (
-        "from pathlib import Path; import os, sys; "
-        "fail = Path('fail').exists(); os.write(1, bytes(2048) if fail else b''); "
-        "sys.exit(int(fail))"
-    )
-    if not with_oracle:
-        workload[2] += "; " + failure_script
-    target = CaptureTarget(
-        argv=workload if with_oracle else [*workload, padding],
-        cwd=str(tmp_path),
-        provider_id="direct",
-    )
-    experiment = (
-        ExperimentDesign(
-            cases=[ExperimentCase(name="one"), ExperimentCase(name="two")],
-            blocks=1,
-            seed=0,
-            metric="wall_time_ns",
-            estimand="mean_difference",
-            practical_threshold=0,
-            semantic_oracle=[sys.executable, "-c", failure_script, padding],
-        )
-        if with_oracle
-        else None
-    )
+    padding = symbol * (bytes_target // len(symbol.encode()))
 
-    async def exercise() -> None:
+    async def exercise(tmp_path: Path) -> None:
+        marker = tmp_path / "ran"
+        workload = [sys.executable, "-c", "from pathlib import Path; Path('ran').touch()"]
+        failure_script = (
+            "from pathlib import Path; import os, sys; "
+            "fail = Path('fail').exists(); os.write(1, bytes(2048) if fail else b''); "
+            "sys.exit(int(fail))"
+        )
+        if not with_oracle:
+            workload[2] += "; " + failure_script
+        target = CaptureTarget(
+            argv=workload if with_oracle else [*workload, padding],
+            cwd=str(tmp_path),
+            provider_id="direct",
+        )
+        experiment = (
+            ExperimentDesign(
+                cases=[ExperimentCase(name="one"), ExperimentCase(name="two")],
+                blocks=1,
+                seed=0,
+                metric="wall_time_ns",
+                estimand="mean_difference",
+                practical_threshold=0,
+                semantic_oracle=[sys.executable, "-c", failure_script, padding],
+            )
+            if with_oracle
+            else None
+        )
+
         runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
         try:
             first = await runtime.capture_and_analyze(
@@ -252,7 +256,8 @@ def test_capture_admits_terminal_provenance_before_running_workloads(
         finally:
             runtime.close()
 
-    anyio.run(exercise)
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory))
 
 
 def test_session_analysis_cache_expires_least_recently_used_handles(tmp_path: Path) -> None:
@@ -856,40 +861,60 @@ def test_unreadable_directory_members_prevent_analysis_and_preservation(tmp_path
         runtime.close()
 
 
-@pytest.mark.process
-def test_live_scratch_file_churn_does_not_interrupt_other_analysis(tmp_path: Path) -> None:
-    import subprocess
-    import time
+@pytest.mark.parametrize("disappears", [False, True], ids=["unreadable", "disappears"])
+@settings(max_examples=5, deadline=None)
+@given(data=st.binary(max_size=64))
+def test_analysis_admission_distinguishes_missing_and_unreadable_scratch_files(
+    disappears: bool, data: bytes
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        artifact = root / "input.txt"
+        artifact.write_text("stable input")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            active = runtime.scratch.resolve() / "capture-active"
+            active.mkdir()
+            temporary = active / "temporary"
+            temporary.write_bytes(data)
+            identity = active.stat()
+            original_stat = os.stat
+            observed = False
 
-    artifact = tmp_path / "input.txt"
-    artifact.write_text("stable input")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    active = runtime.scratch / "capture-active"
-    active.mkdir()
-    ready = tmp_path / "ready"
-    workload = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            "from pathlib import Path\n"
-            f"p = Path({str(active / 'temporary')!r})\n"
-            f"Path({str(ready)!r}).touch()\n"
-            "while True:\n    p.write_bytes(b'x')\n    p.unlink()\n",
-        ]
-    )
-    try:
-        deadline = time.monotonic() + 5
-        while not ready.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert ready.exists()
-        for _ in range(300):
-            result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-            assert result["coverage"]["complete"] is True
-        assert workload.poll() is None
-    finally:
-        workload.terminate()
-        workload.wait(timeout=5)
-        runtime.close()
+            def read_metadata(
+                path: Any, *, dir_fd: int | None = None, follow_symlinks: bool = True
+            ) -> os.stat_result:
+                nonlocal observed
+                if not follow_symlinks and not isinstance(path, int):
+                    name = Path(os.fsdecode(path))
+                    targets_temporary = (
+                        name == temporary
+                        if dir_fd is None
+                        else name == Path(temporary.name)
+                        and os.path.samestat(os.fstat(dir_fd), identity)
+                    )
+                    if targets_temporary and not observed:
+                        observed = True
+                        if not disappears:
+                            raise PermissionError("test file metadata unavailable")
+                        temporary.unlink()
+                return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+            sources = [PathSource(path=str(artifact))]
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(os, "stat", read_metadata)
+                if disappears:
+                    result = runtime.analyze("preview_artifact", sources, {})
+                    assert result["coverage"]["complete"] is True
+                    assert not temporary.exists()
+                else:
+                    with pytest.raises(RuntimeFailure) as error:
+                        runtime.analyze("preview_artifact", sources, {})
+                    assert error.value.code == "LIMIT_EXCEEDED"
+            assert observed
+            assert runtime.analyze("preview_artifact", sources, {})["coverage"]["complete"] is True
+        finally:
+            runtime.close()
 
 
 @pytest.mark.parametrize("provider", ["perfetto", "nsight-compute"])
@@ -897,12 +922,16 @@ def test_live_scratch_file_churn_does_not_interrupt_other_analysis(tmp_path: Pat
 def test_projection_cache_and_continuations_bind_external_reader_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, symlink: bool
 ) -> None:
-
     from flameox.providers.contracts import ProviderAnalysis
     from flameox.providers.nsight_compute import NsightComputeProvider
     from flameox.providers.perfetto import PerfettoProvider
 
-    reader = tmp_path / ("trace_processor_shell" if provider == "perfetto" else "ncu_report.py")
+    if provider == "perfetto":
+        reader = tmp_path / "trace_processor_shell"
+    else:
+        reader = tmp_path / "extras" / "python" / "ncu_report.py"
+        reader.parent.mkdir(parents=True)
+        monkeypatch.setattr("flameox.providers.nsight_compute._INSTALL_ROOTS", (tmp_path,))
     reader.write_text("#!/bin/sh\n# first reader\nexit 0\n")
     reader.chmod(0o755)
     if symlink:
@@ -920,7 +949,6 @@ def test_projection_cache_and_continuations_bind_external_reader_identity(
         selected = runtime.perfetto
         operation, format_name = "summarize_trace", "chrome-trace"
     else:
-        runtime.nsight_compute.interface_path = reader
         selected = runtime.nsight_compute
         operation, format_name = "inspect_gpu_kernel_metrics", "nsight-compute"
     artifact = tmp_path / "input.json"
@@ -931,7 +959,7 @@ def test_projection_cache_and_continuations_bind_external_reader_identity(
     def project(*_args: Any, **_kwargs: Any) -> ProviderAnalysis:
         nonlocal calls
         calls += 1
-        identity = selected.projection_identity()
+        identity = reader.read_text()
         return ProviderAnalysis(
             provider_id=provider,
             provider_version=identity,
