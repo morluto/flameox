@@ -862,22 +862,27 @@ def test_unreadable_directory_members_prevent_analysis_and_preservation(tmp_path
         runtime.close()
 
 
-@pytest.mark.parametrize("boundary", ["resolve", "hash", "directory", "verify", "preserve"])
+@pytest.mark.parametrize(
+    "boundary", ["resolve", "hash", "directory", "member", "verify", "preserve"]
+)
 @settings(max_examples=4, deadline=None)
 @given(
     contents=st.binary(max_size=64),
-    # Windows has no ESTALE; keep EIO coverage on every platform.
+    # Windows has no ESTALE; keep the remaining lookup failures on every platform.
     failure_errno=st.sampled_from(
-        (errno.EIO,) + ((errno.ESTALE,) if hasattr(errno, "ESTALE") else ())
+        (errno.EIO, errno.ENOENT, errno.ENOTDIR)
+        + ((errno.ESTALE,) if hasattr(errno, "ESTALE") else ())
     ),
 )
-def test_native_source_io_failures_remain_typed_at_operation_boundaries(
+@example(contents=b"changed", failure_errno=errno.ENOENT)
+@example(contents=b"unreadable", failure_errno=errno.EIO)
+def test_native_source_failures_remain_typed_at_operation_boundaries(
     boundary: str, contents: bytes, failure_errno: int
 ) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         native = root / "input"
-        if boundary == "directory":
+        if boundary in {"directory", "member"}:
             native.mkdir()
             (native / "member").write_bytes(contents)
         else:
@@ -885,6 +890,7 @@ def test_native_source_io_failures_remain_typed_at_operation_boundaries(
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         source = PathSource(path=str(native), format="text")
         real_resolve, real_stat, real_scandir = Path.resolve, os.stat, os.scandir
+        open_beneath = BoundedFileSystem._open_beneath
         read_rows = runtime._read_rows
         active = boundary in {"directory", "preserve"}
 
@@ -907,6 +913,11 @@ def test_native_source_io_failures_remain_typed_at_operation_boundaries(
                 raise OSError(failure_errno, "native directory read failed")
             return real_scandir(path)
 
+        def open_member(root: Path, relative: Path) -> int:
+            if boundary == "member" and root == native and relative == Path("member"):
+                raise OSError(failure_errno, "native member could not be opened")
+            return open_beneath(root, relative)
+
         def read_then_interrupt(*args: Any, **kwargs: Any) -> Any:
             nonlocal active
             result = read_rows(*args, **kwargs)
@@ -920,6 +931,7 @@ def test_native_source_io_failures_remain_typed_at_operation_boundaries(
                 patch.setattr(Path, "resolve", resolve)
                 patch.setattr(os, "stat", lookup)
                 patch.setattr(os, "scandir", scan)
+                patch.setattr(BoundedFileSystem, "_open_beneath", staticmethod(open_member))
                 if boundary == "verify":
                     patch.setattr(runtime, "_read_rows", read_then_interrupt)
                 with pytest.raises(RuntimeFailure) as failure:
@@ -927,12 +939,76 @@ def test_native_source_io_failures_remain_typed_at_operation_boundaries(
                         runtime.preserve_evidence(saved_handle)
                     else:
                         runtime.analyze("preview_artifact", [source], {})
-            assert failure.value.code == "IO_FAILURE"
+            assert failure.value.code == (
+                "MISSING_OR_CHANGED_INPUT"
+                if failure_errno in {errno.ENOENT, errno.ENOTDIR}
+                else "IO_FAILURE"
+            )
             assert not list((root / "store").rglob("manifest.json"))
             readable = runtime.analyze("preview_artifact", [source], {})
             assert runtime.preserve_evidence(readable["analysis_id"])["evidence_id"]
         finally:
             runtime.close()
+
+
+class _UntypedVanishedEntry:
+    """A directory entry whose type was not cached and whose member is gone at inspection."""
+
+    def __init__(self, entry: os.DirEntry[str], failure_errno: int) -> None:
+        self.path, self.name = entry.path, entry.name
+        self._errno = failure_errno
+
+    def is_symlink(self) -> bool:
+        return False
+
+    def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+        return False
+
+    def is_file(self, *, follow_symlinks: bool = True) -> bool:
+        return False
+
+    def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+        raise OSError(self._errno, "directory member lookup failed", self.path)
+
+
+@pytest.mark.parametrize(
+    ("failure_errno", "code"),
+    [
+        (errno.ENOENT, "MISSING_OR_CHANGED_INPUT"),
+        (errno.ENOTDIR, "MISSING_OR_CHANGED_INPUT"),
+        (errno.EIO, "IO_FAILURE"),
+        (errno.EACCES, "IO_FAILURE"),
+    ],
+)
+def test_directory_member_inspection_failures_are_not_special_files(
+    tmp_path: Path, failure_errno: int, code: str
+) -> None:
+    native = tmp_path / "input"
+    native.mkdir()
+    (native / "member").write_text("one\n")
+    source = PathSource(path=str(native), format="text")
+    real_scandir = os.scandir
+
+    @contextmanager
+    def scan(path: Any) -> Iterator[list[Any]]:
+        with real_scandir(path) as entries:
+            yield [
+                _UntypedVanishedEntry(entry, failure_errno)
+                if Path(entry.path) == native / "member"
+                else entry
+                for entry in entries
+            ]
+
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(os, "scandir", scan)
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze("preview_artifact", [source], {})
+        assert failure.value.code == code
+        assert runtime.analyze("preview_artifact", [source], {})["coverage"]["rows_returned"]
+    finally:
+        runtime.close()
 
 
 @pytest.mark.parametrize("disappears", [False, True], ids=["unreadable", "disappears"])
