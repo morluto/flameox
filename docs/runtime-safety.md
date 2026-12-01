@@ -19,8 +19,10 @@ binding, selected output ceiling,
 explicit workload timeout,
 resource observation, process-group cleanup, and descendant cleanup behavior. The target remains a
 trusted local process with the operating-system permissions of Flameox; `cwd` is context, not a
-sandbox. Executable bindings retain the filesystem's signed modification time in nanoseconds,
-including dates before the Unix epoch. Changing that time invalidates the binding.
+sandbox. Executable bindings take metadata and digest from the same open file. They verify
+that its identity and metadata still agree with the named file after hashing. Bindings retain
+the filesystem's signed modification time in nanoseconds, including dates before the Unix epoch.
+Changing that time invalidates the binding.
 
 ## Request-owned work
 
@@ -39,9 +41,10 @@ launch-time process identity. An unreadable or recycled identity precludes direc
 The forceful shutdown wait is bounded. A denied signal preserves the original failure and
 records incomplete cleanup if the root exit or group settlement cannot be confirmed.
 The broker signals the root, joins any resource sample in progress, and settles
-descendants whose identities became available during that sample. In-progress work cannot be polled or
-resumed after restart. Analysis continuations require available inputs with matching identities
-and analysis arguments; they do not resume execution.
+descendants whose identities became available during that sample. If a retained descendant's
+identity is unreadable at cleanup, the broker leaves that process alone and reports incomplete
+cleanup. In-progress work cannot be polled or resumed after restart. Analysis continuations
+require available inputs with matching identities and analysis arguments. They do not resume execution.
 Post-analysis identity checks use each source’s admitted byte and member counts. Directory
 preview uses the same member bound when enumerating rows.
 
@@ -57,7 +60,8 @@ child has settled, including when the owning request is cancelled or the consumi
 The worker harness has one synchronous session boundary; asynchronous requests
 enter it through the runtime's request-owned worker thread. Worker request preparation,
 response publication, response reads, and reads of declared worker outputs report storage errors
-as `IO_FAILURE`.
+as `IO_FAILURE`. The worker verifies the staged reply and publishes it only while its response
+path is absent inside the existing job directory.
 For worker-produced data files,
 the harness verifies bounded byte snapshots before exposing them to the provider. The provider
 reads those snapshots even if the original worker files change. Their combined declared bytes
@@ -148,7 +152,10 @@ session capacity for the private input and their worker protocol files together.
 also reserves capacity for its derived tables. When new and active reservations alone exceed a
 session ceiling, admission fails before evicting any analysis or native scratch. Active capture
 roots cannot be evicted. The capture scope releases the reservation and removes unretained scratch
-on every exit, including cancellation and progress-callback failure.
+on every exit, including cancellation and progress-callback failure. Its cleanup stays owned while
+waiting for the state lock, even if the caller is cancelled again during that wait.
+When cancellation wins before admission and shutdown has already taken ownership of scratch,
+the capture propagates cancellation and leaves scratch removal to shutdown.
 
 Before a workload or semantic oracle starts, the runtime counts regular files in the writable
 case directory as part of session usage. The broker scans that entire directory, so its file

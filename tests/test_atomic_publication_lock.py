@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import errno
 import os
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -12,6 +12,7 @@ from hypothesis import strategies as st
 
 from flameox.atomic import (
     PublicationBusy,
+    PublicationStagingChanged,
     atomic_write_bytes,
     lock_publication_directory,
     open_windows_publication_lock,
@@ -52,6 +53,61 @@ def test_atomic_publication_releases_staged_descriptor_when_stream_creation_fail
             for descriptor in descriptors:
                 with suppress(OSError):
                     os.close(descriptor)
+
+
+@pytest.mark.parametrize("locked", [True, False])
+@pytest.mark.parametrize("change", ["replace-entry", "rewrite-bytes"])
+@settings(max_examples=5, deadline=None)
+@given(payload=st.binary(max_size=32), replaces_existing=st.booleans())
+def test_publication_rejects_changed_staged_payload(
+    locked: bool, change: str, payload: bytes, replaces_existing: bool
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        destination = root / "settings"
+        previous, intended = b"previous:" + payload, b"intended:" + payload
+        changed = b"changed!:" + payload
+        if replaces_existing:
+            destination.write_bytes(previous)
+        detached = root / "detached"
+        replacement: Path | None = None
+        interrupted = False
+
+        def interfere_after_write() -> None:
+            nonlocal interrupted, replacement
+            (stage,) = (
+                entry
+                for entry in root.rglob("*")
+                if entry != publication_lock_path(root)
+                and entry.is_file()
+                and entry.read_bytes() == intended
+            )
+            if change == "replace-entry":
+                stage.rename(detached)
+                replacement = stage
+            stage.write_bytes(changed)
+            interrupted = True
+
+        lock = lock_publication_directory(root) if locked else nullcontext(None)
+        with lock as publication, pytest.raises(PublicationStagingChanged):
+            atomic_write_bytes(
+                destination,
+                intended,
+                replace_existing=replaces_existing,
+                before_publish=interfere_after_write,
+                publication=publication,
+            )
+        assert interrupted
+        if replaces_existing:
+            assert destination.read_bytes() == previous
+        else:
+            assert not destination.exists()
+        if change == "replace-entry":
+            assert detached.read_bytes() == intended
+            assert replacement is not None and replacement.read_bytes() == changed
+        with lock_publication_directory(root) if locked else nullcontext(None) as publication:
+            atomic_write_bytes(destination, intended, publication=publication)
+        assert destination.read_bytes() == intended
 
 
 def test_windows_publication_lock_path_stays_inside_the_directory(tmp_path: Path) -> None:

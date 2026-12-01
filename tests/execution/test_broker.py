@@ -1703,18 +1703,28 @@ async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
             monkeypatch.setattr(os, "getpgid", read_group)
             monkeypatch.setattr(psutil.Process, "memory_info", read_rss)
             monkeypatch.setattr(psutil.Process, "create_time", read_birth)
-            outcome = await broker.run(
-                request(
-                    tmp_path,
-                    "-c",
-                    "import time; from pathlib import Path\n"
-                    "while not Path('sampled').exists(): time.sleep(.01)",
-                    resource_policy=ResourcePolicy(
-                        filesystem_path=tmp_path, minimum_free_bytes=0, sampling_interval_ms=25
-                    ),
+            try:
+                outcome = await broker.run(
+                    request(
+                        tmp_path,
+                        "-c",
+                        "import time; from pathlib import Path\n"
+                        "while not Path('sampled').exists(): time.sleep(.01)",
+                        resource_policy=ResourcePolicy(
+                            filesystem_path=tmp_path, minimum_free_bytes=0, sampling_interval_ms=25
+                        ),
+                    )
                 )
-            )
-            resources = outcome.process.resources
+            except ProcessExecutionError as failure:
+                assert identity == "denied"
+                assert failure.code is ErrorCode.EXECUTION_FAILURE
+                process = failure.process
+            else:
+                assert identity != "denied"
+                process = outcome.process
+            finally:
+                monkeypatch.undo()
+            resources = process.resources
             assert resources is not None
             assert resources.peak_rss_bytes is not None
             assert (resources.peak_rss_bytes >= resident) == (identity == "matching")
@@ -1726,7 +1736,7 @@ async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
             elif identity == "unknown":
                 assert retained_lookups == 0
             assert process_is_alive(candidate.pid) == (identity != "matching")
-            assert outcome.process.cleanup_complete
+            assert process.cleanup_complete == (identity != "denied")
         finally:
             if candidate.poll() is None:
                 candidate.kill()
@@ -1853,16 +1863,22 @@ async def test_output_limit_retains_exit_when_group_is_already_zombie(
 
 @pytest.mark.anyio
 @pytest.mark.skipif(os.name != "posix", reason="Requires an escaping POSIX descendant")
-async def test_cleanup_settles_a_descendant_observed_by_an_in_flight_sample(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("identity_denied", [False, True], ids=["observed", "identity-denied"])
+@settings(max_examples=3, deadline=None)
+@given(exit_code=st.integers(0, 125))
+async def test_cleanup_requires_identity_of_a_descendant_observed_by_an_in_flight_sample(
+    identity_denied: bool, exit_code: int
 ) -> None:
-    child_pid_path = tmp_path / "sample-candidate.pid"
-    resume_sample = threading.Event()
-    owner_thread = threading.get_ident()
-    group_id: int | None = None
-    memory_info = psutil.Process.memory_info
-    killpg = os.killpg
-    program = """
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory).resolve()
+        child_pid_path = tmp_path / "sample-candidate.pid"
+        resume_sample = threading.Event()
+        owner_thread = threading.get_ident()
+        group_id: int | None = None
+        memory_info = psutil.Process.memory_info
+        create_time = psutil.Process.create_time
+        killpg = os.killpg
+        program = f"""
 import os, sys, time
 from pathlib import Path
 time.sleep(.1)
@@ -1879,47 +1895,69 @@ if os.fork() == 0:
     os._exit(0)
 while not Path('has-left-group').exists():
     time.sleep(.005)
-sys.exit(7)
+sys.exit({exit_code})
 """
 
-    async def observe_root(pid: int) -> None:
-        nonlocal group_id
-        group_id = pid
+        async def observe_root(pid: int) -> None:
+            nonlocal group_id
+            group_id = pid
 
-    def pending_rss(process: psutil.Process) -> Any:
-        if threading.get_ident() != owner_thread and child_pid_path.exists():
-            candidate = child_pid_path.read_text().strip()
-            if candidate and process.pid == int(candidate):
-                (tmp_path / "leave-group").touch()
-                assert resume_sample.wait(3)
-        return memory_info(process)
+        def pending_rss(process: psutil.Process) -> Any:
+            if threading.get_ident() != owner_thread and child_pid_path.exists():
+                candidate = child_pid_path.read_text().strip()
+                if candidate and process.pid == int(candidate):
+                    (tmp_path / "leave-group").touch()
+                    assert resume_sample.wait(3)
+            return memory_info(process)
 
-    def resume_on_group_cleanup(pid: int, signum: int) -> None:
-        if pid == group_id and signum == signal.SIGKILL:
+        def resume_on_group_cleanup(pid: int, signum: int) -> None:
+            if pid == group_id and signum == signal.SIGKILL:
+                resume_sample.set()
+            killpg(pid, signum)
+
+        def observe_identity(process: psutil.Process) -> float:
+            if (
+                identity_denied
+                and threading.get_ident() == owner_thread
+                and resume_sample.is_set()
+                and child_pid_path.exists()
+                and process.pid == int(child_pid_path.read_text())
+            ):
+                raise psutil.AccessDenied(process.pid)
+            return create_time(process)
+
+        try:
+            with pytest.MonkeyPatch.context() as probes:
+                probes.setattr(psutil.Process, "create_time", observe_identity)
+                probes.setattr(psutil.Process, "memory_info", pending_rss)
+                probes.setattr(os, "killpg", resume_on_group_cleanup)
+                failure_code = None
+                try:
+                    outcome = await SubprocessBroker().run(
+                        request(
+                            tmp_path,
+                            "-c",
+                            program,
+                            resource_policy=ResourcePolicy(
+                                filesystem_path=tmp_path,
+                                minimum_free_bytes=0,
+                                sampling_interval_ms=25,
+                            ),
+                        ),
+                        on_started=observe_root,
+                    )
+                    receipt = outcome.process
+                except ProcessExecutionError as failure:
+                    receipt = failure.process
+                    failure_code = failure.code
+            assert failure_code is (ErrorCode.EXECUTION_FAILURE if identity_denied else None)
+            assert receipt.cleanup_complete is not identity_denied
+            assert receipt.termination == ExitedProcessTermination(exit_code=exit_code)
+            assert process_is_alive(int(child_pid_path.read_text())) is identity_denied
+        finally:
             resume_sample.set()
-        killpg(pid, signum)
-
-    monkeypatch.setattr(psutil.Process, "memory_info", pending_rss)
-    monkeypatch.setattr(os, "killpg", resume_on_group_cleanup)
-    try:
-        outcome = await SubprocessBroker().run(
-            request(
-                tmp_path,
-                "-c",
-                program,
-                resource_policy=ResourcePolicy(
-                    filesystem_path=tmp_path, minimum_free_bytes=0, sampling_interval_ms=25
-                ),
-            ),
-            on_started=observe_root,
-        )
-        assert outcome.process.termination == ExitedProcessTermination(exit_code=7)
-        assert outcome.process.cleanup_complete
-        assert not process_is_alive(int(child_pid_path.read_text()))
-    finally:
-        resume_sample.set()
-        if child_pid_path.exists():
-            with suppress(psutil.NoSuchProcess):
-                child = psutil.Process(int(child_pid_path.read_text()))
-                if program in child.cmdline():
-                    child.kill()
+            if child_pid_path.exists():
+                with suppress(psutil.NoSuchProcess):
+                    child = psutil.Process(int(child_pid_path.read_text()))
+                    if program in child.cmdline():
+                        child.kill()
