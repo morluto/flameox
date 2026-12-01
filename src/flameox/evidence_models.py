@@ -47,6 +47,8 @@ type Count = Annotated[int, Field(ge=0)]
 
 
 MAX_CAPTURE_DIAGNOSTIC_BYTES = 4096
+_CAPTURE_CONSOLE_ROLES = frozenset({"stdout", "stderr", "oracle_stdout", "oracle_stderr"})
+
 _CAPTURE_CONSOLE_ROLE = re.compile(r"capture-[0-9]{4,}/(?:oracle_)?(?:stdout|stderr)")
 
 
@@ -507,6 +509,36 @@ class ManifestBody(EvidenceModel):
                 role,
             ):
                 raise ValueError("Inventory input differs from its recorded source")
+        return self
+
+    @model_validator(mode="after")
+    def capture_source_ownership(self) -> ManifestBody:
+        capture = self.capture_request
+        if capture is None:
+            return self
+        attempts = {
+            capture_role_prefix(number): execution
+            for number, execution in enumerate(capture.executions, 1)
+        }
+        for source in self.source_layout.sources:
+            scope, separator, role = source.role.partition("/")
+            execution = attempts.get(scope + separator)
+            if execution is None or not role:
+                raise ValueError("Retained capture sources must belong to a recorded execution")
+            if source.producer != capture.target.provider_id:
+                raise ValueError("Retained capture source producer differs from its capture target")
+            if role in _CAPTURE_CONSOLE_ROLES:
+                # A console name is only a console file when its execution retained that stream.
+                oracle = execution.semantic_oracle
+                receipt = (
+                    (oracle.output_streams if oracle is not None else None)
+                    if role.startswith("oracle_")
+                    else execution.output_streams
+                )
+                if receipt is None or source.is_directory or source.format != "text":
+                    raise ValueError("Capture console source lacks its retained stream receipt")
+            elif execution.missing_artifact_roles or execution.artifact_rejections:
+                raise ValueError("Capture source contradicts its recorded native output failure")
         return self
 
     @model_validator(mode="after")
