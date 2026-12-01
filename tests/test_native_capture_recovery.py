@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import os
+import shutil
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import anyio
 import pytest
@@ -13,6 +18,8 @@ from hypothesis import strategies as st
 from mcp import Client
 from mcp_types import TextContent
 
+from flameox.canonical import canonical_bytes
+from flameox.execution import ExecutionOutcome, ExecutionRequest
 from flameox.mcp.server import FlameoxServer
 from flameox.providers.capture import build_capture_invocation
 from flameox.runtime import AnalysisRuntime
@@ -350,3 +357,147 @@ def test_rejected_native_symlink_does_not_delete_external_target(tmp_path: Path)
     assert execution["artifact_rejections"][0]["code"] == "INVALID_INPUT"
     assert marker.read_text() == "keep me"
     assert result["preserved"]["evidence_id"]  # type: ignore[index]
+
+
+@pytest.mark.process
+@pytest.mark.parametrize(
+    ("output_state", "lookup_error"),
+    [
+        pytest.param("missing", None, id="absent"),
+        pytest.param("collected", None, id="collected"),
+        pytest.param("rejected", errno.EIO, id="io"),
+        pytest.param("rejected", errno.EACCES, id="permission"),
+        # Windows has no ESTALE; keep the remaining lookup cases on every platform.
+        pytest.param(
+            "rejected",
+            getattr(errno, "ESTALE", None),
+            id="stale",
+            marks=pytest.mark.skipif(
+                not hasattr(errno, "ESTALE"), reason="ESTALE is unavailable on this platform"
+            ),
+        ),
+    ],
+)
+@settings(max_examples=3, deadline=None)
+@given(label=st.text(alphabet="abc012", min_size=1, max_size=12))
+def test_capture_preserves_the_settled_native_output_state(
+    output_state: str, lookup_error: int | None, label: str
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        broker_run = runtime.broker.run
+        output: str | None = None
+
+        async def run_and_settle(request: ExecutionRequest) -> ExecutionOutcome:
+            nonlocal output
+            result = await broker_run(request)
+            if lookup_error is not None:
+                output_path = request.environment_overrides["FLAMEOX_OBSERVATIONS_PATH"]
+                assert json.loads(Path(output_path).read_text())["name"] == label
+                output = output_path
+            return result
+
+        def fault(probe: Callable[..., os.stat_result]) -> Callable[..., os.stat_result]:
+            def lookup(path: object, *args: Any, **kwargs: Any) -> os.stat_result:
+                if output is not None and str(path) == output:
+                    raise OSError(lookup_error, "capture output metadata unavailable")
+                return probe(path, *args, **kwargs)
+
+            return lookup
+
+        async def capture() -> dict[str, Any]:
+            return await runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=[
+                        sys.executable,
+                        "-c",
+                        "import sys; from flameox.sdk import observe; "
+                        "print(sys.argv[1]); "
+                        "sys.argv[2] == 'create' and observe(sys.argv[1])",
+                        label,
+                        "omit" if output_state == "missing" else "create",
+                    ],
+                    cwd=str(root),
+                    provider_id="observations",
+                    console_output="full",
+                ),
+                "summarize_failures",
+                preserve=True,
+            )
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime.broker, "run", run_and_settle)
+                patch.setattr(os, "stat", fault(os.stat))
+                patch.setattr(os, "lstat", fault(os.lstat))
+                result = anyio.run(capture)
+            evidence = runtime.read_evidence(result["preserved"]["evidence_id"])
+            execution = evidence["body"]["capture_request"]["executions"][0]
+            assert execution["returncode"] == 0
+            assert execution["status"] == ("succeeded" if output_state == "collected" else "failed")
+            roles = {"capture-0001/stdout", "capture-0001/stderr"}
+            if output_state == "collected":
+                assert execution["failure_code"] is None
+                assert execution["missing_artifact_roles"] == []
+                assert execution["artifact_rejections"] == []
+                assert [item["name"] for item in result["blocks"][1]["rows"]] == [label]
+                roles.add("capture-0001/observations")
+            elif output_state == "missing":
+                assert execution["failure_code"] == "CAPTURE_ARTIFACT_MISSING"
+                assert execution["missing_artifact_roles"] == ["observations"]
+                assert execution["artifact_rejections"] == []
+            else:
+                assert execution["failure_code"] == "CAPTURE_ARTIFACT_REJECTED"
+                assert execution["missing_artifact_roles"] == []
+                assert [
+                    (item["role"], item["code"]) for item in execution["artifact_rejections"]
+                ] == [("observations", "ARTIFACT_IO_FAILURE")]
+            assert {item["role"] for item in evidence["body"]["artifacts"]} == roles
+            store = runtime.repository.root / "artifacts" / "sha256"
+            consoles = {
+                item["role"]: (store / item["sha256"][:2] / item["sha256"] / "payload").read_bytes()
+                for item in evidence["body"]["artifacts"]
+                if item["role"] in {"capture-0001/stdout", "capture-0001/stderr"}
+            }
+            assert consoles == {
+                "capture-0001/stdout": (label + "\n").encode(),
+                "capture-0001/stderr": b"",
+            }
+            for item in evidence["body"]["artifacts"]:
+                if item["role"] in consoles:
+                    payload = consoles[item["role"]]
+                    assert item["size_bytes"] == len(payload)
+                    assert item["sha256"] == hashlib.sha256(payload).hexdigest()
+            if output_state == "missing":
+                evidence_id = evidence["evidence_id"]
+                inventory = root / "store" / "evidence" / "sha256"
+                original = inventory / evidence_id[:2] / evidence_id
+                absent = ["observations"]
+                rejected = {
+                    "role": "observations",
+                    "code": "ARTIFACT_IO_FAILURE",
+                    "message": "Capture output could not be inspected.",
+                }
+                for missing, rejections, failure_code in (
+                    (absent, [rejected], "CAPTURE_ARTIFACT_MISSING"),
+                    (absent * 2, [], "CAPTURE_ARTIFACT_MISSING"),
+                    ([], [rejected] * 2, "CAPTURE_ARTIFACT_REJECTED"),
+                ):
+                    execution.update(
+                        missing_artifact_roles=missing,
+                        artifact_rejections=rejections,
+                        failure_code=failure_code,
+                    )
+                    changed_id = hashlib.sha256(canonical_bytes(evidence["body"])).hexdigest()
+                    evidence["evidence_id"] = changed_id
+                    changed = inventory / changed_id[:2] / changed_id
+                    changed.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(original, changed)
+                    (changed / "manifest.json").write_bytes(canonical_bytes(evidence))
+                    with pytest.raises(RuntimeFailure) as failure:
+                        runtime.read_evidence(changed_id)
+                    assert failure.value.code == "REPOSITORY_CORRUPTION"
+                assert runtime.read_evidence(original.name)["evidence_id"] == evidence_id
+        finally:
+            runtime.close()
