@@ -144,6 +144,11 @@ that a scratch failure after repository verification cannot produce a repository
 Generated cold replay, warm replay, and rescue cases verify the preserved bundle during the
 fault and check that the operation succeeds after the scratch read recovers.
 
+The [rescue publication model](../tests/proofs/rescue_publication.smt2) checks that
+a successful rename retains the evidence identity across failed directory syncs. A retry
+requires the recorded bundle to verify and the directory sync to finish before success.
+Generated tests remove the input, expire the analysis, and resume from the rescued handoff.
+
 The [NVBench device model](../tests/proofs/nvbench_device_identity.smt2) checks that
 distinct inventory ordinals make selected device lookup independent of listing order.
 It finds a counterexample for matching states on ordinal alone. Generated comparisons use
@@ -195,6 +200,8 @@ Real uvx preparation and native-client loading require separate matching host ch
 On POSIX asyncio, broker tests cancel the request before launch and during pipe connection after
 a real workload has spawned a child. They check the reported termination and verify that both
 processes have stopped. Windows subprocess transport acquisition requires a matching host check.
+The console acquisition properties exercise staged publication and retry on POSIX filesystems
+with hard-link support. Windows staged publication and rollback require a matching host check.
 
 The V8 worker tests exercise exact and one-over node and sample limits in CPU and heap profiles
 whose nodes aggregate to a single frame. They use lowered worker budgets.
