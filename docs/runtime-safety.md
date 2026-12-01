@@ -19,8 +19,10 @@ binding, selected output ceiling,
 explicit workload timeout,
 resource observation, process-group cleanup, and descendant cleanup behavior. The target remains a
 trusted local process with the operating-system permissions of Flameox; `cwd` is context, not a
-sandbox. Executable bindings retain the filesystem's signed modification time in nanoseconds,
-including dates before the Unix epoch. Changing that time invalidates the binding.
+sandbox. Executable bindings take metadata and digest from the same open file. They verify
+that its identity and metadata still agree with the named file after hashing. Bindings retain
+the filesystem's signed modification time in nanoseconds, including dates before the Unix epoch.
+Changing that time invalidates the binding.
 
 ## Request-owned work
 
@@ -34,6 +36,10 @@ that group. Zombie processes count as settled when the broker can establish grou
 If the group still exists and enumeration is incomplete or finds no members, cleanup remains
 unconfirmed until a later sample establishes settlement. An incomplete cleanup retains the
 root's observed termination and console output.
+When the operating system denies a group signal, the broker tries the root directly using its
+launch-time process identity. An unreadable or recycled identity precludes direct signalling.
+The forceful shutdown wait is bounded. A denied signal preserves the original failure and
+records incomplete cleanup if the root exit or group settlement cannot be confirmed.
 The broker signals the root, joins any resource sample in progress, and settles
 descendants whose identities became available during that sample. In-progress work cannot be polled or
 resumed after restart. Analysis continuations require available inputs with matching identities
@@ -122,7 +128,9 @@ It serializes shared-state phases in a worker thread owned by an AnyIO task grou
 the group joins the worker before releasing state, including direct caller task
 cancellation. Capture admission, finalization, scratch accounting and cleanup use
 the same boundary. Capture subprocesses and provider installation do not hold the
-state lock; provider preparation acquires it only to publish a verified binding.
+state lock. Provider preparation acquires it for final collector verification and
+publication, joins verification on cancellation, and keeps the current binding
+unless publication completes.
 Independent capture workloads can therefore overlap while cache mutations remain
 coordinated. Synchronous Python callers still own serialization of direct runtime
 method calls; those methods are not an independently thread-safe API.

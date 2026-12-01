@@ -78,6 +78,17 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The [session close model](../tests/proofs/session_close.smt2) checks the transition
+from closing to closed using a definitive scratch lookup. Generated shutdown tests
+interrupt native directory removal, block subsequent path lookups, and verify that
+work stays refused until a later cleanup removes scratch.
+
+The [collector publication model](../tests/proofs/collector_publication.smt2) checks
+that an in-flight verification owns session scratch and a cancelled preparation
+cannot commit a binding. The generated request test pauses the real executable
+verification, cancels via the caller task or scope, and checks shutdown and the
+preserved prior binding.
+
 The [profiler cleanup model](../tests/proofs/profiler_cleanup.smt2) checks exception
 precedence across a phase range and its enclosing profiler. Generated CPU schedules
 exercise phase cleanup, trace export, and combined failures with a real PyTorch
@@ -96,6 +107,13 @@ The broker test reparents a group member between polls and generates root exit s
 It also exercises hidden or unreadable members, and recovery when a later probe confirms
 settlement. The model distinguishes an existing group with incomplete enumeration from an
 authoritative absence or fully observed stopped membership.
+
+The [signal denial model](../tests/proofs/process_signal_denial.smt2) finds how an operating
+system permission error can replace an existing limit failure. It checks receipt selection
+and cleanup completeness from the root, descendant, and group observations. Generated
+workloads exercise a denied group signal with and without permission to signal the root.
+They also simulate PID reuse and require the launch-time identity to match before signalling.
+The model takes operating system observations as inputs.
 
 The [process population model](../tests/proofs/process_population.smt2) checks the
 union of current descendants, process-group membership, and retained identities.
@@ -138,6 +156,11 @@ and at the one-byte EOF probe. The model assumes each descriptor read returns at
 requested count. Filesystem tests exercise size changes between the descriptor check and the first
 read, and verify that later writes leave the consumer's byte snapshot unchanged. The snapshot
 accounting checks that all retained bytes fit the admitted bundle total.
+
+The [repository read model](../tests/proofs/repository_read.smt2) distinguishes unavailable
+filesystem reads, missing evidence, and invalid saved contents. Generated inspection, query,
+and replay calls inject file status and read failures at the inventory, metadata, payload,
+and derived-data boundaries, then reopen the same saved evidence.
 
 The [evidence materialization model](../tests/proofs/evidence_materialization.smt2) checks
 that a scratch failure after repository verification cannot produce a repository-corruption error.
