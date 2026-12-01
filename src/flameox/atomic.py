@@ -250,7 +250,10 @@ def atomic_write_stream(
     before_publish: Callable[[], None] | None = None,
     publication: PublicationDirectory | None = None,
 ) -> Iterator[AtomicWriter]:
-    """Publish the written stream after a normal exit and bounded readback."""
+    """Publish the written stream after a normal exit and bounded readback.
+
+    Check caller-owned state after readback and verify the staged file again before commit.
+    """
     with (
         _admit_publication_directory(path.parent, publication, create_parent) as owner,
         _staging_location(path, owner.descriptor) as (temporary_path, stage_fd),
@@ -275,10 +278,14 @@ def atomic_write_stream(
                     stream.flush()
                     os.fsync(descriptor)
             owner.require_current()
+            verified = stage.verify(writer, mode)
             if before_publish is not None:
                 before_publish()
-            stage.verify(writer, mode)
+                owner.require_current()
+                # Metadata alone can miss a same-size rewrite when timestamps are coarse.
+                verified = stage.verify(writer, mode)
             owner.require_current()
+            stage.require_unchanged(verified)
             _publish_staged_file(stage, path, owner.descriptor, replace_existing=replace_existing)
         except BaseException:
             with suppress(OSError):
@@ -333,7 +340,7 @@ class _PublicationStage:
         if not stat.S_ISREG(metadata.st_mode) or not os.path.samestat(metadata, self.identity):
             raise PublicationStagingChanged("The staged publication file was replaced")
 
-    def verify(self, intended: AtomicWriter, mode: int) -> None:
+    def verify(self, intended: AtomicWriter, mode: int) -> os.stat_result:
         flags = (
             (os.O_RDONLY if os.name == "nt" else os.O_RDWR)
             | getattr(os, "O_NOFOLLOW", 0)
@@ -372,8 +379,29 @@ class _PublicationStage:
                 raise PublicationStagingChanged("The staged publication changed before publication")
             if os.name == "nt":
                 os.chmod(self.name, mode)
+                named = self._stat()
+                self._require_identity(named)
+                if (named.st_size, named.st_mtime_ns) != (opened.st_size, opened.st_mtime_ns):
+                    raise PublicationStagingChanged(
+                        "The staged publication changed before publishing"
+                    )
+            return named
         except FileNotFoundError as error:
             raise PublicationStagingChanged("The staged publication file disappeared") from error
+
+    def require_unchanged(self, verified: os.stat_result) -> None:
+        try:
+            current = self._stat()
+        except FileNotFoundError as error:
+            raise PublicationStagingChanged("The staged publication file disappeared") from error
+        self._require_identity(current)
+        if (current.st_size, current.st_mtime_ns, current.st_ctime_ns, current.st_mode) != (
+            verified.st_size,
+            verified.st_mtime_ns,
+            verified.st_ctime_ns,
+            verified.st_mode,
+        ):
+            raise PublicationStagingChanged("The verified stage changed before publication")
 
     def discard(self) -> None:
         with suppress(FileNotFoundError):
@@ -485,7 +513,15 @@ def atomic_write_text(
     )
 
 
-def atomic_write_json(path: Path, value: Any, *, mode: int = 0o600) -> None:
+def atomic_write_json(
+    path: Path,
+    value: Any,
+    *,
+    mode: int = 0o600,
+    replace_existing: bool = True,
+    before_publish: Callable[[], None] | None = None,
+    publication: PublicationDirectory | None = None,
+) -> None:
     payload = json.dumps(
         value,
         allow_nan=False,
@@ -493,4 +529,11 @@ def atomic_write_json(path: Path, value: Any, *, mode: int = 0o600) -> None:
         indent=2,
         sort_keys=True,
     )
-    atomic_write_text(path, f"{payload}\n", mode=mode)
+    atomic_write_text(
+        path,
+        f"{payload}\n",
+        mode=mode,
+        replace_existing=replace_existing,
+        before_publish=before_publish,
+        publication=publication,
+    )
