@@ -17,6 +17,9 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from mcp import Client
 
+from flameox import runtime as runtime_module
+from flameox import source_files
+from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
 from flameox.mcp.server import FlameoxServer
 from flameox.runtime import AnalysisRuntime
@@ -197,6 +200,79 @@ def test_directory_handoff_preserves_empty_bundles_and_exact_members(
                     assert result["blocks"][1]["rows"] == [
                         {"line": 1, "text": text_by_digest[digest], "input_sha256": digest}
                     ]
+        finally:
+            runtime.close()
+
+
+@pytest.mark.parametrize("handoff", ["cold-replay", "warm-replay", "rescue"])
+@settings(max_examples=3, deadline=None)
+@given(
+    payload=st.binary(min_size=1, max_size=64),
+    failure_errno=st.sampled_from([errno.EIO, errno.EACCES]),
+)
+def test_scratch_directory_io_failure_leaves_preserved_evidence_replayable(
+    handoff: str, payload: bytes, failure_errno: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        native = root / "native"
+        native.mkdir()
+        (native / "member").write_bytes(payload)
+        store = root / "store"
+        rescue = root / "rescue"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            first = runtime.analyze("preview_artifact", [PathSource(path=str(native))], {})
+            analysis_id = first["analysis_id"]
+            evidence_id = runtime.preserve_evidence(analysis_id)["evidence_id"]
+            saved = [EvidenceSource(kind="evidence", evidence_id=evidence_id)]
+            shutil.rmtree(native)
+            expected_rows = first["blocks"][1]["rows"]
+            if handoff == "warm-replay":
+                assert runtime.analyze("preview_artifact", saved, {})["blocks"][1]["rows"] == (
+                    expected_rows
+                )
+
+            filesystem = runtime.scratch / "evidence-sources"
+            enumerate_directory = source_files.directory_files
+            injected = False
+
+            def unavailable(_path: Path) -> Any:
+                nonlocal injected
+                injected = True
+                raise OSError(failure_errno, "test scratch directory read failed")
+
+            def enumerate_members(path: Path, *, max_files: int | None = None) -> list[Path]:
+                if not path.is_relative_to(filesystem):
+                    return enumerate_directory(path, max_files=max_files)
+                with pytest.MonkeyPatch.context() as filesystem_fault:
+                    filesystem_fault.setattr(os, "scandir", unavailable)
+                    return enumerate_directory(path, max_files=max_files)
+
+            with pytest.MonkeyPatch.context() as fault:
+                fault.setattr(source_files, "directory_files", enumerate_members)
+                with pytest.raises(RuntimeFailure) as failure:
+                    if handoff == "rescue":
+                        runtime.rescue_evidence(analysis_id, str(rescue))
+                    else:
+                        runtime.analyze("preview_artifact", saved, {})
+                assert injected
+                assert failure.value.code == "IO_FAILURE"
+                assert runtime.read_evidence(evidence_id)["evidence_id"] == evidence_id
+
+            assert not rescue.exists()
+            assert not list(filesystem.glob("*.partial-*"))
+            if handoff == "rescue":
+                receipt = runtime.rescue_evidence(analysis_id, str(rescue))
+                assert receipt["evidence_id"] == evidence_id
+                restarted = AnalysisRuntime(evidence_directory=rescue)
+                try:
+                    replay = restarted.analyze("preview_artifact", saved, {})
+                finally:
+                    restarted.close()
+            else:
+                replay = runtime.analyze("preview_artifact", saved, {})
+            assert replay["blocks"][1]["rows"] == expected_rows
         finally:
             runtime.close()
 
@@ -408,6 +484,9 @@ def test_mutating_page_handoffs_cannot_change_replay_or_preserved_provenance(
             request = manifest["body"]["analysis_request"]
             assert request["limits"]["max_rows"] == page_size
             assert request["arguments"]["offset"] == offset
+            evidence_id = preserved["evidence_id"]
+            bundle = root / "store" / "evidence" / "sha256" / evidence_id[:2] / evidence_id
+            (bundle / "data" / "analysis.json").unlink()
             again = runtime.next_analysis_request(first)
             assert again is not None
             assert again["limits"]["max_rows"] == page_size
@@ -764,6 +843,82 @@ def test_path_and_evidence_selectors_keep_independent_handoffs(
             assert handoff and handoff["sources"][0]["kind"] == kind
     finally:
         runtime.close()
+
+
+@pytest.mark.parametrize("evict_analysis", [False, True])
+@settings(max_examples=3, deadline=None)
+@given(values=st.lists(st.integers(-20, 20), min_size=2, max_size=6))
+def test_rescue_retries_directory_sync_from_the_published_evidence(
+    evict_analysis: bool, values: list[int]
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        native = root / "native.json"
+        native.write_text(json.dumps([{"value": value} for value in values]))
+        destination = root / "rescue"
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            first = runtime.analyze(
+                "preview_artifact",
+                [PathSource(path=str(native))],
+                {},
+                limits=RequestLimits(max_rows=1),
+            )
+            handle = first["analysis_id"]
+            parent_syncs = 0
+
+            def sync_parent(path: Path, *, missing_ok: bool = True) -> None:
+                nonlocal parent_syncs
+                assert path == root
+                assert destination.is_dir()
+                parent_syncs += 1
+                if parent_syncs <= 2:
+                    raise OSError(errno.EIO, "test rescue directory sync failed")
+                fsync_directory(path, missing_ok=missing_ok)
+
+            with pytest.MonkeyPatch.context() as fault:
+                fault.setattr(runtime_module, "fsync_directory", sync_parent)
+                with pytest.raises(RuntimeFailure) as first_failure:
+                    runtime.rescue_evidence_page(handle, str(destination))
+                assert first_failure.value.code == "REPOSITORY_IO_FAILURE"
+                assert destination.is_dir()
+                native.unlink()
+                if evict_analysis:
+                    unrelated = root / "unrelated.txt"
+                    for index in range(runtime_module.MAX_SESSION_ANALYSES):
+                        unrelated.write_text(str(index))
+                        runtime.analyze("preview_artifact", [PathSource(path=str(unrelated))], {})
+                    with pytest.raises(RuntimeFailure) as expired:
+                        runtime.preserve_evidence(handle)
+                    assert expired.value.code == "EXPIRED_SESSION_ANALYSIS"
+
+                with pytest.raises(RuntimeFailure) as second_failure:
+                    runtime.rescue_evidence_page(handle, str(destination))
+                assert second_failure.value.code == "REPOSITORY_IO_FAILURE"
+
+                receipt, handoff = runtime.rescue_evidence_page(handle, str(destination))
+                assert handoff is not None
+                assert runtime.rescue_evidence_page(handle, str(destination)) == (receipt, handoff)
+                assert parent_syncs == 3
+        finally:
+            runtime.close()
+
+        reopened = AnalysisRuntime(evidence_directory=destination)
+        try:
+            assert (
+                reopened.read_evidence(receipt["evidence_id"])["evidence_id"]
+                == (receipt["evidence_id"])
+            )
+            replay = reopened.analyze(
+                handoff["operation"],
+                [EvidenceSource.model_validate(source) for source in handoff["sources"]],
+                handoff["options"],
+                limits=RequestLimits.model_validate(handoff["limits"]),
+                continuation=handoff["continuation"],
+            )
+            assert replay["blocks"][1]["rows"][0]["value"] == values[1]
+        finally:
+            reopened.close()
 
 
 def test_rescue_retry_requires_the_original_publication_episode(tmp_path: Path) -> None:

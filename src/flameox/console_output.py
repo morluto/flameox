@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Callable
-from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import IO, Literal
 
 import anyio
+
+from flameox.request_work import run_joined_thread
 
 _SINK_PREVIEW_BYTES = 64 * 1024
 type StreamName = Literal["stdout", "stderr"]
@@ -136,23 +137,51 @@ class AsyncOutputSink:
         self.stdout_path = directory / "stdout"
         self.stderr_path = directory / "stderr"
         self._streams: dict[str, IO[bytes]] = {}
-        created: list[tuple[Path, os.stat_result]] = []
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        destinations = (("stdout", self.stdout_path), ("stderr", self.stderr_path))
+        published: dict[Path, os.stat_result] = {}
+        flags = (
+            os.O_WRONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
         try:
-            for name, path in (("stdout", self.stdout_path), ("stderr", self.stderr_path)):
-                descriptor = os.open(path, flags, 0o600)
-                try:
-                    created.append((path, os.fstat(descriptor)))
-                    self._streams[name] = os.fdopen(descriptor, "wb", buffering=0)
-                except BaseException:
-                    with suppress(OSError):
+            with TemporaryDirectory(prefix=".console-", dir=directory) as temporary:
+                stage = Path(temporary)
+                identities: dict[Path, os.stat_result] = {}
+                for name, path in destinations:
+                    descriptor = os.open(stage / name, flags | os.O_CREAT | os.O_EXCL, 0o600)
+                    try:
+                        identities[path] = os.fstat(descriptor)
+                    finally:
                         os.close(descriptor)
-                    raise
+
+                for name, path in destinations:
+                    if os.name == "nt":
+                        (stage / name).rename(path)
+                    else:
+                        os.link(stage / name, path)
+                    published[path] = identities[path]
+
+                for name, path in destinations:
+                    descriptor = os.open(path, flags)
+                    try:
+                        if not os.path.samestat(os.fstat(descriptor), published[path]):
+                            raise OSError(f"Console stream {name} changed during acquisition")
+                        self._streams[name] = os.fdopen(descriptor, "wb", buffering=0)
+                    except BaseException:
+                        with suppress(OSError):
+                            os.close(descriptor)
+                        raise
+            if any(
+                not os.path.samestat(path.lstat(), identity) for path, identity in published.items()
+            ):
+                raise OSError("A console stream changed during acquisition")
         except BaseException:
             for stream in self._streams.values():
                 with suppress(OSError):
                     stream.close()
-            for path, identity in reversed(created):
+            for path, identity in reversed(published.items()):
                 with suppress(OSError):
                     if os.path.samestat(path.lstat(), identity):
                         path.unlink()
@@ -171,25 +200,9 @@ class AsyncOutputSink:
             self._bytes[stream] += written
             remaining = remaining[written:]
 
-    @staticmethod
-    async def _run_owned_io[T](operation: Callable[[], T]) -> T:
-        # A raw asyncio cancellation must join the thread, not merely abandon
-        # its future. The child task's AnyIO thread wait is joined by the group.
-        result: Future[T] = Future()
-
-        async def execute() -> None:
-            try:
-                result.set_result(await anyio.to_thread.run_sync(operation))
-            except BaseException as error:
-                result.set_exception(error)
-
-        async with anyio.create_task_group() as group:
-            group.start_soon(execute)
-        return result.result()
-
     async def write_async(self, stream: StreamName, content: bytes) -> None:
         try:
-            await self._run_owned_io(lambda: self.write(stream, content))
+            await run_joined_thread(lambda: self.write(stream, content))
         except OSError as exc:
             self._io_error = True
             raise OutputSinkFailure from exc
@@ -223,7 +236,7 @@ class AsyncOutputSink:
 
     async def close(self) -> OutputSink:
         with anyio.CancelScope(shield=True):
-            result = await self._run_owned_io(self._close)
+            result = await run_joined_thread(self._close)
         return result
 
 
