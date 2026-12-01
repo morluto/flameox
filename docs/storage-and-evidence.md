@@ -116,11 +116,18 @@ that were outside the requested analysis.
 
 Published capture executions carry terminal verdicts. A recorded exit includes elapsed wall
 time. Workload and oracle limit receipts distinguish an observed value, including zero, from an
-unavailable measurement. Capture and oracle verdicts must agree
+unavailable measurement. Retained workload and oracle console files require their
+matching full-output receipts, and those receipts must account for both stream files.
+Canonical console roles must identify a recorded execution.
+Capture and oracle verdicts must agree
 with their process outcomes, required artifacts and retained failure reasons. Experiment receipts
 are recorded in ascending block order, preserving the observed case order within each block. Each workload argv
 must match the case override or the target default. An oracle receipt must identify the declared
 oracle command, and every successful execution with a declared oracle must have its receipt.
+An expected native output is missing when its lookup reports absence. Other lookup errors
+reject the native output bundle and preserve the available console evidence.
+Each execution records at most one missing or rejected native output. The two outcomes are
+mutually exclusive even when the execution also recorded a process failure.
 
 Format 4 requires one reference to `data/analysis.json` with media type
 `application/vnd.flameox.evidence+json;version=4`. Declared data paths are unique, and each
@@ -179,6 +186,9 @@ page; an empty page therefore means that the valid remaining inventory contains 
 `inspect_evidence` validates the canonical manifest for an exact evidence ID and returns its
 redacted projection inline. `flameox evidence show` remains the explicit local administrative view
 of the full canonical manifest. Missing or corrupt evidence returns a structured tool failure.
+A filesystem outage while reading saved metadata or payloads reports
+`REPOSITORY_IO_FAILURE`. Missing required components and invalid saved contents report
+repository corruption.
 Native payload bytes remain local; their digest and source selector are visible in the projection.
 Evidence references contain IDs rather than resource URIs.
 
@@ -191,7 +201,8 @@ declares its file/directory kind, exact artifact indices, relative member paths,
 with an ordered mapping for
 the original analysis inputs. Empty directories retain their metadata without inventing a native
 payload, and re-preserving a selected member retains its file identity. Readers validate membership,
-digests, sizes, and analysis mappings. Layouts and relative paths are required; readers never infer
+digests, sizes, and analysis mappings. Each analysis input has its own logical source position,
+even for repeated inputs with identical bytes. Layouts and relative paths are required; readers never infer
 membership from role strings. Omitting the selector chooses the sole recorded analysis input.
 Records with zero or several analysis inputs require an explicit selector from `inspect_evidence`.
 
@@ -204,11 +215,12 @@ a drive, root, backslash, or parent traversal. Analysis rejects a native directo
 A bundle cannot contain both a file `a` and another file `a/b`. Readers reject impossible
 layouts as repository corruption before materialization.
 
-Analysis first selects manifest metadata and admits the aggregate input and scratch budgets.
-Only then does it verify the selected payloads and materialize directory members. Unselected
-payloads and derived analysis data are not read by source selection; full evidence/inspection reads
-still verify the complete bundle. Materialization uses bounded copies into session-owned staging
-and never writes more native bytes than admitted.
+CLI replay and preserved continuations select the recorded inputs from manifest metadata.
+Analysis admits the aggregate input and scratch budgets before verifying the selected payloads
+and materializing directory members. Full evidence inspection verifies the complete bundle,
+including other payloads and derived analysis data. Materialization uses bounded copies into session-owned staging
+and never writes more native bytes than admitted. A failure to verify the scratch copy reports
+`IO_FAILURE`. Authoritative manifest and payload checks determine repository integrity.
 
 Corruption remains fail-closed. Runtime errors include the selected configuration source, a
 path-free store identifier, and recovery instructions. `flameox evidence location` prints the
@@ -220,7 +232,9 @@ validated, atomic evidence publication without changing the active configured re
 session can also rescue an already-preserved bundle whose store metadata becomes unusable: its
 recorded evidence ID pins the independently verified manifest, derived data, and native artifacts.
 An existing rescue destination is verified against the session’s recorded evidence ID, even if
-the original store is offline. Publishing a new destination releases directory copies acquired
+the original store is offline. The session records the identity and continuation after renaming
+the rescue directory. If the parent-directory sync fails, retry verifies that publication and
+retries the sync using the recorded identity, even after the analysis expires. Publishing a new destination releases directory copies acquired
 for the rescue on success and failure. Live analyses keep their scratch inputs. Switching
 stores does not recover evidence that was not preserved or rescued. Do not delete existing data or
 synthesize replacement metadata.
