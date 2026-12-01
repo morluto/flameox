@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import os
+import shutil
 import sys
 import threading
 from collections.abc import Callable
@@ -23,59 +26,142 @@ from flameox.runtime_contracts import CaptureTarget, PathSource, RuntimeFailure
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("cleanup_fails", [False, True])
-async def test_closing_runtime_cannot_start_new_requests(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup_fails: bool
-) -> None:
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    artifact = tmp_path / "sample.txt"
-    artifact.write_text("one\ntwo\n")
-    source = PathSource(path=str(artifact))
-    analysis = runtime.analyze("preview_artifact", [source], {})
-    destination = str(tmp_path / "rescue")
-    rescued = runtime.rescue_evidence(analysis["analysis_id"], destination)
-    if cleanup_fails:
+@settings(max_examples=5, deadline=None)
+@given(retry_outages=st.none() | st.integers(0, 3))
+@example(retry_outages=None)
+@example(retry_outages=1)
+async def test_closing_runtime_cannot_start_new_requests(retry_outages: int | None) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        artifact = root / "sample.txt"
+        artifact.write_text("one\ntwo\n")
+        source = PathSource(path=str(artifact))
+        analysis = runtime.analyze("preview_artifact", [source], {})
+        destination = str(root / "rescue")
+        rescued = runtime.rescue_evidence(analysis["analysis_id"], destination)
+        remove = shutil.rmtree
+        stat = os.stat
 
-        def interrupt(_: TemporaryDirectory[str]) -> None:
-            raise OSError("interrupted cleanup")
+        def interrupt_removal(path: Any, *args: Any, **kwargs: Any) -> None:
+            if isinstance(path, (str, Path)) and Path(path) == runtime.scratch:
+                raise OSError(errno.EIO, "interrupted cleanup")
+            remove(path, *args, **kwargs)
 
-        with monkeypatch.context() as patch:
-            patch.setattr(TemporaryDirectory, "cleanup", interrupt)
-            with pytest.raises(OSError, match="interrupted cleanup"):
+        def unavailable(path: Any, /, *args: Any, **kwargs: Any) -> os.stat_result:
+            if isinstance(path, (str, Path)) and Path(path) == runtime.scratch:
+                raise OSError(errno.EIO, "scratch lookup is unavailable")
+            return stat(path, *args, **kwargs)
+
+        try:
+            if retry_outages is None:
                 runtime.close()
-    else:
-        runtime.close()
-    marker = tmp_path / "called"
-    with pytest.raises(RuntimeFailure) as callback:
-        await runtime.run_in_request(marker.touch)
-    assert callback.value.code == "SESSION_CLOSED"
-    with pytest.raises(RuntimeFailure) as preparation:
-        await runtime.dependencies.prepare(["xctrace"])
-    assert preparation.value.code == "SESSION_CLOSED"
-    with pytest.raises(RuntimeFailure) as capture:
-        await runtime.capture_and_analyze(
-            CaptureTarget(
-                argv=[sys.executable, "-c", "from pathlib import Path; Path('called').touch()"],
-                cwd=str(tmp_path),
-                provider_id="direct",
-            ),
-            "preview_artifact",
-        )
-    assert capture.value.code == "SESSION_CLOSED"
-    assert not marker.exists()
-    operations: tuple[Callable[[], object], ...] = (
-        lambda: runtime.analyze("preview_artifact", [source], {}),
-        lambda: runtime.rescue_evidence(analysis["analysis_id"], destination),
-        lambda: runtime.next_analysis_request(analysis),
-        lambda: runtime.read_evidence(rescued["evidence_id"]),
-        runtime.query_evidence,
-    )
-    for operation in operations:
-        with pytest.raises(RuntimeFailure) as failure:
-            operation()
-        assert failure.value.code == "SESSION_CLOSED"
-    runtime.close()
-    assert not runtime.scratch.exists()
+            else:
+                with pytest.MonkeyPatch.context() as patch:
+                    patch.setattr(shutil, "rmtree", interrupt_removal)
+                    with pytest.raises(OSError, match="interrupted cleanup"):
+                        runtime.close()
+                assert runtime.scratch.is_dir()
+                with pytest.MonkeyPatch.context() as patch:
+                    patch.setattr(os, "stat", unavailable)
+                    for _ in range(retry_outages):
+                        with pytest.raises(OSError):
+                            runtime.close()
+                assert runtime.scratch.is_dir()
+
+            marker = root / "called"
+            with pytest.raises(RuntimeFailure) as callback:
+                await runtime.run_in_request(marker.touch)
+            assert callback.value.code == "SESSION_CLOSED"
+            with pytest.raises(RuntimeFailure) as preparation:
+                await runtime.dependencies.prepare(["xctrace"])
+            assert preparation.value.code == "SESSION_CLOSED"
+            with pytest.raises(RuntimeFailure) as capture:
+                await runtime.capture_and_analyze(
+                    CaptureTarget(
+                        argv=[
+                            sys.executable,
+                            "-c",
+                            "from pathlib import Path; Path('called').touch()",
+                        ],
+                        cwd=str(root),
+                        provider_id="direct",
+                    ),
+                    "preview_artifact",
+                )
+            assert capture.value.code == "SESSION_CLOSED"
+            assert not marker.exists()
+            operations: tuple[Callable[[], object], ...] = (
+                lambda: runtime.analyze("preview_artifact", [source], {}),
+                lambda: runtime.rescue_evidence(analysis["analysis_id"], destination),
+                lambda: runtime.next_analysis_request(analysis),
+                lambda: runtime.read_evidence(rescued["evidence_id"]),
+                runtime.query_evidence,
+            )
+            for operation in operations:
+                with pytest.raises(RuntimeFailure) as failure:
+                    operation()
+                assert failure.value.code == "SESSION_CLOSED"
+            runtime.close()
+            runtime.close()
+            assert not runtime.scratch.exists()
+        finally:
+            remove(runtime.scratch, ignore_errors=True)
+
+
+@settings(max_examples=6, deadline=None)
+@given(
+    failure=st.sampled_from([errno.EACCES, errno.EPERM, errno.EIO]),
+    outages=st.integers(1, 3),
+)
+@example(failure=errno.EACCES, outages=1)
+def test_unreadable_final_scratch_lookup_keeps_the_session_closing(
+    failure: int, outages: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        artifact = root / "sample.txt"
+        artifact.write_text("one\n")
+        source = PathSource(path=str(artifact))
+        analysis = runtime.analyze("preview_artifact", [source], {})
+        lstat = os.lstat
+        remaining = outages
+
+        def unreadable(path: Any, /, *args: Any, **kwargs: Any) -> os.stat_result:
+            nonlocal remaining
+            # Fail only the post-removal probe, after cleanup has already deleted scratch.
+            if (
+                remaining
+                and isinstance(path, (str, Path))
+                and Path(path) == runtime.scratch
+                and not os.path.exists(path)
+            ):
+                remaining -= 1
+                raise OSError(failure, "scratch lookup is unreadable")
+            return lstat(path, *args, **kwargs)
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(os, "lstat", unreadable)
+                for _ in range(outages):
+                    with pytest.raises(OSError, match="scratch lookup is unreadable"):
+                        runtime.close()
+                    with pytest.raises(RuntimeFailure) as refused:
+                        runtime.analyze("preview_artifact", [source], {})
+                    assert refused.value.code == "SESSION_CLOSED"
+                    with pytest.raises(RuntimeFailure) as resumed:
+                        runtime.next_analysis_request(analysis)
+                    assert resumed.value.code == "SESSION_CLOSED"
+                assert remaining == 0
+                runtime.close()
+            runtime.close()
+            assert not runtime.scratch.exists()
+            with pytest.raises(RuntimeFailure) as closed:
+                runtime.query_evidence()
+            assert closed.value.code == "SESSION_CLOSED"
+        finally:
+            shutil.rmtree(runtime.scratch, ignore_errors=True)
 
 
 @pytest.mark.anyio

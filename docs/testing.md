@@ -78,6 +78,11 @@ page start. Generated repository tests exercise publication, restart, and cursor
 against real manifests. The arithmetic model assumes the inventory and predicate stay fixed
 during a scan.
 
+The [session close model](../tests/proofs/session_close.smt2) checks the transition
+from closing to closed using a definitive scratch lookup. Generated shutdown tests
+interrupt native directory removal, block subsequent path lookups, and verify that
+work stays refused until a later cleanup removes scratch.
+
 The [collector publication model](../tests/proofs/collector_publication.smt2) checks
 that an in-flight verification owns session scratch and a cancelled preparation
 cannot commit a binding. The generated request test pauses the real executable
