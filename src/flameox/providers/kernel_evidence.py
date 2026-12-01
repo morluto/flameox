@@ -106,7 +106,7 @@ class KernelEvidenceProvider:
             )
         except ProviderFailure:
             raise
-        except (OSError, ValueError, RecursionError) as error:
+        except (ValueError, RecursionError) as error:
             raise ProviderFailure(
                 "DECODE_FAILURE", "Kernel validation document is invalid"
             ) from error
@@ -440,46 +440,41 @@ class KernelEvidenceProvider:
         cache_hit_count = 0
         event_count = 0
         limitations: list[str] = []
-        try:
-            with source.open_verified() as stream:
-                while raw := stream.readline(_MAX_LINE_BYTES + 1):
-                    if len(raw) > _MAX_LINE_BYTES:
-                        raise ProviderFailure(
-                            "LIMIT_EXCEEDED", "Triton event line exceeds the byte limit"
-                        )
-                    if not raw.strip():
+        with source.open_verified() as stream:
+            while raw := stream.readline(_MAX_LINE_BYTES + 1):
+                if len(raw) > _MAX_LINE_BYTES:
+                    raise ProviderFailure(
+                        "LIMIT_EXCEEDED", "Triton event line exceeds the byte limit"
+                    )
+                if not raw.strip():
+                    continue
+                if event_count >= _MAX_TRITON_EVENTS:
+                    raise ProviderFailure("LIMIT_EXCEEDED", "Triton event count exceeds the limit")
+                event_count += 1
+                try:
+                    event = _object(
+                        json.loads(raw, object_pairs_hook=unique_json_object),
+                        "Triton autotune event",
+                    )
+                    unavailable = event.get("listener_unavailable")
+                    if unavailable is not None:
+                        reason = _text(unavailable, "listener limitation")
+                        if (
+                            len(limitations) < _MAX_TRITON_REASON_EXAMPLES
+                            and reason not in limitations
+                        ):
+                            limitations.append(reason)
+                        unavailable_count += 1
                         continue
-                    if event_count >= _MAX_TRITON_EVENTS:
-                        raise ProviderFailure(
-                            "LIMIT_EXCEEDED", "Triton event count exceeds the limit"
-                        )
-                    event_count += 1
-                    try:
-                        event = _object(
-                            json.loads(raw, object_pairs_hook=unique_json_object),
-                            "Triton autotune event",
-                        )
-                        unavailable = event.get("listener_unavailable")
-                        if unavailable is not None:
-                            reason = _text(unavailable, "listener limitation")
-                            if (
-                                len(limitations) < _MAX_TRITON_REASON_EXAMPLES
-                                and reason not in limitations
-                            ):
-                                limitations.append(reason)
-                            unavailable_count += 1
-                            continue
-                        row, complete = _triton_row(event)
-                    except (ValueError, RecursionError, ProviderFailure):
-                        skipped += 1
-                        continue
-                    observed += 1
-                    incomplete_count += int(not complete)
-                    cache_hit_count += int(row["cache_hit"])
-                    if len(rows) < max_rows:
-                        rows.append(row)
-        except OSError as error:
-            raise ProviderFailure("DECODE_FAILURE", "Triton event stream is unreadable") from error
+                    row, complete = _triton_row(event)
+                except (ValueError, RecursionError, ProviderFailure):
+                    skipped += 1
+                    continue
+                observed += 1
+                incomplete_count += int(not complete)
+                cache_hit_count += int(row["cache_hit"])
+                if len(rows) < max_rows:
+                    rows.append(row)
         if incomplete_count:
             limitations.append(
                 f"{incomplete_count} selection(s) have incomplete candidate or timing evidence."
@@ -610,7 +605,7 @@ def _read_triton_cache(payload: bytes, size_bytes: int) -> _TritonCache:
             json.loads(payload, object_pairs_hook=unique_json_object),
             "Triton cache",
         )
-    except (OSError, ValueError, RecursionError) as error:
+    except (ValueError, RecursionError) as error:
         raise ProviderFailure("DECODE_FAILURE", "Triton cache is unreadable") from error
     key = document.get("key")
     entries = document.get("configs_timings")

@@ -46,3 +46,28 @@
 (assert (or (distinct next-remaining remaining) (distinct next-consumed consumed)))
 (check-sat)
 (pop)
+
+; The I/O failure transition is independent of the byte budget. A reader can
+; retry a different request, but it cannot reopen the current failed stream.
+(declare-const unreadable Bool)
+(declare-const io-failure Bool)
+(declare-const descriptor-succeeded Bool)
+(define-fun unreadable-after () Bool (or unreadable io-failure))
+(define-fun yields-data () Bool
+  (and (not unreadable-after) descriptor-succeeded))
+
+(push)
+; Retrying a recovered descriptor was possible with no terminal I/O state.
+(assert (and unreadable (not io-failure) descriptor-succeeded))
+(check-sat)
+(pop)
+
+(push)
+(assert (and (or unreadable io-failure) yields-data))
+(check-sat)
+(pop)
+
+(push)
+(assert (and unreadable (not unreadable-after)))
+(check-sat)
+(pop)

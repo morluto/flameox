@@ -225,7 +225,7 @@ def _read_speedscope(source: NativeSource) -> tuple[list[dict[str, Any]], list[A
             parse_float=Decimal,
             object_pairs_hook=unique_json_object,
         )
-    except (InvalidOperation, OSError, ValueError, RecursionError) as error:
+    except (InvalidOperation, ValueError, RecursionError) as error:
         raise ProviderFailure("DECODE_FAILURE", "py-spy Speedscope profile is invalid") from error
     root = _object(document, "Speedscope profile")
     shared = _object(root.get("shared"), "Speedscope shared data")

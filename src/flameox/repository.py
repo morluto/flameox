@@ -872,6 +872,9 @@ class EvidenceRepository:
             try:
                 try:
                     copy_verified_file(artifact, stage / "payload")
+                except NativeSourceIOError:
+                    # Keep the source-read identity so a completed capture stays retryable.
+                    raise
                 except RuntimeFailure as error:
                     raise RepositoryError(error.code, error.message) from error
                 with (stage / "payload").open("rb") as stream:

@@ -165,6 +165,8 @@ def _copy_admitted_input(opened: AbstractContextManager[BinaryIO], target: Path)
         with opened as reader, target.open("xb") as writer:
             shutil.copyfileobj(reader, writer, length=1024 * 1024)
     except DomainError as error:
+        if error.code is ErrorCode.IO_FAILURE:
+            raise NativeSourceIOError(error.message) from error
         if error.code is not ErrorCode.MISSING_OR_CHANGED_INPUT:
             raise
         raise RuntimeFailure("MISSING_OR_CHANGED_INPUT", "Input changed during copying") from error

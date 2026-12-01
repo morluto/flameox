@@ -2583,6 +2583,10 @@ class AnalysisRuntime:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 try:
                     copy_verified_file(artifact, target)
+                except NativeSourceIOError as error:
+                    raise self._repository_failure(
+                        RepositoryError("REPOSITORY_IO_FAILURE", error.message)
+                    ) from error
                 except RuntimeFailure as error:
                     raise self._repository_failure(
                         RepositoryError("REPOSITORY_CORRUPTION", error.message)
@@ -2831,9 +2835,7 @@ class AnalysisRuntime:
                 maximum_output_bytes=limits.max_output_bytes,
             )
         except OSError as error:
-            raise RuntimeFailure(
-                "DECODE_FAILURE", "Native evidence could not be read after admission"
-            ) from error
+            raise NativeSourceIOError("Could not read the admitted native evidence.") from error
         except DomainError as error:
             code = (
                 "UNAVAILABLE_CAPABILITY"

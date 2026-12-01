@@ -382,7 +382,7 @@ class InferenceExportProvider:
                 raise ValueError("SGLang metrics must be finite non-negative numbers")
             if "num_prompts" in selected and selected["completed"] > selected["num_prompts"]:
                 raise ValueError("SGLang completed count exceeds num_prompts")
-        except (OSError, ValueError, RecursionError) as error:
+        except (ValueError, RecursionError) as error:
             raise ProviderFailure("DECODE_FAILURE", "Invalid aggregate SGLang export") from error
         rows = [self._sglang_row(name, selected[name]) for name in sorted(selected)]
         observed = _observed_scalars(
@@ -507,7 +507,7 @@ class InferenceExportProvider:
                     )
                     if len(rows) < max_rows:
                         rows.append(row)
-        except (OSError, ValueError, RecursionError) as error:
+        except (ValueError, RecursionError) as error:
             raise ProviderFailure("DECODE_FAILURE", "Invalid Mooncake request trace") from error
         if observed == 0:
             raise ProviderFailure("DECODE_FAILURE", "Mooncake request trace is empty")
