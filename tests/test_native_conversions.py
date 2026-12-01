@@ -212,7 +212,7 @@ else:
 
 @pytest.mark.process
 @pytest.mark.skipif(os.name != "posix", reason="Uses a local converter executable")
-@pytest.mark.parametrize("stage", ["allocate", "attach"])
+@pytest.mark.parametrize("stage", ["allocate", "attach", "write", "flush"])
 @settings(max_examples=4, deadline=None)
 @given(samples=st.integers(1, 12))
 def test_perf_cache_publication_failure_releases_files_and_descriptors(
@@ -247,9 +247,32 @@ def test_perf_cache_publication_failure_releases_files_and_descriptors(
             descriptor, filename = mkstemp(suffix, prefix, dir, text)
             return descriptor, filename
 
+        class FaultyStream:
+            """Fail the perf output write itself, or the buffered flush when the stream closes."""
+
+            def __init__(self, stream: Any) -> None:
+                self.stream = stream
+
+            def __enter__(self) -> FaultyStream:
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                try:
+                    if stage == "flush" and exc[0] is None:
+                        raise OSError(errno.ENOSPC, "test perf output flush failed")
+                finally:
+                    self.stream.close()
+
+            def write(self, data: bytes) -> int:
+                if stage == "write":
+                    raise OSError(errno.EIO, "test perf output write failed")
+                return int(self.stream.write(data))
+
         def open_file(fd: int, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
             if fd == descriptor and mode == "wb":
-                raise OSError(errno.EIO, "test perf output stream attachment failed")
+                if stage == "attach":
+                    raise OSError(errno.EIO, "test perf output stream attachment failed")
+                return FaultyStream(fdopen(fd, mode, *args, **kwargs))
             return fdopen(fd, mode, *args, **kwargs)
 
         try:
@@ -258,7 +281,7 @@ def test_perf_cache_publication_failure_releases_files_and_descriptors(
                 patch.setattr(os, "fdopen", open_file)
                 with pytest.raises(RuntimeFailure) as rejected:
                     runtime.analyze("rank_cpu_hotspots", sources, {})
-                if stage == "attach":
+                if stage != "allocate":
                     assert descriptor is not None
                     with pytest.raises(OSError) as closed:
                         os.fstat(descriptor)
