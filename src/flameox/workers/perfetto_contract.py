@@ -1,18 +1,38 @@
 from __future__ import annotations
 
+import os
 from typing import Annotated, Literal, Self
 
 from pydantic import Field, TypeAdapter, model_validator
 
+from flameox.canonical import digest_model
+from flameox.executable_models import ResolvedExecutable
 from flameox.models import ContractModel
 from flameox.workers.input_file import WorkerInputFile
 from flameox.workers.protocol import WorkerDefinition, WorkerOperationId
 
 
+class PerfettoReader(ContractModel):
+    executable: ResolvedExecutable
+    search_path_hex: str | None = Field(pattern=r"^(?:[0-9a-f]{2})*$")
+
+    @property
+    def projection_identity(self) -> str:
+        return digest_model(
+            {
+                "executable_sha256": self.executable.identity.sha256,
+                "invocation_path": os.fsencode(self.executable.invocation_path).hex(),
+                "canonical_target": os.fsencode(self.executable.canonical_target).hex(),
+                "search_path": self.search_path_hex,
+            },
+            projection="flameox.perfetto.reader/v6",
+        )
+
+
 class PerfettoExtractRequest(ContractModel):
     operation: Literal["extract"]
     source: WorkerInputFile
-    binary_path: str = Field(min_length=1, max_length=4_096)
+    reader: PerfettoReader
     max_rows: Annotated[int, Field(gt=0, le=100_000_000)]
     projection: Literal["slices", "call_graph", "pytorch"] = "slices"
 
@@ -20,7 +40,7 @@ class PerfettoExtractRequest(ContractModel):
 class PerfettoWindowRequest(ContractModel):
     operation: Literal["window"]
     source: WorkerInputFile
-    binary_path: str = Field(min_length=1, max_length=4_096)
+    reader: PerfettoReader
     start_ns: int
     end_ns: int
     limit: Annotated[int, Field(gt=0, le=10_000)]
@@ -117,5 +137,5 @@ PERFETTO_WORKER: WorkerDefinition[PerfettoWorkerRequest, PerfettoWorkerResult] =
     request=TypeAdapter(PerfettoWorkerRequest),
     response=TypeAdapter(PerfettoWorkerResult),
     name="Perfetto",
-    implementation="flameox.workers.perfetto/v5",
+    implementation="flameox.workers.perfetto/v6",
 )
