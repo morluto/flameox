@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import stat
 import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
@@ -10,12 +11,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from flameox.filesystem import owned_binary_stream
+from flameox.filesystem import owned_binary_stream, owned_descriptor
 
 __all__ = [
     "PublicationBusy",
     "PublicationDirectory",
     "PublicationDirectoryChanged",
+    "PublicationStagingChanged",
     "atomic_write_bytes",
     "atomic_write_json",
     "atomic_write_text",
@@ -33,6 +35,10 @@ class PublicationBusy(OSError):
 
 class PublicationDirectoryChanged(OSError):
     """The destination path no longer names the locked directory."""
+
+
+class PublicationStagingChanged(OSError):
+    """The staged publication file disappeared or no longer holds the intended data."""
 
 
 @dataclass(frozen=True)
@@ -195,25 +201,93 @@ def atomic_write_bytes(
         raise ValueError("The publication directory must be the destination's parent")
     directory_fd = publication.descriptor if publication is not None else None
     descriptor, temporary_path = _open_staged_file(path, directory_fd)
+    stage = None
     try:
-        with owned_binary_stream(descriptor, "wb") as stream:
-            if directory_fd is None:
-                os.chmod(temporary_path, mode)
-            else:
-                os.fchmod(stream.fileno(), mode)
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
+        with owned_descriptor(descriptor):
+            stage = _PublicationStage(temporary_path, directory_fd, os.fstat(descriptor))
+            if os.name != "nt":
+                os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "wb", closefd=False) as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(descriptor)
         if publication is not None:
             publication.require_current()
         if before_publish is not None:
             before_publish()
+        stage.verify(payload, mode)
         if publication is not None:
             publication.require_current()
         _publish_staged_file(temporary_path, path, directory_fd, replace_existing=replace_existing)
     finally:
+        if stage is not None:
+            stage.discard()
+    if directory_fd is None:
+        fsync_directory(path.parent)
+    else:
+        os.fsync(directory_fd)
+
+
+@dataclass(frozen=True, slots=True)
+class _PublicationStage:
+    name: str
+    directory_fd: int | None
+    identity: os.stat_result
+
+    def _stat(self) -> os.stat_result:
+        return os.stat(self.name, dir_fd=self.directory_fd, follow_symlinks=False)
+
+    def _require_identity(self, metadata: os.stat_result) -> None:
+        if not stat.S_ISREG(metadata.st_mode) or not os.path.samestat(metadata, self.identity):
+            raise PublicationStagingChanged("The staged publication file was replaced")
+
+    def verify(self, payload: bytes, mode: int) -> None:
+        flags = (
+            (os.O_RDONLY if os.name == "nt" else os.O_RDWR)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        try:
+            self._require_identity(self._stat())
+            descriptor = os.open(self.name, flags, dir_fd=self.directory_fd)
+            with owned_binary_stream(descriptor, "rb") as stream:
+                opened = os.fstat(descriptor)
+                self._require_identity(opened)
+                if opened.st_size != len(payload):
+                    raise PublicationStagingChanged("The staged publication file changed size")
+                expected = memoryview(payload)
+                chunk_size = 1024 * 1024
+                for offset in range(0, len(expected), chunk_size):
+                    chunk = expected[offset : offset + chunk_size]
+                    if stream.read(len(chunk)) != chunk:
+                        raise PublicationStagingChanged("The staged publication bytes changed")
+                if stream.read(1):
+                    raise PublicationStagingChanged("The staged publication file grew")
+                current = os.fstat(descriptor)
+                if (current.st_mtime_ns, current.st_ctime_ns) != (
+                    opened.st_mtime_ns,
+                    opened.st_ctime_ns,
+                ):
+                    raise PublicationStagingChanged(
+                        "The staged publication changed during verification"
+                    )
+                if os.name != "nt" and stat.S_IMODE(opened.st_mode) != mode:
+                    os.fchmod(descriptor, mode)
+                    os.fsync(descriptor)
+            named = self._stat()
+            self._require_identity(named)
+            if (named.st_size, named.st_mtime_ns) != (opened.st_size, opened.st_mtime_ns):
+                raise PublicationStagingChanged("The staged publication changed before publication")
+            if os.name == "nt":
+                os.chmod(self.name, mode)
+        except FileNotFoundError as error:
+            raise PublicationStagingChanged("The staged publication file disappeared") from error
+
+    def discard(self) -> None:
         with suppress(FileNotFoundError):
-            os.unlink(temporary_path, dir_fd=directory_fd)
+            if os.path.samestat(self._stat(), self.identity):
+                os.unlink(self.name, dir_fd=self.directory_fd)
 
 
 def _open_staged_file(path: Path, directory_fd: int | None) -> tuple[int, str]:
@@ -240,11 +314,6 @@ def _publish_staged_file(
         os.rename(temporary_path, path)
     else:
         os.link(temporary_path, target, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-        os.unlink(temporary_path, dir_fd=directory_fd)
-    if directory_fd is None:
-        fsync_directory(path.parent)
-    else:
-        os.fsync(directory_fd)
 
 
 def atomic_write_text(
