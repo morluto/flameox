@@ -129,40 +129,48 @@ def test_cli_rejects_repeated_json_members_in_the_same_object(
         assert not marker.exists()
 
 
-@pytest.mark.parametrize(
-    "destination_options",
-    [
-        ["--preserve", "--rescue-to", "{root}/rescue"],
-        ["--rescue-to", "relative/rescue"],
-        ["--rescue-to", "~/rescue"],
-        ["--rescue-to", "~flameox-unknown-user/rescue"],
-    ],
-)
+@pytest.mark.parametrize("spelling", ["conflicting-options", "relative", "home", "named-home"])
+@settings(max_examples=8, deadline=None)
+@given(parts=st.lists(st.text(alphabet="abc012 ", min_size=1, max_size=7), min_size=1, max_size=4))
+@example(parts=["with space", "nested"])
 def test_capture_rejects_invalid_destinations_before_running_target(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, destination_options: list[str]
+    spelling: str, parts: list[str]
 ) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path))
-    marker = tmp_path / "executed"
-    result = CliRunner().invoke(
-        app,
-        [
-            "capture",
-            "--provider",
-            "direct",
-            "--cwd",
-            str(tmp_path),
-            *(option.format(root=tmp_path) for option in destination_options),
-            "--",
-            sys.executable,
-            "-c",
-            f"from pathlib import Path; Path({str(marker)!r}).touch()",
-        ],
-    )
-
-    assert result.exit_code == 1
-    assert json.loads(result.stderr)["code"] == "INVALID_INPUT"
-    assert not marker.exists()
-    assert not (tmp_path / "rescue").exists()
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as environment:
+        root = Path(directory).resolve()
+        store = root / "primary"
+        environment.setenv("FLAMEOX_DATA_DIR", str(store))
+        environment.setenv("HOME", str(root))
+        suffix = Path(*(f"part-{part}-x" for part in parts))
+        destination = root / suffix
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        marker = root / "executed"
+        options = {
+            "conflicting-options": ["--preserve", "--rescue-to", str(destination)],
+            "relative": ["--rescue-to", str(suffix)],
+            "home": ["--rescue-to", str(Path("~") / suffix)],
+            "named-home": ["--rescue-to", str(Path("~flameox-unknown-user") / suffix)],
+        }[spelling]
+        result = CliRunner().invoke(
+            app,
+            [
+                "capture",
+                "--provider",
+                "direct",
+                "--cwd",
+                str(root),
+                *options,
+                "--",
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(marker)!r}).touch()",
+            ],
+        )
+        assert result.exit_code == 1
+        assert json.loads(result.stderr)["code"] == "INVALID_INPUT"
+        assert not marker.exists()
+        assert not destination.exists()
+        assert not store.exists()
 
 
 @given(
