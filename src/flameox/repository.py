@@ -138,6 +138,11 @@ class _RepositoryState(Enum):
     READY = auto()
 
 
+class _BundlePlacement(Enum):
+    INSTALLED = auto()
+    CONCURRENT_BUNDLE = auto()
+
+
 class EvidenceRepository:
     """Content-addressed repository with no mutable catalog or control plane."""
 
@@ -211,6 +216,7 @@ class EvidenceRepository:
                     "REPOSITORY_CORRUPTION", "Repository paths must be directories."
                 )
         if self._inspect_state() is _RepositoryState.READY:
+            fsync_directory(self.root, missing_ok=False)
             return
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         for path in directories:
@@ -255,12 +261,13 @@ class EvidenceRepository:
                 fsync_directory(stage / "data", missing_ok=False)
                 self._write_file(stage / "manifest.json", canonical_bytes(manifest))
                 self._validate_evidence(stage, expected=manifest)
-                self._publish_directory(stage, destination)
-                if stage.exists():
+                placement = self._install_staged_bundle(stage, destination)
+                if placement is _BundlePlacement.CONCURRENT_BUNDLE:
                     self._validate_evidence(destination, expected=manifest)
             finally:
                 if stage.exists():
                     shutil.rmtree(stage)
+        fsync_directory(destination.parent, missing_ok=False)
         return {
             "evidence_id": evidence_id,
             "artifact_count": len(artifact_refs),
@@ -822,12 +829,13 @@ class EvidenceRepository:
                     os.fsync(stream.fileno())
                 self._write_file(stage / "artifact.json", canonical_bytes(metadata))
                 self._validate_artifact(stage, metadata)
-                self._publish_directory(stage, destination)
-                if stage.exists():
+                placement = self._install_staged_bundle(stage, destination)
+                if placement is _BundlePlacement.CONCURRENT_BUNDLE:
                     self._validate_artifact(destination, metadata)
             finally:
                 if stage.exists():
                     shutil.rmtree(stage)
+        fsync_directory(destination.parent, missing_ok=False)
         return {
             **metadata,
             "role": artifact.role,
@@ -835,8 +843,8 @@ class EvidenceRepository:
             "producer": artifact.producer,
         }
 
-    def _publish_directory(self, stage: Path, destination: Path) -> None:
-        """Rename a validated stage; a remaining stage means another publisher won."""
+    def _install_staged_bundle(self, stage: Path, destination: Path) -> _BundlePlacement:
+        """Place a validated stage or report that another publisher installed the bundle."""
         self._assert_no_symlink_path(destination.parent)
         destination.parent.mkdir(parents=True, exist_ok=True)
         self._assert_no_symlink_path(destination.parent)
@@ -846,7 +854,8 @@ class EvidenceRepository:
         except OSError as error:
             if error.errno not in {errno.EEXIST, errno.ENOTEMPTY}:
                 raise
-        fsync_directory(destination.parent, missing_ok=False)
+            return _BundlePlacement.CONCURRENT_BUNDLE
+        return _BundlePlacement.INSTALLED
 
     def _new_stage(self, kind: str) -> Path:
         root = self.root / ".staging" / self.session_id

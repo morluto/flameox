@@ -291,8 +291,10 @@ label can round floats and print powers of two as exponents. The `axis_types` di
 identically spelled values of different native types distinct. Axes named `device`, `device_model`,
 `type_config_index`, or `axis_types`, and names already beginning with `axis.`, gain an `axis.`
 prefix in the projection. A null or empty array declares a state without axes. For older inputs
-that omit `axis_values`, Flameox decodes the state label and retains it when a component is
-ambiguous. These label-only inputs lack native type information for matching typed series.
+that omit `axis_values`, Flameox decodes unambiguous label components. A reserved metadata
+name in the label keeps the original label in `state` and cannot supply structured metadata.
+Saved pages are tied to this projection. Label-only inputs lack native type information for
+matching typed series.
 
 Numeric aggregation requires compatible semantic units. Providers normalize convertible units to
 one declared output unit before pooling and reject incompatible dimensions; for example, seconds
