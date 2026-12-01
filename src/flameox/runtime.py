@@ -57,7 +57,7 @@ from flameox.execution import (
     SubprocessBroker,
 )
 from flameox.experiments import experiment_blocks
-from flameox.filesystem import open_binary, resolve_directory
+from flameox.filesystem import open_binary, owned_binary_stream, resolve_directory
 from flameox.pagination import analysis_continuation, analysis_position
 from flameox.paths import default_data_directory
 from flameox.process_models import ProcessResult, process_exit_code
@@ -3063,7 +3063,7 @@ class AnalysisRuntime:
         descriptor, name = tempfile.mkstemp(dir=conversion_root, prefix="perf-")
         output = Path(name)
         try:
-            with os.fdopen(descriptor, "wb") as saved:
+            with owned_binary_stream(descriptor, "wb") as saved:
                 saved.write(outcome.stdout)
             converted = NativeSource(
                 output,
