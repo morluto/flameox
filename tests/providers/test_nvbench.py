@@ -11,6 +11,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from flameox.pagination import analysis_continuation
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     EvidenceSource,
@@ -191,61 +192,148 @@ def test_nvbench_comparison_preserves_an_undefined_ratio_for_zero_baselines(tmp_
         runtime.close()
 
 
-@pytest.mark.parametrize(
-    "candidate_model,sm_version,compatible",
-    [("GPU", 900, True), ("other GPU", 900, False), ("GPU", 890, False)],
+@pytest.mark.parametrize("change", ["none", "name", "sm-version", "missing-sm-version"])
+@settings(max_examples=5, deadline=None)
+@given(
+    ordinal=st.integers(0, 255),
+    sm_version=st.integers(0, 999),
+    suffix=st.text(alphabet="abcdef", min_size=1, max_size=8),
+    reverse_candidate=st.booleans(),
 )
-@pytest.mark.parametrize("reverse_inventory", [False, True])
 def test_nvbench_comparison_binds_the_device_ordinal_to_its_declared_model(
-    tmp_path: Path, candidate_model: str, sm_version: int, compatible: bool, reverse_inventory: bool
+    change: str, ordinal: int, sm_version: int, suffix: str, reverse_candidate: bool
 ) -> None:
-    sources = []
-    for n, model in enumerate(("GPU", candidate_model)):
-        root = _bundle(
-            tmp_path / str(n),
-            [1.0 + n],
-            axis_values=[{"name": "device_model", "type": "int64", "value": "8"}],
-        )
-        path = root / "results.json"
-        doc = json.loads(path.read_bytes())
-        devices = [
-            {"id": 0, "name": model, "sm_version": sm_version if n else 900},
-            {"id": 1, "name": f"unselected-{n}", "sm_version": 800},
-        ]
-        doc["devices"] = devices[::-1] if n and reverse_inventory else devices
-        path.write_text(json.dumps(doc))
-        sources.append(PathSource(path=str(root), format="nvbench"))
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        result = runtime.analyze("compare_benchmarks", sources, {})
-    finally:
-        runtime.close()
-    rows = result["blocks"][1]["rows"]
-    assert result["blocks"][0]["values"]["compatible_metric_count"] == int(compatible)
-    assert [row["ratio"] for row in rows] == ([2.0] if compatible else [])
-    if compatible:
-        assert rows[0]["dimensions"]["device_model"] == {"name": "GPU", "sm_version": 900}
-        assert rows[0]["dimensions"]["axis.device_model"] == "8"
+    baseline: dict[str, str | int] = {"name": f"GPU-{suffix}", "sm_version": sm_version}
+    candidate = baseline.copy()
+    if change == "name":
+        candidate["name"] = f"other-GPU-{suffix}"
+    elif change == "sm-version":
+        candidate["sm_version"] = sm_version + 1
+    elif change == "missing-sm-version":
+        del candidate["sm_version"]
 
-
-@pytest.mark.parametrize("device_ids", [[], [1], [0, 0], [False]])
-def test_sampled_nvbench_device_must_resolve_unambiguously_in_an_existing_inventory(
-    tmp_path: Path, device_ids: list[object]
-) -> None:
-    bundle = _bundle(tmp_path / "bundle", [1.0])
-    path = bundle / "results.json"
-    doc = json.loads(path.read_bytes())
-    doc["devices"] = [{"id": ordinal, "name": "GPU"} for ordinal in device_ids]
-    path.write_text(json.dumps(doc))
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(
-                "summarize_benchmarks", [PathSource(path=str(bundle), format="nvbench")], {}
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        sources = []
+        for index, model in enumerate((baseline, candidate)):
+            bundle = _bundle(
+                root / str(index),
+                [1.0 + index],
+                axis_values=[{"name": "device_model", "type": "int64", "value": "8"}],
             )
-        assert failure.value.code == "DECODE_FAILURE"
-    finally:
-        runtime.close()
+            path = bundle / "results.json"
+            report = json.loads(path.read_bytes())
+            report["benchmarks"][0]["states"][0]["device"] = ordinal
+            inventory = [
+                {"id": ordinal, **model},
+                {"id": ordinal + 1, "name": f"unselected-{index}", "sm_version": 800},
+            ]
+            report["devices"] = inventory
+            if index and reverse_candidate:
+                inventory.reverse()
+            path.write_text(json.dumps(report))
+            sources.append(PathSource(path=str(bundle), format="nvbench"))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze("compare_benchmarks", sources, {})
+        finally:
+            runtime.close()
+
+        matches = change == "none"
+        assert result["blocks"][0]["values"]["compatible_metric_count"] == int(matches)
+        rows = result["blocks"][1]["rows"]
+        assert [row["ratio"] for row in rows] == ([2.0] if matches else [])
+        if matches:
+            assert rows[0]["dimensions"]["device"] == ordinal
+            assert rows[0]["dimensions"]["device_model"] == baseline
+            assert rows[0]["dimensions"]["axis.device_model"] == "8"
+
+
+@pytest.mark.parametrize("kind", ["empty", "missing", "duplicate", "boolean"])
+@settings(max_examples=4, deadline=None)
+@given(ordinal=st.integers(0, 255))
+def test_sampled_nvbench_device_must_resolve_unambiguously_in_an_existing_inventory(
+    kind: str, ordinal: int
+) -> None:
+    ids: dict[str, list[int | bool]] = {
+        "empty": [],
+        "missing": [ordinal + 1],
+        "duplicate": [ordinal, ordinal],
+        "boolean": [False],
+    }
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        bundle = _bundle(root / "bundle", [1.0])
+        path = bundle / "results.json"
+        report = json.loads(path.read_bytes())
+        report["benchmarks"][0]["states"][0]["device"] = ordinal
+        report["devices"] = [{"id": value, "name": "GPU"} for value in ids[kind]]
+        path.write_text(json.dumps(report))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze(
+                    "summarize_benchmarks", [PathSource(path=str(bundle), format="nvbench")], {}
+                )
+            assert failure.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
+
+
+@pytest.mark.parametrize("reserved", ["device_model", "axis_types"])
+@pytest.mark.parametrize("has_inventory", [False, True])
+@settings(max_examples=4, deadline=None)
+@given(label=st.text(alphabet="abcdef", min_size=1, max_size=8))
+def test_nvbench_legacy_label_cannot_supply_reserved_metadata(
+    reserved: str, has_inventory: bool, label: str
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        state_name = f"{reserved}={label}, elements=16"
+        bundle = _bundle(root / "bundle", [1.0, 2.0], state_name=state_name)
+        model = {"name": "declared GPU", "sm_version": 900}
+        if has_inventory:
+            report = bundle / "results.json"
+            document = json.loads(report.read_bytes())
+            document["devices"] = [{"id": 0, **model}]
+            report.write_text(json.dumps(document))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        sources = [PathSource(path=str(bundle), format="nvbench")]
+        limits = RequestLimits(max_rows=1)
+        try:
+            first = runtime.analyze("summarize_benchmarks", sources, {}, limits=limits)
+            dimensions = first["blocks"][1]["rows"][0]["dimensions"]
+            assert dimensions["state"] == state_name
+            assert dimensions["elements"] == "16"
+            if has_inventory:
+                assert dimensions["device_model"] == model
+            else:
+                assert "device_model" not in dimensions
+            assert "axis_types" not in dimensions
+
+            evidence = runtime.preserve_evidence(first["analysis_id"])
+            manifest = runtime.read_evidence(evidence["evidence_id"])
+            legacy = dict(manifest["body"]["analysis_request"])
+            legacy.pop("offset")
+            legacy["projection_implementation"].pop("nvbench_state_label", None)
+            old_cursor = analysis_continuation(legacy, 1)
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze(
+                    "summarize_benchmarks", sources, {}, limits=limits, continuation=old_cursor
+                )
+            assert failure.value.code == "INVALID_INPUT"
+
+            resumed = runtime.analyze(
+                "summarize_benchmarks",
+                sources,
+                {},
+                limits=limits,
+                continuation=first["continuation"],
+            )
+            assert resumed["blocks"][1]["rows"][0]["dimensions"] == dimensions
+            assert resumed["blocks"][1]["rows"][0]["value_float"] == 2.0
+        finally:
+            runtime.close()
 
 
 def test_nvbench_compare_does_not_pair_different_states(tmp_path: Path) -> None:
