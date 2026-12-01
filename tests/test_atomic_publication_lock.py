@@ -1,17 +1,57 @@
 from __future__ import annotations
 
+import errno
 import os
+from contextlib import suppress
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from flameox.atomic import (
     PublicationBusy,
+    atomic_write_bytes,
     lock_publication_directory,
     open_windows_publication_lock,
     publication_lock_path,
     windows_publication_lock_unavailable,
 )
+
+
+@settings(max_examples=8, deadline=None)
+@given(previous=st.binary(max_size=32), revision=st.binary(max_size=32))
+def test_atomic_publication_releases_staged_descriptor_when_stream_creation_fails(
+    previous: bytes, revision: bytes
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        destination = root / "config"
+        destination.write_bytes(previous)
+        descriptors: list[int] = []
+
+        def reject_stream(descriptor: int, *_args: object, **_kwargs: object) -> None:
+            descriptors.append(descriptor)
+            raise OSError(errno.EIO, "Cannot wrap the staged configuration")
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(os, "fdopen", reject_stream)
+                with pytest.raises(OSError, match="Cannot wrap the staged configuration"):
+                    atomic_write_bytes(destination, revision)
+            (descriptor,) = descriptors
+            with pytest.raises(OSError) as closed:
+                os.fstat(descriptor)
+            assert closed.value.errno == errno.EBADF
+            assert list(root.iterdir()) == [destination]
+            assert destination.read_bytes() == previous
+            atomic_write_bytes(destination, revision)
+            assert destination.read_bytes() == revision
+        finally:
+            for descriptor in descriptors:
+                with suppress(OSError):
+                    os.close(descriptor)
 
 
 def test_windows_publication_lock_path_stays_inside_the_directory(tmp_path: Path) -> None:
