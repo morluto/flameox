@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 import sys
 import venv
 from itertools import product
@@ -26,10 +27,28 @@ from flameox.runtime_contracts import (
 
 
 @pytest.mark.process
-def test_pytest_capture_checks_the_exact_workload_interpreter_dependency(tmp_path: Path) -> None:
+@pytest.mark.parametrize("has_unusable_release", [False, True], ids=["missing", "unusable-version"])
+def test_pytest_capture_checks_the_exact_workload_interpreter_dependency(
+    tmp_path: Path, has_unusable_release: bool
+) -> None:
     environment = tmp_path / "without-pytest"
     venv.EnvBuilder(with_pip=False).create(environment)
     python = environment / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    if has_unusable_release:
+        site = Path(
+            subprocess.check_output(
+                [str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                text=True,
+                timeout=10,
+            ).strip()
+        )
+        (site / "pytest.py").write_text("# importable workload fixture\n")
+        metadata = site / "pytest-0.dist-info"
+        metadata.mkdir()
+        version = "9" * (sys.int_info.str_digits_check_threshold + 1)
+        (metadata / "METADATA").write_text(
+            f"Metadata-Version: 2.3\nName: pytest\nVersion: {version}\n"
+        )
     marker = tmp_path / "collected"
     test_file = tmp_path / "test_marker.py"
     test_file.write_text(
@@ -58,7 +77,12 @@ def test_pytest_capture_checks_the_exact_workload_interpreter_dependency(tmp_pat
         finally:
             runtime.close()
 
-    anyio.run(exercise)
+    prior_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(sys.int_info.str_digits_check_threshold)
+        anyio.run(exercise)
+    finally:
+        sys.set_int_max_str_digits(prior_limit)
 
 
 @pytest.mark.process
@@ -1063,8 +1087,11 @@ def test_pytest_completion_model_reaches_a_fixed_point() -> None:
 
 
 @pytest.mark.parametrize("format_name", ["pytest", "observations"])
+@pytest.mark.parametrize("malformed", [False, True], ids=["valid", "malformed"])
 @given(value=st.integers(2, 99))
-def test_reliability_reads_admitted_event_bytes(format_name: str, value: int) -> None:
+def test_reliability_reads_admitted_event_bytes(
+    format_name: str, malformed: bool, value: int
+) -> None:
     def report(digit: int) -> bytes:
         events: list[dict[str, object]]
         if format_name == "pytest":
@@ -1084,6 +1111,12 @@ def test_reliability_reads_admitted_event_bytes(format_name: str, value: int) ->
         root = Path(directory)
         artifact = root / "native.jsonl"
         admitted, revised = report(value), report(value ^ 1)
+        if malformed:
+            if format_name == "pytest":
+                nodeid = json.dumps(f"native.py::test_{value}").encode()
+                revised = admitted.replace(nodeid, b"0".ljust(len(nodeid)), 1)
+            else:
+                revised = admitted.replace(b'"phase": null', b'"phase": true', 1)
         assert len(admitted) == len(revised) and admitted != revised
         artifact.write_bytes(admitted)
         runtime = AnalysisRuntime(evidence_directory=root / "store")
@@ -1103,7 +1136,15 @@ def test_reliability_reads_admitted_event_bytes(format_name: str, value: int) ->
                 with pytest.raises(RuntimeFailure) as failure:
                     runtime.analyze("summarize_failures", source, {})
                 assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
-            for payload, expected in ((admitted, value), (revised, value ^ 1)):
+            cases = [(admitted, value)]
+            if malformed:
+                artifact.write_bytes(revised)
+                with pytest.raises(RuntimeFailure) as invalid:
+                    runtime.analyze("summarize_failures", source, {})
+                assert invalid.value.code == "DECODE_FAILURE"
+            else:
+                cases.append((revised, value ^ 1))
+            for payload, expected in cases:
                 artifact.write_bytes(payload)
                 result = runtime.analyze("summarize_failures", source, {})
                 [row] = result["blocks"][1]["rows"]
