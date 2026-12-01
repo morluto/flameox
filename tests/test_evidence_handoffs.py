@@ -359,6 +359,9 @@ def test_mutating_page_handoffs_cannot_change_replay_or_preserved_provenance(
             request = manifest["body"]["analysis_request"]
             assert request["limits"]["max_rows"] == page_size
             assert request["arguments"]["offset"] == offset
+            evidence_id = preserved["evidence_id"]
+            bundle = root / "store" / "evidence" / "sha256" / evidence_id[:2] / evidence_id
+            (bundle / "data" / "analysis.json").unlink()
             again = runtime.next_analysis_request(first)
             assert again is not None
             assert again["limits"]["max_rows"] == page_size
