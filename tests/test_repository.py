@@ -170,54 +170,64 @@ def test_source_changed_after_decoding_cannot_return_successful_analysis(
         runtime.close()
 
 
-@pytest.mark.parametrize("growth", [1, 512, 513])
+@settings(max_examples=10, deadline=None)
+@given(
+    sizes=st.tuples(st.integers(1, 1024), st.integers(1, 1024)),
+    growth=st.integers(1, 1536),
+)
+@example(sizes=(512, 512), growth=1)
+@example(sizes=(512, 512), growth=512)
+@example(sizes=(512, 512), growth=513)
 def test_source_revalidation_does_not_read_bytes_beyond_admission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, growth: int
+    sizes: tuple[int, int], growth: int
 ) -> None:
-    first = tmp_path / "first.txt"
-    changed = tmp_path / "changed.txt"
-    for path in (first, changed):
-        path.write_bytes(b"x" * 511 + b"\n")
-    grew = False
-    revalidated_sizes: list[int] = []
-    open_regular = BoundedFileSystem.open_regular
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    preview_rows = runtime._preview_rows
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        first, changed = root / "first.txt", root / "changed.txt"
+        admitted_sizes = dict(zip((first, changed), sizes, strict=True))
+        for path, size in admitted_sizes.items():
+            path.write_bytes(b"x" * (size - 1) + b"\n")
+        grew = False
+        revalidated: list[tuple[Path, int]] = []
+        open_regular = BoundedFileSystem.open_regular
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        preview_rows = runtime._preview_rows
 
-    @contextmanager
-    def grows_after_decode(
-        admitted: NativeSource, *, text_fragment_chars: int | None
-    ) -> Iterator[Iterator[dict[str, Any]]]:
-        nonlocal grew
-        with preview_rows(admitted, text_fragment_chars=text_fragment_chars) as rows:
-            yield rows
-        if admitted.path == changed:
-            with changed.open("ab") as stream:
-                stream.write(b"y" * growth)
-            grew = True
+        @contextmanager
+        def grows_after_decode(
+            admitted: NativeSource, *, text_fragment_chars: int | None
+        ) -> Iterator[Iterator[dict[str, Any]]]:
+            nonlocal grew
+            with preview_rows(admitted, text_fragment_chars=text_fragment_chars) as rows:
+                yield rows
+            if admitted.path == changed:
+                with changed.open("ab") as stream:
+                    stream.write(b"y" * growth)
+                grew = True
 
-    @contextmanager
-    def observe_open(fs: BoundedFileSystem, path: Path, **options: Any) -> Iterator[int]:
-        with open_regular(fs, path, **options) as descriptor:
-            if grew:
-                revalidated_sizes.append(os.fstat(descriptor).st_size)
-            yield descriptor
+        @contextmanager
+        def observe_open(fs: BoundedFileSystem, path: Path, **options: Any) -> Iterator[int]:
+            with open_regular(fs, path, **options) as descriptor:
+                if grew and path in admitted_sizes:
+                    revalidated.append((path, os.fstat(descriptor).st_size))
+                yield descriptor
 
-    monkeypatch.setattr(runtime, "_preview_rows", grows_after_decode)
-    monkeypatch.setattr(BoundedFileSystem, "open_regular", observe_open)
-    try:
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(
-                "preview_artifact",
-                [PathSource(path=str(first)), PathSource(path=str(changed))],
-                {},
-                limits=RequestLimits(max_input_bytes=1_024),
-            )
-        assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
-        assert all(size <= 512 for size in revalidated_sizes)
-        assert sum(revalidated_sizes) <= 1_024
-    finally:
-        runtime.close()
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime, "_preview_rows", grows_after_decode)
+                patch.setattr(BoundedFileSystem, "open_regular", observe_open)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(
+                        "preview_artifact",
+                        [PathSource(path=str(first)), PathSource(path=str(changed))],
+                        {},
+                        limits=RequestLimits(max_input_bytes=max(1024, sum(sizes))),
+                    )
+            assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            assert all(size <= admitted_sizes[path] for path, size in revalidated)
+            assert sum(size for _, size in revalidated) <= sum(sizes)
+        finally:
+            runtime.close()
 
 
 def test_interrupted_evidence_publication_never_exposes_partial_manifest(
