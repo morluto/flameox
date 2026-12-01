@@ -115,8 +115,13 @@ analysis inputs. Failed capture analyses inventory every retained source, includ
 that were outside the requested analysis.
 
 Published capture executions carry terminal verdicts. A recorded exit includes elapsed wall
-time. Workload and oracle limit receipts distinguish an observed value, including zero, from an
-unavailable measurement. Capture and oracle verdicts must agree
+time. Workload and oracle limit receipts bind the termination kind to its measurement unit and
+process failure code. The configured threshold is positive. An observed measurement is
+nonnegative, and the availability flag distinguishes zero from an unavailable measurement.
+Retained workload and oracle console files require their
+matching full-output receipts, and those receipts must account for both stream files.
+Canonical console roles must identify a recorded execution.
+Capture and oracle verdicts must agree
 with their process outcomes, required artifacts and retained failure reasons. Experiment receipts
 are recorded in ascending block order, preserving the observed case order within each block. Each workload argv
 must match the case override or the target default. An oracle receipt must identify the declared
@@ -125,6 +130,10 @@ An expected native output is missing when its lookup reports absence. Other look
 reject the native output bundle and preserve the available console evidence.
 Each execution records at most one missing or rejected native output. The two outcomes are
 mutually exclusive even when the execution also recorded a process failure.
+Each retained capture source identifies a recorded execution and its capture provider.
+An execution with a missing or rejected native output can still retain its console files.
+A source with a console name must be a text file backed by that execution's retained stream
+receipt, or by its oracle's receipt for oracle streams.
 
 Format 4 requires one reference to `data/analysis.json` with media type
 `application/vnd.flameox.evidence+json;version=4`. Declared data paths are unique, and each
@@ -146,21 +155,27 @@ If a directory gains enough files to exceed that count, publication reports
 
 Artifact and evidence directories are assembled beneath the same-filesystem
 `.staging` tree. Files are flushed and fsynced, the complete staged bundle is
-validated, then its directory is renamed into its content-addressed destination.
-The manifest therefore becomes visible only with complete data.
+validated, then its directory is renamed into an unoccupied content-addressed destination.
+A filesystem that cannot rename a directory without replacing an existing entry fails publication.
+The manifest becomes visible only with complete data.
 Renaming our validated stage does not require hashing it again. If a concurrent publisher wins
 instead, its destination is independently validated before reuse.
 
 Concurrent identical publications converge on one destination and validate it.
 An existing payload or manifest that differs from its content identity is
-repository corruption. Repeating `preserve_evidence` for the same session
+repository corruption. A visible entry can outlive a failed directory sync.
+Publication verifies reused entries and completes their directory sync before
+reporting success. Repeating `preserve_evidence` for the same session
 analysis revalidates the immutable bundle and returns the same evidence reference.
+If the final evidence directory sync failed, the active analysis retains the
+exact evidence ID. A retry can verify and sync that published bundle after the
+original inputs disappear. The pending reference expires with the session analysis.
 
 Every bundle is independently valid and retained. There are no generations,
 HEAD refs, commits, mutable indexes, catalog locks, trash manifests, or general
 GC. Startup may remove another staging owner only when its recorded process ID
-is provably dead. Each cleaner claims the directory by renaming it under its own process ID
-before removing it. A later cleanup can reclaim this directory if the cleaner exits early.
+is provably dead. Each cleaner claims the directory under an unoccupied name containing its own
+process ID before removing it. A later cleanup can reclaim this directory if the cleaner exits early.
 
 ## Queries and inspection
 
@@ -183,6 +198,9 @@ page; an empty page therefore means that the valid remaining inventory contains 
 `inspect_evidence` validates the canonical manifest for an exact evidence ID and returns its
 redacted projection inline. `flameox evidence show` remains the explicit local administrative view
 of the full canonical manifest. Missing or corrupt evidence returns a structured tool failure.
+A filesystem outage while reading saved metadata or payloads reports
+`REPOSITORY_IO_FAILURE`. Missing required components and invalid saved contents report
+repository corruption.
 Native payload bytes remain local; their digest and source selector are visible in the projection.
 Evidence references contain IDs rather than resource URIs.
 
@@ -195,7 +213,8 @@ declares its file/directory kind, exact artifact indices, relative member paths,
 with an ordered mapping for
 the original analysis inputs. Empty directories retain their metadata without inventing a native
 payload, and re-preserving a selected member retains its file identity. Readers validate membership,
-digests, sizes, and analysis mappings. Layouts and relative paths are required; readers never infer
+digests, sizes, and analysis mappings. Each analysis input has its own logical source position,
+even for repeated inputs with identical bytes. Layouts and relative paths are required; readers never infer
 membership from role strings. Omitting the selector chooses the sole recorded analysis input.
 Records with zero or several analysis inputs require an explicit selector from `inspect_evidence`.
 
@@ -208,11 +227,12 @@ a drive, root, backslash, or parent traversal. Analysis rejects a native directo
 A bundle cannot contain both a file `a` and another file `a/b`. Readers reject impossible
 layouts as repository corruption before materialization.
 
-Analysis first selects manifest metadata and admits the aggregate input and scratch budgets.
-Only then does it verify the selected payloads and materialize directory members. Unselected
-payloads and derived analysis data are not read by source selection; full evidence/inspection reads
-still verify the complete bundle. Materialization uses bounded copies into session-owned staging
-and never writes more native bytes than admitted.
+CLI replay and preserved continuations select the recorded inputs from manifest metadata.
+Analysis admits the aggregate input and scratch budgets before verifying the selected payloads
+and materializing directory members. Full evidence inspection verifies the complete bundle,
+including other payloads and derived analysis data. Materialization uses bounded copies into session-owned staging
+and never writes more native bytes than admitted. A failure to verify the scratch copy reports
+`IO_FAILURE`. Authoritative manifest and payload checks determine repository integrity.
 
 Corruption remains fail-closed. Runtime errors include the selected configuration source, a
 path-free store identifier, and recovery instructions. `flameox evidence location` prints the
@@ -224,7 +244,9 @@ validated, atomic evidence publication without changing the active configured re
 session can also rescue an already-preserved bundle whose store metadata becomes unusable: its
 recorded evidence ID pins the independently verified manifest, derived data, and native artifacts.
 An existing rescue destination is verified against the session’s recorded evidence ID, even if
-the original store is offline. Publishing a new destination releases directory copies acquired
+the original store is offline. The session records the identity and continuation after renaming
+the rescue directory. If the parent-directory sync fails, retry verifies that publication and
+retries the sync using the recorded identity, even after the analysis expires. Publishing a new destination releases directory copies acquired
 for the rescue on success and failure. Live analyses keep their scratch inputs. Switching
 stores does not recover evidence that was not preserved or rescued. Do not delete existing data or
 synthesize replacement metadata.
