@@ -67,7 +67,8 @@ Cancellation before acquisition returns a cleanup receipt with an unreported
 termination, not a fabricated exit code. If the operating system cannot start an admitted executable,
 the capture records a failed attempt with an unreported return code and incomplete console streams.
 If the output sink cannot open, the attempt never starts and has no console receipt. The sink
-closes acquired descriptors and removes the partial stream files it still owns. Earlier
+establishes stream identities in private staging before publishing the filenames. It closes
+acquired descriptors and removes partial stream files whose identities still match. Earlier
 cases retain their native output. A failed oracle records its own launch error alongside the
 workload’s observed exit code.
 Capture records the launch scope for any acquired process, including a timeout or an output

@@ -190,6 +190,8 @@ Real uvx preparation and native-client loading require separate matching host ch
 On POSIX asyncio, broker tests cancel the request before launch and during pipe connection after
 a real workload has spawned a child. They check the reported termination and verify that both
 processes have stopped. Windows subprocess transport acquisition requires a matching host check.
+The console acquisition properties exercise staged publication and retry on POSIX filesystems
+with hard-link support. Windows staged publication and rollback require a matching host check.
 
 The V8 worker tests exercise exact and one-over node and sample limits in CPU and heap profiles
 whose nodes aggregate to a single frame. They use lowered worker budgets.
