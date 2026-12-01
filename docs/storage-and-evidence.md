@@ -157,8 +157,10 @@ Repository metadata is staged beneath the session's `.staging` directory and cre
 exclusively at the repository root. Artifact and evidence directories are assembled beneath the same-filesystem
 `.staging` tree. Files are flushed and fsynced, the complete staged bundle is
 validated, then its directory is renamed into an unoccupied content-addressed destination.
-A filesystem that cannot rename a directory without replacing an existing entry fails publication.
-The manifest becomes visible only with complete data.
+A filesystem that cannot rename without replacing an existing entry fails publication. On POSIX
+publication opens each destination parent component relative to the checked store directory without
+following symlinks, renames into that descriptor, and rechecks that the path still names it before
+reporting success. The manifest becomes visible only with complete data.
 Renaming our validated stage does not require hashing it again. If a concurrent publisher wins
 instead, its destination is independently validated before reuse.
 

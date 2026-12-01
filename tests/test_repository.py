@@ -23,6 +23,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from flameox import filesystem
 from flameox import repository as repository_module
 from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
@@ -38,6 +39,109 @@ from flameox.runtime_contracts import (
     RuntimeFailure,
 )
 from flameox.source_files import NativeSource
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Renames an admitted directory on POSIX")
+@pytest.mark.parametrize("component", ["artifacts", "evidence"])
+@pytest.mark.parametrize("point", ["before-binding", "during-rename"])
+@settings(max_examples=5, deadline=None)
+@given(content=st.binary(max_size=32))
+def test_repository_rejects_replaced_publication_parent(
+    component: str, point: str, content: bytes
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        source = root / "input.txt"
+        source.write_bytes(b"native\n" + content.hex().encode())
+        store, displaced = root / "store", root / "displaced"
+        replacement: Path | None = None
+
+        def move_parent(parent: Path) -> None:
+            nonlocal replacement
+            parent.rename(displaced)
+            parent.mkdir()
+            replacement = parent
+
+        native_rename = filesystem._rename_posix_exclusive
+
+        def replace_parent(stage: Path, destination: Path, **kwargs: Any) -> None:
+            if not destination.is_relative_to(store / component) or replacement is not None:
+                rename_exclusive(stage, destination, **kwargs)
+                return
+            if point == "before-binding":
+                move_parent(destination.parent)
+                rename_exclusive(stage, destination, **kwargs)
+                return
+
+            def move_before_syscall(source: Path, target: Path, parent_fd: int | None) -> None:
+                move_parent(destination.parent)
+                native_rename(source, target, parent_fd)
+
+            with pytest.MonkeyPatch.context() as native:
+                native.setattr(filesystem, "_rename_posix_exclusive", move_before_syscall)
+                rename_exclusive(stage, destination, **kwargs)
+
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            analysis = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+            patch.setattr(repository_module, "rename_exclusive", replace_parent)
+            with pytest.raises(RuntimeFailure) as failed:
+                runtime.preserve_evidence(analysis["analysis_id"])
+            assert failed.value.code == "REPOSITORY_IO_FAILURE"
+            assert replacement is not None and not list(replacement.iterdir())
+            if point == "before-binding":
+                assert not list(displaced.iterdir())
+            else:
+                (installed,) = displaced.iterdir()
+                assert (
+                    installed / ("payload" if component == "artifacts" else "manifest.json")
+                ).is_file()
+        finally:
+            runtime.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Swaps a POSIX directory for a symlink")
+@pytest.mark.parametrize("component", ["artifacts", "evidence"])
+@settings(max_examples=5, deadline=None)
+@given(content=st.binary(max_size=32))
+def test_repository_publication_never_follows_a_replaced_intermediate_directory(
+    component: str, content: bytes
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        source = root / "input.txt"
+        source.write_bytes(b"native\n" + content.hex().encode())
+        store, outside = root / "store", root / "outside"
+        outside.mkdir()
+        validate = repository_module.EvidenceRepository._assert_no_symlink_path
+        swapped: list[Path] = []
+
+        def replace_after_last_check(repository: Any, path: Path) -> None:
+            intermediate = store / component / "sha256"
+            if swapped and path.is_relative_to(intermediate):
+                return  # The replacement lands after the final path check.
+            validate(repository, path)
+            if path.is_relative_to(intermediate) and path != intermediate and not swapped:
+                if intermediate.exists():
+                    intermediate.rename(root / "displaced")
+                intermediate.symlink_to(outside, target_is_directory=True)
+                swapped.append(path)
+
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            analysis = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+            patch.setattr(
+                repository_module.EvidenceRepository,
+                "_assert_no_symlink_path",
+                replace_after_last_check,
+            )
+            with pytest.raises(RuntimeFailure) as failed:
+                runtime.preserve_evidence(analysis["analysis_id"])
+            assert swapped
+            assert failed.value.code == "REPOSITORY_CORRUPTION", failed.value.message
+            assert not [entry for entry in outside.rglob("*") if entry.is_file()]
+        finally:
+            runtime.close()
 
 
 @settings(max_examples=8, deadline=None)
@@ -85,12 +189,12 @@ def test_repository_keeps_an_occupied_bundle_destination(component: str, content
         occupied: Path | None = None
         original: os.stat_result | None = None
 
-        def create_destination(stage: Path, destination: Path) -> None:
+        def create_destination(stage: Path, destination: Path, **kwargs: Any) -> None:
             nonlocal occupied, original
             if destination.is_relative_to(store / component) and occupied is None:
                 destination.mkdir()
                 occupied, original = destination, destination.stat()
-            rename_exclusive(stage, destination)
+            rename_exclusive(stage, destination, **kwargs)
 
         runtime = AnalysisRuntime(evidence_directory=store)
         try:
@@ -566,10 +670,10 @@ def test_interrupted_evidence_publication_never_exposes_partial_manifest(
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
 
-    def interrupt_evidence(stage: Path, destination: Path) -> None:
+    def interrupt_evidence(stage: Path, destination: Path, **kwargs: Any) -> None:
         if "evidence" in destination.parts:
             raise OSError(errno.EIO, "injected evidence publication interruption")
-        rename_exclusive(stage, destination)
+        rename_exclusive(stage, destination, **kwargs)
 
     monkeypatch.setattr(repository_module, "rename_exclusive", interrupt_evidence)
     try:
