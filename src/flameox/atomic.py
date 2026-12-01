@@ -8,18 +8,21 @@ import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from flameox.filesystem import owned_binary_stream, owned_descriptor
 
 __all__ = [
+    "AtomicWriter",
     "PublicationBusy",
     "PublicationDirectory",
     "PublicationDirectoryChanged",
     "PublicationStagingChanged",
     "atomic_write_bytes",
     "atomic_write_json",
+    "atomic_write_stream",
     "atomic_write_text",
     "fsync_directory",
     "lock_publication_directory",
@@ -186,16 +189,40 @@ def fsync_directory(path: Path, *, missing_ok: bool = True) -> None:
         os.close(descriptor)
 
 
-def atomic_write_bytes(
+class AtomicWriter:
+    """Record the exact bytes written to a stage without keeping them in memory."""
+
+    def __init__(self, stream: BinaryIO) -> None:
+        self._stream = stream
+        self._digest = sha256()
+        self._byte_length = 0
+
+    @property
+    def byte_length(self) -> int:
+        return self._byte_length
+
+    @property
+    def sha256(self) -> str:
+        return self._digest.hexdigest()
+
+    def write(self, data: bytes) -> None:
+        if self._stream.write(data) != len(data):
+            raise OSError("Could not write the complete staged payload")
+        self._digest.update(data)
+        self._byte_length += len(data)
+
+
+@contextmanager
+def atomic_write_stream(
     path: Path,
-    payload: bytes,
     *,
     mode: int = 0o600,
     replace_existing: bool = True,
     create_parent: bool = True,
     before_publish: Callable[[], None] | None = None,
     publication: PublicationDirectory | None = None,
-) -> None:
+) -> Iterator[AtomicWriter]:
+    """Publish the written stream after a normal exit and bounded readback."""
     if publication is None:
         if create_parent:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -210,20 +237,24 @@ def atomic_write_bytes(
             if os.name != "nt":
                 os.fchmod(descriptor, 0o600)
             with os.fdopen(descriptor, "wb", closefd=False) as stream:
-                stream.write(payload)
+                writer = AtomicWriter(stream)
+                yield writer
                 stream.flush()
                 os.fsync(descriptor)
         if publication is not None:
             publication.require_current()
         if before_publish is not None:
             before_publish()
-        stage.verify(payload, mode)
+        stage.verify(writer, mode)
         if publication is not None:
             publication.require_current()
         _publish_staged_file(temporary_path, path, directory_fd, replace_existing=replace_existing)
-    finally:
+    except BaseException:
         if stage is not None:
-            stage.discard()
+            with suppress(OSError):
+                stage.discard()
+        raise
+    stage.discard()
     if directory_fd is None:
         fsync_directory(path.parent)
     else:
@@ -243,7 +274,7 @@ class _PublicationStage:
         if not stat.S_ISREG(metadata.st_mode) or not os.path.samestat(metadata, self.identity):
             raise PublicationStagingChanged("The staged publication file was replaced")
 
-    def verify(self, payload: bytes, mode: int) -> None:
+    def verify(self, intended: AtomicWriter, mode: int) -> None:
         flags = (
             (os.O_RDONLY if os.name == "nt" else os.O_RDWR)
             | getattr(os, "O_NOFOLLOW", 0)
@@ -256,16 +287,15 @@ class _PublicationStage:
             with owned_binary_stream(descriptor, "rb") as stream:
                 opened = os.fstat(descriptor)
                 self._require_identity(opened)
-                if opened.st_size != len(payload):
+                if opened.st_size != intended.byte_length:
                     raise PublicationStagingChanged("The staged publication file changed size")
-                expected = memoryview(payload)
-                chunk_size = 1024 * 1024
-                for offset in range(0, len(expected), chunk_size):
-                    chunk = expected[offset : offset + chunk_size]
-                    if stream.read(len(chunk)) != chunk:
-                        raise PublicationStagingChanged("The staged publication bytes changed")
-                if stream.read(1):
-                    raise PublicationStagingChanged("The staged publication file grew")
+                digest = sha256()
+                remaining = intended.byte_length
+                while remaining and (chunk := stream.read(min(1024 * 1024, remaining))):
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+                if remaining or stream.read(1) or digest.hexdigest() != intended.sha256:
+                    raise PublicationStagingChanged("The staged publication bytes changed")
                 current = os.fstat(descriptor)
                 if (current.st_mtime_ns, current.st_ctime_ns) != (
                     opened.st_mtime_ns,
@@ -316,6 +346,27 @@ def _publish_staged_file(
         os.rename(temporary_path, path)
     else:
         os.link(temporary_path, target, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+
+
+def atomic_write_bytes(
+    path: Path,
+    payload: bytes,
+    *,
+    mode: int = 0o600,
+    replace_existing: bool = True,
+    create_parent: bool = True,
+    before_publish: Callable[[], None] | None = None,
+    publication: PublicationDirectory | None = None,
+) -> None:
+    with atomic_write_stream(
+        path,
+        mode=mode,
+        replace_existing=replace_existing,
+        create_parent=create_parent,
+        before_publish=before_publish,
+        publication=publication,
+    ) as writer:
+        writer.write(payload)
 
 
 def atomic_write_text(

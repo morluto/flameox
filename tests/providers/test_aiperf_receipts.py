@@ -238,6 +238,7 @@ def _native_record() -> dict[str, Any]:
 
 @pytest.mark.optional
 @pytest.mark.process
+@pytest.mark.parametrize("occupied", [None, "projection.tmp", "projection.jsonl"])
 @settings(max_examples=4, deadline=None)
 @given(
     request_id=st.text(alphabet="aé中", min_size=1, max_size=32),
@@ -246,8 +247,8 @@ def _native_record() -> dict[str, Any]:
 )
 @example(request_id="é中", row_count=2, margin=-1)
 @example(request_id="é中", row_count=2, margin=0)
-def test_aiperf_worker_checks_projected_utf8_bytes_before_publication(
-    request_id: str, row_count: int, margin: int
+def test_aiperf_worker_publishes_within_budget_and_preserves_occupied_paths(
+    occupied: str | None, request_id: str, row_count: int, margin: int
 ) -> None:
     pytest.importorskip("aiperf")
     native = _native_record()
@@ -261,8 +262,12 @@ def test_aiperf_worker_checks_projected_utf8_bytes_before_publication(
             path=str(artifact), sha256=hashlib.sha256(raw).hexdigest(), byte_length=len(raw)
         )
 
-        def project(job: Path, maximum_bytes: int) -> tuple[int, TypedWorkerResponse]:
+        def project(
+            job: Path, maximum_bytes: int, *, occupied: str | None = None
+        ) -> tuple[int, TypedWorkerResponse]:
             job.mkdir()
+            if occupied is not None:
+                (job / occupied).write_bytes(request_id.encode())
             input_path, output_path = job / "request.json", job / "response.json"
             request = AIPerfWorkerRequest(
                 source=source,
@@ -310,8 +315,15 @@ def test_aiperf_worker_checks_projected_utf8_bytes_before_publication(
         ] * row_count
 
         candidate = root / "candidate"
-        exit_code, response = project(candidate, len(projected) + margin)
-        if margin < 0:
+        maximum_bytes = len(projected) + (margin if occupied is None else 0)
+        exit_code, response = project(candidate, maximum_bytes, occupied=occupied)
+        if occupied is not None:
+            assert (candidate / occupied).read_bytes() == request_id.encode()
+        if occupied == projection_name:
+            assert exit_code == WorkerExitCode.FAILURE
+            assert isinstance(response, WorkerFailed)
+            assert response.failure.kind is WorkerFailureKind.IO_FAILURE
+        elif occupied is None and margin < 0:
             assert exit_code == WorkerExitCode.FAILURE
             assert isinstance(response, WorkerFailed)
             assert response.failure.kind is WorkerFailureKind.ROW_OR_OUTPUT_LIMIT
@@ -340,37 +352,44 @@ def test_aiperf_projection_io_preserves_the_primary_failure(stage: str, reason: 
         source.write_bytes(raw)
         marker = root / "projection-fault"
         fault = f"""import os
+import sys
 from pathlib import Path
 from flameox.workers.aiperf import main
 
 stage = {stage!r}
-original_open, original_replace, original_unlink = Path.open, os.replace, Path.unlink
+job = Path(sys.argv[sys.argv.index("--response") + 1]).parent
+publication = "rename" if os.name == "nt" else "link"
+original_open, original_commit, original_unlink = os.open, getattr(os, publication), os.unlink
+projection_stage = None
 
 def fail():
     Path({str(marker)!r}).touch()
     raise OSError({reason!r}, "controlled projection failure")
 
-def open_path(path, *args, **kwargs):
-    if path.name == "projection.tmp":
-        fail()
-    return original_open(path, *args, **kwargs)
+def open_path(path, flags, *args, **kwargs):
+    global projection_stage
+    if flags & os.O_CREAT and flags & os.O_EXCL and Path(path).is_relative_to(job):
+        if projection_stage is None:
+            projection_stage = Path(path)
+            if stage == "open":
+                fail()
+    return original_open(path, flags, *args, **kwargs)
 
-def replace_path(source, target):
+def commit_path(source, target, **kwargs):
     if Path(target).name == "projection.jsonl":
         fail()
-    return original_replace(source, target)
+    return original_commit(source, target, **kwargs)
 
-def unlink_path(path, *, missing_ok=False):
-    if path.name == "projection.tmp":
+def unlink_path(path, **kwargs):
+    if projection_stage is not None and Path(path) == projection_stage:
         fail()
-    return original_unlink(path, missing_ok=missing_ok)
+    return original_unlink(path, **kwargs)
 
-if stage == "open":
-    Path.open = open_path
-elif stage == "publish":
-    os.replace = replace_path
-else:
-    Path.unlink = unlink_path
+os.open = open_path
+if stage == "publish":
+    setattr(os, publication, commit_path)
+elif stage == "cleanup":
+    os.unlink = unlink_path
 raise SystemExit(main())
 """
         runtime = AnalysisRuntime(evidence_directory=root / "store")
