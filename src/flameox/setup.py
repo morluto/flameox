@@ -34,7 +34,11 @@ from flameox.environment_policy import is_valid_environment_entry
 from flameox.execution import ExecutionRequest, SubprocessBroker
 from flameox.filesystem import BoundedFileSystem
 from flameox.installation import verify_releases
-from flameox.paths import absolute_environment_directory, resolve_parent_traversal
+from flameox.paths import (
+    absolute_environment_directory,
+    resolve_allowing_missing,
+    resolve_parent_traversal,
+)
 from flameox.providers.availability import MANAGED_PROVIDER_EXTRAS
 from flameox.providers.environment import (
     DEFAULT_PREPARATION_TIMEOUT_SECONDS,
@@ -144,8 +148,14 @@ class SetupClient(StrEnum):
             names: tuple[str, ...] = ("opencode.jsonc", "opencode.json")
             if not os.environ.get("OPENCODE_CONFIG_DIR"):
                 names += ("config.json",)
-            candidates = [path.with_name(name) for name in names]
-            return next((item for item in candidates if item.exists() or item.is_symlink()), path)
+            for name in names:
+                candidate = path.with_name(name)
+                try:
+                    candidate.lstat()
+                except FileNotFoundError:
+                    continue
+                return candidate
+            return path
         except (OSError, ValueError, RuntimeError) as error:
             path = getattr(error, "filename", None) or home
             raise SetupFailure(
@@ -167,12 +177,12 @@ class _ClientConfigurationLocation:
         try:
             home = home.absolute()
             path = client.active_config_path(home)
-            destination = path.parent.resolve() / path.name
+            destination = resolve_allowing_missing(path.parent) / path.name
         except SetupFailure:
             raise
         except (OSError, ValueError, RuntimeError) as error:
             raise SetupFailure(
-                f"Could not inspect {client.display_name} configuration: {home}"
+                f"Could not inspect {client.display_name} configuration directory: {home}"
             ) from error
         return cls(home, path, destination)
 
@@ -537,9 +547,12 @@ _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrst
 
 
 def _client_write_destination(path: Path) -> _WriteDestination:
-    destination = path.resolve()
-    if destination.exists():
+    destination = resolve_allowing_missing(path)
+    try:
         info = destination.stat()
+    except FileNotFoundError:
+        pass
+    else:
         # One directory entry may have multiple spellings on this filesystem.
         # Different hard links, however, are replaced independently.
         if info.st_nlink == 1:
@@ -577,6 +590,11 @@ def client_configuration_writes(plans: list[ClientSetupPlan]) -> list[ClientSetu
                 required_directories[_client_write_destination(parent)] = plan.path
         except SetupFailure:
             raise
+        except NotADirectoryError as error:
+            directory = error.filename or plan.path.parent
+            raise SetupFailure(
+                f"Client configuration {plan.path} needs a directory at {directory}."
+            ) from error
         except (OSError, RuntimeError) as error:
             raise SetupFailure(f"Could not resolve client configuration: {plan.path}") from error
         previous = writes.setdefault(key, plan)
