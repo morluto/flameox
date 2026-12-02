@@ -236,6 +236,8 @@ jobs:
           BASELINE: ${{ steps.version.outputs.baseline }}
           EXISTING_NUMBER: ${{ steps.existing-pr.outputs.number }}
           GH_TOKEN: ${{ github.token }}
+          GITHUB_REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
           RELEASE_BRANCH: ${{ steps.branch.outputs.branch }}
         run: |
           set -euo pipefail
