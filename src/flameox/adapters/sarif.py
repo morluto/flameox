@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlsplit
 from ijson import JSONError
 
 from flameox.adapters.json_events import DuplicateJsonKeyError, JsonLocation, parse_json_events
+from flameox.paths import resolve_allowing_missing
 
 DEFAULT_EXCLUDE_PATHS = (
     ".git",
@@ -645,7 +646,7 @@ def _relative_source_path(
         return None, "the result URI traverses outside the source root"
     candidate = Path(raw_path) if lexical.is_absolute() else source_root / lexical
     try:
-        resolved = candidate.resolve(strict=False)
+        resolved = resolve_allowing_missing(candidate)
         relative = resolved.relative_to(source_root)
     except ValueError:
         return None, "the result URI is outside the declared source root"

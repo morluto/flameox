@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from flameox.adapters.sarif import DEFAULT_EXCLUDE_PATHS, parse_sarif
+from flameox.paths import resolve_allowing_missing
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.source_files import NativeSource
 from flameox.workers.coverage_contract import COVERAGE_WORKER, CoverageWorkerRequest
@@ -67,7 +68,7 @@ class SourceEvidenceProvider:
         source: NativeSource, arguments: Mapping[str, Any], *, max_rows: int
     ) -> ProviderAnalysis:
         try:
-            source_root = Path(arguments["source_root"]).resolve()
+            source_root = resolve_allowing_missing(Path(arguments["source_root"]))
         except (OSError, RuntimeError) as error:
             raise ProviderFailure(
                 "INVALID_INPUT", "The SARIF source root cannot be resolved"
