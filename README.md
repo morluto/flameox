@@ -46,6 +46,12 @@ and report which clients need a restart or reconnect. Use `--client codex` to se
 or `--version 0.2.8` to select a specific release, including for rollback. The Python CLI exposes
 the same `flameox update` command.
 
+If you installed a persistent CLI with `uv tool install flameox`, `pipx install flameox`, or
+`pip install --user flameox`, `flameox update` also upgrades that install to the selected release
+and checks `flameox --version` before changing any MCP pins. `--check` and `--dry-run` apply to
+the CLI upgrade too. Copies launched with `npx`, `uvx`, or from a checkout are left in place;
+rerun `npx flameox@latest update` or update them with the tool you used.
+
 For direct CLI use, pass exact artifact paths or an explicit command:
 
 ```console

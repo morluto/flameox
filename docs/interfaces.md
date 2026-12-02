@@ -505,16 +505,19 @@ explicit paths, capture working directories, and user-level evidence store as MC
 When another `flameox` executable on `PATH` reports a different version, setup emits a non-fatal
 advisory in human and JSON output. It never upgrades or removes that independently managed CLI.
 
-`update` changes existing setup-owned MCP registrations. Without `--client`, it targets every
-configured Flameox client. Update skips clients without a `flameox` entry. A present entry must
-be a launcher object. Update checks every selected configuration before looking up the latest
-stable release on PyPI. `--version` selects an exact published version, including prereleases
-and intentional rollback. Automatic
-selection never downgrades a newer configured release. `--check` and `--dry-run` report paths,
-old versions, and planned requirements without preparing environments or writing configuration.
-An interrupted release lookup exits before changing the selected configurations and suggests
-retrying or supplying an explicit `--version`. No startup or MCP request performs a background
-update check.
+`update` upgrades a supported persistent CLI install when one owns the running package, then
+changes existing setup-owned MCP registrations. Without `--client`, it targets every configured
+Flameox client. Update skips clients without a `flameox` entry. A present entry must be a
+launcher object. When MCP clients are in scope, update checks every selected configuration
+before looking up the latest stable release on PyPI. `--version` selects an exact published
+version, including prereleases and intentional rollback. Automatic
+selection never downgrades a newer configured release or a newer CLI install. `--check` and
+`--dry-run` report the planned CLI install command, paths, old versions, and planned
+requirements without installing, preparing environments, or writing configuration.
+An interrupted release lookup exits before changing the selected CLI install or configurations
+and suggests retrying or supplying an explicit `--version`. No startup or MCP request performs
+a background update check. A CLI-only install can be updated when no MCP clients are configured;
+an unmanaged copy still requires `flameox setup` first.
 
 Before changing any pin, update prepares each selected release and provider-extra environment
 through `uvx`, verifies its distribution version and advertised extras, and checks that its CLI
@@ -538,10 +541,16 @@ another selected file. Setup and update reject that conflict before writing. Mul
 files are not one transaction: a later write failure can leave earlier clients updated.
 Changed clients must restart or reconnect; running sessions continue on their current release.
 
-Updates do not mutate an independently installed PATH CLI or the evidence store. Manage a
-`uv tool` CLI with `uv tool upgrade flameox`; an exact install constraint must be replaced with
-`uv tool install 'flameox==VERSION'` when selecting a different version. Other package-manager
-installs remain managed by those package managers. Published uvx environments pin the Flameox
+When the running CLI is a `uv tool`, pipx, or `pip --user` install, `update` upgrades that
+install to the selected release before changing MCP pins. It preserves uv extras, `--with`
+requirements, and the receipt's Python version, then verifies the new executable with
+`flameox --version`. Exact version pins are replaced with `uv tool install --force` or
+`pipx install --force` so a new pin can be selected, including rollback with `--version`.
+A CLI install failure leaves MCP registrations unchanged. An editable checkout, `uvx` or
+`npx` copy, project virtualenv, or system install is left unmanaged; update those copies
+with the tool that owns them, or rerun `npx flameox@latest update`. pipx injected packages
+are not preserved. Setup still never upgrades or removes an independently managed PATH CLI.
+Updates do not mutate the evidence store. Published uvx environments pin the Flameox
 release and requested extras, but do not use the repository's `uv.lock` to pin all transitive
 dependencies. Rollback resolves the selected release again and does not promise identical
 transitive dependency bytes.
