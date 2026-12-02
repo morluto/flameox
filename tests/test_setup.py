@@ -18,6 +18,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox import __version__
+from flameox.atomic import publication_lock_path
 from flameox.providers.environment import SetupFailure
 from flameox.setup import (
     SetupClient,
@@ -25,6 +26,16 @@ from flameox.setup import (
     plan_client_setup,
     read_client_installations,
 )
+
+
+def _sync_was_for_stage(descriptor: int, destination: Path) -> bool:
+    identity = os.fstat(descriptor)
+    return any(
+        os.path.samestat(path.stat(), identity)
+        for directory in destination.parent.iterdir()
+        if directory.is_dir()
+        for path in directory.iterdir()
+    )
 
 
 @pytest.mark.parametrize("stage", ["preferred", "directory"])
@@ -227,7 +238,10 @@ def test_setup_creation_preserves_a_configuration_published_concurrently(
             apply_client_setup([plan])
         assert published
         assert plan.path.read_bytes() == competing
-        assert not list(plan.path.parent.glob(f".{plan.path.name}.*.tmp"))
+        assert set(plan.path.parent.iterdir()) <= {
+            plan.path,
+            publication_lock_path(plan.path.parent),
+        }
 
 
 @pytest.mark.parametrize("client", [SetupClient.CURSOR, SetupClient.CODEX])
@@ -256,10 +270,7 @@ def test_setup_rejects_edits_to_an_existing_configuration_during_staging(
         def edit_after_staging(descriptor: int) -> None:
             nonlocal edited
             synced(descriptor)
-            staging = destination.parent.glob(f".{destination.name}.*.tmp")
-            if not edited and any(
-                os.path.samestat(path.stat(), os.fstat(descriptor)) for path in staging
-            ):
+            if not edited and _sync_was_for_stage(descriptor, destination):
                 destination.write_text(edit)
                 edited = True
 
@@ -268,7 +279,10 @@ def test_setup_rejects_edits_to_an_existing_configuration_during_staging(
             apply_client_setup([plan])
         assert edited
         assert destination.read_text() == edit
-        assert not list(destination.parent.glob(f".{destination.name}.*.tmp"))
+        assert set(destination.parent.iterdir()) <= {
+            destination,
+            publication_lock_path(destination.parent),
+        }
 
 
 @pytest.mark.skipif(os.name != "posix", reason="The fixture renames an open directory")
@@ -302,10 +316,7 @@ def test_publication_keeps_its_stage_in_the_locked_directory(
 
             def sync_staged_file(descriptor: int) -> None:
                 fsync(descriptor)
-                if not displaced.exists() and any(
-                    os.path.samestat(path.stat(), os.fstat(descriptor))
-                    for path in profile.glob(f".{destination.name}.*.tmp")
-                ):
+                if not displaced.exists() and _sync_was_for_stage(descriptor, destination):
                     displace_profile()
 
             patch.setattr(os, "fsync", sync_staged_file)
@@ -393,8 +404,7 @@ def test_publication_rechecks_the_active_client_configuration_selection(
 
             def prefer_new_file(descriptor: int) -> None:
                 fsync(descriptor)
-                staging = selected.parent.glob(f".{selected.name}.*.tmp")
-                if any(os.path.samestat(path.stat(), os.fstat(descriptor)) for path in staging):
+                if _sync_was_for_stage(descriptor, selected):
                     if creates_file:
                         retarget()
                     else:
@@ -612,6 +622,7 @@ def test_unlaunchable_or_duplicate_environment_is_rejected_during_planning(
     assert plan.path.read_text() == source
 
 
+@settings(deadline=None)
 @given(comment=st.text(alphabet="abc 123é", min_size=1, max_size=24))
 def test_codex_toml_setup_preserves_comments_and_unrelated_settings(comment: str) -> None:
     with TemporaryDirectory() as directory:

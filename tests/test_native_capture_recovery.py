@@ -363,14 +363,22 @@ def test_rejected_native_symlink_does_not_delete_external_target(tmp_path: Path)
 @pytest.mark.parametrize(
     ("output_state", "lookup_error", "after_lstat"),
     [
-        ("missing", None, False),
-        ("collected", None, False),
-        ("rejected", errno.EIO, False),
-        ("rejected", errno.EACCES, False),
-        ("rejected", errno.ESTALE, False),
-        ("rejected", errno.EIO, True),
+        pytest.param("missing", None, False, id="absent"),
+        pytest.param("collected", None, False, id="collected"),
+        pytest.param("rejected", errno.EIO, False, id="io"),
+        pytest.param("rejected", errno.EACCES, False, id="permission"),
+        # Windows has no ESTALE; keep the remaining lookup cases on every platform.
+        pytest.param(
+            "rejected",
+            getattr(errno, "ESTALE", None),
+            False,
+            id="stale",
+            marks=pytest.mark.skipif(
+                not hasattr(errno, "ESTALE"), reason="ESTALE is unavailable on this platform"
+            ),
+        ),
+        pytest.param("rejected", errno.EIO, True, id="io-during-hashing"),
     ],
-    ids=["absent", "collected", "io", "permission", "stale", "io-during-hashing"],
 )
 @settings(max_examples=3, deadline=None)
 @given(label=st.text(alphabet="abc012", min_size=1, max_size=12))
@@ -453,6 +461,21 @@ def test_capture_preserves_the_settled_native_output_state(
                     (item["role"], item["code"]) for item in execution["artifact_rejections"]
                 ] == [("observations", "ARTIFACT_IO_FAILURE")]
             assert {item["role"] for item in evidence["body"]["artifacts"]} == roles
+            store = runtime.repository.root / "artifacts" / "sha256"
+            consoles = {
+                item["role"]: (store / item["sha256"][:2] / item["sha256"] / "payload").read_bytes()
+                for item in evidence["body"]["artifacts"]
+                if item["role"] in {"capture-0001/stdout", "capture-0001/stderr"}
+            }
+            assert consoles == {
+                "capture-0001/stdout": (label + "\n").encode(),
+                "capture-0001/stderr": b"",
+            }
+            for item in evidence["body"]["artifacts"]:
+                if item["role"] in consoles:
+                    payload = consoles[item["role"]]
+                    assert item["size_bytes"] == len(payload)
+                    assert item["sha256"] == hashlib.sha256(payload).hexdigest()
             if output_state == "missing":
                 evidence_id = evidence["evidence_id"]
                 inventory = root / "store" / "evidence" / "sha256"
@@ -483,5 +506,224 @@ def test_capture_preserves_the_settled_native_output_state(
                         runtime.read_evidence(changed_id)
                     assert failure.value.code == "REPOSITORY_CORRUPTION"
                 assert runtime.read_evidence(original.name)["evidence_id"] == evidence_id
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
+@settings(max_examples=3, deadline=None)
+@given(
+    label=st.text(alphabet="abc012", min_size=1, max_size=12),
+    failure=st.sampled_from([errno.EIO, errno.EACCES]),
+)
+def test_capture_preservation_read_failure_keeps_the_capture_for_retry(
+    label: str, failure: int
+) -> None:
+    from flameox import repository, source_files
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        workload_runs = root / "runs"
+        hash_file = source_files.sha256_file
+        failed: list[Path] = []
+
+        def unreadable_once(path: Path, *args: Any, **kwargs: Any) -> tuple[str, int]:
+            if not failed:
+                failed.append(path)
+                raise OSError(failure, "native input became unreadable while saving")
+            return hash_file(path, *args, **kwargs)
+
+        async def capture() -> dict[str, Any]:
+            return await runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=[
+                        sys.executable,
+                        "-c",
+                        "import sys; from pathlib import Path; from flameox.sdk import observe; "
+                        "Path(sys.argv[2]).open('a').write('run\\n'); observe(sys.argv[1])",
+                        label,
+                        str(workload_runs),
+                    ],
+                    cwd=str(root),
+                    provider_id="observations",
+                    console_output="full",
+                ),
+                "summarize_failures",
+                preserve=True,
+            )
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(repository, "sha256_file", unreadable_once)
+                with pytest.raises(RuntimeFailure) as rejected:
+                    anyio.run(capture)
+            assert failed
+            assert rejected.value.code == "IO_FAILURE"
+            analysis_id = rejected.value.details["analysis_id"]
+            assert any("Retry publication" in step for step in rejected.value.remediation)
+            assert workload_runs.read_text().splitlines() == ["run"]
+
+            preserved = runtime.preserve_evidence(analysis_id)
+            manifest = runtime.read_evidence(preserved["evidence_id"])
+            assert manifest["body"]["capture_request"]["executions"][0]["status"] == "succeeded"
+            assert workload_runs.read_text().splitlines() == ["run"]
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
+@settings(max_examples=3, deadline=None)
+@given(label=st.text(alphabet="abc012", min_size=1, max_size=12))
+def test_capture_preservation_copy_read_failure_keeps_the_capture_for_retry(label: str) -> None:
+    from flameox import repository
+    from flameox.source_files import NativeSourceIOError, copy_verified_file
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        workload_runs = root / "runs"
+        copy_file = copy_verified_file
+        failed: list[Path] = []
+
+        def unreadable_once(source: Any, target: Path) -> None:
+            if not failed:
+                failed.append(target)
+                raise NativeSourceIOError("native input became unreadable while copying")
+            copy_file(source, target)
+
+        async def capture() -> dict[str, Any]:
+            return await runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=[
+                        sys.executable,
+                        "-c",
+                        "import sys; from pathlib import Path; from flameox.sdk import observe; "
+                        "Path(sys.argv[2]).open('a').write('run\\n'); observe(sys.argv[1])",
+                        label,
+                        str(workload_runs),
+                    ],
+                    cwd=str(root),
+                    provider_id="observations",
+                    console_output="full",
+                ),
+                "summarize_failures",
+                preserve=True,
+            )
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(repository, "copy_verified_file", unreadable_once)
+                with pytest.raises(RuntimeFailure) as rejected:
+                    anyio.run(capture)
+            assert failed
+            assert isinstance(rejected.value, NativeSourceIOError)
+            assert rejected.value.code == "IO_FAILURE"
+            analysis_id = rejected.value.details["analysis_id"]
+            assert any("Retry publication" in step for step in rejected.value.remediation)
+            assert workload_runs.read_text().splitlines() == ["run"]
+
+            preserved = runtime.preserve_evidence(analysis_id)
+            manifest = runtime.read_evidence(preserved["evidence_id"])
+            assert manifest["body"]["capture_request"]["executions"][0]["status"] == "succeeded"
+            assert workload_runs.read_text().splitlines() == ["run"]
+        finally:
+            runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("conflict", ["missing", "rejected", "unowned", "producer", "oracle-alias"])
+@settings(max_examples=3, deadline=None)
+@given(label=st.text(alphabet="abc012é", min_size=1, max_size=12))
+def test_preserved_native_source_requires_its_recorded_capture_owner(
+    conflict: str, label: str
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+
+        async def capture() -> dict[str, Any]:
+            return await runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=[
+                        sys.executable,
+                        "-c",
+                        "import sys; from flameox.sdk import observe; observe(sys.argv[1])",
+                        label,
+                    ],
+                    cwd=str(root),
+                    provider_id="observations",
+                    console_output="full",
+                ),
+                "summarize_failures",
+                preserve=True,
+            )
+
+        try:
+            result = anyio.run(capture)
+            evidence_id = result["preserved"]["evidence_id"]
+            manifest = runtime.read_evidence(evidence_id)
+            body = manifest["body"]
+            (execution,) = body["capture_request"]["executions"]
+            assert execution["status"] == "succeeded"
+            (source,) = [
+                item
+                for item in body["source_layout"]["sources"]
+                if item["format"] == "observations"
+            ]
+            assert source["role"] == "capture-0001/observations"
+            match conflict:
+                case "missing":
+                    execution.update(
+                        status="failed",
+                        failure_code="CAPTURE_ARTIFACT_MISSING",
+                        missing_artifact_roles=["observations"],
+                    )
+                case "rejected":
+                    execution.update(
+                        status="failed",
+                        failure_code="CAPTURE_ARTIFACT_REJECTED",
+                        artifact_rejections=[
+                            {
+                                "role": "observations",
+                                "code": "ARTIFACT_IO_FAILURE",
+                                "message": "Native output could not be inspected.",
+                            }
+                        ],
+                    )
+                case "oracle-alias":
+                    # Hide missing native output behind an oracle console name. This execution
+                    # has no oracle, so no stream receipt can back the renamed source.
+                    execution.update(
+                        status="failed",
+                        failure_code="CAPTURE_ARTIFACT_MISSING",
+                        missing_artifact_roles=["observations"],
+                    )
+                    source["role"] = "capture-0001/oracle_stdout"
+                    for index in source["artifact_indices"]:
+                        body["artifacts"][index]["role"] = source["role"]
+                case "unowned":
+                    source["role"] = "capture-0002/observations"
+                    for index in source["artifact_indices"]:
+                        body["artifacts"][index]["role"] = source["role"]
+                case "producer":
+                    source["producer"] = "different-producer"
+                    for index in source["artifact_indices"]:
+                        body["artifacts"][index]["producer"] = source["producer"]
+                    body["analysis_request"]["inputs"][0]["producer"] = source["producer"]
+
+            corrupt_id = hashlib.sha256(canonical_bytes(body)).hexdigest()
+            manifest["evidence_id"] = corrupt_id
+            inventory = store / "evidence" / "sha256"
+            original = inventory / evidence_id[:2] / evidence_id
+            changed = inventory / corrupt_id[:2] / corrupt_id
+            changed.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(original, changed)
+            (changed / "manifest.json").write_bytes(canonical_bytes(manifest))
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.read_evidence(corrupt_id)
+            assert failure.value.code == "REPOSITORY_CORRUPTION"
+            assert runtime.read_evidence(evidence_id)["evidence_id"] == evidence_id
         finally:
             runtime.close()
