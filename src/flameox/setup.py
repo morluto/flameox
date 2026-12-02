@@ -23,6 +23,7 @@ from flameox import __version__
 from flameox.atomic import (
     PublicationBusy,
     PublicationDirectoryChanged,
+    PublicationStagingChanged,
     atomic_write_text,
     lock_publication_directory,
 )
@@ -762,6 +763,10 @@ def _publish_client_configuration(plan: ClientSetupPlan) -> None:
     except PublicationDirectoryChanged as error:
         raise SetupFailure(
             f"{plan.client.display_name} configuration location changed during setup: {plan.path}"
+        ) from error
+    except PublicationStagingChanged as error:
+        raise SetupFailure(
+            f"Staged {plan.client.display_name} configuration changed during setup: {plan.path}"
         ) from error
     except FileExistsError as error:
         raise SetupFailure(

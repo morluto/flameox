@@ -6,6 +6,7 @@ from pydantic import Field, TypeAdapter, model_validator
 
 from flameox.models import ContractModel
 from flameox.workers.protocol import WorkerDefinition, WorkerOperationId, WorkerOutputFile
+from flameox.workers.reader_version import ReaderVersion
 
 
 class MemrayExtractionLimits(ContractModel):
@@ -52,7 +53,7 @@ class MemrayWorkerRequest(ContractModel):
 
 
 class MemrayWorkerResult(ContractModel):
-    reader_version: str = Field(min_length=1, max_length=100)
+    reader_version: ReaderVersion
     peak_memory_bytes: int = Field(ge=0)
     retained_end_bytes: int = Field(ge=0)
     allocation_operations: int | None = Field(default=None, ge=0)

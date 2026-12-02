@@ -23,21 +23,25 @@ An unsupported declared artifact format returns the operation's accepted formats
 `rescue_evidence` accepts one live session analysis and an agent-selected explicit absolute path
 below an existing parent to a distinct new directory outside the configured repository and
 session scratch. It stages the normal immutable evidence
-format beside that destination, publishes it with a filesystem rename, and returns the
-`FLAMEOX_DATA_DIR` restart/reconnect handoff. It does not repair or modify the configured repository,
+format beside that destination, publishes it with a filesystem rename that requires the
+destination to remain unoccupied, and returns the `FLAMEOX_DATA_DIR` restart/reconnect handoff. It does not repair or modify the configured repository,
 change the active runtime store, release the session handle, or make the alternate store available to
 the active server. Repeating the same rescue request during the live session validates the published
 evidence and returns the original handoff, including its next page while the rescue receipt is
 retained, even after eviction of the original analysis. If the directory has moved, retrying can republish
 the same immutable episode while its inputs and analysis are still available. Publication follows ordinary
 local filesystem path semantics; Flameox does not impose a workspace or repository-root policy on
-the selected parent.
+the selected parent. If another operation occupies the destination before publication, rescue
+returns `INVALID_INPUT` and keeps the occupied path intact.
 
 The one-shot CLI mirrors this lifecycle with `analyze --rescue-to ABSOLUTE_PATH` and
 `capture --rescue-to ABSOLUTE_PATH`. It requires a destination that does not exist and preflights
 its parent before decoding or executing the workload, then returns the same rescue handoff in
 `rescued`. The `--preserve` and `--rescue-to` options are mutually exclusive so the publication
 destination is unambiguous.
+
+If a filesystem outage prevents resolving the parent or checking the selected entry,
+preflight and live rescue report `REPOSITORY_IO_FAILURE`.
 
 Each analysis tool exposes `sources`, its operation-specific typed fields, optional `continuation`,
 `limits`, and `page_size` at the top level. Each capture tool exposes `target`, a discriminated `provider`
@@ -460,7 +464,8 @@ A plan for an absent file publishes only while that path remains absent, preserv
 created by another writer. Setup and update serialize cooperating commands in each client
 directory on the same host. A concurrent command reports the busy directory and can retry with a
 fresh plan. Release preparation and dry runs take place before acquiring the publication lock.
-Setup and update verify the locked directory's identity before publication. On POSIX, staging,
+Setup and update prepare each file in its own staging directory, verify its identity and bytes,
+and recheck the locked directory before publication. On POSIX, staging,
 publication, and cleanup use the open directory, so reusing its former path cannot redirect them.
 Setup and update share the broker execution boundary, including
 output limits and descendant cleanup. System and
