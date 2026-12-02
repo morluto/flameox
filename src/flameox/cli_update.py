@@ -6,8 +6,8 @@ import importlib.metadata
 import json
 import os
 import site
-import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,10 +20,34 @@ from packaging.version import InvalidVersion, Version
 from tomlkit.exceptions import TOMLKitError
 
 from flameox.canonical import unique_json_object
+from flameox.command_binding import ExecutableResolver
+from flameox.environment_policy import is_dangerous_environment_name
+from flameox.execution import (
+    INSTALLER_ENVIRONMENT_ALLOWLIST,
+    ExecutionRequest,
+    ProcessExecutionError,
+    SubprocessBroker,
+)
 from flameox.providers.environment import SetupFailure
+from flameox.runtime_errors import DomainError
 
 PACKAGE_NAME = "flameox"
 VERSION_PROBE_TIMEOUT_SECONDS = 10
+UPDATE_OUTPUT_BYTES = 4 * 1024 * 1024
+UPDATE_ENVIRONMENT_ALLOWLIST = (
+    *INSTALLER_ENVIRONMENT_ALLOWLIST,
+    "HOME",
+    "USERPROFILE",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "UV_TOOL_DIR",
+    "UV_TOOL_BIN_DIR",
+    "PIPX_HOME",
+    "PIPX_BIN_DIR",
+    "PYTHONUSERBASE",
+)
+
 InstallManager = Literal["uv-tool", "pipx", "pip-user"]
 InstallMethod = Literal["uv-tool", "pipx", "pip-user", "unknown"]
 CliUpdateStatus = Literal["current", "updated", "update_available", "unmanaged", "failed"]
@@ -127,6 +151,28 @@ def update_install_command(installation: CliInstallation, version: str) -> tuple
         command.append(requirement)
         return tuple(command)
     return (sys.executable, "-m", "pip", "install", "--user", requirement)
+
+
+def install_environment(
+    installation: CliInstallation, environment: Mapping[str, str]
+) -> dict[str, str]:
+    """Pin package-manager destination variables to the detected install."""
+
+    env = dict(environment)
+    if installation.manager == "uv-tool":
+        env["UV_TOOL_DIR"] = str(installation.root.parent)
+        env["UV_TOOL_BIN_DIR"] = str(installation.executable.parent)
+        return env
+    if installation.manager == "pipx":
+        venvs = installation.root.parent
+        if venvs.name != "venvs":
+            raise SetupFailure(
+                f"The pipx environment at {installation.root} is not under a venvs directory, "
+                "so flameox update cannot safely target it."
+            )
+        env["PIPX_HOME"] = str(venvs.parent)
+        env["PIPX_BIN_DIR"] = str(installation.executable.parent)
+    return env
 
 
 def detect_cli_installation(
@@ -300,8 +346,7 @@ class _SystemCliUpdateHost:
             update_install_command(installation, version),
             timeout_seconds=self._timeout_seconds,
             output=output,
-            environment=self._environment,
-            capture=False,
+            environment=install_environment(installation, self._environment),
         )
 
     def installed_version(self, installation: CliInstallation) -> str:
@@ -309,8 +354,7 @@ class _SystemCliUpdateHost:
             (str(installation.executable), "--version"),
             timeout_seconds=VERSION_PROBE_TIMEOUT_SECONDS,
             output="structured",
-            environment=self._environment,
-            capture=True,
+            environment=install_environment(installation, self._environment),
         )
 
 
@@ -320,48 +364,78 @@ def _run_host_command(
     timeout_seconds: float,
     output: UpdateOutput,
     environment: Mapping[str, str],
-    capture: bool,
 ) -> str:
     if not command:
         raise SetupFailure("No executable supplied.")
     try:
-        if capture or output == "structured":
-            completed = subprocess.run(
-                list(command),
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                env=dict(environment),
+        with tempfile.TemporaryDirectory(prefix="flameox-update-") as directory:
+            scratch = Path(directory).resolve()
+            allowlist, overrides = _command_environment(environment)
+            binding = ExecutableResolver().require_host_tool(
+                command[0],
+                cwd=scratch,
+                environment={**os.environ, **overrides},
             )
-            stdout = completed.stdout
-            stderr = completed.stderr
-        else:
-            completed = subprocess.run(
-                list(command),
-                check=False,
-                stdout=None,
-                stderr=None,
-                text=True,
-                timeout=timeout_seconds,
-                env=dict(environment),
+            argv0 = command[0]
+            if argv0 not in {
+                binding.requested_token,
+                str(binding.invocation_path),
+                str(binding.canonical_target),
+            }:
+                argv0 = str(binding.invocation_path)
+            result = SubprocessBroker().run_sync(
+                ExecutionRequest(
+                    argv=(argv0, *command[1:]),
+                    executable_binding=binding,
+                    cwd=scratch,
+                    allowed_working_roots=(scratch,),
+                    environment_allowlist=allowlist,
+                    environment_overrides=overrides,
+                    timeout_seconds=timeout_seconds,
+                    max_output_bytes=UPDATE_OUTPUT_BYTES,
+                )
             )
-            stdout = ""
-            stderr = ""
-    except FileNotFoundError as error:
-        raise SetupFailure(
-            f"The {command[0]} command is not available on PATH: {error}."
-        ) from error
-    except subprocess.TimeoutExpired as error:
-        raise SetupFailure(
-            f"{' '.join(command)} timed out after {timeout_seconds:g} seconds."
-        ) from error
-    except OSError as error:
+    except ProcessExecutionError as error:
+        diagnostic = (error.stderr or b"").decode(errors="replace")
+        detail = f"{' '.join(command)} failed: {error}"
+        if diagnostic.strip():
+            detail = f"{detail}\n{diagnostic.strip()}"
+        raise SetupFailure(detail) from error
+    except DomainError as error:
+        raise SetupFailure(str(error)) from error
+    except (OSError, ValueError) as error:
         raise SetupFailure(f"Could not run {' '.join(command)}: {error}.") from error
-    if completed.returncode != 0:
-        detail = (stderr or stdout or f"Process exited with code {completed.returncode}.").strip()
+    stdout = result.stdout.decode("utf-8", errors="replace")
+    stderr = result.stderr.decode(errors="replace")
+    if output == "human" and (stderr or stdout):
+        text = stderr or stdout
+        sys.stderr.write(text if text.endswith("\n") else f"{text}\n")
+    exit_code = getattr(result.process.termination, "exit_code", None)
+    if exit_code != 0:
+        detail = (stderr or stdout or f"Process exited with code {exit_code}.").strip()
         raise SetupFailure(detail)
-    return (stdout or "").strip()
+    return stdout.strip()
+
+
+def _command_environment(
+    environment: Mapping[str, str],
+) -> tuple[tuple[str, ...], dict[str, str]]:
+    names = set(UPDATE_ENVIRONMENT_ALLOWLIST) | {
+        name for name in environment if name.startswith(("UV_", "PIP_", "PIPX_"))
+    }
+    unsafe = sorted(
+        name
+        for name in names
+        if name.startswith("UV_") and is_dangerous_environment_name(name) and name in environment
+    )
+    if unsafe:
+        raise SetupFailure(
+            "CLI update cannot forward uv credential environment variables "
+            f"({', '.join(unsafe)}). Update this install manually using its authenticated "
+            "package environment."
+        )
+    overrides = {name: environment[name] for name in names if name in environment}
+    return tuple(sorted(names)), overrides
 
 
 def _distribution_is_editable() -> bool:
@@ -443,8 +517,7 @@ def _installation_from_pipx_metadata(prefix: Path, metadata_path: Path) -> CliIn
         return None
     if requirement.url is not None or canonicalize_name(requirement.name) != PACKAGE_NAME:
         return None
-    python = payload.get("python_executable") or payload.get("python_version")
-    python_value = python if isinstance(python, str) and python else None
+    python_value = _pipx_python(prefix, payload)
     executable = _pipx_executable(main) or _console_script(prefix)
     if executable is None:
         return None
@@ -480,14 +553,41 @@ def _is_pip_user_install(
     return True
 
 
+def _user_python_tag() -> str:
+    return f"Python{sys.version_info.major}{sys.version_info.minor}"
+
+
+def _user_site_from_base(user_base: Path, platform: str) -> Path:
+    if platform == "win32":
+        return user_base / _user_python_tag() / "site-packages"
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    return user_base / "lib" / version / "site-packages"
+
+
+def _user_script_directory(user_base: Path, platform: str) -> Path:
+    if platform == "win32":
+        return user_base / _user_python_tag() / "Scripts"
+    return user_base / "bin"
+
+
+def _pipx_python(prefix: Path, payload: Mapping[str, object]) -> str | None:
+    executable = payload.get("python_executable")
+    if isinstance(executable, str) and executable:
+        path = Path(executable)
+        if path.is_absolute() or len(path.parts) > 1:
+            return executable
+    for directory in (prefix / "bin", prefix / "Scripts"):
+        for name in ("python", "python3", "python.exe"):
+            candidate = directory / name
+            if candidate.is_file():
+                return str(candidate.resolve())
+    return None
+
+
 def _user_site_packages(environment: Mapping[str, str], platform: str) -> Path | None:
     configured = environment.get("PYTHONUSERBASE")
     if configured:
-        base = Path(configured)
-        if platform == "win32":
-            return (base / "Lib" / "site-packages").resolve()
-        version = f"python{sys.version_info.major}.{sys.version_info.minor}"
-        return (base / "lib" / version / "site-packages").resolve()
+        return _user_site_from_base(Path(configured), platform).resolve()
     try:
         if not site.ENABLE_USER_SITE:
             return None
@@ -515,8 +615,9 @@ def _console_script(
     environment: Mapping[str, str] | None = None,
     platform: str | None = None,
 ) -> Path | None:
-    names = (f"{PACKAGE_NAME}.exe", PACKAGE_NAME) if os.name == "nt" else (PACKAGE_NAME,)
-    directories = [prefix / ("Scripts" if os.name == "nt" else "bin")]
+    windows = (platform or sys.platform) == "win32"
+    names = (f"{PACKAGE_NAME}.exe", PACKAGE_NAME) if windows else (PACKAGE_NAME,)
+    directories = [prefix / ("Scripts" if windows else "bin")]
     if user_site:
         directories.append(Path(sys.executable).resolve().parent)
         user_base = None
@@ -528,10 +629,7 @@ def _console_script(
             except (AttributeError, TypeError, OSError):
                 user_base = None
         if user_base:
-            script_dir = (
-                "Scripts" if (platform or sys.platform) == "win32" or os.name == "nt" else "bin"
-            )
-            directories.append(Path(user_base) / script_dir)
+            directories.append(_user_script_directory(Path(user_base), platform or sys.platform))
     for directory in directories:
         for name in names:
             candidate = directory / name

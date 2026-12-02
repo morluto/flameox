@@ -13,6 +13,7 @@ from flameox.cli_update import (
     CliInstallation,
     CliUpdateResult,
     detect_cli_installation,
+    install_environment,
     run_cli_update,
     update_install_command,
 )
@@ -368,9 +369,8 @@ def test_cli_update_failure_leaves_mcp_pins_unchanged(
     )
     result = CliRunner().invoke(app, ["update", "--json"])
     assert result.exit_code == 2, result.output
-    message = unstyle(result.output)
-    assert "unavailable" in message
-    assert "rerun flameox update" in message
+    assert "unavailable" in unstyle(result.output)
+    assert host.installed_versions == ["1.2.3"]
     assert config.path.read_text() == original
 
 
@@ -387,3 +387,57 @@ def test_update_result_json_omits_empty_optional_fields() -> None:
         "current_version": "0.2.9",
         "target_version": "1.2.3",
     }
+
+
+def test_pipx_ignores_python_version_display_strings(tmp_path: Path) -> None:
+    prefix = _pipx_prefix(tmp_path)
+    (prefix / "bin" / "python").write_text("#!/bin/sh\n")
+    (prefix / "bin" / "python").chmod(0o755)
+    metadata = json.loads((prefix / "pipx_metadata.json").read_text())
+    metadata.pop("python_executable", None)
+    metadata["python_version"] = "Python 3.11.2"
+    (prefix / "pipx_metadata.json").write_text(json.dumps(metadata))
+    installation = detect_cli_installation(prefix=prefix, editable=False)
+    assert installation is not None
+    assert installation.python == str((prefix / "bin" / "python").resolve())
+    assert "Python 3.11.2" not in update_install_command(installation, "1.2.3")
+
+
+def test_install_environment_pins_uv_and_pipx_destinations(tmp_path: Path) -> None:
+    uv = detect_cli_installation(prefix=_uv_prefix(tmp_path / "uv"), editable=False)
+    assert uv is not None
+    env = install_environment(uv, {"PATH": "/bin"})
+    assert env["UV_TOOL_DIR"] == str(uv.root.parent)
+    assert env["UV_TOOL_BIN_DIR"] == str(uv.executable.parent)
+
+    pipx = detect_cli_installation(prefix=_pipx_prefix(tmp_path / "px"), editable=False)
+    assert pipx is not None
+    env = install_environment(pipx, {"PATH": "/bin"})
+    assert env["PIPX_HOME"] == str(pipx.root.parent.parent)
+    assert env["PIPX_BIN_DIR"] == str(pipx.executable.parent)
+
+
+def test_detects_windows_pip_user_install(tmp_path: Path) -> None:
+    user_base = tmp_path / "user"
+    tag = f"Python{sys.version_info.major}{sys.version_info.minor}"
+    site_packages = user_base / tag / "site-packages"
+    package = site_packages / "flameox" / "__init__.py"
+    package.parent.mkdir(parents=True)
+    package.write_text("")
+    script = user_base / tag / "Scripts" / "flameox.exe"
+    script.parent.mkdir(parents=True)
+    script.write_text("")
+    prefix = tmp_path / "system-prefix"
+    prefix.mkdir()
+    (prefix / "Scripts").mkdir()
+    installation = detect_cli_installation(
+        prefix=prefix,
+        base_prefix=prefix,
+        package_file=package,
+        environment={"PYTHONUSERBASE": str(user_base)},
+        platform="win32",
+        editable=False,
+    )
+    assert installation is not None
+    assert installation.manager == "pip-user"
+    assert installation.executable == script.resolve()
