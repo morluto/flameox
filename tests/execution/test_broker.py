@@ -62,6 +62,98 @@ def request(tmp_path: Path, *arguments: str, **overrides: object) -> ExecutionRe
 
 
 @pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="Uses native dangling symlinks")
+@pytest.mark.parametrize("terminal", ["owner", "destination"])
+@pytest.mark.parametrize("obstruction", ["symlink", "file"])
+@settings(max_examples=3, deadline=None)
+@given(payload=st.binary(max_size=24))
+async def test_failed_console_admission_settles_without_launch_and_allows_a_new_request(
+    terminal: str, obstruction: str, payload: bytes
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        owner, missing = root / "owner", root / "missing"
+        destination = owner / "console"
+        selected = owner if terminal == "owner" else destination
+        if terminal == "destination":
+            owner.mkdir()
+        if obstruction == "symlink":
+            selected.symlink_to(missing, target_is_directory=True)
+        else:
+            selected.write_bytes(payload)
+        launched = root / "launched"
+        program = "from pathlib import Path; Path('launched').touch(); print('captured')"
+        execution = request(root, "-c", program, output_directory=destination, output_root=owner)
+        broker = SubprocessBroker()
+        with pytest.raises(ProcessExecutionError) as failed:
+            await broker.run(execution)
+        assert failed.value.code is ErrorCode.EXECUTION_FAILURE
+        assert failed.value.process.cancellation_cause is ProcessCancellationCause.IO_FAILURE
+        assert failed.value.process.cleanup_complete is True
+        assert failed.value.output_sink is None
+        assert not launched.exists()
+        if obstruction == "symlink":
+            assert selected.readlink() == missing
+            assert not missing.exists()
+        else:
+            assert selected.read_bytes() == payload
+
+        selected.unlink()
+        with pytest.raises(ProcessExecutionError):
+            await broker.run(execution)
+        assert not launched.exists()
+        retry = request(root, "-c", program, output_directory=destination, output_root=owner)
+        outcome = await broker.run(retry)
+        assert outcome.stdout == b"captured\n"
+        assert launched.exists()
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="Uses native directory symlinks")
+@pytest.mark.parametrize("replacement_within_owner", [False, True])
+@settings(max_examples=3, deadline=None)
+@given(tag=st.integers(1, 1_000))
+async def test_console_acquisition_rechecks_the_admitted_output_location(
+    replacement_within_owner: bool, tag: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        owner = root / "owner"
+        admitted = owner / f"admitted-{tag}"
+        admitted.mkdir(parents=True)
+        replacement = (owner if replacement_within_owner else root) / f"revised-{tag}"
+        replacement.mkdir()
+        alias = owner / "current"
+        alias.symlink_to(admitted, target_is_directory=True)
+        launched = root / "launched"
+        execution = request(
+            root,
+            "-c",
+            "from pathlib import Path; Path('launched').touch(); print('bound output')",
+            output_directory=alias / "console",
+            output_root=owner,
+        )
+        alias.unlink()
+        alias.symlink_to(replacement, target_is_directory=True)
+        broker = SubprocessBroker()
+        with pytest.raises(ProcessExecutionError) as failure:
+            await broker.run(execution)
+        assert failure.value.code is ErrorCode.EXECUTION_FAILURE
+        assert failure.value.process.cancellation_cause is ProcessCancellationCause.IO_FAILURE
+        assert failure.value.output_sink is None
+        assert not launched.exists()
+        assert list(admitted.iterdir()) == list(replacement.iterdir()) == []
+
+        alias.unlink()
+        alias.symlink_to(admitted, target_is_directory=True)
+        retry = await broker.run(execution)
+        assert launched.exists()
+        assert retry.stdout == b"bound output\n"
+        assert (admitted / "console" / "stdout").read_bytes() == b"bound output\n"
+        assert not list(replacement.iterdir())
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "failure_stage", ["stderr-conflict", "descriptor-wrap", "replaced-stdout", "identity-read"]
 )
