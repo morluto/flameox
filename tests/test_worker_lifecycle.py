@@ -23,7 +23,7 @@ from pydantic import Field, TypeAdapter
 
 from flameox.execution import ProcessCancelledError
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import EvidenceSource, PathSource, RuntimeFailure
+from flameox.runtime_contracts import EvidenceSource, PathSource, RequestLimits, RuntimeFailure
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.source_files import NativeSource, sha256_file
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
@@ -53,6 +53,17 @@ def worker_definition() -> WorkerDefinition[int, int]:
         implementation="test",
         timeout_seconds=10,
     )
+
+
+def _worker_launcher(root: Path, startup: str) -> Path:
+    (root / "sitecustomize.py").write_text(startup)
+    launcher = root / "python-launcher"
+    launcher.write_text(
+        f"#!/bin/sh\nexport PYTHONPATH={shlex.quote(str(root))}\n"
+        f'exec {shlex.quote(sys.executable)} "$@"\n'
+    )
+    launcher.chmod(0o700)
+    return launcher
 
 
 @pytest.mark.process
@@ -187,7 +198,8 @@ def test_pstats_worker_failure_tracks_the_file_it_could_not_access(
             seed.close()
 
         observed = root / "worker-fault"
-        (root / "sitecustomize.py").write_text(
+        launcher = _worker_launcher(
+            root,
             f"""import os
 from pathlib import Path
 from flameox.filesystem import BoundedFileSystem
@@ -212,14 +224,8 @@ def sync_reply(descriptor):
 
 BoundedFileSystem._open_beneath = staticmethod(open_input)
 os.fsync = sync_reply
-"""
+""",
         )
-        launcher = root / "python-launcher"
-        launcher.write_text(
-            f"#!/bin/sh\nexport PYTHONPATH={shlex.quote(str(root))}\n"
-            f'exec {shlex.quote(sys.executable)} "$@"\n'
-        )
-        launcher.chmod(0o700)
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(sys, "executable", str(launcher))
             runtime = AnalysisRuntime(evidence_directory=store)
@@ -234,6 +240,60 @@ os.fsync = sync_reply
                 assert retry["blocks"] == baseline["blocks"]
             finally:
                 runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Uses a POSIX interpreter launcher")
+@settings(max_examples=3, deadline=None)
+@given(version_delta=st.integers(1, 10))
+def test_pstats_continuation_rejects_changed_worker_metadata(version_delta: int) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        profile = root / "native.pstats"
+        profiler = cProfile.Profile()
+        profiler.runcall(sum, range(10))
+        profiler.dump_stats(profile)
+        store = root / "store"
+        operation = "rank_cpu_hotspots"
+        limits = RequestLimits(max_rows=1)
+        first_runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            first = first_runtime.analyze(
+                operation, [PathSource(path=str(profile))], {}, limits=limits
+            )
+            assert first["continuation"]
+            saved = first_runtime.preserve_evidence(first["analysis_id"])
+        finally:
+            first_runtime.close()
+        sources = [EvidenceSource(kind="evidence", evidence_id=saved["evidence_id"])]
+        profile.unlink()
+
+        launcher = _worker_launcher(
+            root,
+            f"""import sys
+from collections import namedtuple
+
+Version = namedtuple("Version", "major minor micro releaselevel serial")
+major, minor, micro, level, serial = sys.version_info
+sys.version_info = Version(major, minor, micro + {version_delta!r}, level, serial)
+""",
+        )
+        patch.setattr(sys, "executable", str(launcher))
+        restarted = AnalysisRuntime(evidence_directory=store)
+        try:
+            with pytest.raises(RuntimeFailure) as failure:
+                restarted.analyze(
+                    operation, sources, {}, limits=limits, continuation=first["continuation"]
+                )
+            assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            fresh = restarted.analyze(operation, sources, {}, limits=limits)
+            assert first["blocks"][-1]["rows"] == fresh["blocks"][-1]["rows"]
+            assert (
+                first["blocks"][0]["values"]["reader_python_version"]
+                != (fresh["blocks"][0]["values"]["reader_python_version"])
+            )
+        finally:
+            restarted.close()
 
 
 @pytest.mark.process

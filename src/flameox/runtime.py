@@ -725,9 +725,7 @@ class AnalysisRuntime:
                 "projection_implementation": {**implementation, "candidate_population": population},
             }
         default_offset = validated.offset if isinstance(validated, PreviewArguments) else 0
-        bind_projection = (
-            native_decoder is not None or perfetto_reader is not None or nsight_reader is not None
-        )
+        bind_projection = spec.name != "preview_artifact"
         position = analysis_position(
             continuation, identity, default_offset, bind_projection=bind_projection
         )
@@ -757,7 +755,7 @@ class AnalysisRuntime:
             return self._copy_result(cached.result)
         if provider_analysis is None:
             provider_analysis = project()
-        if provider_analysis is None and spec.name != "preview_artifact":
+        if provider_analysis is None and bind_projection:
             raise RuntimeFailure(
                 "UNSUPPORTED_FORMAT",
                 f"No typed {operation} provider accepts the supplied inputs",
