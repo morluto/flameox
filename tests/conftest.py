@@ -14,6 +14,16 @@ def isolated_client_profiles(monkeypatch: pytest.MonkeyPatch) -> None:
         "XDG_CONFIG_HOME",
         "OPENCODE_CONFIG",
         "OPENCODE_CONFIG_DIR",
+        "COPILOT_HOME",
+        "VSCODE_PORTABLE",
+        "VSCODE_APPDATA",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "QWEN_HOME",
+        "KIMI_CODE_HOME",
+        "FACTORY_HOME_OVERRIDE",
+        "QODER_CONFIG_DIR",
+        "GROK_HOME",
     ):
         monkeypatch.delenv(name, raising=False)
 

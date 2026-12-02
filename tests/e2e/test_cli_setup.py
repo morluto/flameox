@@ -13,7 +13,12 @@ import pytest
 from click import unstyle
 
 from flameox import __version__
-from flameox.setup import SetupClient, apply_client_setup, detect_setup_clients, plan_client_setup
+from flameox.setup import (
+    apply_client_setup,
+    detect_setup_clients,
+    parse_setup_clients,
+    plan_client_setup,
+)
 
 pytestmark = [
     pytest.mark.e2e,
@@ -140,6 +145,15 @@ def test_interactive_setup_reviews_changes_and_cancellation_never_prepares(
             "profile/opencode.jsonc",
         ),
         ("codex", {"CODEX_HOME": ""}, ".codex/config.toml"),
+        ("copilot_cli", {"COPILOT_HOME": "profile"}, "profile/mcp-config.json"),
+        ("github-copilot", {"COPILOT_HOME": "profile"}, "profile/mcp-config.json"),
+        ("qwen_code", {"QWEN_HOME": "profile"}, "profile/settings.json"),
+        ("kimi", {"KIMI_CODE_HOME": "profile"}, "profile/mcp.json"),
+        ("droid", {"FACTORY_HOME_OVERRIDE": "profile"}, "profile/.factory/mcp.json"),
+        ("qoder", {"QODER_CONFIG_DIR": "profile"}, "profile/settings.json"),
+        ("grok_build", {"GROK_HOME": "profile"}, "profile/config.toml"),
+        ("windsurf", {"XDG_CONFIG_HOME": "xdg"}, "xdg/devin/mcp_config.json"),
+        ("vscode", {"VSCODE_APPDATA": "data"}, "data/Code/User/mcp.json"),
     ],
 )
 def test_setup_and_update_use_the_selected_client_profile(
@@ -172,10 +186,11 @@ def test_setup_and_update_use_the_selected_client_profile(
     preview = invoke("setup", "--dry-run")
     assert preview["plan"][0]["path"] == str(expected)
     assert not expected.exists()
-    plans = plan_client_setup([SetupClient(client)], [])
+    selected = parse_setup_clients([client])
+    plans = plan_client_setup(selected, [])
     apply_client_setup(plans)
     original = expected.read_text()
-    assert SetupClient(client) in detect_setup_clients()
+    assert selected[0] in detect_setup_clients()
     repeated = invoke("setup", "--dry-run")
     assert repeated["plan"][0]["action"] == "already_current"
     update = invoke("update", "--version", __version__, "--check")

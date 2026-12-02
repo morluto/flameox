@@ -431,6 +431,36 @@ under `XDG_CONFIG_HOME` (default `~/.config`). Within a selected directory, an e
 `opencode.jsonc` wins over `opencode.json`; the global directory also admits `config.json`.
 An OpenCode lookup failure stops selection. The next candidate is considered when the earlier
 entry is absent.
+Setup writes the same server entry to these user-scope files, following the clients' own
+configuration directories and the overrides noted below. Each client below uses `mcpServers` unless
+noted.
+
+| `--client` | Harness | File | Entry and overrides |
+| --- | --- | --- | --- |
+| `claude` (`claude_code`) | Claude Code | `~/.claude.json` | `CLAUDE_CONFIG_DIR` |
+| `claude_desktop` | Claude Desktop | macOS `~/Library/Application Support/Claude/claude_desktop_config.json`; Linux `$XDG_CONFIG_HOME/Claude/…`; Windows `%APPDATA%\Claude\…` | Windows MSIX installs read a package-private copy; setup refuses them |
+| `cursor` | Cursor | `~/.cursor/mcp.json` | |
+| `opencode` | OpenCode | see above | `mcp` section, `type: local` command array |
+| `codex` | Codex | `~/.codex/config.toml` | `[mcp_servers]` table; `CODEX_HOME` |
+| `gemini` (`gemini_cli`) | Gemini CLI | `~/.gemini/settings.json` | `GEMINI_CLI_HOME` |
+| `antigravity` | Google Antigravity | `~/.gemini/config/mcp_config.json` | |
+| `copilot_cli` (`github-copilot`) | GitHub Copilot | `~/.copilot/mcp-config.json` | `type: stdio`; new entries get `tools: ["*"]`; `COPILOT_HOME` |
+| `vscode` (`vscode_local`) | VS Code Local harness | `Code/User/mcp.json` in the editor's user directory | `servers` section with `type: stdio`; absolute `VSCODE_PORTABLE`, `VSCODE_APPDATA` |
+| `windsurf`, `devin` | Windsurf Cascade, Devin | `$XDG_CONFIG_HOME/devin/mcp_config.json` (`%APPDATA%\devin\…` on Windows) | One shared file; selecting both is one write |
+| `qwen_code` | Qwen Code | `~/.qwen/settings.json` | `QWEN_HOME` with `~` expansion |
+| `kimi` | Kimi Code | `~/.kimi-code/mcp.json` | `KIMI_CODE_HOME` |
+| `droid` | Factory Droid | `~/.factory/mcp.json` | `FACTORY_HOME_OVERRIDE` replaces the home |
+| `qoder` | Qoder | `~/.qoder/settings.json` | `QODER_CONFIG_DIR` |
+| `trae` | Trae | `Trae/User/mcp.json` in the editor's user directory | |
+| `codebuddy`, `workbuddy` | CodeBuddy, WorkBuddy | `~/.codebuddy/mcp.json`, `~/.workbuddy/mcp.json` | |
+| `commandcode` | Command Code | `~/.commandcode/mcp.json` | `transport: stdio`; new entries get `enabled: true` |
+| `grok_build` | Grok Build | `~/.grok/config.toml` | `[mcp_servers]` table; `GROK_HOME` |
+
+Defaults such as Copilot's `tools` and Command Code's `enabled` are written only to a new
+registration, so a later restriction or disable by the user survives setup and update.
+Editor user directories follow `%APPDATA%` on Windows, `~/Library/Application Support` on macOS, and
+`$XDG_CONFIG_HOME` (default `~/.config`) elsewhere.
+
 Setup and update bind the selected file and its resolved parent when planning. Publication
 reports a conflict if client precedence or the resolved parent changes by the final check.
 Relative override paths are relative to the setup/update working directory. Parent traversal follows

@@ -381,7 +381,10 @@ def _select_setup_clients(detected: list[SetupClient]) -> list[SetupClient]:
 
 
 def _setup_client_choice_title(client: SetupClient, detected: bool) -> str:
-    path = _display_setup_path(client.active_config_path(Path.home()))
+    try:
+        path = _display_setup_path(client.active_config_path(Path.home()))
+    except SetupFailure:
+        path = _display_setup_path(client.config_path(Path.home()))
     marker = " — detected" if detected else ""
     return f"{client.display_name}{marker} · {path}"
 
