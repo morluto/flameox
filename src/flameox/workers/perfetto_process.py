@@ -125,20 +125,26 @@ def _terminate_process_tree(processor: subprocess.Popen[bytes]) -> None:
 def trace_processor_endpoint(executable: Path) -> Iterator[str]:
     # Let the OS allocate the port. A bind-and-release reservation could connect
     # us to an unrelated process that won the race to claim the released port.
-    with subprocess.Popen(
-        (
-            str(executable),
-            "-D",
-            "--http-ip-address",
-            _LOOPBACK,
-            "--http-port",
-            "0",
-            "--no-ftrace-raw",
-        ),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    ) as processor:
+    try:
+        processor = subprocess.Popen(
+            (
+                str(executable),
+                "-D",
+                "--http-ip-address",
+                _LOOPBACK,
+                "--http-port",
+                "0",
+                "--no-ftrace-raw",
+            ),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as error:
+        raise DomainError(
+            ErrorCode.EXECUTION_FAILURE, "The operating system could not start Trace Processor."
+        ) from error
+    with processor:
         stderr = _BoundedStderr(processor.stderr)
         try:
             yield _await_endpoint(processor, stderr)

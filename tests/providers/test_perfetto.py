@@ -31,6 +31,47 @@ def _trace_processor() -> str | None:
 
 @pytest.mark.optional
 @pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Uses a POSIX decoder script")
+@settings(max_examples=4, deadline=None)
+@given(duration=st.integers(1, 100))
+def test_trace_processor_launch_failure_preserves_the_admitted_trace(duration: int) -> None:
+    pytest.importorskip("perfetto")
+    binary = _trace_processor()
+    if binary is None:
+        pytest.skip("Trace Processor executable unavailable")
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        interpreter = root / "decoder-interpreter"
+        launcher = root / "trace_processor"
+        launcher.write_text(f'#!{interpreter}\nexec {shlex.quote(binary)} "$@"\n')
+        launcher.chmod(0o700)
+        patch.setenv("FLAMEOX_TRACE_PROCESSOR", str(launcher))
+        artifact = root / "trace.json"
+        trace = {
+            "traceEvents": [
+                {"name": "work", "ph": "X", "pid": 1, "tid": 1, "ts": 1, "dur": duration}
+            ]
+        }
+        artifact.write_text(json.dumps(trace))
+        source = PathSource(path=str(artifact), format="chrome-trace")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze("summarize_trace", [source], {})
+            assert failure.value.code == "EXECUTION_FAILURE"
+            assert str(root) not in failure.value.message
+            assert json.loads(artifact.read_bytes()) == trace
+            interpreter.symlink_to("/bin/sh")
+            retry = runtime.analyze("summarize_trace", [source], {})
+            (row,) = retry["blocks"][1]["rows"]
+            assert row["name"] == "work"
+            assert row["dur"] == duration * 1_000
+        finally:
+            runtime.close()
+
+
+@pytest.mark.optional
+@pytest.mark.process
 @pytest.mark.parametrize("operation", ["summarize_trace", "inspect_trace_window"])
 @pytest.mark.parametrize("revision", ["tail", "invalid_prefix"])
 @settings(max_examples=4, deadline=None)
@@ -520,9 +561,13 @@ def test_slice_native_identifiers_are_independent_across_pages(
 @pytest.mark.optional
 @pytest.mark.process
 @pytest.mark.skipif(os.name != "posix", reason="Uses a local Trace Processor wrapper")
-@pytest.mark.parametrize("change", ["configured-reader", "symlink-target", "forwarded-path"])
+@pytest.mark.parametrize(
+    "change",
+    ["configured-reader", "symlink-target", "symlink-with-startup-error", "forwarded-path"],
+)
 @settings(max_examples=3, deadline=None)
 @given(tag=st.integers(1, 1_024))
+@example(tag=1)
 def test_perfetto_binds_reader_before_projection(change: str, tag: int) -> None:
     pytest.importorskip("perfetto")
     binary = _trace_processor()
@@ -536,12 +581,15 @@ def test_perfetto_binds_reader_before_projection(change: str, tag: int) -> None:
         later = root / f"later-{tag}"
         selected = root / "processor"
         retarget_on_launch = root / "retarget-on-launch"
+        startup_error = root / "startup-error"
+        retargets = change in {"symlink-target", "symlink-with-startup-error"}
         for wrapper in (admitted, later):
             wrapper.write_text(
                 "#!/bin/sh\n"
                 f"printf '%s %s\\n' {wrapper.name} \"$PATH\" >> {shlex.quote(str(launches))}\n"
                 f"if [ -f {shlex.quote(str(retarget_on_launch))} ]; then "
                 f"/bin/ln -sfn {shlex.quote(str(later))} {shlex.quote(str(selected))}; fi\n"
+                f"if [ -f {shlex.quote(str(startup_error))} ]; then exit 17; fi\n"
                 f'exec {shlex.quote(str(trace_processor))} "$@"\n'
             )
             wrapper.chmod(0o755)
@@ -603,13 +651,13 @@ def test_perfetto_binds_reader_before_projection(change: str, tag: int) -> None:
                     try:
                         return dispatch(*args, **kwargs)
                     finally:
-                        if change == "symlink-target":
+                        if retargets:
                             selected.unlink()
                             selected.symlink_to(admitted)
 
             with pytest.MonkeyPatch.context() as fault:
                 fault.setattr(runtime, "_provider_analysis", select_after_admission)
-                if change == "symlink-target":
+                if retargets:
                     with pytest.raises(RuntimeFailure) as failure:
                         analyze(rows=2)
                     assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
@@ -624,13 +672,22 @@ def test_perfetto_binds_reader_before_projection(change: str, tag: int) -> None:
                     assert identity(pinned) == first_identity
                     launches.unlink()
 
-            if change == "symlink-target":
+            if change == "symlink-with-startup-error":
+                startup_error.touch()
+                with pytest.raises(RuntimeFailure) as stable_failure:
+                    analyze(rows=2)
+                assert stable_failure.value.code == "DECODE_FAILURE"
+                assert launches.read_text().splitlines() == [f"{admitted.name} {first_path}"]
+                launches.unlink()
+
+            if retargets:
                 retarget_on_launch.touch()
                 with pytest.raises(RuntimeFailure) as failure:
                     analyze(rows=2)
                 assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
                 assert launches.read_text().splitlines() == [f"{admitted.name} {first_path}"]
                 retarget_on_launch.unlink()
+                startup_error.unlink(missing_ok=True)
                 launches.unlink()
 
             select_later(ambient)
