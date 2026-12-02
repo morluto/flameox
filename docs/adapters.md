@@ -50,6 +50,10 @@ traversal, remote URIs and unsupported URI bases remain rejected. If omitted, th
 artifact's analysis directory remains the default; use an explicit root for replay. Relative
 paths and file URIs accept percent escapes for literal percent signs, question marks, and number
 signs in filenames. Malformed escapes and query or fragment delimiters invalidate that candidate.
+Source files may be absent. Symlink cycles and other path-resolution failures invalidate the
+candidate or the declared root.
+Each page resolves candidate paths against the current workspace. A continuation is rejected if a
+change to the workspace changes the candidate rows, coverage, or diagnostics.
 
 ROCprof capture enables kernel dispatch tracing by default. Disabling it requires enabling another trace domain.
 
@@ -74,8 +78,15 @@ Artifact analysis and typed capture are separate contracts:
 An em dash means callers provide an explicit artifact path; it does not mean
 the format is unsupported. The offline inference readers omit prompts,
 generations, error text, endpoints, tools, payloads, and prefix-hash values. The AIPerf worker
-verifies the complete native byte stream before returning a projection, even when the row limit
-leaves part of the export unparsed.
+verifies the complete native byte stream before returning a projection. After filling the row
+budget, it scans remaining bytes for nonblank input in fixed-size chunks. The native line size
+bound applies while looking for rows to project. The worker checks each encoded row against
+the projection's byte budget before writing it.
+AIPerf verifies the streamed projection before publishing it into an absent output path.
+Projection storage failures report `IO_FAILURE`.
+AIPerf and Memray require one valid installed reader version before loading the decoder.
+Missing or invalid version metadata reports `UNAVAILABLE_CAPABILITY`. Storage errors while
+reading that metadata report `IO_FAILURE`.
 
 Pstats ranks integer call counts at native precision. On recursive cProfile edges, total calls
 include every invocation and primitive calls exclude recursive re-entry. The standard-library
@@ -160,6 +171,8 @@ contain 1–200 characters, values nest at most eight levels, and each collectio
 entries. Timestamps are integers, excluding booleans. Text must be valid Unicode encodable as UTF-8,
 including labels and object keys. Non-finite values, invalid Unicode, excessive nesting, and
 oversized records produce `DECODE_FAILURE`; they do not become successful evidence or CLI tracebacks.
+The SDK and pytest recorder append only to regular files. They raise an I/O error for a terminal
+symlink, FIFO, file replacement detected while opening the stream, or incomplete event write.
 
 Support is honest rather than substitutive. A missing Trace Processor does not
 turn a Perfetto request into a JSON preview; a missing `ncu` does not become an
@@ -167,12 +180,16 @@ empty kernel report.
 
 Memray attributes selected allocation records to their recorded Python frames. Selected records
 without a Python stack contribute to native byte totals and mark frame attribution incomplete.
+The native reader consumes a request-owned copy verified against the admitted size and digest.
+The copy stays available until verified worker outputs have been read.
 The metrics report both the number of these records and their bytes for the requested ranking.
 
 For coverage.py, `line_count` and `arc_count` count distinct line and branch-arc observations
 per file and measurement context. An arc executed under two contexts produces two rows carrying
 their native context names. Rows from the default unnamed context use `null`. The counts cover
-the full input when only a page of rows is returned.
+the full input when only a page of rows is returned. The reader opens a verified private copy
+and the harness checks that the bytes are unchanged before admitting successful results.
+Filesystem errors while preparing or verifying the private native copy report `IO_FAILURE`.
 The Speedscope, NVBench, kernel, inference-export and reliability readers reject duplicate JSON
 members. Streaming previews, SARIF and V8 CPU profiles check each object as its member names
 arrive. These readers reject unpaired UTF-16 surrogate escapes in JSON keys and values.
@@ -180,7 +197,31 @@ Across open objects, the streaming reader
 retains up to 65,536 names and object scopes and 1,048,576 characters of member names. Closing an
 object releases its names. A document that exceeds either bound returns `LIMIT_EXCEEDED`.
 
+Pytest and SDK observation projections finish verifying the admitted stream before
+reporting an event decoding failure. Malformed admitted records produce a decode error.
+A changed stream produces `MISSING_OR_CHANGED_INPUT`.
+
 ## Input and output ownership
+
+perf script, Nsight Systems export, and xctrace export read verified private copies of the
+admitted native inputs. Conversion outputs become reusable only after the staged input is
+rechecked. Reuse takes a verified snapshot of the cached output. The admitted member inventory supplies
+the file budget for copying and verifying each directory snapshot. When an admitted output has
+changed or disappeared, the runtime discards it and rebuilds the conversion from native input.
+Admission binds the converter bytes, invocation and target paths, and forwarded `PATH`.
+Projection identity and conversion reuse use that same binding. The conversion key also
+binds the native digest and kind, the working directory, and decoder ceilings.
+Direct Nsight Systems Parquet analysis also uses a verified private directory
+because its table readers seek.
+
+Kernel validation, Triton and inference exports use the admitted length and digest when reading
+native input. Small documents are decoded from verified byte snapshots. Streaming readers reach
+verified EOF before their results are accepted. Triton cache directory rows use member order
+from admission and verify each referenced cache against its member identity.
+
+Speedscope, collapsed perf stacks, pytest reports, observations, and SARIF also read verified
+native bytes. A partial SARIF projection can still retain usable rows when its native bytes
+match the admitted input.
 
 Handlers receive resolved paths, exact digests, explicit format/producer hints,
 provider arguments, and effective limits. They return typed observed/derived
@@ -202,6 +243,16 @@ budget. The native OTLP decoder and both summaries still run within worker resou
 Trace windows include instants at the start and exclude instants at the end. Positive-duration
 spans and slices match when their intervals overlap. Perfetto counts matching rows before paging. The worker
 verifies the length and digest of the native trace as it streams it to Trace Processor.
+Trace Processor selection and its forwarded `PATH` are bound at admission. The worker
+checks the admitted executable before launch, before accepting query results, and after a
+startup or decode failure. A changed executable produces `MISSING_OR_CHANGED_INPUT`.
+On POSIX the decoder joins the broker's process group. The worker connects to the
+loopback listener opened by the decoder process family. It keeps using Perfetto's
+Python API for parsing and queries.
+On POSIX, an operating system failure to start the admitted decoder reports `EXECUTION_FAILURE`.
+Perfetto, AIPerf, and collapsed perf stacks finish checking the admitted bytes when a decoder rejects a prefix.
+A size or digest mismatch reports changed input. A decoder error on verified bytes
+reports a decode failure.
 For PyTorch, `source_slice_count` counts all positive-duration slices and `pytorch_event_count`
 counts the subset matching the PyTorch selection. `Bytes` and `Allocation Bytes` are alternative
 spellings of a slice allocation. Matching values contribute one signed byte count. Conflicting
@@ -235,17 +286,25 @@ Projection identity includes every non-axis dimension that can distinguish a ser
 device, dtype, variant, scope, and worker identity where applicable. Providers must not blend those
 series. When a composite native label is successfully decomposed into named dimensions, the raw
 label must not remain as a redundant identity that changes with the selected axis.
+When an NVBench export supplies its device inventory, each sampled state binds its local device
+ordinal to the reported model name and SM version when present. Comparisons and scaling retain
+that identity.
+
 An NVBench directory contains exactly one root regular file with a case-insensitive
 `.json` extension. Nested files and empty directories do not select the report.
 NVBench reads schema major 1 and accepts a boolean skip marker on each state. Malformed
 collection types are decode failures, and oversized collections report the applicable limit.
+The root report and each referenced sidecar are read from the admitted directory inventory.
+The reader checks each member's byte length and digest before decoding it.
 NVBench reads exact coordinate strings and their native types from `axis_values`. Its display
 label can round floats and print powers of two as exponents. The `axis_types` dimension keeps
-identically spelled values of different native types distinct. Axes named `device`,
+identically spelled values of different native types distinct. Axes named `device`, `device_model`,
 `type_config_index`, or `axis_types`, and names already beginning with `axis.`, gain an `axis.`
 prefix in the projection. A null or empty array declares a state without axes. For older inputs
-that omit `axis_values`, Flameox decodes the state label and retains it when a component is
-ambiguous. These label-only inputs lack native type information for matching typed series.
+that omit `axis_values`, Flameox decodes unambiguous label components. A reserved metadata
+name in the label keeps the original label in `state` and cannot supply structured metadata.
+Saved pages are tied to this projection. Label-only inputs lack native type information for
+matching typed series.
 
 Numeric aggregation requires compatible semantic units. Providers normalize convertible units to
 one declared output unit before pooling and reject incompatible dimensions; for example, seconds
@@ -311,7 +370,9 @@ Nsight Systems prefers `parquetdir` export. Flameox does not read or create a
 Nsight SQLite export. Memray aggregation streams bounded records or uses
 session-local in-memory DuckDB; it does not create a temporary SQLite database.
 Its worker returns only frame identities and frame measurements consumed by the
-provider. Scalar metrics travel in the typed worker result; native captures stay
+provider. Table writes share the extraction byte budget. The worker verifies the staged bytes
+before publishing into an absent table path. Filesystem errors report `IO_FAILURE`.
+Scalar metrics travel in the typed worker result; native captures stay
 authoritative. Timeout and RSS enforcement remain at the worker harness boundary.
 
 ## Provider setup boundary
@@ -323,7 +384,14 @@ System and vendor packages remain externally installed. Setup creates no
 project state and is not a prerequisite for explicit-path analysis.
 Nsight Compute capture requires both the `ncu` executable and NVIDIA's vendor-shipped
 `extras/python/ncu_report.py` reader. Flameox resolves both before workload execution and returns
-external setup guidance if the installation is incomplete.
+external setup guidance if the installation is incomplete. Capture uses the admitted reader for
+decoding and for its continuation while the session retains the capture. After restart, configure
+the same reader in the server environment to resume a preserved page.
+Revalidation and worker loading check the admitted reader length and digest. If the reader is
+unreadable, they report `IO_FAILURE`. A missing or changed reader reports `MISSING_OR_CHANGED_INPUT`.
+Both capture and direct analysis give the reader a verified private copy of the admitted report.
+The worker path carries the vendor extension inferred from the report bytes, including when a
+preserved artifact's storage path has no extension.
 
 Provider ownership is explicit during capture. py-spy executes from a verified session binding
 prepared independently with `uvx --from py-spy==0.4.2`, or from beside the server interpreter.
@@ -342,8 +410,8 @@ With the PyTorch profiler SDK, call `session.step()` after each scheduled worklo
 Closing the context early can flush a partial native trace. Flameox retains that trace for
 inspection and reports an incomplete schedule as a workload failure. Selecting only
 `cuda_if_available` records CPU activity when CUDA is unavailable.
-If the workload and partial trace export both fail, the SDK raises the workload exception
-with a note identifying the secondary profiler failure.
+If the workload fails while closing a phase range or exporting a partial trace also fails,
+the SDK raises the workload exception with notes identifying the secondary failures.
 The PyTorch SDK session is active inside the `torch_profiler()` context. After exit,
 `step()` and entering a session phase raise `RuntimeError`, including after a workload exception.
 The PyTorch profiler SDK validates its environment before creating the output directory or
@@ -354,9 +422,11 @@ The xctrace table-of-contents projection includes element text before the first 
 When non-whitespace text after a nested element is omitted, coverage is incomplete and the
 result identifies the omission.
 
+Benchmark sample and pyperf workers verify the admitted native bytes before returning results.
 The pyperf reader recognizes plain JSON and gzip suites from their bytes, including after
-preservation removes the original filename. The reader validates warmup values across the whole
-suite before applying the sample page or series projection.
+preservation removes the original filename. It finishes verifying admitted bytes before reporting
+a decoder failure. The reader validates warmup values across the whole suite before applying the
+sample page or series projection.
 
 Pyperf benchmark names must fit on one line without leading or trailing whitespace.
 Capture validates the name before starting the workload.
@@ -394,7 +464,8 @@ from the first page. SARIF continuations issued before candidate binding also re
 Nsight Systems rows preserve colliding native `table` columns under `value`; the outer `table`
 continues to identify the actual source table.
 
-The OTLP reader checks the admitted byte count and content digest before decoding the trace.
+The OTLP reader uses the shared worker input verifier and finishes checking the admitted byte
+count and content digest before decoding the trace.
 OTLP nonfinite double attributes remain distinguishable from strings as tagged
 `{"type":"double","value":"NaN"}` (with `"Infinity"` or `"-Infinity"` for infinite values). Nested
 attributes use the same projection; native integer attributes retain exact values.

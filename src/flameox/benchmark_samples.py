@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
 from pydantic import (
@@ -18,6 +17,8 @@ from pydantic import (
 from flameox.canonical import unique_json_object
 from flameox.models import ContractModel
 from flameox.sample_sum import SampleSum
+
+BENCHMARK_SAMPLES_FILENAME = "benchmark-samples.json"
 
 BenchmarkSampleSum = SampleSum
 
@@ -122,13 +123,11 @@ class BenchmarkSamplesV1(ContractModel):
     benchmarks: Annotated[tuple[BenchmarkSeries, ...], Field(min_length=1, max_length=1_000)]
 
     @classmethod
-    def read_file(cls, path: Path) -> Self:
-        """Reject ambiguous native evidence before import or append."""
-        with path.open(encoding="utf-8") as stream:
-            try:
-                document = json.load(stream, object_pairs_hook=unique_json_object)
-            except RecursionError as error:
-                raise ValueError("benchmark sample document exceeds JSON nesting limits") from error
+    def decode(cls, text: str) -> Self:
+        try:
+            document = json.loads(text, object_pairs_hook=unique_json_object)
+        except RecursionError as error:
+            raise ValueError("benchmark sample document exceeds JSON nesting limits") from error
         return cls.model_validate(document)
 
     @model_validator(mode="after")

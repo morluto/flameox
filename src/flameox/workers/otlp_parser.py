@@ -1,42 +1,29 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import math
-import os
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from flameox.canonical import unique_json_object
-from flameox.filesystem import BoundedFileSystem
 from flameox.runtime_errors import DomainError, ErrorCode
-from flameox.workers.otlp_contract import OtlpRow
+from flameox.workers.input_file import open_verified_worker_input
+from flameox.workers.otlp_contract import OtlpRow, OtlpWorkerInput
 
 
-def _read_admitted_bytes(path: Path, *, size_bytes: int, expected_sha256: str) -> bytes:
-    message = "The OTLP artifact changed after source admission."
+def read_otlp(source: OtlpWorkerInput) -> Any:
     try:
-        with (
-            BoundedFileSystem((path.parent,)).open_regular(
-                path, max_bytes=size_bytes
-            ) as descriptor,
-            os.fdopen(descriptor, "rb", closefd=False) as stream,
-        ):
-            readable = min(size_bytes, os.fstat(descriptor).st_size)
-            payload = stream.read(readable + 1)
-    except (DomainError, OSError) as error:
-        raise DomainError(ErrorCode.MISSING_OR_CHANGED_INPUT, message) from error
-    if len(payload) != size_bytes or hashlib.sha256(payload).hexdigest() != expected_sha256:
-        raise DomainError(ErrorCode.MISSING_OR_CHANGED_INPUT, message)
-    return payload
-
-
-def read_otlp(path: Path, *, size_bytes: int, expected_sha256: str) -> Any:
-    payload = _read_admitted_bytes(path, size_bytes=size_bytes, expected_sha256=expected_sha256)
+        with open_verified_worker_input(source) as stream:
+            payload = stream.read()
+    except DomainError as error:
+        if error.code not in {ErrorCode.MISSING_OR_CHANGED_INPUT, ErrorCode.REPOSITORY_CORRUPTION}:
+            raise
+        raise DomainError(
+            error.code, "The OTLP artifact changed after source admission."
+        ) from error
     try:
         from google.protobuf import json_format  # type: ignore[import-untyped]
         from google.protobuf.message import DecodeError  # type: ignore[import-untyped]

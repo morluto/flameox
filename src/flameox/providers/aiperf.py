@@ -54,11 +54,10 @@ class AIPerfProvider:
         with self.harness.run_typed_sync_session(
             AIPERF_WORKER,
             AIPerfWorkerRequest(
-                source=WorkerInputFile(
-                    path=str(source.path), sha256=source.sha256, byte_length=source.size_bytes
-                ),
+                source=WorkerInputFile.from_native_source(source),
                 max_rows=max_rows,
                 max_line_bytes=1024 * 1024,
+                max_projection_bytes=maximum_output_bytes,
             ),
             timeout_seconds=timeout_seconds,
             maximum_rss_bytes=maximum_rss_bytes,

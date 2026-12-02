@@ -4,6 +4,8 @@ import os
 import sys
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+_ALLOW_MISSING = getattr(os.path, "ALLOW_MISSING", None)
+
 
 def absolute_environment_directory(name: str, default: Path) -> Path:
     configured = Path(os.environ.get(name, ""))
@@ -37,6 +39,23 @@ def resolve_parent_traversal(path: Path) -> Path:
     if not path.is_dir():
         raise NotADirectoryError(str(path))
     return path.resolve(strict=True).joinpath(*reversed(trailing))
+
+
+def resolve_allowing_missing(path: Path) -> Path:
+    """Resolve a path while allowing absent components and surfacing lookup failures."""
+    if _ALLOW_MISSING is not None:
+        return Path(os.path.realpath(path, strict=_ALLOW_MISSING))
+
+    # Older Python 3.12 patch releases lack ALLOW_MISSING. Check both spellings
+    # because permissive resolution can fold away a missing component before '..'.
+    try:
+        return path.resolve(strict=True)
+    except FileNotFoundError:
+        resolved = path.resolve()
+        try:
+            return resolved.resolve(strict=True)
+        except FileNotFoundError:
+            return resolved
 
 
 def normalized_relative_path(value: str) -> str:

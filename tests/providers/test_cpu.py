@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import cProfile
+import errno
 import json
 import marshal
 import os
@@ -16,12 +17,68 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from flameox.filesystem import BoundedFileSystem
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     CaptureTarget,
     PathSource,
     RuntimeFailure,
 )
+
+
+@settings(max_examples=5, deadline=None)
+@given(samples=st.integers(1, 32), fault=st.sampled_from((errno.EIO, errno.EACCES, errno.ENOENT)))
+@example(samples=1, fault=errno.EIO)
+def test_speedscope_decoder_preserves_read_failure_after_admission(
+    samples: int, fault: int
+) -> None:
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        profile = root / "native.json"
+        profile.write_text(
+            json.dumps(
+                {
+                    "shared": {"frames": [{"name": "work"}]},
+                    "profiles": [
+                        {
+                            "type": "sampled",
+                            "unit": "seconds",
+                            "samples": [[0]] * samples,
+                            "weights": [1] * samples,
+                        }
+                    ],
+                }
+            )
+        )
+        source = PathSource(path=str(profile), format="py-spy")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        native_open = BoundedFileSystem._open_beneath
+        opened = 0
+
+        def interrupt_decode(parent: Path, relative: Path) -> int:
+            nonlocal opened
+            if parent / relative == profile:
+                opened += 1
+                if opened == 2:
+                    raise OSError(fault, "decoder descriptor unavailable")
+            return native_open(parent, relative)
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(BoundedFileSystem, "_open_beneath", staticmethod(interrupt_decode))
+                with pytest.raises(RuntimeFailure) as error:
+                    runtime.analyze("rank_cpu_hotspots", [source], {})
+            assert error.value.code == (
+                "MISSING_OR_CHANGED_INPUT" if fault == errno.ENOENT else "IO_FAILURE"
+            )
+            assert not list((root / "store").glob("*"))
+            result = runtime.analyze("rank_cpu_hotspots", [source], {})
+            assert result["blocks"][1]["rows"][0]["function"] == "work"
+            assert result["blocks"][0]["values"]["sample_count"] == samples
+        finally:
+            runtime.close()
 
 
 def test_pstats_profile_is_bounded_deterministic_cpu_evidence(tmp_path: Path) -> None:
@@ -854,24 +911,24 @@ def test_speedscope_preserves_exact_counts_and_rejects_overflowed_totals(
 
 
 @pytest.mark.parametrize(
-    ("operation", "weight_field"),
-    [("rank_cpu_hotspots", "self_weight"), ("inspect_cpu_callers", "weight")],
+    ("operation", "format_name", "weight_field"),
+    [
+        ("rank_cpu_hotspots", "py-spy", "self_weight"),
+        ("inspect_cpu_callers", "py-spy", "weight"),
+        ("rank_cpu_hotspots", "perf", "self_samples"),
+    ],
 )
-@pytest.mark.parametrize(
-    ("change", "error_code"),
-    [("remove", "DECODE_FAILURE"), ("replace", "MISSING_OR_CHANGED_INPUT")],
-)
-@given(weight=st.integers(1, 2**32))
+@pytest.mark.parametrize("change", ["remove", "restore"])
+@given(weight=st.integers(2, 2**32))
 @settings(max_examples=8, deadline=None)
 def test_cpu_analysis_rejects_input_changes_and_retries_from_the_admitted_bytes(
-    operation: str, weight_field: str, change: str, error_code: str, weight: int
+    operation: str, format_name: str, weight_field: str, change: str, weight: int
 ) -> None:
-    from collections.abc import Mapping
     from tempfile import TemporaryDirectory
 
-    from flameox.providers.contracts import ProviderAnalysis
-
     def profile(sample_weight: int) -> str:
+        if format_name == "perf":
+            return f"root;leaf {sample_weight}\n"
         return json.dumps(
             {
                 "shared": {"frames": [{"name": "root"}, {"name": "leaf"}]},
@@ -888,23 +945,21 @@ def test_cpu_analysis_rejects_input_changes_and_retries_from_the_admitted_bytes(
 
     with TemporaryDirectory() as directory:
         artifact = Path(directory) / "profile.json"
-        sources = [PathSource(path=str(artifact), format="py-spy")]
+        sources = [PathSource(path=str(artifact), format=format_name)]
         runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
         decode = runtime.cpu_profiles.analyze
 
-        def change_then_decode(
-            operation: str,
-            path: Path,
-            format_name: str,
-            arguments: Mapping[str, Any],
-            *,
-            max_rows: int,
-        ) -> ProviderAnalysis | None:
+        def change_then_decode(*args: Any, **kwargs: Any) -> Any:
             if change == "remove":
-                path.unlink()
-            else:
-                path.write_text(profile(weight + 1))
-            return decode(operation, path, format_name, arguments, max_rows=max_rows)
+                artifact.unlink()
+                return decode(*args, **kwargs)
+            revised = profile(weight ^ 1)
+            assert len(revised) == len(admitted) and revised != admitted
+            artifact.write_text(revised)
+            try:
+                return decode(*args, **kwargs)
+            finally:
+                artifact.write_text(admitted)
 
         try:
             artifact.write_text(profile(weight + 2))
@@ -915,11 +970,59 @@ def test_cpu_analysis_rejects_input_changes_and_retries_from_the_admitted_bytes(
                 patch.setattr(runtime.cpu_profiles, "analyze", change_then_decode)
                 with pytest.raises(RuntimeFailure) as failure:
                     runtime.analyze(operation, sources, {})
-            assert failure.value.code == error_code
+            assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
 
             artifact.write_text(admitted)
             retry = runtime.analyze(operation, sources, {})
             assert retry["blocks"][1]["rows"][0][weight_field] == weight
+        finally:
+            runtime.close()
+
+
+@given(weight=st.integers(2, 2**32))
+@settings(max_examples=8, deadline=None)
+def test_collapsed_perf_verifies_bytes_before_returning_a_malformed_decode_error(
+    weight: int,
+) -> None:
+    from tempfile import TemporaryDirectory
+
+    def profile(sample_weight: int) -> str:
+        return f"root;leaf {sample_weight}\n"
+
+    admitted = profile(weight)
+    count = str(weight)
+    malformed = f"root;leaf {'x' * len(count)}\n"
+    revised = profile(weight ^ 1)
+    assert len(admitted) == len(malformed) == len(revised)
+    assert admitted != malformed and admitted != revised
+
+    with TemporaryDirectory() as directory:
+        artifact = Path(directory) / "profile.folded"
+        sources = [PathSource(path=str(artifact), format="perf")]
+        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
+        decode = runtime.cpu_profiles.analyze
+
+        def change_then_decode(*args: Any, **kwargs: Any) -> Any:
+            artifact.write_text(malformed)
+            try:
+                return decode(*args, **kwargs)
+            finally:
+                artifact.write_text(admitted)
+
+        try:
+            artifact.write_text(admitted)
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runtime.cpu_profiles, "analyze", change_then_decode)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("rank_cpu_hotspots", sources, {})
+                assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            artifact.write_text(malformed)
+            with pytest.raises(RuntimeFailure) as invalid:
+                runtime.analyze("rank_cpu_hotspots", sources, {})
+            assert invalid.value.code == "DECODE_FAILURE"
+            artifact.write_text(revised)
+            result = runtime.analyze("rank_cpu_hotspots", sources, {})
+            assert result["blocks"][1]["rows"][0]["self_samples"] == (weight ^ 1)
         finally:
             runtime.close()
 
@@ -946,6 +1049,7 @@ def test_sampled_stack_weights_and_edges_conserve_attribution(
     from tempfile import TemporaryDirectory
 
     from flameox.providers.cpu import CpuProfileProvider
+    from flameox.source_files import NativeSource, sha256_file
 
     samples = [([0], 1), *samples]
     with TemporaryDirectory() as directory:
@@ -969,9 +1073,11 @@ def test_sampled_stack_weights_and_edges_conserve_attribution(
             for i, (_, value) in enumerate(samples)
         ]
         path.write_text(document.replace('"WEIGHTS"', ",".join(weights)))
+        digest, size = sha256_file(path)
+        source = NativeSource(path, digest, size, "py-spy", None, "input")
         cpu = CpuProfileProvider()
-        ranks = cpu.analyze("rank_cpu_hotspots", path, "py-spy", {}, max_rows=4)
-        edges = cpu.analyze("inspect_cpu_callers", path, "py-spy", {}, max_rows=16)
+        ranks = cpu.analyze("rank_cpu_hotspots", source, {}, max_rows=4)
+        edges = cpu.analyze("inspect_cpu_callers", source, {}, max_rows=16)
     assert ranks is not None and edges is not None
     metrics = ranks.blocks[0]["values"]
     assert ranks.provider_id == "py-spy-speedscope"
@@ -1039,6 +1145,7 @@ def test_speedscope_equivalent_time_units_produce_identical_rank_weights(
     from tempfile import TemporaryDirectory
 
     from flameox.providers.cpu import CpuProfileProvider
+    from flameox.source_files import NativeSource, sha256_file
 
     nanoseconds = ticks if fractional else ticks * 1_000
     microseconds = f"{ticks}e-3" if fractional else str(ticks)
@@ -1059,9 +1166,9 @@ def test_speedscope_equivalent_time_units_produce_identical_rank_weights(
     with TemporaryDirectory() as directory:
         profile = Path(directory) / "profile.json"
         profile.write_text(document.replace('"MICRO"', microseconds))
-        result = CpuProfileProvider().analyze(
-            "rank_cpu_hotspots", profile, "py-spy", {}, max_rows=2
-        )
+        digest, size = sha256_file(profile)
+        source = NativeSource(profile, digest, size, "py-spy", None, "input")
+        result = CpuProfileProvider().analyze("rank_cpu_hotspots", source, {}, max_rows=2)
     assert result is not None
     expected = float(Fraction(nanoseconds, 10**9))
     assert [(row["function"], row["self_weight"]) for row in result.blocks[1]["rows"]] == [

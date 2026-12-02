@@ -5,11 +5,9 @@ from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import partial
-from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from flameox.canonical import finite_json_float, unique_json_object
-from flameox.filesystem import open_binary
 from flameox.observations import (
     MAX_OBSERVATION_EVENT_BYTES,
     bounded_observation_value,
@@ -19,6 +17,7 @@ from flameox.providers import pytest_session
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.providers.pytest_attempts import TestAttempts
 from flameox.providers.pytest_fixtures import FixtureInvocation, Setup, observe_fixture_phase
+from flameox.source_files import NativeSource
 
 _MAX_LINE_BYTES = 64 * 1024
 
@@ -32,24 +31,25 @@ class _PendingSubtests:
 class ReliabilityProvider:
     """Bounded projections for explicit pytest and semantic-observation streams."""
 
-    def analyze(
-        self, operation: str, path: Path, format_name: str, *, max_rows: int
-    ) -> ProviderAnalysis:
-        if format_name == "pytest":
-            if operation == "inspect_pytest_fixtures":
-                return self._pytest_fixtures(path, max_rows=max_rows)
-            return self._pytest(path, max_rows=max_rows)
-        if format_name == "observations":
-            return self._observations(path, max_rows=max_rows)
-        raise ProviderFailure(
-            "UNSUPPORTED_FORMAT", f"Unsupported reliability format: {format_name}"
-        )
+    def analyze(self, operation: str, source: NativeSource, *, max_rows: int) -> ProviderAnalysis:
+        if source.format == "pytest":
+            project = (
+                self._pytest_fixtures if operation == "inspect_pytest_fixtures" else self._pytest
+            )
+        elif source.format == "observations":
+            project = self._observations
+        else:
+            raise ProviderFailure(
+                "UNSUPPORTED_FORMAT", f"Unsupported reliability format: {source.format}"
+            )
+        with source.open_verified(verify_on_error=(ProviderFailure,)) as stream:
+            return project(stream, max_rows=max_rows)
 
-    def _pytest_fixtures(self, path: Path, *, max_rows: int) -> ProviderAnalysis:
+    def _pytest_fixtures(self, stream: BinaryIO, *, max_rows: int) -> ProviderAnalysis:
         invocations: dict[str, FixtureInvocation] = {}
         state: pytest_session.SessionState = pytest_session.Running.ACTIVE
         teardown_failures: set[tuple[str, str]] = set()
-        for index, event in self._pytest_events(path):
+        for index, event in self._pytest_events(stream):
             state = pytest_session.observe(state, event)
             event_name = event["event"]
             if (
@@ -175,13 +175,13 @@ class ReliabilityProvider:
             ],
         )
 
-    def _pytest(self, path: Path, *, max_rows: int) -> ProviderAnalysis:
+    def _pytest(self, stream: BinaryIO, *, max_rows: int) -> ProviderAnalysis:
         collected: set[str] = set()
         executions: dict[tuple[str | None, str], TestAttempts] = {}
         collection_errors: list[dict[str, Any]] = []
         global_failures: list[dict[str, Any]] = []
         state: pytest_session.SessionState = pytest_session.Running.ACTIVE
-        for index, event in self._pytest_events(path):
+        for index, event in self._pytest_events(stream):
             state = pytest_session.observe(state, event)
             event_name = event["event"]
             if event_name == "test_collected":
@@ -284,10 +284,10 @@ class ReliabilityProvider:
             ],
         )
 
-    def _observations(self, path: Path, *, max_rows: int) -> ProviderAnalysis:
+    def _observations(self, stream: BinaryIO, *, max_rows: int) -> ProviderAnalysis:
         rows: list[dict[str, Any]] = []
         observed = 0
-        for index, event in self._events(path, max_line_bytes=MAX_OBSERVATION_EVENT_BYTES):
+        for index, event in self._events(stream, max_line_bytes=MAX_OBSERVATION_EVENT_BYTES):
             if set(event) != {"name", "phase", "monotonic_ns", "values"}:
                 raise ProviderFailure(
                     "DECODE_FAILURE", "Observation fields differ from the SDK contract"
@@ -332,9 +332,9 @@ class ReliabilityProvider:
             limitations=["Observation values are caller-authored semantic evidence."],
         )
 
-    def _pytest_events(self, path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
+    def _pytest_events(self, stream: BinaryIO) -> Iterator[tuple[int, dict[str, Any]]]:
         pending: dict[tuple[str | None, str], _PendingSubtests] = {}
-        for index, event in self._events(path):
+        for index, event in self._events(stream):
             kind = event.get("event")
             if not isinstance(kind, str):
                 raise ProviderFailure("DECODE_FAILURE", "Pytest event name must be text")
@@ -383,24 +383,23 @@ class ReliabilityProvider:
 
     @staticmethod
     def _events(
-        path: Path, *, max_line_bytes: int = _MAX_LINE_BYTES
+        stream: BinaryIO, *, max_line_bytes: int = _MAX_LINE_BYTES
     ) -> Iterator[tuple[int, dict[str, Any]]]:
         try:
-            with open_binary(path) as stream:
-                lines = iter(partial(stream.readline, max_line_bytes + 1), b"")
-                for index, raw in enumerate(lines):
-                    if len(raw) > max_line_bytes:
-                        raise ValueError("event line exceeds its byte bound")
-                    if not raw.strip():
-                        continue
-                    event = json.loads(
-                        raw,
-                        object_pairs_hook=unique_json_object,
-                        parse_float=finite_json_float,
-                        parse_constant=finite_json_float,
-                    )
-                    if not isinstance(event, dict):
-                        raise ValueError("event must be an object")
-                    yield index, event
+            lines = iter(partial(stream.readline, max_line_bytes + 1), b"")
+            for index, raw in enumerate(lines):
+                if len(raw) > max_line_bytes:
+                    raise ValueError("event line exceeds its byte bound")
+                if not raw.strip():
+                    continue
+                event = json.loads(
+                    raw,
+                    object_pairs_hook=unique_json_object,
+                    parse_float=finite_json_float,
+                    parse_constant=finite_json_float,
+                )
+                if not isinstance(event, dict):
+                    raise ValueError("event must be an object")
+                yield index, event
         except (OSError, ValueError, RecursionError) as error:
             raise ProviderFailure("DECODE_FAILURE", "Event stream is invalid") from error

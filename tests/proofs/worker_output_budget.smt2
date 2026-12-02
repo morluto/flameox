@@ -50,3 +50,55 @@
 (assert (> (+ prior hashed) budget))
 (check-sat)
 (pop)
+
+; The AIPerf writer starts with an empty projection and a positive budget.
+(declare-const projection-budget Int)
+(declare-const written Int)
+(declare-const encoded-row Int)
+(define-fun append-size () Int (+ written encoded-row))
+(define-fun after-write () Int
+  (ite (<= append-size projection-budget) append-size written))
+(assert (> projection-budget 0))
+
+(push)
+(assert (> 0 projection-budget))
+(check-sat)
+(pop)
+
+; A positive UTF-8 row may be appended only within the admitted total.
+(push)
+(assert (and (>= written 0) (<= written projection-budget) (> encoded-row 0)))
+(assert (> after-write projection-budget))
+(check-sat)
+(pop)
+
+; Memray carries one budget across its tables. The staged writer accepts a
+; chunk only if the table stays within the budget remaining at its start.
+(declare-const worker-budget Int)
+(declare-const published Int)
+(declare-const staged Int)
+(declare-const chunk-size Int)
+(define-fun remaining-for-table () Int (- worker-budget published))
+(define-fun attempted-table () Int (+ staged chunk-size))
+(define-fun fits-table () Bool (<= attempted-table remaining-for-table))
+(define-fun accepted-table () Int (ite fits-table attempted-table staged))
+(assert (and (>= published 0) (>= staged 0) (>= chunk-size 0)
+             (<= staged remaining-for-table)))
+
+; A writer that checks the budget after publication can exceed it.
+(push)
+(assert (> (+ published attempted-table) worker-budget))
+(check-sat)
+(pop)
+
+; The guarded write keeps published and staged bytes within the budget.
+(push)
+(assert (> (+ published accepted-table) worker-budget))
+(check-sat)
+(pop)
+
+; Charging a completed table leaves a valid budget for the next table.
+(push)
+(assert (< (- remaining-for-table accepted-table) 0))
+(check-sat)
+(pop)

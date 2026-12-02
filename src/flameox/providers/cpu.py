@@ -7,14 +7,13 @@ from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from itertools import pairwise
-from pathlib import Path
 from typing import Any, cast
 
 from flameox.canonical import unique_json_object
-from flameox.filesystem import read_regular_bytes
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
 from flameox.providers.perf import rank_collapsed_stacks
 from flameox.sample_sum import SampleSum
+from flameox.source_files import NativeSource
 
 _MAX_PROFILE_BYTES = 64 * 1024 * 1024
 _MAX_FRAMES = 100_000
@@ -33,23 +32,23 @@ class CpuProfileProvider:
     def analyze(
         self,
         operation: str,
-        path: Path,
-        format_name: str,
+        source: NativeSource,
         arguments: Mapping[str, Any],
         *,
         max_rows: int,
     ) -> ProviderAnalysis | None:
-        if format_name == "py-spy":
-            return self._speedscope(operation, path, arguments, max_rows=max_rows)
-        if format_name == "perf" and operation == "rank_cpu_hotspots":
-            return rank_collapsed_stacks(path, max_rows=max_rows)
+        if source.format == "py-spy":
+            return self._speedscope(operation, source, arguments, max_rows=max_rows)
+        if source.format == "perf" and operation == "rank_cpu_hotspots":
+            with source.open_verified(verify_on_error=(ProviderFailure,)) as stream:
+                return rank_collapsed_stacks(stream, max_rows=max_rows)
         return None
 
     @staticmethod
     def _speedscope(
-        operation: str, path: Path, arguments: Mapping[str, Any], *, max_rows: int
+        operation: str, source: NativeSource, arguments: Mapping[str, Any], *, max_rows: int
     ) -> ProviderAnalysis:
-        normalized_frames, profiles = _read_speedscope(path)
+        normalized_frames, profiles = _read_speedscope(source)
         callers = (
             _SampledCallers(normalized_frames, arguments)
             if operation == "inspect_cpu_callers"
@@ -217,16 +216,16 @@ class _SampledCallers:
         ]
 
 
-def _read_speedscope(path: Path) -> tuple[list[dict[str, Any]], list[Any]]:
-    if path.stat().st_size > _MAX_PROFILE_BYTES:
+def _read_speedscope(source: NativeSource) -> tuple[list[dict[str, Any]], list[Any]]:
+    if source.size_bytes > _MAX_PROFILE_BYTES:
         raise ProviderFailure("LIMIT_EXCEEDED", "py-spy profile exceeds 64 MiB")
     try:
         document = json.loads(
-            read_regular_bytes(path, max_bytes=_MAX_PROFILE_BYTES),
+            source.read_verified(),
             parse_float=Decimal,
             object_pairs_hook=unique_json_object,
         )
-    except (InvalidOperation, OSError, ValueError, RecursionError) as error:
+    except (InvalidOperation, ValueError, RecursionError) as error:
         raise ProviderFailure("DECODE_FAILURE", "py-spy Speedscope profile is invalid") from error
     root = _object(document, "Speedscope profile")
     shared = _object(root.get("shared"), "Speedscope shared data")

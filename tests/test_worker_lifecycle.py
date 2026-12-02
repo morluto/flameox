@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import cProfile
+import errno
 import hashlib
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -15,16 +17,19 @@ from uuid import uuid4
 import anyio
 import psutil
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from pydantic import Field, TypeAdapter
 
 from flameox.execution import ProcessCancelledError
 from flameox.runtime import AnalysisRuntime
+from flameox.runtime_contracts import EvidenceSource, PathSource, RequestLimits, RuntimeFailure
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.source_files import NativeSource, sha256_file
 from flameox.workers.harness import IsolatedWorkerHarness, WorkerRuntimeConfig
 from flameox.workers.protocol import (
     TYPED_WORKER_RESPONSE,
+    WORKER_NATIVE_INPUT,
     WorkerApplication,
     WorkerDefinition,
     WorkerFailed,
@@ -48,6 +53,62 @@ def worker_definition() -> WorkerDefinition[int, int]:
         implementation="test",
         timeout_seconds=10,
     )
+
+
+def _worker_launcher(root: Path, startup: str) -> Path:
+    (root / "sitecustomize.py").write_text(startup)
+    launcher = root / "python-launcher"
+    launcher.write_text(
+        f"#!/bin/sh\nexport PYTHONPATH={shlex.quote(str(root))}\n"
+        f'exec {shlex.quote(sys.executable)} "$@"\n'
+    )
+    launcher.chmod(0o700)
+    return launcher
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("revision", ["unchanged", "same-length", "grown", "removed"])
+@settings(max_examples=4, deadline=None)
+@given(original=st.binary(min_size=1, max_size=64))
+def test_worker_success_requires_the_staged_input_to_remain_identical(
+    revision: str, original: bytes
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        path = root / "caller-input"
+        path.write_bytes(original)
+        digest, size = sha256_file(path)
+        source = NativeSource(path, digest, size, "coverage", None, "input")
+        edit = {
+            "unchanged": "pass",
+            "same-length": f"staged.write_bytes({bytes([original[0] ^ 1]) + original[1:]!r})",
+            "grown": f"staged.write_bytes({original + bytes(1)!r})",
+            "removed": "staged.unlink()",
+        }[revision]
+        (root / "lifecycle_worker.py").write_text(
+            "import json, pathlib, sys\n"
+            "request = pathlib.Path(sys.argv[2])\n"
+            f"staged = request.parent / {WORKER_NATIVE_INPUT!r}\n"
+            f"assert staged.read_bytes() == {original!r}\n"
+            "staged.chmod(0o600)\n"
+            f"{edit}\n"
+            "response = json.loads(request.read_text())\n"
+            "response['kind'] = 'success'\n"
+            "pathlib.Path(sys.argv[4]).write_text(json.dumps(response))\n"
+        )
+        harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
+        if revision == "unchanged":
+            with harness.run_staged_input_session(worker_definition(), 1, source) as (result, _):
+                assert result == 1
+        else:
+            with (
+                pytest.raises(DomainError) as failure,
+                harness.run_staged_input_session(worker_definition(), 1, source),
+            ):
+                pytest.fail("a changed staged input was admitted")
+            assert failure.value.code is ErrorCode.DECODE_FAILURE
+        assert path.read_bytes() == original
+        assert not list((root / "artifact-workers").iterdir())
 
 
 @pytest.mark.process
@@ -100,9 +161,155 @@ def test_pstats_worker_requires_unambiguous_request_members(
 
 
 @pytest.mark.process
-@pytest.mark.parametrize("values", [(1,), (1, 2), (2, 1)])
+@pytest.mark.skipif(os.name != "posix", reason="Uses a POSIX interpreter launcher")
+@pytest.mark.parametrize(
+    ("preserved", "fault", "expected"),
+    [
+        (False, errno.EIO, "IO_FAILURE"),
+        (False, errno.ENOENT, "MISSING_OR_CHANGED_INPUT"),
+        (True, errno.EIO, "REPOSITORY_IO_FAILURE"),
+        (True, errno.ENOENT, "REPOSITORY_CORRUPTION"),
+        (True, None, "IO_FAILURE"),
+    ],
+)
+@settings(max_examples=3, deadline=None)
+@given(elements=st.integers(min_value=1, max_value=50))
+def test_pstats_worker_failure_tracks_the_file_it_could_not_access(
+    preserved: bool, fault: int | None, expected: str, elements: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        profile = root / "native.pstats"
+        profiler = cProfile.Profile()
+        profiler.runcall(sum, range(elements))
+        profiler.dump_stats(profile)
+        store = root / "store"
+        source: EvidenceSource | PathSource = PathSource(path=str(profile))
+        target = profile
+        seed = AnalysisRuntime(evidence_directory=store)
+        try:
+            baseline = seed.analyze("rank_cpu_hotspots", [source], {})
+            if preserved:
+                evidence_id = seed.preserve_evidence(baseline["analysis_id"])["evidence_id"]
+                source = EvidenceSource(kind="evidence", evidence_id=evidence_id)
+                digest = sha256(profile.read_bytes()).hexdigest()
+                target = store / "artifacts" / "sha256" / digest[:2] / digest / "payload"
+        finally:
+            seed.close()
+
+        observed = root / "worker-fault"
+        launcher = _worker_launcher(
+            root,
+            f"""import os
+from pathlib import Path
+from flameox.filesystem import BoundedFileSystem
+
+fault = {fault!r}
+marker = Path({str(observed)!r})
+target = Path({str(target)!r})
+open_beneath = BoundedFileSystem._open_beneath
+sync = os.fsync
+
+def open_input(parent, relative):
+    if fault is not None and parent / relative == target and not marker.exists():
+        marker.touch()
+        raise OSError(fault, "fixture input error")
+    return open_beneath(parent, relative)
+
+def sync_reply(descriptor):
+    if fault is None and not marker.exists():
+        marker.touch()
+        raise OSError({errno.EIO!r}, "fixture reply error")
+    return sync(descriptor)
+
+BoundedFileSystem._open_beneath = staticmethod(open_input)
+os.fsync = sync_reply
+""",
+        )
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(sys, "executable", str(launcher))
+            runtime = AnalysisRuntime(evidence_directory=store)
+            try:
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("rank_cpu_hotspots", [source], {})
+                assert observed.exists()
+                assert failure.value.code == expected
+                assert str(root) not in failure.value.message
+                assert target.read_bytes() == profile.read_bytes()
+                retry = runtime.analyze("rank_cpu_hotspots", [source], {})
+                assert retry["blocks"] == baseline["blocks"]
+            finally:
+                runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Uses a POSIX interpreter launcher")
+@settings(max_examples=3, deadline=None)
+@given(version_delta=st.integers(1, 10))
+def test_pstats_continuation_rejects_changed_worker_metadata(version_delta: int) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory).resolve()
+        profile = root / "native.pstats"
+        profiler = cProfile.Profile()
+        profiler.runcall(sum, range(10))
+        profiler.dump_stats(profile)
+        store = root / "store"
+        operation = "rank_cpu_hotspots"
+        limits = RequestLimits(max_rows=1)
+        first_runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            first = first_runtime.analyze(
+                operation, [PathSource(path=str(profile))], {}, limits=limits
+            )
+            assert first["continuation"]
+            saved = first_runtime.preserve_evidence(first["analysis_id"])
+        finally:
+            first_runtime.close()
+        sources = [EvidenceSource(kind="evidence", evidence_id=saved["evidence_id"])]
+        profile.unlink()
+
+        launcher = _worker_launcher(
+            root,
+            f"""import sys
+from collections import namedtuple
+
+Version = namedtuple("Version", "major minor micro releaselevel serial")
+major, minor, micro, level, serial = sys.version_info
+sys.version_info = Version(major, minor, micro + {version_delta!r}, level, serial)
+""",
+        )
+        patch.setattr(sys, "executable", str(launcher))
+        restarted = AnalysisRuntime(evidence_directory=store)
+        try:
+            with pytest.raises(RuntimeFailure) as failure:
+                restarted.analyze(
+                    operation, sources, {}, limits=limits, continuation=first["continuation"]
+                )
+            assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            fresh = restarted.analyze(operation, sources, {}, limits=limits)
+            assert first["blocks"][-1]["rows"] == fresh["blocks"][-1]["rows"]
+            assert (
+                first["blocks"][0]["values"]["reader_python_version"]
+                != (fresh["blocks"][0]["values"]["reader_python_version"])
+            )
+        finally:
+            restarted.close()
+
+
+@pytest.mark.process
+@pytest.mark.parametrize(
+    ("values", "storage"),
+    [
+        ((1,), "readable"),
+        ((1, 2), "readable"),
+        ((2, 1), "readable"),
+        ((1,), "read-error"),
+        ((), "missing"),
+        ((), "directory"),
+    ],
+)
 def test_harness_requires_one_result_for_a_worker_request(
-    tmp_path: Path, values: tuple[int, ...]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, values: tuple[int, ...], storage: str
 ) -> None:
     members = ",".join(f'"payload":{value}' for value in values)
     (tmp_path / "lifecycle_worker.py").write_text(
@@ -111,16 +318,207 @@ def test_harness_requires_one_result_for_a_worker_request(
         "del response['payload']\n"
         "response['kind'] = 'success'\n"
         f"wire = json.dumps(response)[:-1] + ',' + {members!r} + '}}'\n"
-        "pathlib.Path(sys.argv[4]).write_text(wire)\n"
+        "target = pathlib.Path(sys.argv[4])\n"
+        f"storage = {storage!r}\n"
+        "if storage == 'directory':\n"
+        "    target.mkdir()\n"
+        "elif storage != 'missing':\n"
+        "    target.write_text(wire)\n"
     )
     harness = IsolatedWorkerHarness(WorkerRuntimeConfig(tmp_path, tmp_path, tmp_path))
-    if len(values) == 1:
+    if storage == "read-error":
+        load = harness._load_typed_response
+        original_read = os.read
+
+        def read_reply(
+            exit_code: int | None,
+            stderr: bytes,
+            response_path: Path,
+            *,
+            definition: WorkerDefinition[int, int],
+            request_id: str,
+        ) -> int:
+            identity = response_path.stat()
+
+            def fail_reply_read(descriptor: int, count: int) -> bytes:
+                if os.path.samestat(os.fstat(descriptor), identity):
+                    raise OSError(errno.EIO, "controlled worker response read failure")
+                return original_read(descriptor, count)
+
+            with pytest.MonkeyPatch.context() as fault:
+                fault.setattr(os, "read", fail_reply_read)
+                return load(
+                    exit_code, stderr, response_path, definition=definition, request_id=request_id
+                )
+
+        monkeypatch.setattr(harness, "_load_typed_response", read_reply)
+
+    if len(values) == 1 and storage == "readable":
         assert harness.run_typed_sync(worker_definition(), 1) == values[0]
     else:
         with pytest.raises(DomainError) as failure:
             harness.run_typed_sync(worker_definition(), 1)
-        assert failure.value.code is ErrorCode.DECODE_FAILURE
+        expected = ErrorCode.IO_FAILURE if storage == "read-error" else ErrorCode.DECODE_FAILURE
+        assert failure.value.code is expected
     assert not list((tmp_path / "artifact-workers").iterdir())
+
+
+@pytest.mark.process
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "directory",
+        "request",
+        "request-write",
+        "request-open",
+        "request-read",
+        "reply-stage",
+        "reply-commit",
+        "reply-exists",
+        "reply-parent",
+        pytest.param(
+            "reply-changed",
+            marks=pytest.mark.skipif(os.name != "posix", reason="Moves an open staged file"),
+        ),
+    ],
+)
+@settings(max_examples=3, deadline=None)
+@given(value=st.integers(1, 100), rejected=st.booleans())
+@example(value=5, rejected=True)
+def test_worker_protocol_reports_request_and_reply_io_failures(
+    stage: str, value: int, rejected: bool
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        job_parent = root / "artifact-workers"
+        job_parent.mkdir()
+        occupied = job_parent / "occupied"
+        pending, handled, prior_reply = (
+            root / name for name in ("pending", "handled", "prior-reply")
+        )
+        (root / "lifecycle_worker.py").write_text(
+            f"""import errno
+import os
+import sys
+from pathlib import Path
+from pydantic import TypeAdapter
+from flameox.filesystem import BoundedFileSystem
+from flameox.workers.protocol import (
+    WorkerApplication, WorkerDefinition, WorkerFailureKind, WorkerOperationId, run_typed_worker,
+)
+
+stage = {stage!r}
+pending = Path({str(pending)!r})
+request = Path(sys.argv[sys.argv.index("--request") + 1])
+if stage == "request-open":
+    open_beneath = BoundedFileSystem._open_beneath
+
+    def open_request(parent, relative):
+        if parent / relative == request and pending.exists():
+            pending.unlink()
+            raise OSError(errno.EACCES, "fixture request open failed")
+        return open_beneath(parent, relative)
+
+    BoundedFileSystem._open_beneath = staticmethod(open_request)
+elif stage == "request-read":
+    identity = request.stat()
+    read_descriptor = os.read
+
+    def read_request(descriptor, count):
+        if os.path.samestat(os.fstat(descriptor), identity) and pending.exists():
+            pending.unlink()
+            raise OSError(errno.EIO, "fixture request read failed")
+        return read_descriptor(descriptor, count)
+
+    os.read = read_request
+
+def handle(value, job):
+    Path({str(handled)!r}).touch()
+    if pending.exists():
+        pending.unlink()
+        response = Path(sys.argv[sys.argv.index("--response") + 1])
+        stage = {stage!r}
+        if stage == 'reply-commit':
+            response.mkdir()
+        elif stage == 'reply-exists':
+            response.write_bytes(b'earlier reply')
+        elif stage in ('reply-stage', 'reply-changed'):
+            original_sync = os.fsync
+            def interrupt_sync(descriptor):
+                if stage == 'reply-stage':
+                    raise OSError(errno.ENOSPC, 'fixture reply stage is full')
+                original_sync(descriptor)
+                if not Path({str(prior_reply)!r}).exists():
+                    current = os.fstat(descriptor)
+                    temporary, = (path for path in job.rglob('*')
+                                  if path.is_file() and os.path.samestat(path.stat(), current))
+                    temporary.rename(Path({str(prior_reply)!r}))
+                    temporary.write_bytes(b'changed worker reply')
+            os.fsync = interrupt_sync
+        if {rejected!r}:
+            raise ValueError("fixture decoder failure")
+    return value + 1
+
+definition = WorkerDefinition(
+    WorkerOperationId.PSTATS_PARSE, "lifecycle_worker", TypeAdapter(int), TypeAdapter(int),
+    "lifecycle", "test",
+)
+status = run_typed_worker(WorkerApplication(
+    definition, handle, WorkerFailureKind.INPUT_MALFORMED, "Fixture decode failure", (ValueError,),
+))
+response = Path(sys.argv[sys.argv.index("--response") + 1])
+if {stage == "reply-exists"!r} and response.is_file() and Path({str(handled)!r}).exists():
+    Path({str(prior_reply)!r}).write_bytes(response.read_bytes())
+if {stage == "reply-parent"!r} and not response.parent.exists():
+    Path({str(prior_reply)!r}).touch()
+raise SystemExit(status)
+"""
+        )
+        harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
+        prepare = harness._prepare_request
+
+        def block_request(
+            definition: WorkerDefinition[int, int], request: int, job_root: Path
+        ) -> tuple[Path, Path, str]:
+            (job_root / "request.json").mkdir()
+            return prepare(definition, request, job_root)
+
+        def obstruct_publication(
+            definition: WorkerDefinition[int, int], request: int, job_root: Path
+        ) -> tuple[Path, Path, str]:
+            if stage == "request":
+                (job_root / "request.json").mkdir()
+            request_path, response_path, request_id = prepare(definition, request, job_root)
+            return request_path, job_root / "missing" / response_path.name, request_id
+
+        with pytest.MonkeyPatch.context() as fault:
+            if stage == "directory":
+                occupied.mkdir()
+                (occupied / "marker").touch()
+                fault.setattr(harness, "_job_root", lambda _name: occupied)
+            elif stage == "request-write":
+                fault.setattr(harness, "_prepare_request", block_request)
+            elif stage in {"request", "reply-parent"}:
+                fault.setattr(harness, "_prepare_request", obstruct_publication)
+            else:
+                pending.touch()
+
+            with pytest.raises(DomainError) as failure:
+                harness.run_typed_sync(worker_definition(), value)
+            assert failure.value.code is ErrorCode.IO_FAILURE
+            assert handled.exists() == stage.startswith("reply-")
+            assert not pending.exists()
+            if stage == "reply-exists":
+                assert prior_reply.read_bytes() == b"earlier reply"
+            if stage in {"reply-changed", "reply-parent"}:
+                assert prior_reply.is_file()
+
+        remaining = [occupied] if stage == "directory" else []
+        assert list(job_parent.iterdir()) == remaining
+        if stage == "directory":
+            assert (occupied / "marker").is_file()
+        assert harness.run_typed_sync(worker_definition(), value) == value + 1
+        assert list(job_parent.iterdir()) == remaining
 
 
 @pytest.mark.parametrize("length", [1, 16_384])
@@ -200,6 +598,57 @@ def test_verified_worker_outputs_are_bounded_and_keep_the_admitted_bytes(
             ):
                 pytest.fail("over-budget worker outputs reached the consumer")
             assert failure.value.code is ErrorCode.LIMIT_EXCEEDED
+
+
+@pytest.mark.parametrize("stage", ["open", "read"])
+@settings(max_examples=5)
+@given(payload=st.binary(min_size=1, max_size=128))
+def test_worker_output_storage_failure_never_reaches_consumer(stage: str, payload: bytes) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        artifact = root / "derived"
+        artifact.write_bytes(payload)
+        receipt = WorkerOutputFile(
+            role="result",
+            relative_path=artifact.name,
+            media_type="application/octet-stream",
+            byte_length=len(payload),
+            sha256="sha256:" + hashlib.sha256(payload).hexdigest(),
+        )
+        harness = IsolatedWorkerHarness(WorkerRuntimeConfig(root, root, root))
+        original_open, original_read = os.open, os.read
+        identity = artifact.stat()
+
+        def open_file(
+            target: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+            flags: int,
+            mode: int = 0o777,
+            *,
+            dir_fd: int | None = None,
+        ) -> int:
+            if Path(os.fsdecode(target)).name == artifact.name:
+                raise PermissionError(errno.EACCES, "test output open failure")
+            return original_open(target, flags, mode, dir_fd=dir_fd)
+
+        def read_file(descriptor: int, count: int) -> bytes:
+            if os.path.samestat(os.fstat(descriptor), identity):
+                raise OSError(errno.EIO, "test output read failure")
+            return original_read(descriptor, count)
+
+        with pytest.MonkeyPatch.context() as patch:
+            if stage == "open":
+                patch.setattr(os, "open", open_file)
+            else:
+                patch.setattr(os, "read", read_file)
+            with (
+                pytest.raises(DomainError) as failure,
+                harness.open_verified_outputs(root, [receipt], max_bytes=len(payload)),
+            ):
+                pytest.fail("unreadable worker output reached the consumer")
+            assert failure.value.code is ErrorCode.IO_FAILURE
+
+        with harness.open_verified_outputs(root, [receipt], max_bytes=len(payload)) as files:
+            assert files[receipt.role].read() == payload
 
 
 @pytest.mark.process

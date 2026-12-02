@@ -12,10 +12,15 @@ from typing import Any, cast
 
 from flameox.benchmark_samples import BenchmarkSampleSum
 from flameox.canonical import canonical_identity_bytes, unique_json_object
-from flameox.filesystem import open_binary, read_regular_bytes
 from flameox.providers.benchmark_comparison import AggregateSeries, compare_series
 from flameox.providers.benchmark_scaling import scaling_projection
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
+from flameox.source_files import NativeMember, NativeSource
+
+NVBENCH_OPERATIONS = frozenset(
+    {"summarize_benchmarks", "analyze_benchmark_scaling", "compare_benchmarks"}
+)
+_RESERVED_STATE_KEYS = frozenset({"device", "device_model", "type_config_index", "axis_types"})
 
 _MAX_JSON_BYTES = 64 * 1024 * 1024
 _MAX_BENCHMARKS = 10_000
@@ -44,23 +49,26 @@ class NvbenchProvider:
     def analyze(
         self,
         operation: str,
-        paths: Sequence[Path],
-        formats: Sequence[str],
+        sources: Sequence[NativeSource],
         arguments: Mapping[str, Any],
         *,
         max_rows: int,
     ) -> ProviderAnalysis | None:
-        if operation not in {
-            "summarize_benchmarks",
-            "analyze_benchmark_scaling",
-            "compare_benchmarks",
-        }:
+        if operation not in NVBENCH_OPERATIONS:
             return None
-        if not paths or any(format_name != "nvbench" for format_name in formats):
+        if not sources or any(source.format != "nvbench" for source in sources):
             return None
-        parsed = [self._read_bundle(path, operation=operation, max_rows=max_rows) for path in paths]
+        parsed = [
+            self._read_bundle(source, operation=operation, max_rows=max_rows) for source in sources
+        ]
         if operation == "compare_benchmarks":
-            return self._compare(parsed, arguments, max_rows=max_rows)
+            return compare_series(
+                [bundle.series for bundle in parsed],
+                arguments,
+                max_rows=max_rows,
+                provider_id="nvbench",
+                provider_version=parsed[0].version,
+            )
         if operation == "analyze_benchmark_scaling":
             return scaling_projection(
                 [
@@ -111,46 +119,34 @@ class NvbenchProvider:
         )
 
     @staticmethod
-    def _compare(
-        bundles: Sequence[_NvbenchBundle],
-        arguments: Mapping[str, Any],
-        *,
-        max_rows: int,
-    ) -> ProviderAnalysis:
-        if len(bundles) < 2:
-            raise ProviderFailure("INVALID_INPUT", "compare_benchmarks requires at least 2 inputs")
-        return compare_series(
-            [bundle.series for bundle in bundles],
-            arguments,
-            max_rows=max_rows,
-            provider_id="nvbench",
-            provider_version=bundles[0].version,
-        )
-
-    @staticmethod
     def _read_bundle(  # noqa: C901 - bounded traversal mirrors the NVBench document hierarchy
-        path: Path, *, operation: str, max_rows: int | None
+        source: NativeSource, *, operation: str, max_rows: int | None
     ) -> _NvbenchBundle:
-        if not path.is_dir():
+        if source.directory_members is None:
             raise ProviderFailure(
                 "UNSUPPORTED_FORMAT",
                 "NVBench evidence must be the explicit JSON-bin directory so sidecars are bound.",
             )
-        json_files = [item for item in path.glob("*.json", case_sensitive=False) if item.is_file()]
+        members = {member.relative_path: member for member in source.directory_members}
+        json_files = [
+            member
+            for name, member in members.items()
+            if "/" not in name and name.lower().endswith(".json")
+        ]
         if len(json_files) != 1:
             raise ProviderFailure(
                 "UNSUPPORTED_FORMAT", "NVBench directory must contain exactly one root JSON file"
             )
         primary = json_files[0]
-        if primary.stat().st_size > _MAX_JSON_BYTES:
+        if primary.size_bytes > _MAX_JSON_BYTES:
             raise ProviderFailure("LIMIT_EXCEEDED", "NVBench JSON exceeds 64 MiB")
         try:
             # Duplicate members would let parsers disagree about the declared sidecar or samples.
             document = json.loads(
-                read_regular_bytes(primary, max_bytes=_MAX_JSON_BYTES),
+                primary.read_verified(source.path),
                 object_pairs_hook=unique_json_object,
             )
-        except (OSError, ValueError, RecursionError) as error:
+        except (ValueError, RecursionError) as error:
             raise ProviderFailure("DECODE_FAILURE", "NVBench JSON is invalid") from error
         root = _object(document, "NVBench document")
         meta = _object(root.get("meta", {}), "NVBench metadata")
@@ -173,6 +169,7 @@ class NvbenchProvider:
             provider_version = ".".join(
                 str(native_version.get(name, 0)) for name in ("major", "minor", "patch")
             )
+        devices = _device_models(root.get("devices"))
         benchmarks = _array(root.get("benchmarks"), "benchmarks", maximum=_MAX_BENCHMARKS)
         rows: list[dict[str, Any]] = []
         series: AggregateSeries = {}
@@ -194,7 +191,7 @@ class NvbenchProvider:
                     raise ProviderFailure("DECODE_FAILURE", "NVBench is_skipped must be boolean")
                 if skipped:
                     continue
-                dimensions = _state_dimensions(state)
+                dimensions = _state_dimensions(state, devices)
                 summaries = _array(state.get("summaries", []), "summaries", maximum=_MAX_SUMMARIES)
                 for summary_value in summaries:
                     summary = _object(summary_value, "NVBench summary")
@@ -208,7 +205,7 @@ class NvbenchProvider:
                     if hint not in _HINTS:
                         continue
                     filename, count = _sidecar_reference(summary)
-                    sidecar = _contained_sidecar(path, filename)
+                    sidecar = _admitted_sidecar(members, filename)
                     unit = _HINTS[hint][0]
                     series_name = _HINTS[hint][1]
                     metric_name = f"{benchmark_name}.{series_name}"
@@ -227,7 +224,7 @@ class NvbenchProvider:
                     _previous_identity, total, seen = series.setdefault(key, (identity, 0, 0))
                     sample_counts[key] += count
                     subtotal = BenchmarkSampleSum()
-                    for index, value in enumerate(_sidecar_values(sidecar, count)):
+                    for index, value in enumerate(_sidecar_values(source.path, sidecar, count)):
                         measurement_count += 1
                         if operation != "analyze_benchmark_scaling" or value > 0:
                             subtotal.add(value)
@@ -287,45 +284,58 @@ def _sidecar_reference(summary: Mapping[str, Any]) -> tuple[str, int]:
     return filename, int(digits)
 
 
-def _contained_sidecar(root: Path, relative: str) -> Path:
-    value = Path(relative)
-    if value.is_absolute() or ".." in value.parts:
+def _admitted_sidecar(members: Mapping[str, NativeMember], relative: str) -> NativeMember:
+    path = Path(relative)
+    if path.anchor or ".." in path.parts:
         raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar path escapes its bundle")
-    candidate = root / value
-    if candidate.is_symlink():
-        raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar cannot be a symlink")
-    try:
-        resolved = candidate.resolve(strict=True)
-        resolved.relative_to(root.resolve())
-    except (OSError, ValueError) as error:
-        raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar is missing or external") from error
-    if not resolved.is_file():
-        raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar is not a regular file")
-    return resolved
+    member = members.get(path.as_posix())
+    if member is None:
+        raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar is absent from its bundle")
+    return member
 
 
-def _sidecar_values(path: Path, count: int) -> Iterator[float]:
-    expected_bytes = count * 4
-    if path.stat().st_size != expected_bytes:
+def _sidecar_values(root: Path, member: NativeMember, count: int) -> Iterator[float]:
+    if member.size_bytes != count * 4:
         raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar size contradicts its metadata")
-    with open_binary(path) as stream:
-        for _ in range(count):
-            raw = stream.read(4)
-            if len(raw) != 4:
-                raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar ended early")
-            value = struct.unpack("<f", raw)[0]
-            if not math.isfinite(value):
-                raise ProviderFailure(
-                    "DECODE_FAILURE", "NVBench sidecar contains a non-finite value"
-                )
-            yield value
+    for (value,) in struct.iter_unpack("<f", member.read_verified(root)):
+        if not math.isfinite(value):
+            raise ProviderFailure("DECODE_FAILURE", "NVBench sidecar contains a non-finite value")
+        yield value
 
 
-def _state_dimensions(state: Mapping[str, Any]) -> dict[str, Any]:
+def _device_models(raw: object) -> dict[int, dict[str, Any]] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise ProviderFailure("DECODE_FAILURE", "NVBench devices must be an array")
+    models = {}
+    for item in raw:
+        device = _object(item, "NVBench device")
+        ordinal = device.get("id")
+        if type(ordinal) is not int or ordinal < 0 or ordinal in models:
+            raise ProviderFailure("DECODE_FAILURE", "Invalid or duplicate NVBench device id")
+        model: dict[str, Any] = {"name": _text(device.get("name"), "NVBench device name")}
+        if "sm_version" in device:
+            sm_version = device["sm_version"]
+            if type(sm_version) is not int or sm_version < 0:
+                raise ProviderFailure("DECODE_FAILURE", "Invalid NVBench device SM version")
+            model["sm_version"] = sm_version
+        models[ordinal] = model
+    return models
+
+
+def _state_dimensions(
+    state: Mapping[str, Any], devices: dict[int, dict[str, Any]] | None
+) -> dict[str, Any]:
     dimensions = {
         "device": state.get("device"),
         "type_config_index": state.get("type_config_index"),
     }
+    ordinal = state.get("device")
+    if devices is not None and ordinal is not None:
+        if type(ordinal) is not int or ordinal not in devices:
+            raise ProviderFailure("DECODE_FAILURE", "NVBench state references an unknown device")
+        dimensions["device_model"] = devices[ordinal]
     if "axis_values" in state:
         return {**dimensions, **_native_axes(state["axis_values"])}
 
@@ -344,6 +354,7 @@ def _state_dimensions(state: Mapping[str, Any]) -> dict[str, Any]:
                 and len(key) <= 120
                 and len(value) <= 200
                 and all(character.isalnum() or character in "._:/-" for character in key)
+                and key not in _RESERVED_STATE_KEYS
                 and key not in dimensions
             ):
                 dimensions[key] = value
@@ -393,7 +404,7 @@ def _native_axes(axes: object) -> dict[str, Any]:
         ):
             raise ProviderFailure("DECODE_FAILURE", "NVBench float64 axis value is invalid")
         # Escape the prefix itself so a user axis can never impersonate an escaped key.
-        if name in ("device", "type_config_index", "axis_types") or name.startswith("axis."):
+        if name in _RESERVED_STATE_KEYS or name.startswith("axis."):
             name = f"axis.{name}"
         if name in axis_types:
             raise ProviderFailure("DECODE_FAILURE", "NVBench axis_values repeats an axis name")
