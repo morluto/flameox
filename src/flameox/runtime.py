@@ -718,11 +718,15 @@ class AnalysisRuntime:
             )
 
         provider_analysis = project() if live_source_paths else None
+        projection_digest = None
         if provider_analysis is not None:
-            population = hashlib.sha256(canonical_bytes(provider_analysis.blocks)).hexdigest()
+            projection_digest = hashlib.sha256(_projection_bytes(provider_analysis)).hexdigest()
             identity = {
                 **identity,
-                "projection_implementation": {**implementation, "candidate_population": population},
+                "projection_implementation": {
+                    **implementation,
+                    "candidate_population": projection_digest,
+                },
             }
         default_offset = validated.offset if isinstance(validated, PreviewArguments) else 0
         bind_projection = spec.name != "preview_artifact"
@@ -760,7 +764,6 @@ class AnalysisRuntime:
                 "UNSUPPORTED_FORMAT",
                 f"No typed {operation} provider accepts the supplied inputs",
             )
-        projection_digest = None
         if provider_analysis is None:
             try:
                 rows, observed, complete = self._read_rows(
@@ -814,7 +817,10 @@ class AnalysisRuntime:
             next_offset = offset + len(rows)
             continuation_available = next_offset < len(provider_rows)
             if bind_projection and (continuation_available or continuation is not None):
-                projection_digest = hashlib.sha256(_projection_bytes(provider_analysis)).hexdigest()
+                if projection_digest is None:
+                    projection_digest = hashlib.sha256(
+                        _projection_bytes(provider_analysis)
+                    ).hexdigest()
                 position.verify_projection(projection_digest)
             if continuation is not None and offset >= len(provider_rows):
                 raise RuntimeFailure(
