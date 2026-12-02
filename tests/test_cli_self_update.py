@@ -74,6 +74,12 @@ def _uv_prefix(
     bindir.mkdir(parents=True)
     (bindir / "flameox").write_text("#!/bin/sh\n")
     (bindir / "flameox").chmod(0o755)
+    public = tmp_path / "public-bin"
+    public.mkdir(parents=True, exist_ok=True)
+    launcher = public / "flameox"
+    if launcher.exists() or launcher.is_symlink():
+        launcher.unlink()
+    launcher.symlink_to(bindir / "flameox")
     extra = f", extras = [{', '.join(repr(item) for item in extras)}]" if extras else ""
     if url:
         main = f'{{ name = "flameox", url = "{url}" }}'
@@ -92,7 +98,7 @@ requirements = [
 ]
 python = "{python}"
 entrypoints = [
-    {{ name = "flameox", install-path = "{bindir / "flameox"}", from = "flameox" }},
+    {{ name = "flameox", install-path = "{launcher}", from = "flameox" }},
 ]
 """
     )
@@ -106,13 +112,19 @@ def _pipx_prefix(tmp_path: Path, *, package_or_url: str = "flameox[cpu,memory]")
     executable = bindir / "flameox"
     executable.write_text("#!/bin/sh\n")
     executable.chmod(0o755)
+    public = tmp_path / "public-bin"
+    public.mkdir(parents=True, exist_ok=True)
+    launcher = public / "flameox"
+    if launcher.exists() or launcher.is_symlink():
+        launcher.unlink()
+    launcher.symlink_to(executable)
     (prefix / "pipx_metadata.json").write_text(
         json.dumps(
             {
                 "main_package": {
                     "package": "flameox",
                     "package_or_url": package_or_url,
-                    "app_paths": [str(executable)],
+                    "app_paths": [str(launcher)],
                 },
                 "python_executable": "/usr/bin/python3.12",
             }
@@ -407,14 +419,24 @@ def test_install_environment_pins_uv_and_pipx_destinations(tmp_path: Path) -> No
     uv = detect_cli_installation(prefix=_uv_prefix(tmp_path / "uv"), editable=False)
     assert uv is not None
     env = install_environment(uv, {"PATH": "/bin"})
+    public_uv = tmp_path / "uv" / "public-bin"
+    assert uv.bin_dir == public_uv
+    assert uv.executable == public_uv / "flameox"
+    assert uv.executable.is_symlink()
     assert env["UV_TOOL_DIR"] == str(uv.root.parent)
-    assert env["UV_TOOL_BIN_DIR"] == str(uv.executable.parent)
+    assert env["UV_TOOL_BIN_DIR"] == str(public_uv)
+    assert env["UV_TOOL_BIN_DIR"] != str(uv.root / "bin")
 
     pipx = detect_cli_installation(prefix=_pipx_prefix(tmp_path / "px"), editable=False)
     assert pipx is not None
     env = install_environment(pipx, {"PATH": "/bin"})
+    public_pipx = tmp_path / "px" / "public-bin"
+    assert pipx.bin_dir == public_pipx
+    assert pipx.executable == public_pipx / "flameox"
+    assert pipx.executable.is_symlink()
     assert env["PIPX_HOME"] == str(pipx.root.parent.parent)
-    assert env["PIPX_BIN_DIR"] == str(pipx.executable.parent)
+    assert env["PIPX_BIN_DIR"] == str(public_pipx)
+    assert env["PIPX_BIN_DIR"] != str(pipx.root / "bin")
 
 
 def test_detects_windows_pip_user_install(tmp_path: Path) -> None:

@@ -71,6 +71,7 @@ class CliInstallation:
     extras: tuple[str, ...] = ()
     with_requirements: tuple[str, ...] = ()
     python: str | None = None
+    bin_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -161,7 +162,8 @@ def install_environment(
     env = dict(environment)
     if installation.manager == "uv-tool":
         env["UV_TOOL_DIR"] = str(installation.root.parent)
-        env["UV_TOOL_BIN_DIR"] = str(installation.executable.parent)
+        if installation.bin_dir is not None:
+            env["UV_TOOL_BIN_DIR"] = str(installation.bin_dir)
         return env
     if installation.manager == "pipx":
         venvs = installation.root.parent
@@ -171,7 +173,8 @@ def install_environment(
                 "so flameox update cannot safely target it."
             )
         env["PIPX_HOME"] = str(venvs.parent)
-        env["PIPX_BIN_DIR"] = str(installation.executable.parent)
+        if installation.bin_dir is not None:
+            env["PIPX_BIN_DIR"] = str(installation.bin_dir)
     return env
 
 
@@ -485,7 +488,8 @@ def _installation_from_uv_receipt(prefix: Path, receipt_path: Path) -> CliInstal
         return None
     python = tool.get("python")
     python_value = python if isinstance(python, str) and python else None
-    executable = _entrypoint_executable(tool.get("entrypoints")) or _console_script(prefix)
+    launcher = _entrypoint_executable(tool.get("entrypoints"))
+    executable = launcher or _console_script(prefix)
     if executable is None:
         return None
     return CliInstallation(
@@ -495,6 +499,7 @@ def _installation_from_uv_receipt(prefix: Path, receipt_path: Path) -> CliInstal
         extras=extras,
         with_requirements=tuple(with_requirements),
         python=python_value,
+        bin_dir=None if launcher is None else launcher.parent,
     )
 
 
@@ -518,7 +523,8 @@ def _installation_from_pipx_metadata(prefix: Path, metadata_path: Path) -> CliIn
     if requirement.url is not None or canonicalize_name(requirement.name) != PACKAGE_NAME:
         return None
     python_value = _pipx_python(prefix, payload)
-    executable = _pipx_executable(main) or _console_script(prefix)
+    launcher = _pipx_executable(main)
+    executable = launcher or _console_script(prefix)
     if executable is None:
         return None
     return CliInstallation(
@@ -527,6 +533,7 @@ def _installation_from_pipx_metadata(prefix: Path, metadata_path: Path) -> CliIn
         executable=executable,
         extras=tuple(sorted(requirement.extras)),
         python=python_value,
+        bin_dir=None if launcher is None else launcher.parent,
     )
 
 
@@ -634,8 +641,14 @@ def _console_script(
         for name in names:
             candidate = directory / name
             if candidate.is_file():
-                return candidate.resolve()
+                return candidate
     return None
+
+
+def _recorded_path(location: str) -> Path:
+    """Keep the public launcher path; do not resolve a symlink into the environment."""
+
+    return Path(location)
 
 
 def _entrypoint_executable(entrypoints: object) -> Path | None:
@@ -646,8 +659,7 @@ def _entrypoint_executable(entrypoints: object) -> Path | None:
             continue
         location = item.get("install-path")
         if isinstance(location, str) and location:
-            path = Path(location)
-            return path.resolve() if path.is_file() else path
+            return _recorded_path(location)
     return None
 
 
@@ -656,16 +668,13 @@ def _pipx_executable(main: Mapping[str, object]) -> Path | None:
     if isinstance(paths, list):
         for location in paths:
             if isinstance(location, str) and Path(location).name.startswith(PACKAGE_NAME):
-                path = Path(location)
-                return path.resolve() if path.is_file() else path
+                return _recorded_path(location)
     if isinstance(paths, dict):
         location = paths.get(PACKAGE_NAME)
         if isinstance(location, str):
-            path = Path(location)
-            return path.resolve() if path.is_file() else path
+            return _recorded_path(location)
         if isinstance(location, dict) and isinstance(location.get("app_path"), str):
-            path = Path(str(location["app_path"]))
-            return path.resolve() if path.is_file() else path
+            return _recorded_path(str(location["app_path"]))
     return None
 
 
