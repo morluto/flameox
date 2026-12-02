@@ -24,6 +24,7 @@ from flameox.providers.environment import SetupFailure
 from flameox.setup import (
     SetupClient,
     apply_client_setup,
+    default_setup_clients,
     detect_setup_clients,
     parse_setup_clients,
     plan_client_setup,
@@ -533,7 +534,7 @@ def test_nonfinite_literals_follow_the_client_configuration_grammar(
     source = initial.content.replace("{", "{" + neighbor + ",", 1)
     initial.path.parent.mkdir(parents=True, exist_ok=True)
     initial.path.write_text(source)
-    if client is SetupClient.OPENCODE:
+    if client.is_jsonc:
         (plan,) = plan_client_setup([client], [], home=tmp_path)
         assert plan.action == "already_current"
         (installed,) = read_client_installations([client], home=tmp_path)
@@ -1391,3 +1392,42 @@ def test_claude_desktop_refuses_a_windows_msix_install(
         plan_client_setup([SetupClient.CLAUDE_DESKTOP], [], home=tmp_path)
     assert SetupClient.CLAUDE_DESKTOP in detect_setup_clients(tmp_path)
     assert not (tmp_path / "roaming").exists()
+
+
+@pytest.mark.parametrize("client", [SetupClient.VSCODE, SetupClient.COMMANDCODE])
+def test_clients_with_jsonc_loaders_keep_comments_and_trailing_commas(
+    tmp_path: Path, client: SetupClient
+) -> None:
+    path = client.config_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    section = client.server_section
+    path.write_text(
+        f'// keep\n{{\n  /* peer */\n  "{section}": {{"other": {{"command": "x",}},}},\n}}\n'
+    )
+    (plan,) = plan_client_setup([client], [], home=tmp_path)
+    apply_client_setup([plan])
+    content = path.read_text()
+    assert content.startswith("// keep") and "/* peer */" in content
+    assert set(json5.loads(content)[section]) == {"other", "flameox"}
+    (installation,) = read_client_installations([client], home=tmp_path)
+    updated = installation.plan_update("9.9.9").setup.content
+    assert "/* peer */" in updated and "flameox==9.9.9" in updated
+
+
+def test_default_client_selection_skips_a_packaged_claude_desktop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_platform(monkeypatch, "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+    assert default_setup_clients(tmp_path) == list(SetupClient)
+    (tmp_path / "local" / "Packages" / "AnthropicPBC.Claude_x").mkdir(parents=True)
+    selected = default_setup_clients(tmp_path)
+    assert SetupClient.CLAUDE_DESKTOP not in selected
+    assert selected == [
+        client for client in SetupClient if client is not SetupClient.CLAUDE_DESKTOP
+    ]
+    plan_client_setup(selected, [], home=tmp_path)
+    (plan,) = plan_client_setup([SetupClient.CURSOR], [], home=tmp_path)
+    apply_client_setup([plan])
+    assert len(read_client_installations(selected, home=tmp_path)) == 1

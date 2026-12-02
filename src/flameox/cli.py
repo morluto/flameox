@@ -42,6 +42,7 @@ from flameox.setup import (
     SetupClient,
     apply_client_setup,
     client_configuration_writes,
+    default_setup_clients,
     detect_setup_clients,
     parse_setup_clients,
     path_cli_version_advisory,
@@ -162,7 +163,7 @@ def setup(
         if dry_run and not (all_clients or explicit_clients) and (not interactive or json_output):
             raise SetupFailure("--dry-run requires --client or --all.")
 
-        selected_clients = list(SETUP_CLIENTS) if all_clients else explicit_clients
+        selected_clients = default_setup_clients() if all_clients else explicit_clients
         if not selected_clients:
             if not interactive or json_output:
                 raise SetupFailure(
@@ -272,7 +273,7 @@ def update(
     from packaging.version import Version
 
     try:
-        clients = parse_setup_clients(client or []) or list(SETUP_CLIENTS)
+        clients = parse_setup_clients(client or []) or default_setup_clients()
         installations = read_client_installations(clients)
         if not installations:
             raise SetupFailure("No configured Flameox MCP clients found. Run flameox setup first.")

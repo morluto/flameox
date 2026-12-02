@@ -84,10 +84,15 @@ class SetupClient(StrEnum):
     def is_toml(self) -> bool:
         return self in (SetupClient.CODEX, SetupClient.GROK_BUILD)
 
+    @property
+    def is_jsonc(self) -> bool:
+        """Whether the client's own loader accepts comments and trailing commas."""
+        return self in (SetupClient.OPENCODE, SetupClient.VSCODE, SetupClient.COMMANDCODE)
+
     def decode_configuration(self, source: str) -> Any:
         if self.is_toml:
             return tomlkit.parse(source)
-        if self is SetupClient.OPENCODE:
+        if self.is_jsonc:
             return json5.loads(source, allow_duplicate_keys=False)
         return json.loads(
             source, object_pairs_hook=unique_json_object, parse_constant=_reject_json_constant
@@ -309,18 +314,22 @@ def _claude_desktop_directory(home: Path) -> Path:
     return _xdg_config_home(home) / "Claude"
 
 
-def _require_unpackaged_claude_desktop(home: Path) -> None:
-    """Refuse Windows MSIX installs, which read a package-private copy of the file."""
+def _claude_desktop_is_packaged(home: Path) -> bool:
     if sys.platform != "win32":
-        return
+        return False
     packages = (
         absolute_environment_directory("LOCALAPPDATA", home / "AppData" / "Local") / "Packages"
     )
     try:
         names = [entry.name for entry in packages.iterdir()]
     except FileNotFoundError:
-        return
-    if any(name.startswith(("Claude_", "AnthropicPBC.Claude_")) for name in names):
+        return False
+    return any(name.startswith(("Claude_", "AnthropicPBC.Claude_")) for name in names)
+
+
+def _require_unpackaged_claude_desktop(home: Path) -> None:
+    """Refuse Windows MSIX installs, which read a package-private copy of the file."""
+    if _claude_desktop_is_packaged(home):
         raise SetupFailure(
             "Claude Desktop is installed as an MSIX package, which reads a package-private "
             "copy of claude_desktop_config.json that Flameox setup does not locate. "
@@ -533,6 +542,22 @@ def path_cli_version_advisory() -> CliVersionAdvisory | None:
     if ReleaseMatch.for_running_release(version) is not ReleaseMatch.DIFFERENT:
         return None
     return CliVersionAdvisory(str(binding.invocation_path), version, __version__)
+
+
+def default_setup_clients(home: Path | None = None) -> list[SetupClient]:
+    """Return the clients that `--all` and an unfiltered update can address.
+
+    A Windows MSIX Claude Desktop keeps its file in package-private storage that setup cannot
+    locate. Naming it explicitly reports that; the defaults leave it out so it cannot block
+    the clients that setup can manage.
+    """
+
+    root = home or Path.home()
+    return [
+        client
+        for client in SETUP_CLIENTS
+        if not (client is SetupClient.CLAUDE_DESKTOP and _claude_desktop_is_packaged(root))
+    ]
 
 
 def parse_setup_clients(values: list[str]) -> list[SetupClient]:
