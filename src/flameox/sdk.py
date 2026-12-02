@@ -4,22 +4,21 @@ import contextvars
 import json
 import math
 import os
-import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from flameox.atomic import atomic_write_json
+from flameox.benchmark_output import append_torch_benchmark_document
 from flameox.benchmark_samples import (
     BenchmarkDevice,
-    BenchmarkSamplesV1,
     BenchmarkSeries,
     BenchmarkSeriesLabel,
 )
 from flameox.canonical import unique_json_object
+from flameox.event_output import append_event
 from flameox.observations import (
     MAX_OBSERVATION_EVENT_BYTES,
     bounded_observation_value,
@@ -35,33 +34,17 @@ _PHASE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     default=None,
 )
 _WRITE_LOCK = threading.Lock()
-# Keep descriptor registration and closure consistent with the fork snapshot.
-_BENCHMARK_FORK_GUARD = threading.Lock()
-_BENCHMARK_LOCK_DESCRIPTORS: set[int] = set()
 _TORCH_BENCHMARK_CONFIG = "FLAMEOX_TORCH_BENCHMARK_CONFIG"
 _TORCH_BENCHMARK_OUTPUT = "FLAMEOX_BENCHMARK_OUTPUT"
 
 
-def _reset_writer_locks_after_fork() -> None:
-    # Threads other than the forking thread do not survive in the child.
+def _reset_observation_lock_after_fork() -> None:
     global _WRITE_LOCK
     _WRITE_LOCK = threading.Lock()
-    try:
-        # A child's copy of a flock descriptor can keep its parent's lock alive.
-        for descriptor in _BENCHMARK_LOCK_DESCRIPTORS:
-            with suppress(OSError):
-                os.close(descriptor)
-        _BENCHMARK_LOCK_DESCRIPTORS.clear()
-    finally:
-        _BENCHMARK_FORK_GUARD.release()
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(
-        before=_BENCHMARK_FORK_GUARD.acquire,
-        after_in_parent=_BENCHMARK_FORK_GUARD.release,
-        after_in_child=_reset_writer_locks_after_fork,
-    )
+    os.register_at_fork(after_in_child=_reset_observation_lock_after_fork)
 
 
 def observe(name: str, **values: Any) -> None:
@@ -81,11 +64,8 @@ def observe(name: str, **values: Any) -> None:
     ).encode()
     if len(encoded) > MAX_OBSERVATION_EVENT_BYTES:
         raise ValueError("observation exceeds the 16 KiB event limit")
-    destination = Path(path)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with _WRITE_LOCK, destination.open("ab") as stream:
-        stream.write(encoded)
-        stream.flush()
+    with _WRITE_LOCK:
+        append_event(Path(path), encoded, creation_mode=0o666)
 
 
 @contextmanager
@@ -206,7 +186,7 @@ def torch_benchmark(
                 samples=event_samples,
             )
         )
-    _append_torch_benchmark_document(
+    append_torch_benchmark_document(
         output,
         producer_version=str(torch.__version__),
         benchmarks=tuple(benchmarks),
@@ -288,67 +268,19 @@ def _cuda_event_samples(
 
 
 @contextmanager
-def _benchmark_output_lock(output: Path) -> Iterator[None]:
-    # Atomic publication replaces the output inode. Keep a stable lock in request scratch.
-    output.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = output.with_name(f".{output.name}.lock")
-    owner = os.getpid()
-    with _BENCHMARK_FORK_GUARD:
-        descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-        _BENCHMARK_LOCK_DESCRIPTORS.add(descriptor)
-    try:
-        if sys.platform == "win32":
-            import msvcrt
-
-            msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-        yield
-    finally:
-        # The child hook has already closed this descriptor in a forked child.
-        if os.getpid() == owner:
-            with _BENCHMARK_FORK_GUARD:
-                try:
-                    os.close(descriptor)
-                finally:
-                    _BENCHMARK_LOCK_DESCRIPTORS.remove(descriptor)
-
-
-def _append_torch_benchmark_document(
-    output: Path,
-    *,
-    producer_version: str,
-    benchmarks: tuple[BenchmarkSeries, ...],
-) -> None:
-    with _benchmark_output_lock(output):
-        if output.exists():
+def _profiler_cleanup(component: str) -> Iterator[ExitStack]:
+    """Run profiler exits while retaining a failure from inside the scope."""
+    with ExitStack() as cleanup:
+        try:
+            yield cleanup
+        except BaseException as error:
             try:
-                existing = BenchmarkSamplesV1.read_file(output)
-            except (OSError, UnicodeDecodeError, ValueError) as exc:
-                raise RuntimeError(
-                    "Flameox benchmark output is not a valid benchmark document"
-                ) from exc
-            if (
-                existing.producer != "torch.utils.benchmark"
-                or existing.producer_version != producer_version
-            ):
-                raise RuntimeError("Flameox benchmark output belongs to another producer")
-            document = BenchmarkSamplesV1(
-                schema_version="flameox.benchmark-samples.v1",
-                producer=existing.producer,
-                producer_version=existing.producer_version,
-                benchmarks=(*existing.benchmarks, *benchmarks),
-            )
-        else:
-            document = BenchmarkSamplesV1(
-                schema_version="flameox.benchmark-samples.v1",
-                producer="torch.utils.benchmark",
-                producer_version=producer_version,
-                benchmarks=benchmarks,
-            )
-        atomic_write_json(output, document.model_dump(mode="json"))
+                cleanup.__exit__(type(error), error, error.__traceback__)
+            except BaseException as close_error:
+                error.add_note(
+                    f"Flameox {component} cleanup also failed ({type(close_error).__name__})."
+                )
+            raise
 
 
 class TorchProfilerSession:
@@ -374,9 +306,8 @@ class TorchProfilerSession:
     def phase(self, name: str) -> Iterator[None]:
         """Emit both a semantic phase and a trace-visible record-function range."""
         self._active_profile()
-        with ExitStack() as stack:
-            stack.enter_context(phase(name))
-            stack.enter_context(self._torch.profiler.record_function(f"flameox.phase:{name}"))
+        with phase(name), _profiler_cleanup("profiler phase") as cleanup:
+            cleanup.enter_context(self._torch.profiler.record_function(f"flameox.phase:{name}"))
             yield
 
 
@@ -441,24 +372,15 @@ def torch_profiler() -> Iterator[TorchProfilerSession]:
         with_flops=config.with_flops,
         with_modules=config.with_modules,
     )
-    with ExitStack() as cleanup:
+    with _profiler_cleanup("profiler") as cleanup:
         cleanup.enter_context(profile)
         session = TorchProfilerSession(profile, torch)
         try:
-            try:
-                yield session
-                # PyTorch can also export an unfinished recording when the context closes.
-                completed_cycles = cycle
-            finally:
-                session._close()
-        except BaseException as error:
-            try:
-                cleanup.__exit__(type(error), error, error.__traceback__)
-            except BaseException as close_error:
-                error.add_note(
-                    f"Flameox profiler cleanup also failed ({type(close_error).__name__})."
-                )
-            raise
+            yield session
+            # PyTorch can also export an unfinished recording when the context closes.
+            completed_cycles = cycle
+        finally:
+            session._close()
     if completed_cycles != cycle_count:
         raise RuntimeError(
             f"torch.profiler completed {completed_cycles} of {cycle_count} requested trace cycles. "

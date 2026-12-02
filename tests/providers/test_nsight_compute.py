@@ -89,6 +89,7 @@ def test_admitted_nsight_reader_distinguishes_io_from_change(
                 raise OSError(fault, "fixture reader error", str(interface))
             return native_open(parent, relative)
 
+        first_reply = None
         with pytest.MonkeyPatch.context() as failed_read:
             failed_read.setattr(BoundedFileSystem, "_open_beneath", staticmethod(fail_reader))
             if stage == "revalidate":
@@ -98,13 +99,18 @@ def test_admitted_nsight_reader_distinguishes_io_from_change(
                 assert str(root) not in failure.value.message
             else:
                 assert worker.main() == 1
-                envelope = TYPED_WORKER_RESPONSE.validate_json(response.read_bytes())
+                first_reply = response.read_bytes()
+                envelope = TYPED_WORKER_RESPONSE.validate_json(first_reply)
                 assert isinstance(envelope, WorkerFailed)
                 assert worker_failure_error_code(envelope.failure.kind).value == expected
                 assert str(root) not in envelope.failure.message
         assert NsightComputeProvider.revalidate_reader(reader) == reader
+        retry = root / "retry-response"
+        patch.setattr(sys, "argv", ["worker", "--request", str(request), "--response", str(retry)])
         assert worker.main() == 0
-        result = TYPED_WORKER_RESPONSE.validate_json(response.read_bytes())
+        if first_reply is not None:
+            assert response.read_bytes() == first_reply
+        result = TYPED_WORKER_RESPONSE.validate_json(retry.read_bytes())
         assert isinstance(result, WorkerSucceeded)
         assert NSIGHT_COMPUTE_WORKER.response.validate_python(result.payload).report_version == str(
             version
