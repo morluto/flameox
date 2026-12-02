@@ -324,6 +324,10 @@ def _claude_desktop_is_packaged(home: Path) -> bool:
         names = [entry.name for entry in packages.iterdir()]
     except FileNotFoundError:
         return False
+    except OSError as error:
+        raise SetupFailure(
+            f"Could not inspect Claude Desktop packages: {error.filename or packages}"
+        ) from error
     return any(name.startswith(("Claude_", "AnthropicPBC.Claude_")) for name in names)
 
 

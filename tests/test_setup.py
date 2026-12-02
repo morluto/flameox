@@ -1431,3 +1431,21 @@ def test_default_client_selection_skips_a_packaged_claude_desktop(
     (plan,) = plan_client_setup([SetupClient.CURSOR], [], home=tmp_path)
     apply_client_setup([plan])
     assert len(read_client_installations(selected, home=tmp_path)) == 1
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="Needs unreadable directories")
+def test_unreadable_windows_package_directory_is_a_setup_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_platform(monkeypatch, "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    packages = tmp_path / "local" / "Packages"
+    packages.mkdir(parents=True)
+    packages.chmod(0)
+    try:
+        with pytest.raises(SetupFailure, match="Could not inspect Claude Desktop packages"):
+            default_setup_clients(tmp_path)
+        with pytest.raises(SetupFailure, match="Could not inspect Claude Desktop packages"):
+            plan_client_setup([SetupClient.CLAUDE_DESKTOP], [], home=tmp_path)
+    finally:
+        packages.chmod(0o700)
