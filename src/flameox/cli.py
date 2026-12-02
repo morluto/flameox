@@ -15,6 +15,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from flameox import __version__
 from flameox.canonical import unique_json_object
+from flameox.cli_update import run_cli_update, system_cli_update_host
 from flameox.providers.environment import (
     DEFAULT_PREPARATION_TIMEOUT_SECONDS,
     MAX_PREPARATION_TIMEOUT_SECONDS,
@@ -258,28 +259,47 @@ def update(
         typer.Option("--version", help="Select an exact release, including for rollback."),
     ] = None,
     check: Annotated[
-        bool, typer.Option("--check", help="Check configured release pins without changing them.")
+        bool,
+        typer.Option(
+            "--check",
+            help="Check the CLI install and configured release pins without changing them.",
+        ),
     ] = False,
     dry_run: Annotated[
         bool,
-        typer.Option("--dry-run", help="Show planned pin changes without preparing or writing."),
+        typer.Option(
+            "--dry-run",
+            help="Show planned CLI and pin changes without installing, preparing, or writing.",
+        ),
     ] = False,
     json_output: Annotated[bool, typer.Option("--json", help="Emit structured output.")] = False,
     timeout_seconds: Annotated[
         int, typer.Option("--timeout-seconds", min=1, max=MAX_PREPARATION_TIMEOUT_SECONDS)
     ] = DEFAULT_PREPARATION_TIMEOUT_SECONDS,
 ) -> None:
-    """Update existing MCP registrations, preserving their providers and settings."""
+    """Update this CLI install when possible, then existing MCP registrations."""
     from packaging.version import Version
 
     try:
         clients = parse_setup_clients(client or []) or default_setup_clients()
         installations = read_client_installations(clients)
-        if not installations:
+        preview = check or dry_run
+        host = system_cli_update_host(timeout_seconds=timeout_seconds)
+        if not installations and (client or host.installation() is None):
             raise SetupFailure("No configured Flameox MCP clients found. Run flameox setup first.")
         target_version = (
             release_version(version) if version is not None else latest_release_version()
         )
+        cli_result = run_cli_update(
+            __version__,
+            target_version,
+            host,
+            preview=preview,
+            allow_downgrade=version is not None,
+            output="structured" if json_output else "human",
+        )
+        if cli_result.failed():
+            raise SetupFailure(cli_result.remediation)
         plans = [
             installation.plan_update(
                 installation.version
@@ -288,13 +308,15 @@ def update(
             )
             for installation in installations
         ]
-        setup_plans = [plan.setup for plan in plans]
-        client_configuration_writes(setup_plans)
-        changed = [plan for plan in plans if plan.setup.action != "already_current"]
-        preview = check or dry_run
-        if not preview and changed:
-            prepare_updated_releases(changed, timeout_seconds)
-            apply_client_setup(setup_plans)
+        if plans:
+            setup_plans = [plan.setup for plan in plans]
+            client_configuration_writes(setup_plans)
+            changed = [plan for plan in plans if plan.setup.action != "already_current"]
+            if not preview and changed:
+                prepare_updated_releases(changed, timeout_seconds)
+                apply_client_setup(setup_plans)
+        else:
+            changed = []
     except SetupFailure as error:
         raise typer.BadParameter(str(error)) from error
 
@@ -303,8 +325,9 @@ def update(
         "target_version": target_version,
         "check": check,
         "dry_run": dry_run,
-        "update_available": bool(changed),
+        "update_available": bool(changed) or cli_result.status == "update_available",
         "restart_required": bool(restart_clients),
+        "installation": cli_result.as_json(),
         "clients": [
             {
                 "id": plan.setup.client.value,
@@ -330,6 +353,9 @@ def update(
     if json_output:
         _write(value)
         return
+    line = cli_result.human_line()
+    if line:
+        typer.echo(line)
     for plan in plans:
         status = (
             "already current"

@@ -28,6 +28,7 @@ client; without it, update targets all existing Flameox registrations and create
 Use `--version 0.2.8` for a specific release or rollback. Restart or reconnect changed clients.
 
 The npm command exposes setup and update. For analysis, capture, evidence management, and MCP server
-commands, use the Python CLI through `uv` or `uvx`. See the
+commands, use the Python CLI through `uv` or `uvx`. A persistent Python CLI installed with
+`uv tool`, pipx, or `pip --user` can also self-update with `flameox update`. See the
 [interface guide](https://github.com/morluto/flameox/blob/main/docs/interfaces.md) for setup and
 CLI contracts.
