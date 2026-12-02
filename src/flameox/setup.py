@@ -65,11 +65,34 @@ class SetupClient(StrEnum):
     CODEX = "codex"
     GEMINI = "gemini"
     ANTIGRAVITY = "antigravity"
+    CLAUDE_DESKTOP = "claude_desktop"
+    COPILOT_CLI = "copilot_cli"
+    VSCODE = "vscode"
+    WINDSURF = "windsurf"
+    DEVIN = "devin"
+    QWEN_CODE = "qwen_code"
+    KIMI = "kimi"
+    DROID = "droid"
+    QODER = "qoder"
+    TRAE = "trae"
+    CODEBUDDY = "codebuddy"
+    WORKBUDDY = "workbuddy"
+    COMMANDCODE = "commandcode"
+    GROK_BUILD = "grok_build"
+
+    @property
+    def is_toml(self) -> bool:
+        return self in (SetupClient.CODEX, SetupClient.GROK_BUILD)
+
+    @property
+    def is_jsonc(self) -> bool:
+        """Whether the client's own loader accepts comments and trailing commas."""
+        return self in (SetupClient.OPENCODE, SetupClient.VSCODE, SetupClient.COMMANDCODE)
 
     def decode_configuration(self, source: str) -> Any:
-        if self is SetupClient.CODEX:
+        if self.is_toml:
             return tomlkit.parse(source)
-        if self is SetupClient.OPENCODE:
+        if self.is_jsonc:
             return json5.loads(source, allow_duplicate_keys=False)
         return json.loads(
             source, object_pairs_hook=unique_json_object, parse_constant=_reject_json_constant
@@ -77,8 +100,10 @@ class SetupClient(StrEnum):
 
     @property
     def server_section(self) -> str:
-        if self is SetupClient.CODEX:
+        if self.is_toml:
             return "mcp_servers"
+        if self is SetupClient.VSCODE:
+            return "servers"
         return "mcp" if self is SetupClient.OPENCODE else "mcpServers"
 
     @property
@@ -90,7 +115,39 @@ class SetupClient(StrEnum):
             SetupClient.CODEX: "Codex",
             SetupClient.GEMINI: "Gemini CLI",
             SetupClient.ANTIGRAVITY: "Google Antigravity",
+            SetupClient.CLAUDE_DESKTOP: "Claude Desktop",
+            SetupClient.COPILOT_CLI: "GitHub Copilot",
+            SetupClient.VSCODE: "VS Code (Local harness)",
+            SetupClient.WINDSURF: "Windsurf",
+            SetupClient.DEVIN: "Devin",
+            SetupClient.QWEN_CODE: "Qwen Code",
+            SetupClient.KIMI: "Kimi Code",
+            SetupClient.DROID: "Factory Droid",
+            SetupClient.QODER: "Qoder",
+            SetupClient.TRAE: "Trae",
+            SetupClient.CODEBUDDY: "CodeBuddy",
+            SetupClient.WORKBUDDY: "WorkBuddy",
+            SetupClient.COMMANDCODE: "Command Code",
+            SetupClient.GROK_BUILD: "Grok Build",
         }[self]
+
+    @property
+    def launcher_fields(self) -> dict[str, object]:
+        """Native transport fields that always accompany the launcher command."""
+        if self in (SetupClient.COPILOT_CLI, SetupClient.VSCODE):
+            return {"type": "stdio"}
+        if self is SetupClient.COMMANDCODE:
+            return {"transport": "stdio"}
+        return {}
+
+    @property
+    def creation_defaults(self) -> dict[str, object]:
+        """Fields written only to a new registration, so later edits by the user survive."""
+        if self is SetupClient.COPILOT_CLI:
+            return {"tools": ["*"]}
+        if self is SetupClient.COMMANDCODE:
+            return {"enabled": True}
+        return {}
 
     def config_path(self, home: Path) -> Path:
         claude_home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or home)
@@ -101,40 +158,64 @@ class SetupClient(StrEnum):
             or absolute_environment_directory("XDG_CONFIG_HOME", home / ".config") / "opencode"
         )
         return {
-            SetupClient.CLAUDE: claude_home / ".claude.json",
-            SetupClient.CURSOR: home / ".cursor" / "mcp.json",
-            SetupClient.OPENCODE: opencode_home / "opencode.jsonc",
-            SetupClient.CODEX: codex_home / "config.toml",
-            SetupClient.GEMINI: gemini_home / ".gemini" / "settings.json",
-            SetupClient.ANTIGRAVITY: home / ".gemini" / "config" / "mcp_config.json",
-        }[self]
+            SetupClient.CLAUDE: lambda: claude_home / ".claude.json",
+            SetupClient.CURSOR: lambda: home / ".cursor" / "mcp.json",
+            SetupClient.OPENCODE: lambda: opencode_home / "opencode.jsonc",
+            SetupClient.CODEX: lambda: codex_home / "config.toml",
+            SetupClient.GEMINI: lambda: gemini_home / ".gemini" / "settings.json",
+            SetupClient.ANTIGRAVITY: lambda: home / ".gemini" / "config" / "mcp_config.json",
+            SetupClient.CLAUDE_DESKTOP: lambda: (
+                _claude_desktop_directory(home) / "claude_desktop_config.json"
+            ),
+            SetupClient.COPILOT_CLI: lambda: _copilot_directory(home) / "mcp-config.json",
+            SetupClient.VSCODE: lambda: _vscode_user_directory(home) / "mcp.json",
+            SetupClient.WINDSURF: lambda: _devin_directory(home) / "mcp_config.json",
+            SetupClient.DEVIN: lambda: _devin_directory(home) / "mcp_config.json",
+            SetupClient.QWEN_CODE: lambda: _qwen_directory(home) / "settings.json",
+            SetupClient.KIMI: lambda: _kimi_directory(home) / "mcp.json",
+            SetupClient.DROID: lambda: _factory_directory(home) / "mcp.json",
+            SetupClient.QODER: lambda: _qoder_directory(home) / "settings.json",
+            SetupClient.TRAE: lambda: _trae_user_directory(home) / "mcp.json",
+            SetupClient.CODEBUDDY: lambda: home / ".codebuddy" / "mcp.json",
+            SetupClient.WORKBUDDY: lambda: home / ".workbuddy" / "mcp.json",
+            SetupClient.COMMANDCODE: lambda: home / ".commandcode" / "mcp.json",
+            SetupClient.GROK_BUILD: lambda: _grok_directory(home) / "config.toml",
+        }[self]()
+
+    def detection_markers(self, home: Path) -> tuple[Path, ...]:
+        """Directories or files whose presence shows the client is installed."""
+        path = self.active_config_path(home)
+        match self:
+            case SetupClient.ANTIGRAVITY:
+                return (home / ".agent", home / ".gemini" / "antigravity", path)
+            case SetupClient.CLAUDE:
+                return (Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude"), path)
+            case SetupClient.CURSOR:
+                return (home / ".cursor", path)
+            case SetupClient.COPILOT_CLI:
+                return (_copilot_directory(home), _vscode_user_directory(home), path)
+            case SetupClient.WINDSURF:
+                codeium = home / ".codeium"
+                return (codeium / "windsurf", codeium / "windsurf-next", path)
+            case _:
+                return (path.parent, path)
 
     def is_detected(self, home: Path) -> bool:
         try:
-            if self is SetupClient.ANTIGRAVITY:
-                return any(
-                    path.exists()
-                    for path in (
-                        home / ".agent",
-                        home / ".gemini" / "antigravity",
-                        self.config_path(home),
-                    )
-                )
-            path = self.active_config_path(home)
-            marker = {
-                SetupClient.CLAUDE: Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude"),
-                SetupClient.CURSOR: home / ".cursor",
-                SetupClient.OPENCODE: path.parent,
-                SetupClient.CODEX: path.parent,
-                SetupClient.GEMINI: path.parent,
-            }[self]
-            return marker.exists() or path.exists()
+            return any(marker.exists() for marker in self.detection_markers(home))
+        except SetupFailure:
+            # An MSIX-packaged Claude Desktop is installed even though its file is unreachable.
+            if self is SetupClient.CLAUDE_DESKTOP:
+                return True
+            raise
         except OSError as error:
             raise SetupFailure(
                 f"Could not inspect {self.display_name} configuration: {error.filename or home}"
             ) from error
 
     def active_config_path(self, home: Path) -> Path:
+        if self is SetupClient.CLAUDE_DESKTOP:
+            _require_unpackaged_claude_desktop(home)
         try:
             if (
                 self is SetupClient.OPENCODE
@@ -164,6 +245,138 @@ class SetupClient(StrEnum):
 
 
 SETUP_CLIENTS = tuple(SetupClient)
+
+# Client names that other agent installers use for the same harness.
+_SETUP_CLIENT_ALIASES = {
+    "claude_code": SetupClient.CLAUDE,
+    "gemini_cli": SetupClient.GEMINI,
+    "github-copilot": SetupClient.COPILOT_CLI,
+    "vscode_local": SetupClient.VSCODE,
+}
+
+# Fields that mark a registration as a remote server, and the transport members that must
+# name a local launcher when present, for clients that share the stdio launcher shape.
+_REMOTE_ENTRY_FIELDS: dict[SetupClient, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    SetupClient.CLAUDE_DESKTOP: ((), ("type",)),
+    SetupClient.COPILOT_CLI: (("url",), ("type",)),
+    SetupClient.VSCODE: (("url",), ("type", "transport")),
+    SetupClient.WINDSURF: (("serverUrl", "url"), ("type", "transport")),
+    SetupClient.DEVIN: (("serverUrl", "url"), ("type", "transport")),
+    SetupClient.QWEN_CODE: (("httpUrl", "url"), ("type",)),
+    SetupClient.KIMI: (("url",), ("type", "transport")),
+    SetupClient.DROID: (("url",), ("type",)),
+    SetupClient.QODER: (("url", "qoder_url", "tcp"), ("type",)),
+    SetupClient.TRAE: (("url",), ("type",)),
+    SetupClient.CODEBUDDY: (("url", "serverUrl", "httpUrl"), ("type",)),
+    SetupClient.WORKBUDDY: (("url", "serverUrl", "httpUrl"), ("type",)),
+    SetupClient.COMMANDCODE: (("url",), ("type", "transport")),
+    SetupClient.GROK_BUILD: (("url",), ()),
+}
+_LOCAL_TRANSPORTS = frozenset({"stdio", "local"})
+
+
+def _roaming_app_data(home: Path) -> Path:
+    return absolute_environment_directory("APPDATA", home / "AppData" / "Roaming")
+
+
+def _xdg_config_home(home: Path) -> Path:
+    return absolute_environment_directory("XDG_CONFIG_HOME", home / ".config")
+
+
+def _editor_user_directory(home: Path, product: str) -> Path:
+    """Return a VS Code-style product's per-user data directory."""
+    if sys.platform == "win32":
+        return _roaming_app_data(home) / product / "User"
+    if sys.platform == "darwin":
+        return home / "Library" / "Application Support" / product / "User"
+    return _xdg_config_home(home) / product / "User"
+
+
+def _vscode_user_directory(home: Path) -> Path:
+    portable = Path(os.environ.get("VSCODE_PORTABLE", ""))
+    if portable.is_absolute():
+        return portable / "user-data" / "User"
+    appdata = Path(os.environ.get("VSCODE_APPDATA", ""))
+    if appdata.is_absolute():
+        return appdata / "Code" / "User"
+    return _editor_user_directory(home, "Code")
+
+
+def _trae_user_directory(home: Path) -> Path:
+    return _editor_user_directory(home, "Trae")
+
+
+def _claude_desktop_directory(home: Path) -> Path:
+    if sys.platform == "win32":
+        return _roaming_app_data(home) / "Claude"
+    if sys.platform == "darwin":
+        return home / "Library" / "Application Support" / "Claude"
+    return _xdg_config_home(home) / "Claude"
+
+
+def _claude_desktop_is_packaged(home: Path) -> bool:
+    if sys.platform != "win32":
+        return False
+    packages = (
+        absolute_environment_directory("LOCALAPPDATA", home / "AppData" / "Local") / "Packages"
+    )
+    try:
+        names = [entry.name for entry in packages.iterdir()]
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise SetupFailure(
+            f"Could not inspect Claude Desktop packages: {error.filename or packages}"
+        ) from error
+    return any(name.startswith(("Claude_", "AnthropicPBC.Claude_")) for name in names)
+
+
+def _require_unpackaged_claude_desktop(home: Path) -> None:
+    """Refuse Windows MSIX installs, which read a package-private copy of the file."""
+    if _claude_desktop_is_packaged(home):
+        raise SetupFailure(
+            "Claude Desktop is installed as an MSIX package, which reads a package-private "
+            "copy of claude_desktop_config.json that Flameox setup does not locate. "
+            "Add the server there by hand with Claude Desktop closed."
+        )
+
+
+def _copilot_directory(home: Path) -> Path:
+    return Path(os.environ.get("COPILOT_HOME") or home / ".copilot")
+
+
+def _devin_directory(home: Path) -> Path:
+    # Windsurf Cascade reads the same user MCP file as Devin.
+    if sys.platform == "win32":
+        return _roaming_app_data(home) / "devin"
+    return _xdg_config_home(home) / "devin"
+
+
+def _qwen_directory(home: Path) -> Path:
+    override = os.environ.get("QWEN_HOME")
+    if not override:
+        return home / ".qwen"
+    if override == "~":
+        return home
+    if override.startswith(("~/", "~\\")):
+        return home / override[2:]
+    return Path(override).absolute()
+
+
+def _kimi_directory(home: Path) -> Path:
+    return Path(os.environ.get("KIMI_CODE_HOME") or home / ".kimi-code")
+
+
+def _factory_directory(home: Path) -> Path:
+    return Path(os.environ.get("FACTORY_HOME_OVERRIDE") or home) / ".factory"
+
+
+def _qoder_directory(home: Path) -> Path:
+    return Path(os.environ.get("QODER_CONFIG_DIR") or home / ".qoder")
+
+
+def _grok_directory(home: Path) -> Path:
+    return Path(os.environ.get("GROK_HOME") or home / ".grok")
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,7 +481,7 @@ class ClientInstallation:
         )
         if action == "already_current":
             content = self.original
-        elif self.client is SetupClient.CODEX:
+        elif self.client.is_toml:
             document = deepcopy(self.document)
             args = document[self.client.server_section]["flameox"]["args"]
             args[pin_index - 1] = requirement
@@ -335,11 +548,27 @@ def path_cli_version_advisory() -> CliVersionAdvisory | None:
     return CliVersionAdvisory(str(binding.invocation_path), version, __version__)
 
 
+def default_setup_clients(home: Path | None = None) -> list[SetupClient]:
+    """Return the clients that `--all` and an unfiltered update can address.
+
+    A Windows MSIX Claude Desktop keeps its file in package-private storage that setup cannot
+    locate. Naming it explicitly reports that; the defaults leave it out so it cannot block
+    the clients that setup can manage.
+    """
+
+    root = home or Path.home()
+    return [
+        client
+        for client in SETUP_CLIENTS
+        if not (client is SetupClient.CLAUDE_DESKTOP and _claude_desktop_is_packaged(root))
+    ]
+
+
 def parse_setup_clients(values: list[str]) -> list[SetupClient]:
     clients: list[SetupClient] = []
     for value in values:
         try:
-            client = SetupClient(value)
+            client = _SETUP_CLIENT_ALIASES.get(value) or SetupClient(value)
         except ValueError as error:
             supported = ", ".join(item.value for item in SETUP_CLIENTS)
             raise SetupFailure(f"Unknown client {value!r}; choose one of: {supported}") from error
@@ -401,7 +630,7 @@ def _read_client_configuration(
         if path.is_symlink():
             raise SetupFailure(f"Refusing to replace symbolic-link client configuration: {path}")
         if not path.exists():
-            return None, tomlkit.document() if client is SetupClient.CODEX else {}
+            return None, tomlkit.document() if client.is_toml else {}
         source = _read_configuration(path)
     except (OSError, UnicodeError, DomainError) as error:
         raise SetupFailure(f"Could not read {client.display_name} configuration: {path}") from error
@@ -444,6 +673,13 @@ def _uses_remote_transport(client: SetupClient, entry: MutableMapping[str, Any])
         return "url" in entry or "serverUrl" in entry
     if client is SetupClient.GEMINI and ("url" in entry or "httpUrl" in entry):
         return True
+    if client in _REMOTE_ENTRY_FIELDS:
+        fields, transports = _REMOTE_ENTRY_FIELDS[client]
+        return any(field in entry for field in fields) or any(
+            field in entry
+            and not (isinstance(entry[field], str) and entry[field].lower() in _LOCAL_TRANSPORTS)
+            for field in transports
+        )
     return entry.get("type") in ("http", "sse")
 
 
@@ -489,7 +725,7 @@ def _json_plan(
         elif isinstance(existing, dict) and "disabled" in existing:
             entry["disabled"] = False
     else:
-        entry = {"command": command, "args": args}
+        entry = {**client.launcher_fields, "command": command, "args": args}
     if isinstance(existing, dict):
         _client_environment(client, path, existing)
         if all(
@@ -497,6 +733,8 @@ def _json_plan(
             for key, value in entry.items()
         ):
             return source, source or "", "already_current"
+    if existing is None:
+        entry = {**entry, **client.creation_defaults}
     action: Literal["create", "update"] = "update" if existing is not None else "create"
     if source is None:
         content = (
@@ -507,13 +745,14 @@ def _json_plan(
     return source, content, action
 
 
-def _codex_plan(
+def _toml_plan(
+    client: SetupClient,
     path: Path,
     command: str,
     args: list[str],
 ) -> tuple[str | None, str, Literal["create", "update", "already_current"]]:
-    source, document = _read_client_configuration(SetupClient.CODEX, path)
-    _, servers = _registration_section(SetupClient.CODEX, document, path)
+    source, document = _read_client_configuration(client, path)
+    _, servers = _registration_section(client, document, path)
     if "mcp_servers" not in document:
         servers = tomlkit.table()
         document["mcp_servers"] = servers
@@ -521,7 +760,7 @@ def _codex_plan(
     expected = {"command": command, "args": args}
     if entry is not None:
         if isinstance(entry, MutableMapping):
-            _client_environment(SetupClient.CODEX, path, entry)
+            _client_environment(client, path, entry)
             if all(entry.get(key) == value for key, value in expected.items()):
                 return source, source or "", "already_current"
         action: Literal["create", "update", "already_current"] = "update"
@@ -626,8 +865,8 @@ def plan_client_setup(
     for client in clients:
         location = _ClientConfigurationLocation.select(client, root)
         path = location.path
-        if client is SetupClient.CODEX:
-            original, content, action = _codex_plan(path, command, args)
+        if client.is_toml:
+            original, content, action = _toml_plan(client, path, command, args)
         else:
             original, content, action = _json_plan(client, path, command, args)
         location.require_current(client)

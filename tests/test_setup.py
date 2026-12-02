@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any
 
 import json5
@@ -23,6 +24,9 @@ from flameox.providers.environment import SetupFailure
 from flameox.setup import (
     SetupClient,
     apply_client_setup,
+    default_setup_clients,
+    detect_setup_clients,
+    parse_setup_clients,
     plan_client_setup,
     read_client_installations,
 )
@@ -463,26 +467,31 @@ else:
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize(
-    "client", [SetupClient.CLAUDE, SetupClient.CURSOR, SetupClient.GEMINI, SetupClient.ANTIGRAVITY]
-)
+_JSON_LAUNCHER_CLIENTS = [
+    client for client in SetupClient if not client.is_toml and client is not SetupClient.OPENCODE
+]
+
+
+@pytest.mark.parametrize("client", _JSON_LAUNCHER_CLIENTS)
 def test_json_launcher_lifecycle_preserves_neighbors_and_current_bytes(
     client: SetupClient, tmp_path: Path
 ) -> None:
     path = client.active_config_path(tmp_path)
     if client is not SetupClient.CLAUDE:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text('{"theme":"dark","mcpServers":{"other":{"command":"other"}}}')
+        path.write_text(
+            json.dumps({"theme": "dark", client.server_section: {"other": {"command": "other"}}})
+        )
     plan = plan_client_setup([client], [], home=tmp_path)[0]
     assert apply_client_setup([plan])[0].action == "created"
     document = json.loads(path.read_bytes())
-    entry = document["mcpServers"]["flameox"]
+    entry = document[client.server_section]["flameox"]
     assert entry["command"] == "uvx"
     assert entry["args"][-3:] == ["flameox", "mcp", "serve"]
     assert f"flameox=={__version__}" in entry["args"]
     if client is not SetupClient.CLAUDE:
         assert document["theme"] == "dark"
-        assert document["mcpServers"]["other"] == {"command": "other"}
+        assert document[client.server_section]["other"] == {"command": "other"}
     reformatted = json.dumps(document, separators=(",", ":")).encode()
     path.write_bytes(reformatted)
     repeated = plan_client_setup([client], [], home=tmp_path)[0]
@@ -516,9 +525,7 @@ def test_setup_and_update_preserve_unrelated_json_tokens(
 
 
 @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
-@pytest.mark.parametrize(
-    "client", [client for client in SetupClient if client != SetupClient.CODEX]
-)
+@pytest.mark.parametrize("client", [client for client in SetupClient if not client.is_toml])
 def test_nonfinite_literals_follow_the_client_configuration_grammar(
     tmp_path: Path, client: SetupClient, token: str
 ) -> None:
@@ -527,7 +534,7 @@ def test_nonfinite_literals_follow_the_client_configuration_grammar(
     source = initial.content.replace("{", "{" + neighbor + ",", 1)
     initial.path.parent.mkdir(parents=True, exist_ok=True)
     initial.path.write_text(source)
-    if client is SetupClient.OPENCODE:
+    if client.is_jsonc:
         (plan,) = plan_client_setup([client], [], home=tmp_path)
         assert plan.action == "already_current"
         (installed,) = read_client_installations([client], home=tmp_path)
@@ -679,14 +686,10 @@ def test_setup_and_update_admit_only_launchable_client_environment_entries(
         home = Path(directory)
         (initial,) = plan_client_setup([client], [], home=home)
         path = initial.path
-        document = (
-            tomlkit.parse(initial.content)
-            if client is SetupClient.CODEX
-            else json.loads(initial.content)
-        )
+        document = tomlkit.parse(initial.content) if client.is_toml else json.loads(initial.content)
         key = "environment" if client is SetupClient.OPENCODE else "env"
         document[client.server_section]["flameox"][key] = environment
-        original = tomlkit.dumps(document) if client is SetupClient.CODEX else json.dumps(document)
+        original = tomlkit.dumps(document) if client.is_toml else json.dumps(document)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(original)
         if case == "valid":
@@ -1067,6 +1070,24 @@ def test_codex_remote_settings_never_become_a_mixed_stdio_registration(
         (SetupClient.CURSOR, "url", "https://private.invalid/", False),
         (SetupClient.ANTIGRAVITY, "url", "https://private.invalid/", False),
         (SetupClient.ANTIGRAVITY, "serverUrl", "https://private.invalid/", False),
+        (SetupClient.CLAUDE_DESKTOP, "type", "http", False),
+        (SetupClient.COPILOT_CLI, "url", "https://private.invalid/", False),
+        (SetupClient.COPILOT_CLI, "type", "http", False),
+        (SetupClient.VSCODE, "url", "https://private.invalid/", False),
+        (SetupClient.VSCODE, "type", "sse", False),
+        (SetupClient.WINDSURF, "serverUrl", "https://private.invalid/", False),
+        (SetupClient.DEVIN, "url", "https://private.invalid/", False),
+        (SetupClient.QWEN_CODE, "httpUrl", "https://private.invalid/", False),
+        (SetupClient.QWEN_CODE, "type", "sdk", False),
+        (SetupClient.KIMI, "transport", "http", False),
+        (SetupClient.DROID, "type", "http", False),
+        (SetupClient.QODER, "qoder_url", "https://private.invalid/", False),
+        (SetupClient.QODER, "tcp", "127.0.0.1:1", False),
+        (SetupClient.TRAE, "url", "https://private.invalid/", False),
+        (SetupClient.CODEBUDDY, "serverUrl", "https://private.invalid/", False),
+        (SetupClient.WORKBUDDY, "httpUrl", "https://private.invalid/", False),
+        (SetupClient.COMMANDCODE, "transport", "http", False),
+        (SetupClient.COMMANDCODE, "url", "https://private.invalid/", False),
         (SetupClient.OPENCODE, "type", "remote", False),
         (SetupClient.OPENCODE, "type", "remote", True),
         (SetupClient.OPENCODE, "url", "https://private.invalid/", True),
@@ -1143,3 +1164,288 @@ def test_client_override_follows_native_parent_traversal(
     assert "physical comment" in expected.read_text()
     assert "flameox==9.1.2" in document["mcp"]["flameox"]["command"]
     assert lexical_peer.read_bytes() == lexical_bytes
+
+
+def _use_platform(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    monkeypatch.setattr("flameox.setup.sys", SimpleNamespace(platform=name))
+
+
+@pytest.mark.parametrize(
+    ("client", "platform", "overrides", "relative_path"),
+    [
+        (
+            SetupClient.CLAUDE_DESKTOP,
+            "darwin",
+            {},
+            "Library/Application Support/Claude/claude_desktop_config.json",
+        ),
+        (SetupClient.CLAUDE_DESKTOP, "linux", {}, ".config/Claude/claude_desktop_config.json"),
+        (
+            SetupClient.CLAUDE_DESKTOP,
+            "linux",
+            {"XDG_CONFIG_HOME": "xdg"},
+            "xdg/Claude/claude_desktop_config.json",
+        ),
+        (
+            SetupClient.CLAUDE_DESKTOP,
+            "win32",
+            {"APPDATA": "roaming"},
+            "roaming/Claude/claude_desktop_config.json",
+        ),
+        (
+            SetupClient.CLAUDE_DESKTOP,
+            "win32",
+            {},
+            "AppData/Roaming/Claude/claude_desktop_config.json",
+        ),
+        (SetupClient.COPILOT_CLI, "linux", {}, ".copilot/mcp-config.json"),
+        (SetupClient.COPILOT_CLI, "linux", {"COPILOT_HOME": "profile"}, "profile/mcp-config.json"),
+        (SetupClient.VSCODE, "darwin", {}, "Library/Application Support/Code/User/mcp.json"),
+        (SetupClient.VSCODE, "linux", {}, ".config/Code/User/mcp.json"),
+        (SetupClient.VSCODE, "win32", {"APPDATA": "roaming"}, "roaming/Code/User/mcp.json"),
+        (SetupClient.VSCODE, "linux", {"VSCODE_APPDATA": "data"}, "data/Code/User/mcp.json"),
+        (SetupClient.VSCODE, "linux", {"VSCODE_PORTABLE": "app"}, "app/user-data/User/mcp.json"),
+        (SetupClient.WINDSURF, "linux", {}, ".config/devin/mcp_config.json"),
+        (SetupClient.DEVIN, "darwin", {"XDG_CONFIG_HOME": "xdg"}, "xdg/devin/mcp_config.json"),
+        (SetupClient.DEVIN, "win32", {"APPDATA": "roaming"}, "roaming/devin/mcp_config.json"),
+        (SetupClient.QWEN_CODE, "linux", {}, ".qwen/settings.json"),
+        (SetupClient.QWEN_CODE, "linux", {"QWEN_HOME": "~/qwen"}, "qwen/settings.json"),
+        (SetupClient.QWEN_CODE, "linux", {"QWEN_HOME": "~"}, "settings.json"),
+        (SetupClient.KIMI, "linux", {}, ".kimi-code/mcp.json"),
+        (SetupClient.KIMI, "linux", {"KIMI_CODE_HOME": "kimi"}, "kimi/mcp.json"),
+        (SetupClient.DROID, "linux", {}, ".factory/mcp.json"),
+        (SetupClient.DROID, "linux", {"FACTORY_HOME_OVERRIDE": "alt"}, "alt/.factory/mcp.json"),
+        (SetupClient.QODER, "linux", {}, ".qoder/settings.json"),
+        (SetupClient.QODER, "linux", {"QODER_CONFIG_DIR": "q"}, "q/settings.json"),
+        (SetupClient.TRAE, "darwin", {}, "Library/Application Support/Trae/User/mcp.json"),
+        (SetupClient.TRAE, "linux", {"XDG_CONFIG_HOME": "xdg"}, "xdg/Trae/User/mcp.json"),
+        (SetupClient.TRAE, "win32", {"APPDATA": "roaming"}, "roaming/Trae/User/mcp.json"),
+        (SetupClient.CODEBUDDY, "linux", {}, ".codebuddy/mcp.json"),
+        (SetupClient.WORKBUDDY, "linux", {}, ".workbuddy/mcp.json"),
+        (SetupClient.COMMANDCODE, "linux", {}, ".commandcode/mcp.json"),
+        (SetupClient.GROK_BUILD, "linux", {}, ".grok/config.toml"),
+        (SetupClient.GROK_BUILD, "linux", {"GROK_HOME": "grok"}, "grok/config.toml"),
+    ],
+)
+def test_added_clients_resolve_their_native_configuration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    client: SetupClient,
+    platform: str,
+    overrides: dict[str, str],
+    relative_path: str,
+) -> None:
+    _use_platform(monkeypatch, platform)
+    for name, value in overrides.items():
+        monkeypatch.setenv(name, value if value.startswith("~") else str(tmp_path / value))
+    expected = tmp_path / relative_path
+    assert client.config_path(tmp_path) == expected
+    (plan,) = plan_client_setup([client], [], home=tmp_path)
+    assert plan.path == expected
+
+
+def test_relative_qwen_home_follows_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("QWEN_HOME", "relative")
+    assert (
+        SetupClient.QWEN_CODE.config_path(tmp_path / "home") == tmp_path / "relative/settings.json"
+    )
+
+
+@pytest.mark.parametrize(
+    ("client", "expected"),
+    [
+        (SetupClient.COPILOT_CLI, {"type": "stdio", "tools": ["*"]}),
+        (SetupClient.VSCODE, {"type": "stdio"}),
+        (SetupClient.COMMANDCODE, {"transport": "stdio", "enabled": True}),
+        (SetupClient.QWEN_CODE, {}),
+        (SetupClient.TRAE, {}),
+    ],
+)
+def test_added_clients_write_their_native_stdio_entry(
+    tmp_path: Path, client: SetupClient, expected: dict[str, object]
+) -> None:
+    (plan,) = plan_client_setup([client], [], home=tmp_path)
+    entry = json.loads(plan.content)[client.server_section]["flameox"]
+    assert entry == {**expected, "command": "uvx", "args": entry["args"]}
+    assert list(json.loads(plan.content)) == [client.server_section]
+
+
+def test_vscode_registration_lives_under_servers_not_mcp_servers(tmp_path: Path) -> None:
+    path = SetupClient.VSCODE.config_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text('{"servers": {"other": {"command": "x"}}, "inputs": []}')
+    (plan,) = plan_client_setup([SetupClient.VSCODE], [], home=tmp_path)
+    document = json.loads(plan.content)
+    assert set(document["servers"]) == {"other", "flameox"}
+    assert document["inputs"] == [] and "mcpServers" not in document
+
+
+def test_copilot_keeps_a_restricted_tool_selection_and_commandcode_keeps_disabled(
+    tmp_path: Path,
+) -> None:
+    for client, member, value in (
+        (SetupClient.COPILOT_CLI, "tools", ["search"]),
+        (SetupClient.COMMANDCODE, "enabled", False),
+    ):
+        (plan,) = plan_client_setup([client], [], home=tmp_path)
+        document = json.loads(plan.content)
+        document[client.server_section]["flameox"][member] = value
+        document[client.server_section]["flameox"]["args"][-3] = "stale"
+        plan.path.parent.mkdir(parents=True, exist_ok=True)
+        plan.path.write_text(json.dumps(document))
+        (repair,) = plan_client_setup([client], [], home=tmp_path)
+        assert repair.action == "update"
+        assert json.loads(repair.content)[client.server_section]["flameox"][member] == value
+
+
+def test_grok_build_toml_setup_preserves_comments_and_other_servers(tmp_path: Path) -> None:
+    client = SetupClient.GROK_BUILD
+    path = client.config_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text('# keep\nmodel = "grok"\n\n[mcp_servers.other]\ncommand = "other"\n')
+    (plan,) = plan_client_setup([client], [], home=tmp_path)
+    assert apply_client_setup([plan])[0].action == "created"
+    content = path.read_text()
+    document = tomlkit.parse(content)
+    assert content.startswith("# keep\nmodel")
+    assert document["mcp_servers"]["other"] == {"command": "other"}
+    assert document["mcp_servers"]["flameox"]["command"] == "uvx"
+    (repeated,) = plan_client_setup([client], [], home=tmp_path)
+    assert repeated.action == "already_current"
+    (installation,) = read_client_installations([client], home=tmp_path)
+    assert installation.plan_update("9.9.9").setup.content.startswith("# keep\n")
+    document = tomlkit.parse(content)
+    document["mcp_servers"]["flameox"]["url"] = "https://private.invalid/"
+    path.write_text(tomlkit.dumps(document))
+    with pytest.raises(SetupFailure, match="HTTP"):
+        plan_client_setup([client], [], home=tmp_path)
+
+
+def test_windsurf_and_devin_share_one_configuration_write(tmp_path: Path) -> None:
+    plans = plan_client_setup([SetupClient.WINDSURF, SetupClient.DEVIN], [], home=tmp_path)
+    assert plans[0].path == plans[1].path
+    results = apply_client_setup(plans)
+    assert [result.path for result in results] == [plans[0].path] * 2
+    assert set(json.loads(plans[0].path.read_text())["mcpServers"]) == {"flameox"}
+
+
+@pytest.mark.parametrize(
+    ("alias", "client"),
+    [
+        ("claude_code", SetupClient.CLAUDE),
+        ("gemini_cli", SetupClient.GEMINI),
+        ("github-copilot", SetupClient.COPILOT_CLI),
+        ("vscode_local", SetupClient.VSCODE),
+        ("qwen_code", SetupClient.QWEN_CODE),
+    ],
+)
+def test_client_names_accept_rea_spellings(alias: str, client: SetupClient) -> None:
+    assert parse_setup_clients([alias, client.value]) == [client]
+
+
+def test_unknown_client_lists_every_supported_name() -> None:
+    with pytest.raises(SetupFailure) as failure:
+        parse_setup_clients(["not-a-client"])
+    assert all(client.value in str(failure.value) for client in SetupClient)
+
+
+@pytest.mark.parametrize(
+    ("client", "marker"),
+    [
+        (SetupClient.CLAUDE_DESKTOP, ".config/Claude"),
+        (SetupClient.COPILOT_CLI, ".copilot"),
+        (SetupClient.VSCODE, ".config/Code/User"),
+        (SetupClient.WINDSURF, ".codeium/windsurf"),
+        (SetupClient.WINDSURF, ".codeium/windsurf-next"),
+        (SetupClient.DEVIN, ".config/devin"),
+        (SetupClient.QWEN_CODE, ".qwen"),
+        (SetupClient.KIMI, ".kimi-code"),
+        (SetupClient.DROID, ".factory"),
+        (SetupClient.QODER, ".qoder"),
+        (SetupClient.TRAE, ".config/Trae/User"),
+        (SetupClient.CODEBUDDY, ".codebuddy"),
+        (SetupClient.WORKBUDDY, ".workbuddy"),
+        (SetupClient.COMMANDCODE, ".commandcode"),
+        (SetupClient.GROK_BUILD, ".grok"),
+    ],
+)
+def test_added_clients_are_detected_from_their_own_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, client: SetupClient, marker: str
+) -> None:
+    _use_platform(monkeypatch, "linux")
+    assert detect_setup_clients(tmp_path) == []
+    (tmp_path / marker).mkdir(parents=True)
+    assert client in detect_setup_clients(tmp_path)
+
+
+def test_claude_desktop_refuses_a_windows_msix_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_platform(monkeypatch, "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+    (tmp_path / "local" / "Packages" / "Claude_pzs8sxrjxfjjc").mkdir(parents=True)
+    with pytest.raises(SetupFailure, match="MSIX"):
+        plan_client_setup([SetupClient.CLAUDE_DESKTOP], [], home=tmp_path)
+    assert SetupClient.CLAUDE_DESKTOP in detect_setup_clients(tmp_path)
+    assert not (tmp_path / "roaming").exists()
+
+
+@pytest.mark.parametrize("client", [SetupClient.VSCODE, SetupClient.COMMANDCODE])
+def test_clients_with_jsonc_loaders_keep_comments_and_trailing_commas(
+    tmp_path: Path, client: SetupClient
+) -> None:
+    path = client.config_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    section = client.server_section
+    path.write_text(
+        f'// keep\n{{\n  /* peer */\n  "{section}": {{"other": {{"command": "x",}},}},\n}}\n'
+    )
+    (plan,) = plan_client_setup([client], [], home=tmp_path)
+    apply_client_setup([plan])
+    content = path.read_text()
+    assert content.startswith("// keep") and "/* peer */" in content
+    assert set(json5.loads(content)[section]) == {"other", "flameox"}
+    (installation,) = read_client_installations([client], home=tmp_path)
+    updated = installation.plan_update("9.9.9").setup.content
+    assert "/* peer */" in updated and "flameox==9.9.9" in updated
+
+
+def test_default_client_selection_skips_a_packaged_claude_desktop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_platform(monkeypatch, "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+    assert default_setup_clients(tmp_path) == list(SetupClient)
+    (tmp_path / "local" / "Packages" / "AnthropicPBC.Claude_x").mkdir(parents=True)
+    selected = default_setup_clients(tmp_path)
+    assert SetupClient.CLAUDE_DESKTOP not in selected
+    assert selected == [
+        client for client in SetupClient if client is not SetupClient.CLAUDE_DESKTOP
+    ]
+    plan_client_setup(selected, [], home=tmp_path)
+    (plan,) = plan_client_setup([SetupClient.CURSOR], [], home=tmp_path)
+    apply_client_setup([plan])
+    assert len(read_client_installations(selected, home=tmp_path)) == 1
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="Needs unreadable directories")
+def test_unreadable_windows_package_directory_is_a_setup_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_platform(monkeypatch, "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    packages = tmp_path / "local" / "Packages"
+    packages.mkdir(parents=True)
+    packages.chmod(0)
+    try:
+        with pytest.raises(SetupFailure, match="Could not inspect Claude Desktop packages"):
+            default_setup_clients(tmp_path)
+        with pytest.raises(SetupFailure, match="Could not inspect Claude Desktop packages"):
+            plan_client_setup([SetupClient.CLAUDE_DESKTOP], [], home=tmp_path)
+    finally:
+        packages.chmod(0o700)

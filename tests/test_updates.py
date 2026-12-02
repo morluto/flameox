@@ -73,12 +73,8 @@ def test_update_preserves_providers_client_settings_and_disabled_state(
     initial = plan_client_setup([client], ["memray", "py-spy"], home=tmp_path)[0]
     apply_client_setup([initial])
     source = initial.path.read_text()
-    if client is SetupClient.CODEX:
-        document = tomlkit.parse(source)
-        section = document["mcp_servers"]
-    else:
-        document = json5.loads(source)
-        section = document["mcp" if client is SetupClient.OPENCODE else "mcpServers"]
+    document = tomlkit.parse(source) if client.is_toml else json5.loads(source)
+    section = document[client.server_section]
     entry = section["flameox"]
     environment_key = "environment" if client is SetupClient.OPENCODE else "env"
     entry[environment_key] = {"KEEP": "value"}
@@ -87,11 +83,9 @@ def test_update_preserves_providers_client_settings_and_disabled_state(
         entry["command"].append('--limits={"max_rows":10}')
     else:
         entry["args"].extend(["--limits", '{"max_rows":10}'])
-    source = tomlkit.dumps(document) if client is SetupClient.CODEX else json.dumps(document)
-    if client in {SetupClient.CODEX, SetupClient.OPENCODE}:
-        source = (
-            "# keep comment\n" if client is SetupClient.CODEX else "// keep comment\n"
-        ) + source
+    source = tomlkit.dumps(document) if client.is_toml else json.dumps(document)
+    if client.is_toml or client is SetupClient.OPENCODE:
+        source = ("# keep comment\n" if client.is_toml else "// keep comment\n") + source
     initial.path.write_text(source)
 
     planned = plan_client_update([client], "9.8.7", home=tmp_path)
@@ -100,21 +94,15 @@ def test_update_preserves_providers_client_settings_and_disabled_state(
     assert initial.path.read_text() == source
     apply_client_setup([plan.setup for plan in planned])
     content = initial.path.read_text()
-    updated = tomlkit.parse(content) if client is SetupClient.CODEX else json5.loads(content)
-    updated_section = updated[
-        "mcp_servers"
-        if client is SetupClient.CODEX
-        else "mcp"
-        if client is SetupClient.OPENCODE
-        else "mcpServers"
-    ]
+    updated = tomlkit.parse(content) if client.is_toml else json5.loads(content)
+    updated_section = updated[client.server_section]
     expected = entry.copy()
     if client is SetupClient.OPENCODE:
         expected["command"][6] = "flameox[cpu,memory]==9.8.7"
     else:
         expected["args"][5] = "flameox[cpu,memory]==9.8.7"
     assert updated_section["flameox"] == expected
-    if client in {SetupClient.CODEX, SetupClient.OPENCODE}:
+    if client.is_toml or client is SetupClient.OPENCODE:
         assert "keep comment" in content
     repeated = plan_client_update([client], "9.8.7", home=tmp_path)
     assert repeated[0].setup.action == "already_current"
