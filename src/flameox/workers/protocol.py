@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
@@ -11,20 +10,24 @@ from typing import Annotated, Literal, cast
 
 from pydantic import AfterValidator, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
+from flameox.atomic import atomic_write_bytes
 from flameox.canonical import finite_json_float, unique_json_object
-from flameox.filesystem import read_regular_bytes
+from flameox.filesystem import BoundedFileSystem
 from flameox.models import ContractModel
 from flameox.paths import normalized_relative_path
 from flameox.runtime_errors import DomainError, ErrorCode
 
 _MAX_REQUEST_BYTES = 4 * 1024 * 1024
 WORKER_TRANSPORT: Literal["flameox.artifact-worker/v1"] = "flameox.artifact-worker/v1"
+WORKER_NATIVE_INPUT = "native-input"
 
 
 class WorkerExitCode(IntEnum):
     SUCCESS = 0
     FAILURE = 1
     REJECTED_REQUEST = 2
+    RESPONSE_IO_FAILURE = 3
+    REQUEST_IO_FAILURE = 4
 
 
 class WorkerOperationId(StrEnum):
@@ -46,6 +49,10 @@ class WorkerFailureKind(StrEnum):
     INPUT_UNAVAILABLE = "input_unavailable"
     INPUT_FORMAT_UNSUPPORTED = "input_format_unsupported"
     INPUT_MALFORMED = "input_malformed"
+    IO_FAILURE = "io_failure"
+    REPOSITORY_IO_FAILURE = "repository_io_failure"
+    REPOSITORY_CORRUPTION = "repository_corruption"
+    EXECUTION_FAILURE = "execution_failure"
     ROW_OR_OUTPUT_LIMIT = "row_or_output_limit"
     PROVIDER_UNAVAILABLE = "provider_unavailable"
     PROVIDER_INCOMPATIBLE = "provider_incompatible"
@@ -58,11 +65,21 @@ _FAILURE_ERROR_CODES = {
     WorkerFailureKind.INPUT_UNAVAILABLE: ErrorCode.MISSING_OR_CHANGED_INPUT,
     WorkerFailureKind.INPUT_FORMAT_UNSUPPORTED: ErrorCode.UNSUPPORTED_FORMAT,
     WorkerFailureKind.INPUT_MALFORMED: ErrorCode.DECODE_FAILURE,
+    WorkerFailureKind.IO_FAILURE: ErrorCode.IO_FAILURE,
+    WorkerFailureKind.REPOSITORY_IO_FAILURE: ErrorCode.REPOSITORY_IO_FAILURE,
+    WorkerFailureKind.REPOSITORY_CORRUPTION: ErrorCode.REPOSITORY_CORRUPTION,
+    WorkerFailureKind.EXECUTION_FAILURE: ErrorCode.EXECUTION_FAILURE,
     WorkerFailureKind.ROW_OR_OUTPUT_LIMIT: ErrorCode.LIMIT_EXCEEDED,
     WorkerFailureKind.PROVIDER_UNAVAILABLE: ErrorCode.UNAVAILABLE_CAPABILITY,
     WorkerFailureKind.PROVIDER_INCOMPATIBLE: ErrorCode.UNSUPPORTED_FORMAT,
     WorkerFailureKind.WORKER_INTERNAL_ERROR: ErrorCode.INTERNAL_FAILURE,
     WorkerFailureKind.OUTPUT_INVALID: ErrorCode.DECODE_FAILURE,
+}
+# Dedicated input-format and output-schema verdicts are selected at those boundaries.
+_DEFAULT_FAILURE_KINDS = {
+    code: kind
+    for kind, code in _FAILURE_ERROR_CODES.items()
+    if kind not in {WorkerFailureKind.INPUT_FORMAT_UNSUPPORTED, WorkerFailureKind.OUTPUT_INVALID}
 }
 
 
@@ -162,16 +179,31 @@ def run_typed_worker[RequestT, ResponseT](
     parser.add_argument("--response", type=Path, required=True)
     arguments = parser.parse_args()
     try:
-        raw = read_regular_bytes(arguments.request, max_bytes=_MAX_REQUEST_BYTES)
+        raw = BoundedFileSystem((arguments.request.parent,)).read_bytes(
+            arguments.request, max_bytes=_MAX_REQUEST_BYTES
+        )
+    except OSError:
+        return WorkerExitCode.REQUEST_IO_FAILURE
+    except DomainError:
+        return WorkerExitCode.REJECTED_REQUEST
+    try:
         envelope = decode_worker_envelope(raw, WorkerRequestEnvelope.model_validate_json)
-    except (OSError, ValueError, RecursionError):
+    except (ValueError, RecursionError):
         return WorkerExitCode.REJECTED_REQUEST
     if envelope.operation is not application.definition.operation:
         return WorkerExitCode.REJECTED_REQUEST
     if envelope.implementation != application.definition.implementation:
         return WorkerExitCode.REJECTED_REQUEST
     outgoing = _execute_request(application, envelope, arguments.request.parent)
-    _write_typed_response(arguments.response, outgoing)
+    try:
+        atomic_write_bytes(
+            arguments.response,
+            TYPED_WORKER_RESPONSE.dump_json(outgoing),
+            replace_existing=False,
+            create_parent=False,
+        )
+    except OSError:
+        return WorkerExitCode.RESPONSE_IO_FAILURE
     return WorkerExitCode.FAILURE if isinstance(outgoing, WorkerFailed) else WorkerExitCode.SUCCESS
 
 
@@ -197,7 +229,9 @@ def _execute_request[RequestT, ResponseT](
     try:
         response = application.handler(request, root)
     except DomainError as exc:
-        return failed(_failure_kind(exc.code), exc.message)
+        return failed(
+            _DEFAULT_FAILURE_KINDS.get(exc.code, WorkerFailureKind.INPUT_MALFORMED), exc.message
+        )
     except decoder_errors as exc:
         return failed(
             application.invalid_failure, f"{application.invalid_message}: {type(exc).__name__}"
@@ -217,33 +251,5 @@ def _execute_request[RequestT, ResponseT](
         return failed(WorkerFailureKind.OUTPUT_INVALID, "Result does not match the worker response")
 
 
-def _failure_kind(code: ErrorCode) -> WorkerFailureKind:
-    if code is ErrorCode.UNAVAILABLE_CAPABILITY:
-        return WorkerFailureKind.PROVIDER_UNAVAILABLE
-    if code in {
-        ErrorCode.LIMIT_EXCEEDED,
-    }:
-        return WorkerFailureKind.ROW_OR_OUTPUT_LIMIT
-    if code is ErrorCode.INVALID_INPUT:
-        return WorkerFailureKind.INVALID_REQUEST
-    if code is ErrorCode.MISSING_OR_CHANGED_INPUT:
-        return WorkerFailureKind.INPUT_UNAVAILABLE
-    if code is ErrorCode.UNSUPPORTED_FORMAT:
-        return WorkerFailureKind.PROVIDER_INCOMPATIBLE
-    if code is ErrorCode.INTERNAL_FAILURE:
-        return WorkerFailureKind.WORKER_INTERNAL_ERROR
-    return WorkerFailureKind.INPUT_MALFORMED
-
-
 def _bounded_message(value: str) -> str:
     return " ".join(value.split())[:500] or "Worker operation failed."
-
-
-def _write_typed_response(path: Path, payload: TypedWorkerResponse) -> None:
-    temporary = path.with_suffix(".tmp")
-    encoded = TYPED_WORKER_RESPONSE.dump_json(payload)
-    with temporary.open("xb") as stream:
-        stream.write(encoded)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)

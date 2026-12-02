@@ -6,6 +6,7 @@ from pydantic import Field, TypeAdapter, model_validator
 
 from flameox.models import ContractModel
 from flameox.workers.protocol import WorkerDefinition, WorkerOperationId, WorkerOutputFile
+from flameox.workers.reader_version import ReaderVersion
 
 
 class MemrayExtractionLimits(ContractModel):
@@ -47,13 +48,12 @@ class MemrayExtractionCoverage(ContractModel):
 
 
 class MemrayWorkerRequest(ContractModel):
-    artifact_path: str = Field(min_length=1, max_length=4_096)
     metric: Literal["memory.high_watermark", "memory.retained_end"]
     limits: MemrayExtractionLimits
 
 
 class MemrayWorkerResult(ContractModel):
-    reader_version: str = Field(min_length=1, max_length=100)
+    reader_version: ReaderVersion
     peak_memory_bytes: int = Field(ge=0)
     retained_end_bytes: int = Field(ge=0)
     allocation_operations: int | None = Field(default=None, ge=0)
@@ -70,6 +70,6 @@ MEMRAY_WORKER = WorkerDefinition(
     request=TypeAdapter(MemrayWorkerRequest),
     response=TypeAdapter(MemrayWorkerResult),
     name="Memray",
-    implementation="flameox.workers.memray/v3",
+    implementation="flameox.workers.memray/v4",
     timeout_seconds=300,
 )

@@ -7,14 +7,14 @@ import signal
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from concurrent.futures import CancelledError as FutureCancelledError
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import anyio
 import psutil
@@ -41,7 +41,7 @@ from flameox.console_output import (
 from flameox.environment_policy import (
     is_dangerous_environment_name,
     is_safe_control_override,
-    is_valid_environment_entry,
+    is_valid_filesystem_environment_entry,
 )
 from flameox.executable_models import ResolvedExecutable
 from flameox.filesystem import resolve_directory
@@ -77,6 +77,9 @@ INSTALLER_ENVIRONMENT_ALLOWLIST = (
     "PIP_INDEX_URL",
     "PIP_EXTRA_INDEX_URL",
 )
+
+
+_PROCESS_SETTLE_SECONDS = 0.25
 
 
 class ProcessContainment(StrEnum):
@@ -241,6 +244,7 @@ class ProcessExecutionError(_ExecutionConsole, DomainError):
         message: str,
         *,
         process: ProcessResult,
+        containment: ProcessContainment,
         process_observations: tuple[ProcessObservation, ...],
         stdout: bytes | None = None,
         stderr: bytes | None = None,
@@ -248,6 +252,7 @@ class ProcessExecutionError(_ExecutionConsole, DomainError):
         retryable: bool = False,
     ) -> None:
         self.process = process
+        self.containment = containment
         self.process_observations = process_observations
         self.stdout = stdout
         self.stderr = stderr
@@ -300,6 +305,10 @@ _RESOURCE_FAILURE_MESSAGES = {
     ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED: "Runtime writable-byte policy was exceeded.",
     ProcessCancellationCause.MEMORY_LIMIT_EXCEEDED: "Process tree exceeded the memory budget.",
 }
+_WRITABLE_SCAN_FAILURE_CAUSES: dict[TreeScanFailure, ResourcePolicyCancellationCause] = {
+    TreeScanFailure.FILE_LIMIT: ProcessCancellationCause.WRITABLE_FILE_LIMIT_EXCEEDED,
+    TreeScanFailure.UNAVAILABLE: ProcessCancellationCause.WRITABLE_SCAN_UNAVAILABLE,
+}
 
 
 class _ResourcePolicyExceeded(Exception):
@@ -310,6 +319,130 @@ class _ResourcePolicyExceeded(Exception):
     ) -> None:
         self.summary = summary
         self.cause = cause
+
+    @property
+    def code(self) -> ErrorCode:
+        if self.cause is ProcessCancellationCause.WRITABLE_SCAN_UNAVAILABLE:
+            return ErrorCode.EXECUTION_FAILURE
+        return ErrorCode.LIMIT_EXCEEDED
+
+
+async def _wait_for_owned_task[Result](pending: asyncio.Task[Result]) -> Result:
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        # Join a filesystem read before the caller can release its paths.
+        with anyio.CancelScope(shield=True):
+            while not pending.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait((pending,))
+            if not pending.cancelled():
+                pending.exception()
+        raise
+
+
+@dataclass(frozen=True, slots=True)
+class _ResourceBaseline:
+    policy: ResourcePolicy
+    writable: dict[Path, int | TreeScanFailure]
+    staging: int | TreeScanFailure | None
+    enforced: dict[Path, int]
+
+    @classmethod
+    async def measure(cls, policy: ResourcePolicy) -> _ResourceBaseline:
+        pending = asyncio.create_task(asyncio.to_thread(cls._measure, policy))
+        return await _wait_for_owned_task(pending)
+
+    @classmethod
+    def _measure(cls, policy: ResourcePolicy) -> _ResourceBaseline:
+        writable = {
+            root: bounded_tree_size(root, max_files=policy.max_observed_files)
+            for root in dict.fromkeys(policy.writable_roots)
+        }
+        enforced: dict[Path, int] = {}
+        if policy.maximum_writable_growth_bytes is not None:
+            for root, size in writable.items():
+                if any(parent in writable for parent in root.parents):
+                    continue
+                if isinstance(size, TreeScanFailure):
+                    cause = _WRITABLE_SCAN_FAILURE_CAUSES[size]
+                    unavailable = {
+                        "minimum_free_bytes",
+                        "peak_rss_bytes",
+                        "writable_root_growth_bytes",
+                        *(f"writable_root_growth:{path}" for path in writable),
+                    }
+                    if policy.staging_root is not None:
+                        unavailable.add("staging_growth_bytes")
+                    summary = RuntimeResourceSummary(
+                        sampling_interval_ms=policy.sampling_interval_ms,
+                        policy_termination=cause,
+                        observed_file_limit=(
+                            policy.max_observed_files
+                            if size is TreeScanFailure.FILE_LIMIT
+                            else None
+                        ),
+                        unavailable_metrics=tuple(sorted(unavailable)),
+                    )
+                    raise _ResourcePolicyExceeded(summary, cause)
+                enforced[root] = size
+        staging = (
+            bounded_tree_size(
+                policy.staging_root,
+                max_files=policy.max_observed_files,
+                exclude=policy.writable_roots,
+            )
+            if policy.staging_root is not None
+            else None
+        )
+        return cls(policy, writable, staging, enforced)
+
+
+@dataclass(slots=True)
+class _ResourceReadings:
+    minimum_free: int | None = None
+    peak_rss: int | None = None
+    unavailable: set[str] = field(default_factory=set)
+
+    def sample_free_space(self, path: Path) -> int | None:
+        try:
+            free = shutil.disk_usage(path).free
+        except OSError:
+            self.unavailable.add("minimum_free_bytes")
+            return None
+        self.minimum_free = free if self.minimum_free is None else min(self.minimum_free, free)
+        return free
+
+
+@dataclass(frozen=True, slots=True)
+class _ProcessMembership:
+    members: dict[int, psutil.Process]
+    expired: set[int]
+    access_denied: bool
+
+
+class _GroupSignal(StrEnum):
+    ABSENT = "absent"
+    DELIVERED = "delivered"
+    DENIED = "denied"
+
+
+class _GroupState(StrEnum):
+    MEMBER_UNSETTLED = "member_unsettled"
+    SETTLED = "settled"
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class _RssSample:
+    size_bytes: int | None
+    access_denied: bool
+    identities: dict[int, float]
+    expired: set[int]
+
+
+class _ProcessCleanupIncomplete(Exception):
+    """The root exited before cleanup of its descendants could be confirmed."""
 
 
 class SubprocessBroker:
@@ -401,44 +534,33 @@ class SubprocessBroker:
             else asyncio.get_running_loop().time() + request.timeout_seconds
         )
         process_observations: list[ProcessObservation] = []
-        policy = request.resource_policy
-        initial_sizes = (
-            {
-                str(root): bounded_tree_size(root, max_files=policy.max_observed_files)
-                for root in policy.writable_roots
-            }
-            if policy is not None
-            else {}
-        )
-        initial_staging = (
-            bounded_tree_size(
-                policy.staging_root,
-                max_files=policy.max_observed_files,
-                exclude=policy.writable_roots,
-            )
-            if policy is not None and policy.staging_root is not None
-            else None
-        )
+        baseline: _ResourceBaseline | None = None
         retention: ConsoleRetention = None
-        if request.output_directory is not None:
-            try:
-                retention = AsyncOutputSink(request.output_directory)
-            except OSError as error:
-                raise ProcessExecutionError(
-                    ErrorCode.EXECUTION_FAILURE,
-                    "Could not open the request-owned output sink.",
-                    process=ProcessResult(
-                        wall_time_ns=time.monotonic_ns() - started,
-                        cancellation_cause=ProcessCancellationCause.IO_FAILURE,
-                        cleanup_complete=True,
-                    ),
-                    process_observations=(),
-                ) from error
-        elif request.diagnostic_bytes is not None:
-            retention = DiagnosticStreams(request.diagnostic_bytes)
+        start_new_session = os.name == "posix"
         acquisition_timeout = asyncio.timeout_at(deadline)
         try:
             async with acquisition_timeout:
+                if request.resource_policy is not None:
+                    await anyio.lowlevel.checkpoint_if_cancelled()
+                    baseline = await _ResourceBaseline.measure(request.resource_policy)
+                    await anyio.lowlevel.checkpoint_if_cancelled()
+                if request.output_directory is not None:
+                    try:
+                        retention = AsyncOutputSink(request.output_directory)
+                    except OSError as error:
+                        raise ProcessExecutionError(
+                            ErrorCode.EXECUTION_FAILURE,
+                            "Could not open the request-owned output sink.",
+                            process=ProcessResult(
+                                wall_time_ns=time.monotonic_ns() - started,
+                                cancellation_cause=ProcessCancellationCause.IO_FAILURE,
+                                cleanup_complete=True,
+                            ),
+                            containment=ProcessContainment.BROKER,
+                            process_observations=(),
+                        ) from error
+                elif request.diagnostic_bytes is not None:
+                    retention = DiagnosticStreams(request.diagnostic_bytes)
                 await anyio.lowlevel.checkpoint_if_cancelled()
                 # Acquire the handle before request-scope cancellation can unwind.
                 # asyncio's transport startup cleanup is not level-cancellation safe.
@@ -455,8 +577,21 @@ class SubprocessBroker:
                         ),
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
-                        start_new_session=os.name == "posix",
+                        start_new_session=start_new_session,
                     )
+        except _ResourcePolicyExceeded as error:
+            raise ProcessExecutionError(
+                error.code,
+                _RESOURCE_FAILURE_MESSAGES[error.cause],
+                process=ProcessResult(
+                    wall_time_ns=time.monotonic_ns() - started,
+                    cancellation_cause=error.cause,
+                    cleanup_complete=True,
+                    resources=error.summary,
+                ),
+                containment=ProcessContainment.BROKER,
+                process_observations=(),
+            ) from error
         except BaseException as exc:
             if retention is not None:
                 retention.mark_incomplete()
@@ -493,12 +628,24 @@ class SubprocessBroker:
                 if timed_out
                 else "The operating system could not start the requested process.",
                 process=startup_result,
+                containment=ProcessContainment.BROKER,
                 process_observations=(),
                 console=console,
                 retryable=timed_out,
             ) from exc
         assert process.stdout is not None
         assert process.stderr is not None
+        containment = (
+            ProcessContainment.PROCESS_GROUP if start_new_session else ProcessContainment.PROCESS
+        )
+
+        root_identity: psutil.Process | None = None
+        if start_new_session and process.returncode is None:
+            with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                candidate = psutil.Process(process.pid)
+                candidate.create_time()
+                if candidate.ppid() == os.getpid():
+                    root_identity = candidate
 
         output_budget = OutputBudget(request.max_output_bytes)
         stdout_buffer = bytearray()
@@ -526,13 +673,18 @@ class SubprocessBroker:
         resource_task = asyncio.create_task(
             self._observe_resources(
                 process,
-                request.resource_policy,
                 tracked_descendants,
                 stop_observation,
-                initial_sizes,
-                initial_staging,
+                baseline,
             )
         )
+
+        async def finish_sampling() -> None:
+            stop_observation.set()
+            await asyncio.shield(asyncio.gather(resource_task, return_exceptions=True))
+
+        final_resource_task: asyncio.Task[RuntimeResourceSummary] | None = None
+        execution_settled = False
         stdin_task: asyncio.Task[None] | None = None
         if request.stdin_bytes is not None:
             assert process.stdin is not None
@@ -544,7 +696,13 @@ class SubprocessBroker:
             nonlocal teardown_task
             if teardown_task is None:
                 teardown_task = asyncio.create_task(
-                    self._terminate(process, request, tracked_descendants)
+                    self._terminate(
+                        process,
+                        request,
+                        tracked_descendants,
+                        root_identity=root_identity,
+                        finish_sampling=finish_sampling,
+                    )
                 )
             return teardown_task
 
@@ -571,10 +729,9 @@ class SubprocessBroker:
 
                 async def wait_for_exit() -> None:
                     await self._wait_root_exit(process)
-                    stop_observation.set()
                     # Descendants may still hold the pipes open when the root exits.
                     if not await asyncio.shield(begin_teardown()):
-                        raise OSError("Descendant cleanup did not complete")
+                        raise _ProcessCleanupIncomplete
 
                 exit_task = asyncio.create_task(wait_for_exit())
                 await asyncio.gather(
@@ -586,61 +743,82 @@ class SubprocessBroker:
                 )
                 stdout = stdout_task.result()
                 stderr = stderr_task.result()
-                resources = resource_task.result()
+                execution_settled = True
+                resources = None
+                if baseline is not None:
+                    readings = resource_task.result()
+                    assert readings is not None
+                    final_resource_task = asyncio.create_task(
+                        asyncio.to_thread(
+                            self._resource_summary, baseline, readings, enforce_policy=True
+                        )
+                    )
+                    resources = await _wait_for_owned_task(final_resource_task)
         except BaseException as exc:
             # Cleanup belongs to the broker, including under AnyIO's repeated
             # cancellation. Callers must not need their own task/shield wrappers.
             with anyio.CancelScope(shield=True):
                 try:
                     await self._settle_task(exit_task)
-                    cleanup_complete = await self._terminate_with_observation(
-                        process, process_observations, on_cleanup, begin_teardown
-                    )
+                    if execution_settled:
+                        cleanup_complete = True
+                        if on_cleanup is not None:
+                            await asyncio.shield(on_cleanup(True))
+                    else:
+                        cleanup_complete = await self._terminate_with_observation(
+                            process, process_observations, on_cleanup, begin_teardown
+                        )
                 finally:
                     stop_observation.set()
                     await self._settle_readers(stdout_task, stderr_task)
                     self._close_async_process_transport(process)
-                    resources = await self._collect_resource(resource_task)
+                    resources = (
+                        exc.summary
+                        if isinstance(exc, _ResourcePolicyExceeded)
+                        else await self._failure_resource_summary(
+                            baseline, resource_task, final_resource_task
+                        )
+                    )
                     await self._settle_task(stdin_task)
             partial_stdout, partial_stderr = bytes(stdout_buffer), bytes(stderr_buffer)
             # EOF observed during cleanup cannot establish that all writers finished normally.
-            if retention is not None:
+            if retention is not None and not execution_settled:
                 retention.mark_incomplete()
             console = await finish_console(retention)
             retryable = False
+            failure_cause: ProcessCancellationCause | None
             if isinstance(exc, TimeoutError):
-                cause = ProcessCancellationCause.TIMEOUT
+                failure_cause = ProcessCancellationCause.TIMEOUT
                 code = ErrorCode.EXECUTION_TIMEOUT
                 message = f"Process exceeded {request.timeout_seconds} seconds."
                 retryable = True
             elif isinstance(exc, OutputLimitExceeded):
-                cause = ProcessCancellationCause.OUTPUT_LIMIT
+                failure_cause = ProcessCancellationCause.OUTPUT_LIMIT
                 code = ErrorCode.LIMIT_EXCEEDED
                 message = f"Process output exceeded {request.max_output_bytes} bytes."
             elif isinstance(exc, _ResourcePolicyExceeded):
-                cause = exc.cause
-                resources = exc.summary
-                code = (
-                    ErrorCode.EXECUTION_FAILURE
-                    if cause is ProcessCancellationCause.WRITABLE_SCAN_UNAVAILABLE
-                    else ErrorCode.LIMIT_EXCEEDED
-                )
-                message = _RESOURCE_FAILURE_MESSAGES[cause]
+                failure_cause = exc.cause
+                code = exc.code
+                message = _RESOURCE_FAILURE_MESSAGES[failure_cause]
             elif isinstance(exc, OutputSinkFailure):
-                cause = ProcessCancellationCause.IO_FAILURE
+                failure_cause = ProcessCancellationCause.IO_FAILURE
                 code = ErrorCode.EXECUTION_FAILURE
                 message = "Process output could not be written to the request-owned sink."
+            elif isinstance(exc, _ProcessCleanupIncomplete):
+                failure_cause = None
+                code = ErrorCode.EXECUTION_FAILURE
+                message = "Descendant cleanup could not be confirmed."
             elif isinstance(exc, asyncio.CancelledError):
-                cause = ProcessCancellationCause.CALLER_CANCELLED
+                failure_cause = ProcessCancellationCause.CALLER_CANCELLED
             else:
                 raise
             failure_process = ProcessResult(
                 termination=process_termination_from_returncode(process.returncode),
                 wall_time_ns=time.monotonic_ns() - started,
-                cancellation_cause=cause,
+                cancellation_cause=failure_cause,
                 cleanup_complete=cleanup_complete,
                 observed_output_bytes=output_budget.observed_bytes
-                if cause is ProcessCancellationCause.OUTPUT_LIMIT
+                if failure_cause is ProcessCancellationCause.OUTPUT_LIMIT
                 else None,
                 peak_rss_bytes=resources.peak_rss_bytes if resources is not None else None,
                 resources=resources,
@@ -659,6 +837,7 @@ class SubprocessBroker:
                 code,
                 message,
                 process=failure_process,
+                containment=containment,
                 process_observations=tuple(process_observations),
                 stdout=partial_stdout,
                 stderr=partial_stderr,
@@ -691,6 +870,7 @@ class SubprocessBroker:
                 process=result.model_copy(
                     update={"cancellation_cause": ProcessCancellationCause.IO_FAILURE}
                 ),
+                containment=containment,
                 process_observations=tuple(process_observations),
                 stdout=stdout,
                 stderr=stderr,
@@ -702,11 +882,7 @@ class SubprocessBroker:
             stderr=stderr,
             resolved_executable=executable,
             executable_binding=binding,
-            containment=(
-                ProcessContainment.PROCESS_GROUP
-                if os.name == "posix"
-                else ProcessContainment.PROCESS
-            ),
+            containment=containment,
             process_observations=tuple(process_observations),
             console=console,
         )
@@ -969,40 +1145,36 @@ class SubprocessBroker:
     async def _observe_resources(
         self,
         process: asyncio.subprocess.Process,
-        policy: ResourcePolicy | None,
         tracked_descendants: dict[int, float | None],
         stop: asyncio.Event,
-        initial_sizes: dict[str, int | TreeScanFailure],
-        initial_staging: int | TreeScanFailure | None,
-    ) -> RuntimeResourceSummary | None:
-        interval = 0.1 if policy is None else policy.sampling_interval_ms / 1_000
-        if policy is None:
+        baseline: _ResourceBaseline | None,
+    ) -> _ResourceReadings | None:
+        if baseline is None:
             while process.returncode is None and not stop.is_set():
-                self._track_current_descendants(process.pid, tracked_descendants)
+                self._remember_descendants(self._descendants(process.pid), tracked_descendants)
                 with suppress(TimeoutError):
-                    await asyncio.wait_for(stop.wait(), timeout=interval)
+                    await asyncio.wait_for(stop.wait(), timeout=0.1)
             return None
-        minimum_free: int | None = None
-        peak_rss: int | None = None
-        unavailable: set[str] = set()
-        # Check persistent output even if the child exits before the first sample,
-        # and once more when the stop notification arrives between samples.
-        while True:
-            self._track_current_descendants(process.pid, tracked_descendants)
-            try:
-                free = shutil.disk_usage(policy.filesystem_path).free
-            except OSError:
-                unavailable.add("minimum_free_bytes")
-                free = None
-            else:
-                minimum_free = free if minimum_free is None else min(minimum_free, cast(int, free))
+        policy = baseline.policy
+        interval = policy.sampling_interval_ms / 1_000
+        readings = _ResourceReadings()
+        while process.returncode is None and not stop.is_set():
+            free = await asyncio.to_thread(readings.sample_free_space, policy.filesystem_path)
             rss = None
             if process.returncode is None:
-                rss, access_denied = self._tree_rss(process.pid)
-                if access_denied:
-                    unavailable.add("peak_rss_bytes")
+                retained = tracked_descendants.copy()
+                sample = await asyncio.to_thread(self._sample_rss, process.pid, retained)
+                for pid in sample.expired:
+                    if tracked_descendants.get(pid) == retained[pid]:
+                        tracked_descendants.pop(pid, None)
+                tracked_descendants.update(sample.identities)
+                rss = sample.size_bytes
+                if sample.access_denied:
+                    readings.unavailable.add("peak_rss_bytes")
                 if rss is not None:
-                    peak_rss = rss if peak_rss is None else max(peak_rss, rss)
+                    readings.peak_rss = (
+                        rss if readings.peak_rss is None else max(readings.peak_rss, rss)
+                    )
             cause: ResourcePolicyCancellationCause | None = None
             triggering_growth = None
             if free is not None and free < policy.minimum_free_bytes:
@@ -1014,58 +1186,54 @@ class SubprocessBroker:
             ):
                 cause = ProcessCancellationCause.MEMORY_LIMIT_EXCEEDED
             elif policy.maximum_writable_growth_bytes is not None:
-                growth = self._writable_growth(policy, initial_sizes)
+                growth = await asyncio.to_thread(self._writable_growth, baseline)
                 if isinstance(growth, TreeScanFailure):
-                    unavailable.add("writable_root_growth_bytes")
-                    cause = (
-                        ProcessCancellationCause.WRITABLE_FILE_LIMIT_EXCEEDED
-                        if growth is TreeScanFailure.FILE_LIMIT
-                        else ProcessCancellationCause.WRITABLE_SCAN_UNAVAILABLE
-                    )
+                    readings.unavailable.add("writable_root_growth_bytes")
+                    cause = _WRITABLE_SCAN_FAILURE_CAUSES[growth]
                 elif growth > policy.maximum_writable_growth_bytes:
                     cause = ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED
                     triggering_growth = growth
             if cause is not None:
-                summary = self._resource_summary(
-                    policy,
-                    initial_sizes=initial_sizes,
-                    initial_staging=initial_staging,
-                    minimum_free=minimum_free,
-                    peak_rss=peak_rss,
-                    unavailable=unavailable,
+                summary = await asyncio.to_thread(
+                    self._resource_summary,
+                    baseline,
+                    readings,
                     termination=cause,
                     triggering_growth=triggering_growth,
                 )
                 raise _ResourcePolicyExceeded(summary, cause)
-            if process.returncode is not None or stop.is_set():
-                break
-            with suppress(TimeoutError):
-                await asyncio.wait_for(stop.wait(), timeout=interval)
-        return self._resource_summary(
-            policy,
-            initial_sizes=initial_sizes,
-            initial_staging=initial_staging,
-            minimum_free=minimum_free,
-            peak_rss=peak_rss,
-            unavailable=unavailable,
-            termination=None,
-        )
+            if process.returncode is None and not stop.is_set():
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(stop.wait(), timeout=interval)
+        return readings
 
-    @staticmethod
-    def _tree_rss(pid: int) -> tuple[int | None, bool]:
-        """Return observed bytes and whether a permissions failure hid part of this sample."""
-        processes: list[psutil.Process] = []
+    def _sample_rss(self, pid: int, tracked_descendants: Mapping[int, float | None]) -> _RssSample:
+        """Observe the process family that the broker owns and can still identify."""
+        try:
+            root = psutil.Process(pid)
+        except psutil.NoSuchProcess:
+            return _RssSample(None, False, {}, set())
+
+        current: list[psutil.Process] = []
         access_denied = False
         try:
-            parent = psutil.Process(pid)
-            processes.append(parent)
-            processes.extend(parent.children(recursive=True))
+            current = root.children(recursive=True)
         except psutil.NoSuchProcess:
-            return None, False
+            pass
         except psutil.AccessDenied:
             access_denied = True
+
+        if os.name == "posix":
+            group, group_access_denied = self._group_members(pid)
+            current.extend(group)
+            access_denied |= group_access_denied
+        population = self._tracked_processes(current, tracked_descendants, root_pid=pid)
+        access_denied |= population.access_denied
+        identities: dict[int, float | None] = {}
+        self._remember_descendants(population.members.values(), identities)
+
         rss: int | None = None
-        for observed in processes:
+        for observed in (root, *population.members.values()):
             try:
                 measured = observed.memory_info().rss
             except psutil.NoSuchProcess:
@@ -1074,21 +1242,25 @@ class SubprocessBroker:
                 access_denied = True
             else:
                 rss = (rss or 0) + measured
-        return rss, access_denied
+        return _RssSample(
+            rss,
+            access_denied,
+            {pid: birth for pid, birth in identities.items() if birth is not None},
+            population.expired,
+        )
 
     def _writable_growth(
         self,
-        policy: ResourcePolicy,
-        initial_sizes: dict[str, int | TreeScanFailure],
+        baseline: _ResourceBaseline,
+        final_sizes: Mapping[Path, int | TreeScanFailure] | None = None,
     ) -> int | TreeScanFailure:
         growth = 0
-        for root in set(policy.writable_roots):
-            if any(parent in policy.writable_roots for parent in root.parents):
-                continue
-            initial = initial_sizes[str(root)]
-            current = bounded_tree_size(root, max_files=policy.max_observed_files)
-            if isinstance(initial, TreeScanFailure):
-                return initial
+        for root, initial in baseline.enforced.items():
+            current = (
+                bounded_tree_size(root, max_files=baseline.policy.max_observed_files)
+                if final_sizes is None
+                else final_sizes[root]
+            )
             if isinstance(current, TreeScanFailure):
                 return current
             growth += max(0, current - initial)
@@ -1096,20 +1268,33 @@ class SubprocessBroker:
 
     def _resource_summary(
         self,
-        policy: ResourcePolicy,
+        baseline: _ResourceBaseline,
+        readings: _ResourceReadings,
         *,
-        initial_sizes: dict[str, int | TreeScanFailure],
-        initial_staging: int | TreeScanFailure | None,
-        minimum_free: int | None,
-        peak_rss: int | None,
-        unavailable: set[str],
-        termination: ResourcePolicyCancellationCause | None,
+        enforce_policy: bool = False,
+        termination: ResourcePolicyCancellationCause | None = None,
         triggering_growth: int | None = None,
     ) -> RuntimeResourceSummary:
+        policy = baseline.policy
+        free = readings.sample_free_space(policy.filesystem_path) if termination is None else None
+        unavailable = readings.unavailable.copy()
+        final_sizes = {
+            root: bounded_tree_size(root, max_files=policy.max_observed_files)
+            for root in baseline.writable
+        }
+        if enforce_policy and free is not None and free < policy.minimum_free_bytes:
+            termination = ProcessCancellationCause.STORAGE_RESERVE_EXCEEDED
+        elif enforce_policy and policy.maximum_writable_growth_bytes is not None:
+            measured = self._writable_growth(baseline, final_sizes)
+            if isinstance(measured, TreeScanFailure):
+                unavailable.add("writable_root_growth_bytes")
+                termination = _WRITABLE_SCAN_FAILURE_CAUSES[measured]
+            elif measured > policy.maximum_writable_growth_bytes:
+                termination = ProcessCancellationCause.WRITABLE_LIMIT_EXCEEDED
+                triggering_growth = measured
         growth: dict[str, int] = {}
-        for root in policy.writable_roots:
-            initial = initial_sizes[str(root)]
-            final = bounded_tree_size(root, max_files=policy.max_observed_files)
+        for root, initial in baseline.writable.items():
+            final = final_sizes[root]
             if not isinstance(initial, int) or not isinstance(final, int):
                 unavailable.add(f"writable_root_growth:{root}")
             else:
@@ -1121,21 +1306,23 @@ class SubprocessBroker:
                 max_files=policy.max_observed_files,
                 exclude=policy.writable_roots,
             )
-            if not isinstance(initial_staging, int) or not isinstance(final_staging, int):
+            if not isinstance(baseline.staging, int) or not isinstance(final_staging, int):
                 unavailable.add("staging_growth_bytes")
             else:
-                staging_growth = max(0, final_staging - initial_staging)
-        if peak_rss is None:
+                staging_growth = max(0, final_staging - baseline.staging)
+        if readings.peak_rss is None:
             unavailable.add("peak_rss_bytes")
-        if minimum_free is None:
+        if readings.minimum_free is None:
             unavailable.add("minimum_free_bytes")
-        return RuntimeResourceSummary(
+        summary = RuntimeResourceSummary(
             sampling_interval_ms=policy.sampling_interval_ms,
-            minimum_free_bytes=minimum_free,
+            minimum_free_bytes=readings.minimum_free,
             staging_growth_bytes=staging_growth,
             writable_root_growth_bytes=growth,
-            peak_rss_bytes=peak_rss,
-            peak_rss_backend=("psutil_recursive_polling" if peak_rss is not None else None),
+            peak_rss_bytes=readings.peak_rss,
+            peak_rss_backend=(
+                "psutil_recursive_polling" if readings.peak_rss is not None else None
+            ),
             unavailable_metrics=tuple(sorted(unavailable)),
             policy_termination=termination,
             observed_file_limit=policy.max_observed_files
@@ -1143,49 +1330,132 @@ class SubprocessBroker:
             else None,
             triggering_writable_growth_bytes=triggering_growth,
         )
+        if enforce_policy and termination is not None:
+            raise _ResourcePolicyExceeded(summary, termination)
+        return summary
 
     async def _terminate(
         self,
         process: asyncio.subprocess.Process,
         request: ExecutionRequest,
         tracked_descendants: dict[int, float | None],
+        *,
+        root_identity: psutil.Process | None,
+        finish_sampling: Callable[[], Awaitable[None]],
     ) -> bool:
-        descendants = self._tracked_processes(
-            (*self._descendants(process.pid),),
-            tracked_descendants,
-            root_pid=process.pid,
+        descendants = tuple(
+            self._tracked_processes(
+                self._descendants(process.pid), tracked_descendants, root_pid=process.pid
+            ).members.values()
         )
         for descendant in descendants:
             with suppress(psutil.Error):
                 descendant.terminate()
-        if process.returncode is not None:
+        if process.returncode is None:
             if os.name == "posix":
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-            return await self._finish_descendant_cleanup(descendants)
-        try:
-            if os.name == "posix":
-                os.killpg(process.pid, signal.SIGTERM)
+                if self._signal_group(process.pid, signal.SIGTERM) is _GroupSignal.DENIED:
+                    self._signal_root(root_identity, signal.SIGTERM)
             else:
-                process.terminate()
-        except ProcessLookupError:
-            await self._wait_root_exit(process)
-            return await self._finish_descendant_cleanup(descendants)
-        try:
-            async with asyncio.timeout(request.graceful_shutdown_seconds):
-                await self._wait_root_exit(process)
-                return await self._finish_descendant_cleanup(descendants)
-        except TimeoutError:
-            pass
-        try:
-            if os.name == "posix":
-                os.killpg(process.pid, signal.SIGKILL)
-            else:
+                with suppress(ProcessLookupError, PermissionError):
+                    process.terminate()
+            with suppress(TimeoutError):
+                async with asyncio.timeout(request.graceful_shutdown_seconds):
+                    await self._wait_root_exit(process)
+
+        # A graceful root exit can leave reparented members in the owned group.
+        group_signal = _GroupSignal.ABSENT
+        if os.name == "posix":
+            group_signal = self._signal_group(process.pid, signal.SIGKILL)
+            if group_signal is _GroupSignal.DENIED and process.returncode is None:
+                self._signal_root(root_identity, signal.SIGKILL)
+        elif process.returncode is None:
+            with suppress(ProcessLookupError, PermissionError):
                 process.kill()
+        with suppress(TimeoutError):
+            async with asyncio.timeout(_PROCESS_SETTLE_SECONDS):
+                await self._wait_root_exit(process)
+        # A sample can discover an escaping child while termination starts.
+        # Collect its identity before issuing a complete cleanup receipt.
+        await finish_sampling()
+        final_population = self._tracked_processes(
+            descendants, tracked_descendants, root_pid=process.pid
+        )
+        descendants_stopped = await self._finish_descendant_cleanup(
+            tuple(final_population.members.values())
+        )
+        group_stopped = group_signal is _GroupSignal.ABSENT or await self._confirm_group_exit(
+            process.pid
+        )
+        return (
+            process.returncode is not None
+            and descendants_stopped
+            and not final_population.access_denied
+            and group_stopped
+        )
+
+    @staticmethod
+    def _signal_root(root: psutil.Process | None, signum: signal.Signals) -> None:
+        # The launch-time handle checks identity across PID reuse and leaves
+        # reaping to the asyncio child watcher.
+        if root is not None:
+            with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                root.send_signal(signum)
+
+    @staticmethod
+    def _signal_group(group_id: int, signum: signal.Signals) -> _GroupSignal:
+        try:
+            os.killpg(group_id, signum)
         except ProcessLookupError:
-            pass
-        await self._wait_root_exit(process)
-        return await self._finish_descendant_cleanup(descendants)
+            return _GroupSignal.ABSENT
+        except PermissionError:
+            # Darwin can report this for an unreaped zombie as well as a denied signal.
+            return _GroupSignal.DENIED
+        return _GroupSignal.DELIVERED
+
+    @staticmethod
+    async def _confirm_group_exit(group_id: int) -> bool:
+        # killpg only queues the signal. A surviving PID can still be runnable
+        # during cleanup, and zombies can keep a settled group in the process table.
+        try:
+            async with asyncio.timeout(_PROCESS_SETTLE_SECONDS):
+                while (
+                    await asyncio.to_thread(SubprocessBroker._group_state, group_id)
+                    is not _GroupState.SETTLED
+                ):
+                    await asyncio.sleep(0.01)
+        except TimeoutError:
+            return False
+        return True
+
+    @staticmethod
+    def _group_state(group_id: int) -> _GroupState:
+        with suppress(PermissionError):
+            try:
+                os.killpg(group_id, 0)
+            except ProcessLookupError:
+                return _GroupState.SETTLED
+        group, access_denied = SubprocessBroker._group_members(group_id)
+        if any(not SubprocessBroker._process_stopped(member) for member in group):
+            return _GroupState.MEMBER_UNSETTLED
+        # An existing group with incomplete or empty enumeration has not
+        # established that the visible zombies are its entire membership.
+        if access_denied or not group:
+            return _GroupState.UNAVAILABLE
+        return _GroupState.SETTLED
+
+    @staticmethod
+    def _group_members(group_id: int) -> tuple[list[psutil.Process], bool]:
+        members: list[psutil.Process] = []
+        access_denied = False
+        for pid in psutil.pids():
+            try:
+                if os.getpgid(pid) == group_id:
+                    members.append(psutil.Process(pid))
+            except (ProcessLookupError, psutil.NoSuchProcess):
+                continue
+            except (PermissionError, psutil.AccessDenied):
+                access_denied = True
+        return members, access_denied
 
     @staticmethod
     async def _wait_root_exit(process: asyncio.subprocess.Process) -> None:
@@ -1203,11 +1473,11 @@ class SubprocessBroker:
             return ()
 
     @staticmethod
-    def _track_current_descendants(
-        root_pid: int,
+    def _remember_descendants(
+        current: Iterable[psutil.Process],
         tracked_descendants: dict[int, float | None],
     ) -> None:
-        for descendant in SubprocessBroker._descendants(root_pid):
+        for descendant in current:
             try:
                 tracked_descendants[descendant.pid] = descendant.create_time()
             except psutil.NoSuchProcess:
@@ -1227,26 +1497,31 @@ class SubprocessBroker:
 
     @staticmethod
     def _tracked_processes(
-        current: tuple[psutil.Process, ...],
-        tracked_descendants: dict[int, float | None],
+        current: Iterable[psutil.Process],
+        tracked_descendants: Mapping[int, float | None],
         *,
         root_pid: int,
-    ) -> tuple[psutil.Process, ...]:
-        processes = {item.pid: item for item in current if item.pid != root_pid}
+    ) -> _ProcessMembership:
+        members = {item.pid: item for item in current if item.pid != root_pid}
+        expired: set[int] = set()
+        access_denied = False
         for pid, expected_create_time in tracked_descendants.items():
-            if pid == root_pid or pid in processes:
+            if pid == root_pid or pid in members:
+                continue
+            if expected_create_time is None:
+                expired.add(pid)
                 continue
             try:
                 candidate = psutil.Process(pid)
-                if (
-                    expected_create_time is not None
-                    and candidate.create_time() != expected_create_time
-                ):
-                    continue
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
-            processes[pid] = candidate
-        return tuple(processes.values())
+                if candidate.create_time() != expected_create_time:
+                    expired.add(pid)
+                else:
+                    members[pid] = candidate
+            except psutil.NoSuchProcess:
+                expired.add(pid)
+            except psutil.AccessDenied:
+                access_denied = True
+        return _ProcessMembership(members, expired, access_denied)
 
     @staticmethod
     async def _finish_descendant_cleanup(descendants: tuple[psutil.Process, ...]) -> bool:
@@ -1255,7 +1530,7 @@ class SubprocessBroker:
                 if descendant.is_running() and descendant.status() != psutil.STATUS_ZOMBIE:
                     descendant.kill()
         if descendants:
-            await asyncio.to_thread(psutil.wait_procs, descendants, timeout=0.25)
+            await asyncio.to_thread(psutil.wait_procs, descendants, timeout=_PROCESS_SETTLE_SECONDS)
         return all(SubprocessBroker._process_stopped(item) for item in descendants)
 
     @staticmethod
@@ -1283,15 +1558,29 @@ class SubprocessBroker:
         # event loop is still active, avoiding loop-closed __del__ warnings.
         transport = getattr(process, "_transport", None)
         if transport is not None:
-            transport.close()
+            # asyncio may try to kill a still-running child after closing its pipes.
+            with suppress(PermissionError):
+                transport.close()
 
-    async def _collect_resource(
+    async def _failure_resource_summary(
         self,
-        task: asyncio.Task[RuntimeResourceSummary | None],
+        baseline: _ResourceBaseline | None,
+        live: asyncio.Task[_ResourceReadings | None],
+        final: asyncio.Task[RuntimeResourceSummary] | None,
     ) -> RuntimeResourceSummary | None:
-        values = await asyncio.gather(task, return_exceptions=True)
-        value = values[0]
-        return value if isinstance(value, RuntimeResourceSummary) else None
+        (measurement,) = await asyncio.gather(
+            final if final is not None else live, return_exceptions=True
+        )
+        if isinstance(measurement, _ResourcePolicyExceeded):
+            return measurement.summary
+        if isinstance(measurement, RuntimeResourceSummary):
+            return measurement
+        if baseline is None or not isinstance(measurement, _ResourceReadings):
+            return None
+        pending = asyncio.create_task(
+            asyncio.to_thread(self._resource_summary, baseline, measurement)
+        )
+        return await _wait_for_owned_task(pending)
 
     async def _settle_task(self, task: asyncio.Task[Any] | None) -> None:
         if task is None:
@@ -1331,7 +1620,7 @@ class SubprocessBroker:
                     ErrorCode.INVALID_INPUT,
                     "An environment override name is blocked by policy.",
                 )
-            if not is_valid_environment_entry(name, value):
+            if not is_valid_filesystem_environment_entry(name, value):
                 raise DomainError(
                     ErrorCode.INVALID_INPUT,
                     "Environment overrides contain invalid data.",

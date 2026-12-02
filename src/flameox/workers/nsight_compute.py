@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import importlib
+import importlib.util
 import math
 import sys
 from collections.abc import Iterable, Mapping, Sequence
@@ -10,6 +10,7 @@ from typing import Any, cast
 
 from pydantic import JsonValue
 
+from flameox.native_input import open_verified_file
 from flameox.nsight_compute import (
     NsightComputeFocusMetric,
     NsightComputeProviderRuleFact,
@@ -18,13 +19,18 @@ from flameox.nsight_compute import (
     NsightComputeSpeedupEstimation,
     NsightComputeSpeedupMeaning,
 )
+from flameox.runtime_contracts import RuntimeFailure
 from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.source_files import resolve_native_source
 from flameox.workers.nsight_compute_contract import (
+    NSIGHT_COMPRESSED_REPORT_SUFFIX,
     NSIGHT_COMPUTE_WORKER,
+    NSIGHT_REPORT_SUFFIX,
     NsightComputeWorkerRequest,
     NsightComputeWorkerResult,
 )
 from flameox.workers.protocol import (
+    WORKER_NATIVE_INPUT,
     WorkerApplication,
     WorkerFailureKind,
     run_typed_worker,
@@ -544,20 +550,44 @@ def _provider_rule_section_identifier(
     )
 
 
+def _load_report_reader(path: Path, sha256: str, size: int) -> Any:
+    try:
+        canonical = resolve_native_source(path.absolute())
+    except RuntimeFailure as error:
+        raise DomainError(
+            ErrorCode(error.code), "Could not resolve the admitted Nsight Compute reader."
+        ) from error
+    with open_verified_file(
+        canonical,
+        root=canonical.parent,
+        size_bytes=size,
+        sha256=sha256,
+        subject="Nsight Compute reader",
+    ) as stream:
+        source = stream.read()
+    spec = importlib.util.spec_from_file_location("ncu_report", path)
+    if spec is None:
+        raise ValueError("The admitted Nsight Compute reader is not a Python source module")
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(path.parent))
+    sys.modules[spec.name] = module
+    # Compile the verified bytes. A prior bytecode cache may describe a different reader.
+    exec(compile(source, str(path), "exec"), module.__dict__)
+    return module
+
+
 def _extract(  # noqa: C901 - bounded traversal mirrors the official report hierarchy
     report_path: Path,
     *,
     interface_path: Path,
+    interface_sha256: str,
+    interface_size: int,
     max_ranges: int,
     max_actions: int,
     max_metrics: int,
     max_observations: int,
 ) -> dict[str, object]:
-    if interface_path.name == "ncu_report.py":
-        sys.path.insert(0, str(interface_path.parent))
-    else:
-        sys.path.insert(0, str(interface_path))
-    module = importlib.import_module("ncu_report")
+    module = _load_report_reader(interface_path, interface_sha256, interface_size)
     report = module.load_report(str(report_path))
     if report is None:
         raise ValueError("ncu_report.load_report returned no report")
@@ -877,11 +907,17 @@ def _call_with_arg(
 def main() -> int:
     def handle(
         request: NsightComputeWorkerRequest,
-        _job_root: Path,
+        job_root: Path,
     ) -> NsightComputeWorkerResult:
+        staged = job_root / WORKER_NATIVE_INPUT
+        report = staged.with_suffix(NSIGHT_COMPRESSED_REPORT_SUFFIX)
+        if not report.is_file():
+            report = staged.with_suffix(NSIGHT_REPORT_SUFFIX)
         result = _extract(
-            Path(request.artifact_path),
+            report,
             interface_path=Path(request.interface_path),
+            interface_sha256=request.interface_sha256,
+            interface_size=request.interface_size,
             max_ranges=request.max_ranges,
             max_actions=request.max_actions,
             max_metrics=request.max_metrics,

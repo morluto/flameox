@@ -1,15 +1,13 @@
 from __future__ import annotations
 
-import hashlib
-import importlib.metadata
 import json
 import math
-import os
 import sys
 from fractions import Fraction
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, BinaryIO, cast
 
+from flameox.atomic import atomic_write_stream
 from flameox.canonical import sha256_id, unique_json_object
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.workers.aiperf_contract import (
@@ -27,6 +25,7 @@ from flameox.workers.protocol import (
     WorkerOutputFile,
     run_typed_worker,
 )
+from flameox.workers.reader_version import require_reader_version
 
 if TYPE_CHECKING:
     from aiperf.common.models import MetricRecordInfo, MetricValue
@@ -148,7 +147,15 @@ def _projection(record: MetricRecordInfo, line_index: int) -> AIPerfProjectionRo
     )
 
 
+def _has_unprojected_records(stream: BinaryIO) -> bool:
+    while chunk := stream.read(64 * 1024):
+        if chunk.strip():
+            return True
+    return False
+
+
 def _handle(request: AIPerfWorkerRequest, job_root: Path) -> AIPerfWorkerResult:
+    version = require_reader_version("aiperf", extra="inference")
     try:
         from aiperf.common.models import MetricRecordInfo
     except ImportError as error:
@@ -159,51 +166,50 @@ def _handle(request: AIPerfWorkerRequest, job_root: Path) -> AIPerfWorkerResult:
         ) from error
 
     output = job_root / "projection.jsonl"
-    temporary = output.with_suffix(".tmp")
-    digest = hashlib.sha256()
-    byte_count = 0
     row_count = 0
-    truncated = False
     try:
         with (
+            atomic_write_stream(output, replace_existing=False, create_parent=False) as writer,
             open_verified_worker_input(
-                request.source, verify_on_error=(ValueError,)
+                request.source, verify_on_error=(ValueError, DomainError)
             ) as input_stream,
-            temporary.open("xb") as output_stream,
         ):
             line_index = 0
-            while raw := input_stream.readline(request.max_line_bytes + 1):
+            while row_count < request.max_rows and (
+                raw := input_stream.readline(request.max_line_bytes + 1)
+            ):
                 if len(raw) > request.max_line_bytes:
                     raise ValueError(f"record line {line_index} exceeds the byte limit")
                 if not raw.strip():
                     line_index += 1
                     continue
-                if row_count >= request.max_rows:
-                    truncated = True
-                    break
                 # Pydantic keeps the last duplicate member; reject ambiguous records first.
                 json.loads(raw, object_pairs_hook=unique_json_object)
                 record = MetricRecordInfo.model_validate_json(raw)
                 encoded = _projection(record, line_index).model_dump_json().encode() + b"\n"
-                output_stream.write(encoded)
-                digest.update(encoded)
-                byte_count += len(encoded)
+                if writer.byte_length + len(encoded) > request.max_projection_bytes:
+                    raise DomainError(
+                        ErrorCode.LIMIT_EXCEEDED, "AIPerf projection exceeds its byte budget."
+                    )
+                writer.write(encoded)
                 row_count += 1
                 line_index += 1
-        os.replace(temporary, output)
-    finally:
-        temporary.unlink(missing_ok=True)
+            truncated = row_count == request.max_rows and _has_unprojected_records(input_stream)
+    except OSError as error:
+        raise DomainError(
+            ErrorCode.IO_FAILURE, "Could not publish the AIPerf projection."
+        ) from error
     result = AIPerfWorkerResult(
         output=WorkerOutputFile(
             role="request_projection",
-            relative_path="projection.jsonl",
+            relative_path=output.name,
             media_type="application/x-ndjson",
-            byte_length=byte_count,
-            sha256=sha256_id(digest.hexdigest()),
+            byte_length=writer.byte_length,
+            sha256=sha256_id(writer.sha256),
         ),
         row_count=row_count,
         truncated=truncated,
-        aiperf_version=importlib.metadata.version("aiperf"),
+        aiperf_version=version,
     )
     return result
 
@@ -215,7 +221,7 @@ def main() -> int:
             handler=_handle,
             invalid_failure=WorkerFailureKind.INPUT_MALFORMED,
             invalid_message="The AIPerf export violates its native record schema",
-            caught=(OSError, ValueError),
+            caught=(ValueError,),
         )
     )
 

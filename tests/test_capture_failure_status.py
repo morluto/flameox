@@ -133,6 +133,8 @@ async def test_launch_failure_preserves_completed_work_and_unreported_exit(
             assert failure["failure_code"] == "EXECUTION_FAILURE"
             assert failure["returncode"] is None
             assert failure["limit"] is None
+            if failed_launch != "oracle":
+                assert failure["containment"] == "broker"
             if failed_launch == "console":
                 assert failure.get("output_streams") is None
                 assert failure.get("console_diagnostics") is None
@@ -225,6 +227,9 @@ def test_zero_exit_output_limit_is_preserved_as_failed_capture(
             for execution in result["capture"]["executions"]:
                 assert execution["returncode"] == 0
                 assert execution["status"] == "failed"
+                assert execution["containment"] == (
+                    "process_group" if os.name == "posix" else "process"
+                )
                 if noisy_oracle:
                     assert execution["failure_code"] == "SEMANTIC_ORACLE_FAILED"
                     oracle = execution["semantic_oracle"]
@@ -271,6 +276,21 @@ def test_zero_exit_output_limit_is_preserved_as_failed_capture(
                 with pytest.raises(ValidationError):
                     CaptureRequest.model_validate(
                         request | {"executions": [changed_execution, *stored[1:]]}
+                    )
+
+            bad_receipts = [
+                failed | {"limit": failed["limit"] | {"kind": "unknown_limit"}},
+                failed | {"limit": failed["limit"] | {"kind": "timeout", "unit": "seconds"}},
+                failed | {"limit": failed["limit"] | {"unit": "files"}},
+                failed | {"limit": failed["limit"] | {"configured": 0}},
+                failed | {"limit": failed["limit"] | {"observed": -1}},
+                failed | {"failure_code": "EXECUTION_TIMEOUT"},
+            ]
+            for invalid in bad_receipts:
+                execution = raw | {"semantic_oracle": invalid} if noisy_oracle else invalid
+                with pytest.raises(ValidationError):
+                    CaptureRequest.model_validate(
+                        request | {"executions": [execution, *stored[1:]]}
                     )
 
             assert CaptureRequest.model_validate(request | {"executions": stored[::-1]})
@@ -430,7 +450,8 @@ def test_only_consistent_terminal_verdicts_can_be_published() -> None:
             else None,
         )
         if (
-            (oracle is None or eligible)
+            not (missing and rejected)
+            and (oracle is None or eligible)
             and expected_code == code
             and alleged == ("succeeded" if success else "failed")
         ):

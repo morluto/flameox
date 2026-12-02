@@ -10,6 +10,7 @@ from flameox.workers.otlp_contract import (
     OTLP_WORKER,
     OtlpInventoryCounts,
     OtlpOperation,
+    OtlpWorkerInput,
     OtlpWorkerRequest,
 )
 
@@ -34,9 +35,7 @@ class OtlpProvider:
         response = self.harness.run_typed_sync(
             OTLP_WORKER,
             OtlpWorkerRequest(
-                artifact_path=str(source.path),
-                artifact_size_bytes=source.size_bytes,
-                artifact_sha256=source.sha256,
+                source=OtlpWorkerInput.from_native_source(source),
                 operation=OtlpOperation(operation),
                 row_limit=max_rows,
                 start_ns=arguments.get("start_ns"),
