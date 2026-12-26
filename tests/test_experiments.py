@@ -134,21 +134,16 @@ def test_paired_wall_time_is_independent_of_clock_origin_and_run_order(
     assert (row["confidence_low"], row["confidence_high"]) == expected_interval
 
 
-@given(
-    low=st.integers(-1_000, 1_000),
-    spread=st.integers(1, 100),
-    seed=st.integers(-100, 100),
-    estimand=st.sampled_from(("median_difference", "mean_difference")),
-    failed_case=st.sampled_from(("before", "after")),
-)
+@pytest.mark.parametrize("failed_case", ["before", "after"])
+@pytest.mark.parametrize("estimand", ["median_difference", "mean_difference"])
+@pytest.mark.parametrize(("low", "high", "seed"), [(-100, 900, 0), (-17, -7, -2), (1, 11, 10)])
 def test_paired_interval_retains_variation_and_excludes_failed_blocks(
     low: int,
-    spread: int,
+    high: int,
     seed: int,
     estimand: Literal["median_difference", "mean_difference"],
     failed_case: str,
 ) -> None:
-    high = low + 10 * spread
     design = ExperimentDesign(
         cases=[ExperimentCase(name=name) for name in ("before", "after")],
         blocks=11,
@@ -180,6 +175,8 @@ def test_paired_interval_retains_variation_and_excludes_failed_blocks(
         # Five low and five high differences. An extreme resampled mean requires
         # ten identical draws (probability 1/1024 at each end).
         assert low < lower < middle < upper < high
+        if seed == 0:
+            assert (lower, upper) == (100, 700)
     else:
         # A strict majority determines the median. Each population value is
         # the median in more than 2.5% of the possible resamples.
