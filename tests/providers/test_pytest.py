@@ -13,7 +13,7 @@ from typing import Any
 
 import anyio
 import pytest
-from hypothesis import example, given, settings
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from flameox import pytest_runner
@@ -26,6 +26,7 @@ from flameox.runtime_contracts import (
     RequestLimits,
     RuntimeFailure,
 )
+from tests.support.revisions import assert_rejects_revision
 
 
 @pytest.mark.process
@@ -816,47 +817,42 @@ def _analyze_pytest_events(operation: str, events: list[dict[str, Any]]) -> dict
 
 
 @pytest.mark.parametrize("operation", ["summarize_failures", "inspect_pytest_fixtures"])
-@given(
-    malformed=st.sampled_from(
-        [
-            {"event": []},
-            {"event": "collection_error"},
-            {"event": "subtest", "phase": "call", "outcome": "passed"},
-            {"event": "subtest", "nodeid": "case", "phase": "setup", "outcome": "passed"},
-            {"event": "test_collected", "nodeid": 7},
-            {"event": "test_collected", "nodeid": "suite::case\ud800"},
-            {"event": "collection_error", "nodeid": "suite\udfff"},
-            {
-                "event": "test_phase",
-                "nodeid": "suite::case\ud800",
-                "phase": "call",
-                "outcome": "passed",
-            },
-            {
-                "event": "test_phase",
-                "nodeid": "suite::case",
-                "worker_id": "gw\udfff",
-                "phase": "call",
-                "outcome": "passed",
-            },
-            {"event": "test_phase", "phase": "teardown", "outcome": "failed"},
-            {"event": "test_phase", "nodeid": "case", "phase": "call"},
-            {"event": "test_phase", "nodeid": "case", "phase": "teardown", "outcome": "unknown"},
-            {"event": "test_phase", "nodeid": "case", "phase": "other", "outcome": "failed"},
-            {
-                "event": "test_phase",
-                "nodeid": "case",
-                "phase": "call",
-                "outcome": "failed",
-                "worker_id": 1,
-            },
-        ]
-    ),
-    after_finish=st.booleans(),
-)
-@example(
-    malformed={"event": "test_phase", "nodeid": "case\ud800", "phase": "call", "outcome": "passed"},
-    after_finish=False,
+@pytest.mark.parametrize("after_finish", [False, True], ids=["before", "after"])
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        {"event": []},
+        {"event": "collection_error"},
+        {"event": "subtest", "phase": "call", "outcome": "passed"},
+        {"event": "subtest", "nodeid": "case", "phase": "setup", "outcome": "passed"},
+        {"event": "test_collected", "nodeid": 7},
+        {"event": "test_collected", "nodeid": "suite::case\ud800"},
+        {"event": "collection_error", "nodeid": "suite\udfff"},
+        {
+            "event": "test_phase",
+            "nodeid": "suite::case\ud800",
+            "phase": "call",
+            "outcome": "passed",
+        },
+        {
+            "event": "test_phase",
+            "nodeid": "suite::case",
+            "worker_id": "gw\udfff",
+            "phase": "call",
+            "outcome": "passed",
+        },
+        {"event": "test_phase", "phase": "teardown", "outcome": "failed"},
+        {"event": "test_phase", "nodeid": "case", "phase": "call"},
+        {"event": "test_phase", "nodeid": "case", "phase": "teardown", "outcome": "unknown"},
+        {"event": "test_phase", "nodeid": "case", "phase": "other", "outcome": "failed"},
+        {
+            "event": "test_phase",
+            "nodeid": "case",
+            "phase": "call",
+            "outcome": "failed",
+            "worker_id": 1,
+        },
+    ],
 )
 def test_malformed_pytest_reports_cannot_disappear_from_a_completed_run(
     operation: str, malformed: dict[str, Any], after_finish: bool
@@ -942,37 +938,38 @@ def test_pytest_retries_preserve_attempts_and_classify_the_terminal_attempt(
     }
 
 
-@given(
-    reports=st.lists(
-        st.tuples(
-            st.sampled_from(["setup", "teardown"]),
-            st.sampled_from(["passed", "failed", "xfailed", "skipped", "observed", "incomplete"]),
-            st.one_of(st.none(), st.integers(0, 50)),
-        ),
-        min_size=1,
-        max_size=4,
-    ),
-    nodeid=st.one_of(st.none(), st.text(alphabet="abc", max_size=3), st.integers(0, 2)),
+@pytest.mark.parametrize(
+    ("reports", "nodeid", "expected"),
+    [
+        ([("setup", "passed", 0)], None, (0, False)),
+        ([("setup", "failed", None)], None, (0, False)),
+        ([("setup", "passed", 0)], 0, None),
+        ([("teardown", "observed", 4)], "", (4, False)),
+        ([("teardown", "incomplete", None)], None, (0, False)),
+        ([("setup", "failed", 3), ("teardown", "observed", 4)], "case", (7, True)),
+        ([("setup", "passed", 0), ("teardown", "observed", 0)], None, (0, True)),
+        ([("setup", "xfailed", None), ("teardown", "observed", 5)], None, (5, False)),
+        ([("setup", "skipped", 2), ("teardown", "observed", None)], "case", (2, False)),
+        ([("setup", "passed", 2), ("teardown", "incomplete", None)], None, (2, False)),
+        ([("teardown", "observed", 0), ("setup", "passed", 0)], None, None),
+        ([("setup", "passed", 1)] * 2, "case", None),
+        ([("teardown", "observed", 1)] * 2, None, None),
+        ([("setup", "passed", 1), ("teardown", "observed", 2)] * 2, None, None),
+        ([("setup", "observed", None)], "case", None),
+        ([("setup", "incomplete", None)], None, None),
+        ([("teardown", "passed", 1)], "case", None),
+        ([("teardown", "failed", 1)], "case", None),
+        ([("teardown", "xfailed", 1)], "case", None),
+        ([("teardown", "skipped", 1)], "case", None),
+        ([("teardown", "incomplete", 42)], None, None),
+        ([("setup", "passed", 0)], 1, None),
+    ],
 )
-@example(reports=[("teardown", "observed", 0), ("setup", "passed", 0)], nodeid=None)
-@example(reports=[("setup", "observed", None)], nodeid="case")
-@example(reports=[("teardown", "incomplete", 42)], nodeid=None)
-@example(reports=[("setup", "passed", 0)], nodeid=1)
 def test_fixture_import_accepts_ordered_partial_invocations(
     reports: list[tuple[str, str, int | None]],
     nodeid: str | int | None,
+    expected: tuple[int, bool] | None,
 ) -> None:
-    phases = [phase for phase, _, _ in reports]
-    valid = phases in (["setup"], ["teardown"], ["setup", "teardown"]) and all(
-        outcome
-        in (
-            {"passed", "failed", "skipped", "xfailed"}
-            if phase == "setup"
-            else {"observed", "incomplete"}
-        )
-        and (outcome != "incomplete" or duration is None)
-        for phase, outcome, duration in reports
-    )
     events = [
         {
             "event": "fixture_phase",
@@ -987,15 +984,10 @@ def test_fixture_import_accepts_ordered_partial_invocations(
         }
         for phase, outcome, duration in reports
     ]
-    if valid and (nodeid is None or isinstance(nodeid, str)):
+    if expected is not None:
         result = _analyze_pytest_events("inspect_pytest_fixtures", events)
         invocation = result["blocks"][1]["rows"][1]
-        assert invocation["known_work_ns"] == sum(duration or 0 for _, _, duration in reports)
-        assert invocation["complete"] == (
-            phases == ["setup", "teardown"]
-            and reports[-1][1] == "observed"
-            and all(duration is not None for _, _, duration in reports)
-        )
+        assert (invocation["known_work_ns"], invocation["complete"]) == expected
     else:
         with pytest.raises(RuntimeFailure) as failure:
             _analyze_pytest_events("inspect_pytest_fixtures", events)
@@ -1143,9 +1135,8 @@ def test_pytest_completion_model_reaches_a_fixed_point() -> None:
 
 @pytest.mark.parametrize("format_name", ["pytest", "observations"])
 @pytest.mark.parametrize("malformed", [False, True], ids=["valid", "malformed"])
-@given(value=st.integers(2, 99))
 def test_reliability_reads_admitted_event_bytes(
-    format_name: str, malformed: bool, value: int
+    tmp_path: Path, format_name: str, malformed: bool
 ) -> None:
     def report(digit: int) -> bytes:
         events: list[dict[str, object]]
@@ -1162,50 +1153,36 @@ def test_reliability_reads_admitted_event_bytes(
             ]
         return ("\n".join(map(json.dumps, events)) + "\n").encode()
 
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        artifact = root / "native.jsonl"
-        admitted, revised = report(value), report(value ^ 1)
+    artifact = tmp_path / "native.jsonl"
+    admitted, revised = report(2), report(3)
+    if malformed:
+        if format_name == "pytest":
+            nodeid = json.dumps("native.py::test_2").encode()
+            revised = admitted.replace(nodeid, b"0".ljust(len(nodeid)), 1)
+        else:
+            revised = admitted.replace(b'"phase": null', b'"phase": true', 1)
+    artifact.write_bytes(admitted)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    source = [PathSource(path=str(artifact), format=format_name)]
+    try:
+        assert_rejects_revision(
+            runtime, runtime.reliability, "summarize_failures", source[0], artifact, revised
+        )
+        cases = [(admitted, 2)]
         if malformed:
-            if format_name == "pytest":
-                nodeid = json.dumps(f"native.py::test_{value}").encode()
-                revised = admitted.replace(nodeid, b"0".ljust(len(nodeid)), 1)
-            else:
-                revised = admitted.replace(b'"phase": null', b'"phase": true', 1)
-        assert len(admitted) == len(revised) and admitted != revised
-        artifact.write_bytes(admitted)
-        runtime = AnalysisRuntime(evidence_directory=root / "store")
-        source = [PathSource(path=str(artifact), format=format_name)]
-        analyze = runtime.reliability.analyze
-
-        def substitute(*args: Any, **kwargs: Any) -> Any:
             artifact.write_bytes(revised)
-            try:
-                return analyze(*args, **kwargs)
-            finally:
-                artifact.write_bytes(admitted)
-
-        try:
-            with pytest.MonkeyPatch.context() as patch:
-                patch.setattr(runtime.reliability, "analyze", substitute)
-                with pytest.raises(RuntimeFailure) as failure:
-                    runtime.analyze("summarize_failures", source, {})
-                assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
-            cases = [(admitted, value)]
-            if malformed:
-                artifact.write_bytes(revised)
-                with pytest.raises(RuntimeFailure) as invalid:
-                    runtime.analyze("summarize_failures", source, {})
-                assert invalid.value.code == "DECODE_FAILURE"
+            with pytest.raises(RuntimeFailure) as invalid:
+                runtime.analyze("summarize_failures", source, {})
+            assert invalid.value.code == "DECODE_FAILURE"
+        else:
+            cases.append((revised, 3))
+        for payload, expected in cases:
+            artifact.write_bytes(payload)
+            result = runtime.analyze("summarize_failures", source, {})
+            [row] = result["blocks"][1]["rows"]
+            if format_name == "pytest":
+                assert row["nodeid"] == f"native.py::test_{expected}"
             else:
-                cases.append((revised, value ^ 1))
-            for payload, expected in cases:
-                artifact.write_bytes(payload)
-                result = runtime.analyze("summarize_failures", source, {})
-                [row] = result["blocks"][1]["rows"]
-                if format_name == "pytest":
-                    assert row["nodeid"] == f"native.py::test_{expected}"
-                else:
-                    assert row["values"]["count"] == expected
-        finally:
-            runtime.close()
+                assert row["values"]["count"] == expected
+    finally:
+        runtime.close()

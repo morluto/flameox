@@ -711,23 +711,18 @@ def test_setup_and_update_admit_only_launchable_client_environment_entries(
 def test_path_cli_advisory_is_bounded_nonfatal_and_settles_children(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    import time
-
     from flameox.setup import path_cli_version_advisory
+    from tests.support.processes import process_is_alive
 
     started = tmp_path / "started"
-    release = tmp_path / "release"
-    finished = tmp_path / "finished"
     executable = tmp_path / "flameox"
     executable.write_text(
         f"#!{sys.executable}\nimport os, time\nfrom pathlib import Path\n"
         f"mode = {mode!r}\n"
         "if mode == 'timeout':\n"
         "    if os.fork() == 0:\n"
-        f"        Path({str(started)!r}).touch()\n"
-        f"        while not Path({str(release)!r}).exists():\n"
-        "            time.sleep(0.01)\n"
-        f"        Path({str(finished)!r}).touch()\n"
+        f"        Path({str(started)!r}).write_text(str(os.getpid()))\n"
+        "        time.sleep(30)\n"
         "        os._exit(0)\n"
         "    time.sleep(30)\n"
         "elif mode == 'output':\n    print('x' * 8192)\n"
@@ -743,10 +738,7 @@ def test_path_cli_advisory_is_bounded_nonfatal_and_settles_children(
     else:
         assert result is None
     if mode == "timeout":
-        assert started.exists()
-        release.touch()
-        time.sleep(1)
-        assert not finished.exists()
+        assert not process_is_alive(int(started.read_text()))
 
 
 @pytest.mark.parametrize("ending", ["\r", "\r\n", "\n"])

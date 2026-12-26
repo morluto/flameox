@@ -508,16 +508,17 @@ def test_v8_heap_profile_rejects_malformed_sample_size(tmp_path: Path) -> None:
 
 
 @pytest.mark.process
-def test_v8_raw_node_bound_is_independent_from_hotspot_row_limit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("shared", [True, False], ids=["one-frame", "distinct-frames"])
+def test_v8_row_limit_applies_to_aggregated_frames(tmp_path: Path, shared: bool) -> None:
     profile = tmp_path / "large.cpuprofile"
     nodes = [
         {
             "id": index,
             "callFrame": {
-                "functionName": "shared",
+                "functionName": "shared" if shared else f"frame-{index}",
                 "url": "app.js",
                 "scriptId": "1",
-                "lineNumber": 1,
+                "lineNumber": 1 if shared else index,
                 "columnNumber": 0,
             },
             "hitCount": 1 if index == 1 else 0,
@@ -538,44 +539,12 @@ def test_v8_raw_node_bound_is_independent_from_hotspot_row_limit(tmp_path: Path)
         runtime.close()
 
     assert result["blocks"][0]["values"] == {"node_count": 1_002, "sample_count": 1}
-    assert len(result["blocks"][1]["rows"]) == 1
-    assert result["coverage"] == {"rows_returned": 1, "rows_observed": 1, "complete": True}
-
-
-@pytest.mark.process
-def test_v8_hotspot_projection_bounds_distinct_aggregated_frames(tmp_path: Path) -> None:
-    profile = tmp_path / "many-frames.cpuprofile"
-    nodes = [
-        {
-            "id": index,
-            "callFrame": {
-                "functionName": f"frame-{index}",
-                "url": "app.js",
-                "scriptId": "1",
-                "lineNumber": index,
-                "columnNumber": 0,
-            },
-            "hitCount": 1 if index == 1 else 0,
-            "children": [index + 1] if index < 1_002 else [],
-        }
-        for index in range(1, 1_003)
-    ]
-    profile.write_text(json.dumps({"nodes": nodes, "samples": [1]}))
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "rank_cpu_hotspots",
-            [PathSource(path=str(profile), format="cpuprofile")],
-            {},
-            limits=RequestLimits(max_rows=10),
-        )
-    finally:
-        runtime.close()
-
+    returned = 1 if shared else 10
+    assert len(result["blocks"][1]["rows"]) == returned
     assert result["coverage"] == {
-        "rows_returned": 10,
-        "rows_observed": 1_002,
-        "complete": False,
+        "rows_returned": returned,
+        "rows_observed": 1 if shared else 1_002,
+        "complete": shared,
     }
     assert result["blocks"][1]["rows"][0]["self_value"] == 1
 

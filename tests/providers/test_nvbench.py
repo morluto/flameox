@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import struct
+from itertools import permutations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -137,6 +138,18 @@ def test_nvbench_report_membership_survives_preservation_and_restart(
         assert second["blocks"][1]["rows"][0]["value_float"] == 0.5
 
 
+def _assert_decode_failure(bundle: Path) -> None:
+    runtime = AnalysisRuntime(evidence_directory=bundle.parent / "store")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze(
+                "summarize_benchmarks", [PathSource(path=str(bundle), format="nvbench")], {}
+            )
+        assert failure.value.code == "DECODE_FAILURE"
+    finally:
+        runtime.close()
+
+
 @pytest.mark.parametrize("type_config_index", [None, 2**63 + 42])
 def test_nvbench_directory_preserves_native_sample_values_and_compares(
     tmp_path: Path, type_config_index: int | None
@@ -269,15 +282,7 @@ def test_sampled_nvbench_device_must_resolve_unambiguously_in_an_existing_invent
         report["benchmarks"][0]["states"][0]["device"] = ordinal
         report["devices"] = [{"id": value, "name": "GPU"} for value in ids[kind]]
         path.write_text(json.dumps(report))
-        runtime = AnalysisRuntime(evidence_directory=root / "store")
-        try:
-            with pytest.raises(RuntimeFailure) as failure:
-                runtime.analyze(
-                    "summarize_benchmarks", [PathSource(path=str(bundle), format="nvbench")], {}
-                )
-            assert failure.value.code == "DECODE_FAILURE"
-        finally:
-            runtime.close()
+        _assert_decode_failure(bundle)
 
 
 @pytest.mark.parametrize("reserved", ["device_model", "axis_types"])
@@ -564,15 +569,7 @@ def test_nvbench_rejects_invalid_native_coordinates(
     tmp_path: Path, axes: list[dict[str, str]]
 ) -> None:
     bundle = _bundle(tmp_path / "bundle", [1.0], axis_values=axes)
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(
-                "summarize_benchmarks", [PathSource(path=str(bundle), format="nvbench")], {}
-            )
-        assert failure.value.code == "DECODE_FAILURE"
-    finally:
-        runtime.close()
+    _assert_decode_failure(bundle)
 
 
 def test_nvbench_rejects_unbound_sidecars_and_nonfinite_samples(tmp_path: Path) -> None:
@@ -694,15 +691,7 @@ def test_nvbench_rejects_nonfinite_state_identity(tmp_path: Path, index: float) 
     document = json.loads(primary.read_text())
     document["benchmarks"][0]["states"][0]["type_config_index"] = index
     primary.write_text(json.dumps(document))
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(
-                "summarize_benchmarks", [PathSource(path=str(bundle), format="nvbench")], {}
-            )
-        assert failure.value.code == "DECODE_FAILURE"
-    finally:
-        runtime.close()
+    _assert_decode_failure(bundle)
 
 
 @given(
@@ -738,33 +727,22 @@ def test_nvbench_decodes_exact_declared_sidecar_population(
             runtime.close()
 
 
-@given(
-    field=st.sampled_from(("filename", "size")),
-    order=st.permutations((0, 1, 2)),
-)
-@settings(deadline=None)
-def test_nvbench_ambiguous_sidecar_fields_fail_in_any_order(field: str, order: list[int]) -> None:
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        bundle = _bundle(root / "bundle", [3.0])
-        metadata = bundle / "results.json"
-        document = json.loads(metadata.read_bytes())
-        summary = document["benchmarks"][0]["states"][0]["summaries"][0]
-        fields = summary["data"]
-        (bundle / "alternate.bin").write_bytes(struct.pack("<f", 9.0))
-        original = next(datum for datum in fields if datum["name"] == field)
-        fields.append({**original, "value": "alternate.bin" if field == "filename" else "2"})
-        summary["data"] = [fields[index] for index in order]
-        metadata.write_text(json.dumps(document))
-        runtime = AnalysisRuntime(evidence_directory=root / "store")
-        try:
-            with pytest.raises(RuntimeFailure) as failure:
-                runtime.analyze(
-                    "summarize_benchmarks", [PathSource(path=str(bundle), format="nvbench")], {}
-                )
-            assert failure.value.code == "DECODE_FAILURE"
-        finally:
-            runtime.close()
+@pytest.mark.parametrize("field", ["filename", "size"])
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_nvbench_ambiguous_sidecar_fields_fail_in_any_order(
+    tmp_path: Path, field: str, order: tuple[int, ...]
+) -> None:
+    bundle = _bundle(tmp_path / "bundle", [3.0])
+    metadata = bundle / "results.json"
+    document = json.loads(metadata.read_bytes())
+    summary = document["benchmarks"][0]["states"][0]["summaries"][0]
+    fields = summary["data"]
+    (bundle / "alternate.bin").write_bytes(struct.pack("<f", 9.0))
+    original = next(datum for datum in fields if datum["name"] == field)
+    fields.append({**original, "value": "alternate.bin" if field == "filename" else "2"})
+    summary["data"] = [fields[index] for index in order]
+    metadata.write_text(json.dumps(document))
+    _assert_decode_failure(bundle)
 
 
 @pytest.mark.parametrize("member", ["value", "data"])
@@ -792,15 +770,7 @@ def test_nvbench_duplicate_json_members_fail_closed(tmp_path: Path, member: str)
             '"__duplicate__"', f'{data}, "data": {json.dumps(alternate)}'
         )
     metadata.write_text(text)
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(
-                "summarize_benchmarks", [PathSource(path=str(bundle), format="nvbench")], {}
-            )
-        assert failure.value.code == "DECODE_FAILURE"
-    finally:
-        runtime.close()
+    _assert_decode_failure(bundle)
 
 
 def test_nvbench_pooled_mean_is_independent_of_sidecar_sample_order(tmp_path: Path) -> None:
