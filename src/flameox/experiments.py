@@ -105,11 +105,14 @@ def experiment_blocks(
     )
 
 
+def _twice_median(values: Sequence[int]) -> int:
+    ordered = sorted(values)
+    return ordered[len(ordered) // 2] + ordered[(len(ordered) - 1) // 2]
+
+
 def _experiment_estimate(values: Sequence[int], estimand: str) -> Fraction:
     if estimand == "median_difference":
-        ordered = sorted(values)
-        middle = len(ordered) // 2
-        return Fraction(ordered[middle] + ordered[(len(ordered) - 1) // 2], 2)
+        return Fraction(_twice_median(values), 2)
     return Fraction(sum(values), len(values))
 
 
@@ -125,12 +128,18 @@ def _experiment_interval(
     if all(value == values[0] for value in values):
         return values[0], values[0], f"analytic.constant.{estimand}.v1"
     generator = random.Random(seed)
-    estimates = sorted(
-        _experiment_estimate([values[generator.randrange(len(values))] for _ in values], estimand)
-        for _ in range(1_999)
-    )
-    return (
-        _project_estimate(estimates[round((len(estimates) - 1) * 0.025)]),
-        _project_estimate(estimates[round((len(estimates) - 1) * 0.975)]),
-        f"bootstrap.percentile.paired.{estimand}.v1",
-    )
+    # All draws have the same length, so sorting numerators is exact.
+    size = len(values)
+    median = estimand == "median_difference"
+    denominator = 2 if median else size
+    numerators = []
+    for _ in range(1_999):
+        sample = [values[generator.randrange(size)] for _ in values]
+        numerators.append(_twice_median(sample) if median else sum(sample))
+    numerators.sort()
+
+    def percentile(p: float) -> int | float:
+        rank = round((len(numerators) - 1) * p)
+        return _project_estimate(Fraction(numerators[rank], denominator))
+
+    return percentile(0.025), percentile(0.975), f"bootstrap.percentile.paired.{estimand}.v1"

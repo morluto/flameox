@@ -8,7 +8,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import anyio
-import psutil
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
@@ -24,6 +23,7 @@ from flameox.runtime_contracts import (
     RequestLimits,
     RuntimeFailure,
 )
+from tests.support.processes import process_is_alive, wait_for_pid_file
 
 
 @pytest.mark.integration
@@ -138,15 +138,11 @@ def test_cancelled_capture_settles_child_and_removes_scratch(tmp_path: Path) -> 
         )
         try:
             with anyio.fail_after(5):
-                while not pid_path.exists():
-                    await anyio.sleep(0.01)
+                pid = await wait_for_pid_file(pid_path)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            pid = int(pid_path.read_text())
-            assert (
-                not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
-            )
+            assert not process_is_alive(pid)
             assert not list(runtime.scratch.glob("capture-*"))
         finally:
             task.cancel()

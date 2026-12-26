@@ -123,58 +123,37 @@ async def test_diagnostics_timeout_reports_incomplete_streams(tmp_path: Path) ->
 
 
 @pytest.mark.anyio
-async def test_diagnostics_cancellation_does_not_fabricate_future_bytes(tmp_path: Path) -> None:
-    emitted = tmp_path / "emitted"
-    task = asyncio.create_task(
-        SubprocessBroker().run(
-            request(
-                tmp_path,
-                "-c",
-                "import pathlib,sys,time; sys.stdout.write('x'*4096); sys.stdout.flush(); "
-                "pathlib.Path('emitted').touch(); time.sleep(30)",
-                diagnostic_bytes=1_024,
-            )
-        )
-    )
-    with anyio.fail_after(5):
-        while not emitted.exists():
-            await anyio.sleep(0.01)
-    task.cancel()
-    with pytest.raises(ProcessCancelledError) as raised:
-        await task
-    error = raised.value
-    assert error.process.cleanup_complete
-    assert error.stdout == b"x" * 1_024
-    assert error.diagnostic_output is not None
-    assert error.diagnostic_output.stdout_retained_bytes == 1_024
-    assert not error.diagnostic_output.stdout_complete
-
-
-@pytest.mark.anyio
-async def test_diagnostics_task_cancellation_with_inherited_pipe_writer_is_incomplete(
-    tmp_path: Path,
+@pytest.mark.parametrize("inherited_writer", [False, True], ids=["truncated", "inherited-pipes"])
+async def test_cancelled_diagnostics_report_incomplete_streams(
+    tmp_path: Path, inherited_writer: bool
 ) -> None:
-    emitted = tmp_path / "emitted"
+    workload = (
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        if inherited_writer
+        else "sys.stdout.write('x'*4096); sys.stdout.flush(); "
+    )
+    code = (
+        f"import pathlib,subprocess,sys,time; {workload}"
+        "pathlib.Path('emitted').touch(); time.sleep(30)"
+    )
     task = asyncio.create_task(
         SubprocessBroker().run(
-            request(
-                tmp_path,
-                "-c",
-                "import pathlib,subprocess,sys,time; subprocess.Popen([sys.executable,'-c',"
-                "'import time; time.sleep(30)'], stdout=sys.stdout, stderr=sys.stderr); "
-                "pathlib.Path('emitted').touch(); time.sleep(30)",
-                diagnostic_bytes=128,
-            )
+            request(tmp_path, "-c", code, diagnostic_bytes=1_024, timeout_seconds=None)
         )
     )
-    with anyio.fail_after(5):
-        while not emitted.exists():
-            await anyio.sleep(0.01)
-    task.cancel()
+    try:
+        with anyio.fail_after(5):
+            while not (tmp_path / "emitted").exists():
+                await anyio.sleep(0.01)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
     with pytest.raises(ProcessCancelledError) as raised:
         await task
     error = raised.value
     assert error.process.cleanup_complete
+    assert error.stdout == (b"" if inherited_writer else b"x" * 1_024)
     assert error.diagnostic_output is not None
+    assert error.diagnostic_output.stdout_retained_bytes == len(error.stdout)
     assert not error.diagnostic_output.stdout_complete
     assert not error.diagnostic_output.stderr_complete

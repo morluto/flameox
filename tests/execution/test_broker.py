@@ -547,26 +547,28 @@ async def test_scope_cancellation_across_transport_acquisition(
 
 
 @pytest.mark.anyio
-async def test_environment_is_allowlisted_and_dangerous_overrides_fail(
-    tmp_path: Path,
+async def test_child_environment_filters_inherited_values_and_preserves_native_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("FX_TEST_MARKER", "must not reach child")
+    search_path = os.pathsep.join((f"{tmp_path}{os.sep}bin\udcff", "/usr/bin"))
     outcome = await SubprocessBroker().run(
         request(
             tmp_path,
             "-c",
-            "import os; print(os.getenv('SECRET_FOR_TEST'))",
+            "import json,os; print(json.dumps([os.getenv('FX_TEST_MARKER'), os.environ['PATH']]))",
+            environment_overrides={"PATH": search_path},
         )
     )
-    assert outcome.stdout == b"None\n"
+    assert json.loads(outcome.stdout) == [None, search_path]
 
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("overrides", [{"PYTHONPATH": "unsafe"}, {"PATH": "ok\x00bad"}])
+async def test_broker_rejects_invalid_overrides(tmp_path: Path, overrides: dict[str, str]) -> None:
     with pytest.raises(DomainError) as error:
         await SubprocessBroker().run(
-            request(
-                tmp_path,
-                "-c",
-                "pass",
-                environment_overrides={"PYTHONPATH": str(tmp_path / "unsafe")},
-            )
+            request(tmp_path, "-c", "pass", environment_overrides=overrides)
         )
     assert error.value.code is ErrorCode.INVALID_INPUT
 
@@ -1956,8 +1958,7 @@ async def test_output_limit_retains_exit_when_group_is_already_zombie(
 @pytest.mark.anyio
 @pytest.mark.skipif(os.name != "posix", reason="Requires an escaping POSIX descendant")
 @pytest.mark.parametrize("identity_denied", [False, True], ids=["observed", "identity-denied"])
-@settings(max_examples=3, deadline=None)
-@given(exit_code=st.integers(0, 125))
+@pytest.mark.parametrize("exit_code", [0, 125])
 async def test_cleanup_requires_identity_of_a_descendant_observed_by_an_in_flight_sample(
     identity_denied: bool, exit_code: int
 ) -> None:
@@ -1973,7 +1974,8 @@ async def test_cleanup_requires_identity_of_a_descendant_observed_by_an_in_fligh
         program = f"""
 import os, sys, time
 from pathlib import Path
-time.sleep(.1)
+while not Path("start-fork").exists():
+    time.sleep(.005)
 if os.fork() == 0:
     Path('sample-candidate.pid').write_text(str(os.getpid()))
     while not Path('leave-group').exists():
@@ -1995,11 +1997,12 @@ sys.exit({exit_code})
             group_id = pid
 
         def pending_rss(process: psutil.Process) -> Any:
-            if threading.get_ident() != owner_thread and child_pid_path.exists():
-                candidate = child_pid_path.read_text().strip()
-                if candidate and process.pid == int(candidate):
-                    (tmp_path / "leave-group").touch()
-                    assert resume_sample.wait(3)
+            # Fork after the launch snapshot. Hold the very first sample that sees the child.
+            if process.pid == group_id:
+                (tmp_path / "start-fork").touch()
+            elif process.ppid() == group_id:
+                (tmp_path / "leave-group").touch()
+                assert resume_sample.wait(3)
             return memory_info(process)
 
         def resume_on_group_cleanup(pid: int, signum: int) -> None:
@@ -2048,8 +2051,8 @@ sys.exit({exit_code})
             assert process_is_alive(int(child_pid_path.read_text())) is identity_denied
         finally:
             resume_sample.set()
-            if child_pid_path.exists():
+            if child_pid_path.exists() and (pid := child_pid_path.read_text().strip()):
                 with suppress(psutil.NoSuchProcess):
-                    child = psutil.Process(int(child_pid_path.read_text()))
+                    child = psutil.Process(int(pid))
                     if program in child.cmdline():
                         child.kill()

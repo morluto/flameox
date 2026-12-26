@@ -66,30 +66,23 @@ def test_memray_workers_require_the_admitted_capture_bytes(pages: int) -> None:
 @pytest.mark.process
 @pytest.mark.requires_memray
 @pytest.mark.parametrize("ceiling", ["bytes", "files"])
-@settings(max_examples=4, deadline=None)
-@given(headroom=st.integers(0, 3))
-def test_memray_preflights_input_and_worker_scratch_together(ceiling: str, headroom: int) -> None:
+def test_memray_preflights_input_and_worker_scratch_together(tmp_path: Path, ceiling: str) -> None:
     memray = pytest.importorskip("memray")
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        path = root / "profile.bin"
-        with memray.Tracker(path):
-            allocation = bytearray(8192)
-        assert len(allocation) == 8192
-        runtime = AnalysisRuntime(evidence_directory=root / "store")
-        sources = [PathSource(path=str(path), format="memray")]
-        try:
+    path = tmp_path / "profile.bin"
+    with memray.Tracker(path):
+        allocation = bytearray(8192)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    sources = [PathSource(path=str(path), format="memray")]
+    limit = f"flameox.runtime.MAX_SESSION_SCRATCH_{ceiling.upper()}"
+    required = path.stat().st_size if ceiling == "bytes" else 1
+    try:
+        for headroom in range(4):
             with pytest.MonkeyPatch.context() as patch:
-                if ceiling == "bytes":
-                    patch.setattr(
-                        "flameox.runtime.MAX_SESSION_SCRATCH_BYTES", path.stat().st_size + headroom
-                    )
-                else:
-                    patch.setattr("flameox.runtime.MAX_SESSION_SCRATCH_FILES", 1 + headroom)
+                patch.setattr(limit, required + headroom)
                 with pytest.raises(RuntimeFailure) as failure:
                     runtime.analyze("rank_retained_memory", sources, {})
                 assert failure.value.code == "LIMIT_EXCEEDED"
-            result = runtime.analyze("rank_retained_memory", sources, {})
-            assert result["blocks"][0]["values"]["retained_end_bytes"] >= 8192
-        finally:
-            runtime.close()
+        result = runtime.analyze("rank_retained_memory", sources, {})
+        assert result["blocks"][0]["values"]["retained_end_bytes"] >= len(allocation)
+    finally:
+        runtime.close()

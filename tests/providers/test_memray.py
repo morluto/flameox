@@ -40,29 +40,24 @@ from flameox.workers.memray_contract import (
 @pytest.mark.parametrize(
     ("table", "fault"),
     [
-        ("frames", "writer"),
-        ("frame_measurements", "writer"),
-        ("frames", "occupied"),
-        ("frame_measurements", "occupied"),
-        ("frames", "size"),
-    ],
+        (table, fault)
+        for table in ("frames", "frame_measurements")
+        for fault in (errno.ENOSPC, errno.EACCES, "occupied")
+    ]
+    + [("frames", "size")],
 )
-@settings(max_examples=4, deadline=None)
-@given(pages=st.integers(1, 8), failure_errno=st.sampled_from([errno.ENOSPC, errno.EACCES]))
-@example(pages=2, failure_errno=errno.ENOSPC)
 def test_memray_table_publication_failure_preserves_input_and_allows_retry(
-    table: str, fault: str, pages: int, failure_errno: int
+    tmp_path: Path, table: str, fault: int | str
 ) -> None:
     memray = pytest.importorskip("memray")
-    with TemporaryDirectory() as directory:
-        root = Path(directory).resolve()
-        artifact = root / "native.bin"
-        with memray.Tracker(artifact):
-            retained = bytearray(pages * 8_192)
-        original = artifact.read_bytes()
-        pending, previous = root / "pending", root / "previous"
-        pending.touch()
-        worker = f"""
+    root = tmp_path.resolve()
+    artifact = root / "native.bin"
+    with memray.Tracker(artifact):
+        retained = bytearray(16_384)
+    original = artifact.read_bytes()
+    pending, previous = root / "pending", root / "previous"
+    pending.touch()
+    worker = f"""
 import json
 import sys
 from pathlib import Path
@@ -81,7 +76,7 @@ def open_writer(where, schema, *args, **kwargs):
         if table == "frame_measurements":
             assert (job / "frames.parquet").is_file()
         Path({str(pending)!r}).unlink()
-        raise OSError({failure_errno}, "test Memray table creation failure")
+        raise OSError(fault, "test Memray table creation failure")
     return real_writer(where, schema, *args, **kwargs)
 
 if fault == "occupied":
@@ -102,35 +97,34 @@ elif fault == "size":
     Path({str(previous)!r}).write_text("published" if target.exists() else "absent")
 raise SystemExit(code)
 """
-        runtime = AnalysisRuntime(evidence_directory=root / "store")
-        sources = [PathSource(path=str(artifact), format="memray")]
-        run = runtime.broker.run_sync
 
-        def run_with_fault(request: ExecutionRequest) -> ExecutionOutcome:
-            assert request.argv[1:3] == ("-m", "flameox.workers.memray")
-            return run(
-                request.model_copy(
-                    update={"argv": (request.argv[0], "-c", worker, *request.argv[3:])}
-                )
-            )
+    runtime = AnalysisRuntime(evidence_directory=root / "store")
+    sources = [PathSource(path=str(artifact), format="memray")]
+    run = runtime.broker.run_sync
 
-        try:
-            with pytest.MonkeyPatch.context() as patch:
-                patch.setattr(runtime.broker, "run_sync", run_with_fault)
-                with pytest.raises(RuntimeFailure) as failure:
-                    runtime.analyze("rank_retained_memory", sources, {})
-                assert not pending.exists()
-                assert failure.value.code == ("LIMIT_EXCEEDED" if fault == "size" else "IO_FAILURE")
-                if fault == "occupied":
-                    assert previous.read_bytes() == b"earlier worker table"
-                if fault == "size":
-                    assert previous.read_text() == "absent"
-            assert artifact.read_bytes() == original
-            assert not list((runtime.scratch / "artifact-workers").iterdir())
-            result = runtime.analyze("rank_retained_memory", sources, {})
-            assert result["blocks"][0]["values"]["retained_end_bytes"] >= len(retained)
-        finally:
-            runtime.close()
+    def run_with_fault(request: ExecutionRequest) -> ExecutionOutcome:
+        assert request.argv[1:3] == ("-m", "flameox.workers.memray")
+        return run(
+            request.model_copy(update={"argv": (request.argv[0], "-c", worker, *request.argv[3:])})
+        )
+
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(runtime.broker, "run_sync", run_with_fault)
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze("rank_retained_memory", sources, {})
+            assert not pending.exists()
+            assert failure.value.code == ("LIMIT_EXCEEDED" if fault == "size" else "IO_FAILURE")
+            if fault == "occupied":
+                assert previous.read_bytes() == b"earlier worker table"
+            if fault == "size":
+                assert previous.read_text() == "absent"
+        assert artifact.read_bytes() == original
+        assert not list((runtime.scratch / "artifact-workers").iterdir())
+        result = runtime.analyze("rank_retained_memory", sources, {})
+        assert result["blocks"][0]["values"]["retained_end_bytes"] >= len(retained)
+    finally:
+        runtime.close()
 
 
 @pytest.mark.integration

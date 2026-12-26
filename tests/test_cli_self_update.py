@@ -235,7 +235,7 @@ def test_run_cli_update_installs_and_verifies_without_downgrading() -> None:
         executable=Path("/tmp/bin/flameox"),
         extras=("cpu",),
     )
-    host = FakeCliUpdateHost(installation, verified="1.2.3")
+    host = FakeCliUpdateHost(installation)
     result = run_cli_update("0.2.9", "1.2.3", host, output="structured")
     assert result.status == "updated"
     assert result.installed_version == "1.2.3"
@@ -291,6 +291,12 @@ def test_run_cli_update_preview_and_failure_modes() -> None:
     assert "the executable reported 0.2.9" in failed_verify.remediation
 
 
+def _offer_cli_update(monkeypatch: pytest.MonkeyPatch, host: FakeCliUpdateHost) -> None:
+    monkeypatch.setattr("flameox.cli.system_cli_update_host", lambda **_kwargs: host)
+    monkeypatch.setattr("flameox.cli.latest_release_version", lambda: "1.2.3")
+    monkeypatch.setattr("flameox.cli.__version__", "0.2.9")
+
+
 def test_update_cli_only_works_without_mcp_clients(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -300,14 +306,8 @@ def test_update_cli_only_works_without_mcp_clients(
         root=tmp_path / "tool",
         executable=tmp_path / "bin" / "flameox",
     )
-    host = FakeCliUpdateHost(installation, verified="1.2.3")
-    monkeypatch.setattr("flameox.cli.system_cli_update_host", lambda **_kwargs: host)
-    monkeypatch.setattr("flameox.cli.latest_release_version", lambda: "1.2.3")
-    monkeypatch.setattr("flameox.cli.__version__", "0.2.9")
-    # The command uses the module-level __version__; patch the referenced module.
-    import flameox.cli as cli
-
-    monkeypatch.setattr(cli, "__version__", "0.2.9")
+    host = FakeCliUpdateHost(installation)
+    _offer_cli_update(monkeypatch, host)
     result = CliRunner().invoke(app, ["update", "--json"])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout)
@@ -327,12 +327,8 @@ def test_update_check_reports_cli_and_mcp_without_installing(
         root=tmp_path / "pipx",
         executable=tmp_path / "bin" / "flameox",
     )
-    host = FakeCliUpdateHost(installation, verified="1.2.3")
-    monkeypatch.setattr("flameox.cli.system_cli_update_host", lambda **_kwargs: host)
-    monkeypatch.setattr("flameox.cli.latest_release_version", lambda: "1.2.3")
-    import flameox.cli as cli
-
-    monkeypatch.setattr(cli, "__version__", "0.2.9")
+    host = FakeCliUpdateHost(installation)
+    _offer_cli_update(monkeypatch, host)
     monkeypatch.setattr(
         "flameox.cli.prepare_updated_releases",
         lambda *_args: pytest.fail("preview prepared release"),
@@ -370,11 +366,7 @@ def test_cli_update_failure_leaves_mcp_pins_unchanged(
         executable=tmp_path / "bin" / "flameox",
     )
     host = FakeCliUpdateHost(installation, install_error="registry unavailable")
-    monkeypatch.setattr("flameox.cli.system_cli_update_host", lambda **_kwargs: host)
-    monkeypatch.setattr("flameox.cli.latest_release_version", lambda: "1.2.3")
-    import flameox.cli as cli
-
-    monkeypatch.setattr(cli, "__version__", "0.2.9")
+    _offer_cli_update(monkeypatch, host)
     monkeypatch.setattr(
         "flameox.cli.prepare_updated_releases",
         lambda *_args: pytest.fail("failed CLI update reached pin preparation"),

@@ -15,7 +15,6 @@ from typing import Annotated, cast
 from uuid import uuid4
 
 import anyio
-import psutil
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
@@ -41,6 +40,7 @@ from flameox.workers.protocol import (
     run_typed_worker,
 )
 from flameox.workers.pstats_contract import PSTATS_WORKER
+from tests.support.processes import process_is_alive, wait_for_pid_file
 
 
 def worker_definition() -> WorkerDefinition[int, int]:
@@ -690,8 +690,7 @@ def test_worker_session_settles_child_before_releasing_staging(
             with anyio.fail_after(10), anyio.CancelScope() as scope:
 
                 async def cancel_started_child() -> None:
-                    while not pid_path.exists():
-                        await anyio.sleep(0.01)
+                    await wait_for_pid_file(pid_path)
                     scope.cancel()
 
                 if cancelled:
@@ -705,13 +704,15 @@ def test_worker_session_settles_child_before_releasing_staging(
                 assert len(receipts) == 1
                 assert receipts[0].process.cleanup_complete
             pid = int(pid_path.read_text())
-            assert (
-                not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
-            )
+            assert not process_is_alive(pid)
             assert not list((tmp_path / "artifact-workers").iterdir())
         finally:
-            if pid_path.exists() and psutil.pid_exists(int(pid_path.read_text())):
-                os.kill(int(pid_path.read_text()), signal.SIGKILL)
+            if (
+                pid_path.exists()
+                and (value := pid_path.read_text().strip())
+                and process_is_alive(int(value))
+            ):
+                os.kill(int(value), signal.SIGKILL)
             runtime.close()
 
     anyio.run(exercise)
