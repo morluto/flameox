@@ -247,6 +247,11 @@ async def test_broker_rejects_an_executable_changed_after_binding(tmp_path: Path
     assert not (tmp_path / "executed").exists()
 
 
+def run_fifo_probe(tmp_path: Path, script: str, boundary: str) -> None:
+    # The child bounds the actual FIFO operation separately from interpreter startup.
+    subprocess.run([sys.executable, "-c", script, str(tmp_path), boundary], timeout=30, check=True)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="FIFOs require POSIX")
 @pytest.mark.parametrize(
     "boundary",
@@ -254,12 +259,12 @@ async def test_broker_rejects_an_executable_changed_after_binding(tmp_path: Path
 )
 def test_special_files_are_rejected_without_blocking(tmp_path: Path, boundary: str) -> None:
     script = """
-import os, shutil, sys
+import os, shutil, signal, sys
 from pathlib import Path
 from flameox.command_binding import ExecutableResolver
 from flameox.executable_models import ExecutableResolutionRequest, ExecutableTrustPolicy
 from flameox.filesystem import BoundedFileSystem
-from flameox.runtime_errors import DomainError, ErrorCode
+from flameox.runtime_errors import DomainError
 from flameox.runtime_contracts import RuntimeFailure
 from flameox.source_files import NativeSource, copy_verified_file, sha256_file
 root = Path(sys.argv[1])
@@ -277,6 +282,7 @@ if sys.argv[2] == 'executable':
         policy=ExecutableTrustPolicy.TRUSTED_HOST_TOOL))
     path.unlink()
 os.mkfifo(path)
+signal.alarm(5)
 try:
     if sys.argv[2] == 'filesystem':
         BoundedFileSystem((root,)).read_bytes(path, max_bytes=1024)
@@ -293,15 +299,9 @@ except (DomainError, RuntimeFailure) as error:
     assert error.code == expected
 else:
     raise AssertionError('special file was accepted')
+signal.alarm(0)
 """
-    result = subprocess.run(
-        [sys.executable, "-c", script, str(tmp_path), boundary],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
+    run_fifo_probe(tmp_path, script, boundary)
 
 
 @pytest.mark.anyio
@@ -422,7 +422,7 @@ def test_native_reader_rejects_fifo_replacement_after_admission(
     tmp_path: Path, format_name: str
 ) -> None:
     script = """
-import os, sys
+import os, signal, sys
 from pathlib import Path
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import PathSource, RuntimeFailure
@@ -433,6 +433,7 @@ runtime = AnalysisRuntime(evidence_directory=root / "store")
 if sys.argv[2] == "decoder":
     reader = root / "trace_processor"
     os.mkfifo(reader)
+    signal.alarm(5)
     os.environ["FLAMEOX_TRACE_PROCESSOR"] = str(reader)
     try:
         runtime.analyze("summarize_trace", [PathSource(path=str(path), format="chrome-trace")], {})
@@ -445,6 +446,7 @@ else:
     def changed(*args, **kwargs):
         path.unlink()
         os.mkfifo(path)
+        signal.alarm(5)
         return original(*args, **kwargs)
     runtime._read_rows = changed
     try:
@@ -453,13 +455,7 @@ else:
         assert error.code == "MISSING_OR_CHANGED_INPUT", error.code
     else:
         raise AssertionError("special input accepted")
+signal.alarm(0)
 runtime.close()
 """
-    result = subprocess.run(
-        [sys.executable, "-c", script, str(tmp_path), format_name],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
+    run_fifo_probe(tmp_path, script, format_name)
