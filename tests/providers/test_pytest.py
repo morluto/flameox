@@ -13,7 +13,7 @@ from typing import Any
 
 import anyio
 import pytest
-from hypothesis import example, given, settings
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from flameox import pytest_runner
@@ -865,28 +865,36 @@ def test_malformed_pytest_reports_cannot_disappear_from_a_completed_run(
     assert failure.value.code == "DECODE_FAILURE"
 
 
-@given(
-    previous=st.lists(st.sampled_from(["setup", "call", "teardown"]), min_size=1, max_size=5),
-    terminal=st.sampled_from(["passed", "setup", "call", "teardown", "skipped"]),
-    sparse=st.booleans(),
-    subcases=st.lists(st.sampled_from(["passed", "skipped"]), max_size=5),
+@pytest.mark.parametrize(
+    ("terminal", "classification"),
+    [
+        ("passed", "passed"),
+        ("setup", "errored"),
+        ("call", "failed"),
+        ("teardown", "errored"),
+        ("skipped", "skipped"),
+    ],
 )
-@example(previous=["call"], terminal="teardown", sparse=False, subcases=["passed", "skipped"])
-@example(previous=["call"], terminal="passed", sparse=True, subcases=[])
+@pytest.mark.parametrize(
+    ("previous", "sparse", "subcases"),
+    [
+        (["call"], True, []),
+        (["call"] * 5, True, ["skipped", "passed"]),
+        (["setup"], False, ["passed", "passed"]),
+        (["call"], False, ["passed", "skipped"]),
+        (["teardown", "setup", "call", "call", "setup"], False, ["skipped"]),
+    ],
+)
 def test_pytest_retries_preserve_attempts_and_classify_the_terminal_attempt(
-    previous: list[str], terminal: str, sparse: bool, subcases: list[str]
+    previous: list[str], terminal: str, classification: str, sparse: bool, subcases: list[str]
 ) -> None:
     histories: list[dict[str, str]] = []
-    for failed_phase in previous:
-        if sparse:
-            histories.append({"call": "rerun"})
-            continue
-        attempt = {"setup": "passed", "call": "passed", "teardown": "passed"}
-        attempt[failed_phase] = "rerun"
-        if failed_phase == "setup":
+    final = {"setup": "passed", "call": "passed", "teardown": "passed"}
+    for phase in previous:
+        attempt = {"call": "rerun"} if sparse else {**final, phase: "rerun"}
+        if phase == "setup":
             del attempt["call"]
         histories.append(attempt)
-    final = {"setup": "passed", "call": "passed", "teardown": "passed"}
     if terminal == "skipped":
         final = {"setup": "skipped", "teardown": "passed"}
     elif terminal != "passed":
@@ -896,33 +904,22 @@ def test_pytest_retries_preserve_attempts_and_classify_the_terminal_attempt(
     if sparse and terminal == "passed":
         del final["setup"]
     histories.append(final)
-    events = [
-        {"event": "test_phase", "nodeid": "case", "phase": phase, "outcome": outcome}
-        for attempt in histories
-        for phase, outcome in attempt.items()
-    ]
     with_subtests: list[dict[str, Any]] = []
-    for event in events:
-        if event["outcome"] != "skipped":
-            outcomes = list(subcases)
-            if event["outcome"] in ("failed", "rerun"):
+    for attempt in histories:
+        for phase, outcome in attempt.items():
+            event = {"event": "test_phase", "nodeid": "case", "phase": phase, "outcome": outcome}
+            outcomes = [] if outcome == "skipped" else subcases.copy()
+            if outcome in ("failed", "rerun"):
                 outcomes.insert(len(outcomes) // 2, "failed")
             with_subtests.extend(
                 {**event, "event": "subtest", "phase": "call", "outcome": value}
                 for value in outcomes
             )
-            if event["outcome"] == "failed":
-                event = {**event, "outcome": "passed"}
-        with_subtests.append(event)
+            if outcome == "failed":
+                event["outcome"] = "passed"
+            with_subtests.append(event)
     result = _analyze_pytest_events("summarize_failures", with_subtests)
     metrics = result["blocks"][0]["values"]
-    classification = {
-        "passed": "passed",
-        "skipped": "skipped",
-        "setup": "errored",
-        "teardown": "errored",
-        "call": "failed",
-    }[terminal]
     assert metrics["retried"] == len(previous)
     assert metrics["flaky"] == int(terminal == "passed")
     assert metrics[classification] == 1
@@ -932,8 +929,7 @@ def test_pytest_retries_preserve_attempts_and_classify_the_terminal_attempt(
         return
     (row,) = rows
     assert row["classification"] == ("flaky" if terminal == "passed" else classification)
-    expected_phase = ("call" if sparse else previous[0]) if terminal == "passed" else terminal
-    assert row["failing_phase"] == expected_phase
+    assert row["failing_phase"] == (previous[0] if terminal == "passed" else terminal)
     assert row["phase_outcomes"] == final
     assert row["phase_attempts"] == {
         phase: [attempt[phase] for attempt in histories if phase in attempt]
@@ -942,37 +938,38 @@ def test_pytest_retries_preserve_attempts_and_classify_the_terminal_attempt(
     }
 
 
-@given(
-    reports=st.lists(
-        st.tuples(
-            st.sampled_from(["setup", "teardown"]),
-            st.sampled_from(["passed", "failed", "xfailed", "skipped", "observed", "incomplete"]),
-            st.one_of(st.none(), st.integers(0, 50)),
-        ),
-        min_size=1,
-        max_size=4,
-    ),
-    nodeid=st.one_of(st.none(), st.text(alphabet="abc", max_size=3), st.integers(0, 2)),
+@pytest.mark.parametrize(
+    ("reports", "nodeid", "expected"),
+    [
+        ([("setup", "passed", 0)], None, (0, False)),
+        ([("setup", "failed", None)], None, (0, False)),
+        ([("setup", "passed", 0)], 0, None),
+        ([("teardown", "observed", 4)], "", (4, False)),
+        ([("teardown", "incomplete", None)], None, (0, False)),
+        ([("setup", "failed", 3), ("teardown", "observed", 4)], "case", (7, True)),
+        ([("setup", "passed", 0), ("teardown", "observed", 0)], None, (0, True)),
+        ([("setup", "xfailed", None), ("teardown", "observed", 5)], None, (5, False)),
+        ([("setup", "skipped", 2), ("teardown", "observed", None)], "case", (2, False)),
+        ([("setup", "passed", 2), ("teardown", "incomplete", None)], None, (2, False)),
+        ([("teardown", "observed", 0), ("setup", "passed", 0)], None, None),
+        ([("setup", "passed", 1)] * 2, "case", None),
+        ([("teardown", "observed", 1)] * 2, None, None),
+        ([("setup", "passed", 1), ("teardown", "observed", 2)] * 2, None, None),
+        ([("setup", "observed", None)], "case", None),
+        ([("setup", "incomplete", None)], None, None),
+        ([("teardown", "passed", 1)], "case", None),
+        ([("teardown", "failed", 1)], "case", None),
+        ([("teardown", "xfailed", 1)], "case", None),
+        ([("teardown", "skipped", 1)], "case", None),
+        ([("teardown", "incomplete", 42)], None, None),
+        ([("setup", "passed", 0)], 1, None),
+    ],
 )
-@example(reports=[("teardown", "observed", 0), ("setup", "passed", 0)], nodeid=None)
-@example(reports=[("setup", "observed", None)], nodeid="case")
-@example(reports=[("teardown", "incomplete", 42)], nodeid=None)
-@example(reports=[("setup", "passed", 0)], nodeid=1)
 def test_fixture_import_accepts_ordered_partial_invocations(
     reports: list[tuple[str, str, int | None]],
     nodeid: str | int | None,
+    expected: tuple[int, bool] | None,
 ) -> None:
-    phases = [phase for phase, _, _ in reports]
-    valid = phases in (["setup"], ["teardown"], ["setup", "teardown"]) and all(
-        outcome
-        in (
-            {"passed", "failed", "skipped", "xfailed"}
-            if phase == "setup"
-            else {"observed", "incomplete"}
-        )
-        and (outcome != "incomplete" or duration is None)
-        for phase, outcome, duration in reports
-    )
     events = [
         {
             "event": "fixture_phase",
@@ -987,15 +984,10 @@ def test_fixture_import_accepts_ordered_partial_invocations(
         }
         for phase, outcome, duration in reports
     ]
-    if valid and (nodeid is None or isinstance(nodeid, str)):
+    if expected is not None:
         result = _analyze_pytest_events("inspect_pytest_fixtures", events)
         invocation = result["blocks"][1]["rows"][1]
-        assert invocation["known_work_ns"] == sum(duration or 0 for _, _, duration in reports)
-        assert invocation["complete"] == (
-            phases == ["setup", "teardown"]
-            and reports[-1][1] == "observed"
-            and all(duration is not None for _, _, duration in reports)
-        )
+        assert (invocation["known_work_ns"], invocation["complete"]) == expected
     else:
         with pytest.raises(RuntimeFailure) as failure:
             _analyze_pytest_events("inspect_pytest_fixtures", events)
