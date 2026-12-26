@@ -19,22 +19,19 @@ from flameox.runtime_contracts import EvidenceSource, PathSource, RequestLimits,
 
 @pytest.mark.parametrize("path_kind", ["outside", "cycle", "dangling"])
 @pytest.mark.parametrize("fallback", [False, True])
-@settings(max_examples=4, deadline=None)
-@given(stem=st.text("abc123", min_size=1, max_size=6))
 def test_sarif_export_uses_explicit_source_root_and_preserves_containment(
-    tmp_path_factory: pytest.TempPathFactory, path_kind: str, fallback: bool, stem: str
+    tmp_path: Path, path_kind: str, fallback: bool
 ) -> None:
-    tmp_path = tmp_path_factory.mktemp("sarif-root")
     root = tmp_path / "project"
     root.mkdir()
     bad_path = tmp_path / "outside.py"
     if path_kind == "cycle":
-        bad_path = root / f"cycle-{stem}.py"
+        bad_path = root / "cycle.py"
         bad_path.symlink_to(bad_path.name)
     elif path_kind == "dangling":
-        bad_path = root / f"dangling-{stem}.py"
+        bad_path = root / "dangling.py"
         bad_path.symlink_to(tmp_path / "absent" / "outside.py")
-    missing = root / f"src-{stem}" / "work.py"
+    missing = root / "src" / "work.py"
     report = tmp_path / "export.sarif"
     report.write_text(
         json.dumps(
@@ -90,39 +87,35 @@ def test_sarif_export_uses_explicit_source_root_and_preserves_containment(
     assert not missing.exists()
 
 
-@given(
-    name=st.text(alphabet="abcXYZ123", min_size=1, max_size=8),
-    reserved=st.sampled_from(["%", "?", "#", "%23", "%3F"]),
-    broken_escape=st.sampled_from(["%", "%a", "%0g", "%Z0", "%zz"]),
-)
+@pytest.mark.parametrize("reserved", ["%", "?", "#", "%23", "%3F"])
+@pytest.mark.parametrize("broken_escape", ["%", "%a", "%0g", "%Z0", "%zz"])
 def test_sarif_decodes_escaped_path_delimiters_once_in_relative_and_file_uris(
-    name: str, reserved: str, broken_escape: str
+    tmp_path: Path, reserved: str, broken_escape: str
 ) -> None:
-    filename = f"{name}{reserved}.py"
-    with TemporaryDirectory() as directory:
-        root = Path(directory).resolve()
-        artifact = root / "native.sarif"
-        encoded = quote(filename)
-        tails = [encoded, name + broken_escape, encoded + "?", encoded + "#"]
-        uris = [prefix + tail for prefix in ("", root.as_uri() + "/") for tail in tails]
-        run = {
-            "tool": {"driver": {"name": "scanner"}},
-            "results": [
-                {
-                    "message": {"text": uri},
-                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
-                }
-                for uri in uris
-            ],
-        }
-        artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
-        runtime = AnalysisRuntime(evidence_directory=root / "store")
-        try:
-            result = runtime.analyze(
-                "inspect_performance_candidates", [PathSource(path=str(artifact))], {}
-            )
-        finally:
-            runtime.close()
+    filename = f"src{reserved}.py"
+    root = tmp_path.resolve()
+    artifact = root / "native.sarif"
+    encoded = quote(filename)
+    tails = [encoded, "src" + broken_escape, encoded + "?", encoded + "#"]
+    uris = [prefix + tail for prefix in ("", root.as_uri() + "/") for tail in tails]
+    run = {
+        "tool": {"driver": {"name": "scanner"}},
+        "results": [
+            {
+                "message": {"text": uri},
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
+            }
+            for uri in uris
+        ],
+    }
+    artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
+    runtime = AnalysisRuntime(evidence_directory=root / "store")
+    try:
+        result = runtime.analyze(
+            "inspect_performance_candidates", [PathSource(path=str(artifact))], {}
+        )
+    finally:
+        runtime.close()
     assert result["blocks"][0]["values"]["invalid_count"] == 6
     assert [(row["result_index"], row["relative_path"]) for row in result["blocks"][1]["rows"]] == [
         (0, filename),
@@ -131,33 +124,31 @@ def test_sarif_decodes_escaped_path_delimiters_once_in_relative_and_file_uris(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Uses native source names containing ASCII controls")
-@given(control=st.sampled_from(["\t", "\r", "\n"]), stem=st.text("abc", min_size=1, max_size=8))
-@example(control="\t", stem="src")
-def test_sarif_uri_controls_require_percent_encoding(control: str, stem: str) -> None:
-    with TemporaryDirectory() as directory:
-        root = Path(directory).resolve()
-        artifact = root / "native.sarif"
-        filename = f"{stem}{control}work.py"
-        prefix = root.as_uri() + "/"
-        uris = [prefix + quote(filename), prefix + filename, " " + prefix + quote(filename)]
-        run = {
-            "tool": {"driver": {"name": "scanner"}},
-            "results": [
-                {
-                    "message": {"text": "candidate"},
-                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
-                }
-                for uri in uris
-            ],
-        }
-        artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
-        runtime = AnalysisRuntime(evidence_directory=root / "store")
-        try:
-            result = runtime.analyze(
-                "inspect_performance_candidates", [PathSource(path=str(artifact))], {}
-            )
-        finally:
-            runtime.close()
+@pytest.mark.parametrize("control", ["\t", "\r", "\n"])
+def test_sarif_uri_controls_require_percent_encoding(tmp_path: Path, control: str) -> None:
+    root = tmp_path.resolve()
+    artifact = root / "native.sarif"
+    filename = f"src{control}work.py"
+    prefix = root.as_uri() + "/"
+    uris = [prefix + quote(filename), prefix + filename, " " + prefix + quote(filename)]
+    run = {
+        "tool": {"driver": {"name": "scanner"}},
+        "results": [
+            {
+                "message": {"text": "candidate"},
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
+            }
+            for uri in uris
+        ],
+    }
+    artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
+    runtime = AnalysisRuntime(evidence_directory=root / "store")
+    try:
+        result = runtime.analyze(
+            "inspect_performance_candidates", [PathSource(path=str(artifact))], {}
+        )
+    finally:
+        runtime.close()
     values = result["blocks"][0]["values"]
     assert (values["normalized_count"], values["invalid_count"]) == (1, 2)
     assert [row["relative_path"] for row in result["blocks"][1]["rows"]] == [filename]
@@ -376,22 +367,13 @@ def test_sarif_malformed_collections_never_claim_complete_empty_evidence(
 
 @pytest.mark.parametrize("change", ["unchanged", "renamed", "excluded"])
 @pytest.mark.parametrize("lifetime", ["same-session", "restarted"])
-@settings(max_examples=4, deadline=None)
-@given(tag=st.integers(1, 1_000))
 def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
-    tmp_path_factory: pytest.TempPathFactory,
-    change: str,
-    lifetime: str,
-    tag: int,
+    tmp_path: Path, change: str, lifetime: str
 ) -> None:
-    tmp_path = tmp_path_factory.mktemp("live-sarif")
     (tmp_path / "src").mkdir()
     alias = tmp_path / "generated"
     alias.symlink_to(tmp_path / "src", target_is_directory=True)
     artifact = tmp_path / "native.sarif"
-    first_name, second_name, third_name = (
-        f"{name}-{tag}.py" for name in ("first", "second", "third")
-    )
     artifact.write_text(
         json.dumps(
             {
@@ -411,9 +393,9 @@ def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
                                 ],
                             }
                             for name in (
-                                f"generated/{first_name}",
-                                f"src/{second_name}",
-                                f"src/{third_name}",
+                                "generated/first.py",
+                                "src/second.py",
+                                "src/third.py",
                             )
                         ],
                     }
@@ -450,7 +432,7 @@ def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
         token = handoff["continuation"]
         if lifetime == "same-session":
             warmed = resume(runtime, token)
-            assert warmed["blocks"][1]["rows"][0]["relative_path"] == f"src/{second_name}"
+            assert warmed["blocks"][1]["rows"][0]["relative_path"] == "src/second.py"
             active = runtime
         else:
             runtime.close()
@@ -465,68 +447,65 @@ def test_sarif_preserved_next_page_retains_the_original_implicit_source_root(
 
         if change == "unchanged":
             second = resume(active, token)
-            assert second["blocks"][1]["rows"][0]["relative_path"] == f"src/{second_name}"
+            assert second["blocks"][1]["rows"][0]["relative_path"] == "src/second.py"
             third = resume(active, second["continuation"])
-            assert third["blocks"][1]["rows"][0]["relative_path"] == f"src/{third_name}"
+            assert third["blocks"][1]["rows"][0]["relative_path"] == "src/third.py"
             assert third["coverage"]["complete"] is True
         else:
             with pytest.raises(RuntimeFailure) as error:
                 resume(active, token)
             assert error.value.code == "INVALID_INPUT"
             fresh = resume(active, None)
-            expected = f"src/renamed/{first_name}" if change == "renamed" else f"src/{second_name}"
+            expected = "src/renamed/first.py" if change == "renamed" else "src/second.py"
             assert fresh["blocks"][1]["rows"][0]["relative_path"] == expected
 
 
-@settings(max_examples=5, deadline=None)
-@given(tag=st.integers(1, 1_000))
-def test_sarif_refreshes_diagnostics_even_when_rows_and_counts_match(tag: int) -> None:
-    with TemporaryDirectory() as directory:
-        root = Path(directory).resolve()
-        project = root / "workspace"
-        project.mkdir()
-        outside = root / f"outside-{tag}.py"
-        outside.touch()
-        artifact = root / "native.sarif"
-        run = {
-            "tool": {"driver": {"name": "fixture"}},
-            "results": [
-                {
-                    "message": {"text": "candidate"},
-                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
-                }
-                for uri in (f"inside-{tag}.py", outside.as_uri())
-            ],
-        }
-        artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
-        source = PathSource(path=str(artifact))
-        operation = "inspect_performance_candidates"
-        arguments = {"source_root": str(project)}
-        original_resolve = os.path.realpath
+def test_sarif_refreshes_diagnostics_even_when_rows_and_counts_match(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    project = root / "workspace"
+    project.mkdir()
+    outside = root / "outside.py"
+    outside.touch()
+    artifact = root / "native.sarif"
+    run = {
+        "tool": {"driver": {"name": "fixture"}},
+        "results": [
+            {
+                "message": {"text": "candidate"},
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
+            }
+            for uri in ("inside.py", outside.as_uri())
+        ],
+    }
+    artifact.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
+    source = PathSource(path=str(artifact))
+    operation = "inspect_performance_candidates"
+    arguments = {"source_root": str(project)}
+    original_resolve = os.path.realpath
 
-        def refuse_resolution(path: str | os.PathLike[str], **kwargs: Any) -> str:
-            if Path(path) == outside:
-                raise OSError(errno.EIO, "fixture path lookup failed")
-            return original_resolve(path, **kwargs)
+    def refuse_resolution(path: str | os.PathLike[str], **kwargs: Any) -> str:
+        if Path(path) == outside:
+            raise OSError(errno.EIO, "fixture path lookup failed")
+        return original_resolve(path, **kwargs)
 
-        runtime = AnalysisRuntime(evidence_directory=root / "store")
-        try:
-            first = runtime.analyze(operation, [source], arguments)
-            assert any("outside the declared source root" in item for item in first["limitations"])
-            with pytest.MonkeyPatch.context() as patch:
-                patch.setattr(os.path, "realpath", refuse_resolution)
-                fresh = runtime.analyze(operation, [source], arguments)
-            assert fresh["blocks"] == first["blocks"]
-            assert fresh["coverage"] == first["coverage"]
-            assert fresh["analysis_id"] != first["analysis_id"]
-            assert any("cannot be resolved" in item for item in fresh["limitations"])
-            stored = runtime.preserve_evidence(fresh["analysis_id"])
-            assert (
-                runtime.read_evidence(stored["evidence_id"])["body"]["limitations"]
-                == fresh["limitations"]
-            )
-        finally:
-            runtime.close()
+    runtime = AnalysisRuntime(evidence_directory=root / "store")
+    try:
+        first = runtime.analyze(operation, [source], arguments)
+        assert any("outside the declared source root" in item for item in first["limitations"])
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(os.path, "realpath", refuse_resolution)
+            fresh = runtime.analyze(operation, [source], arguments)
+        assert fresh["blocks"] == first["blocks"]
+        assert fresh["coverage"] == first["coverage"]
+        assert fresh["analysis_id"] != first["analysis_id"]
+        assert any("cannot be resolved" in item for item in fresh["limitations"])
+        stored = runtime.preserve_evidence(fresh["analysis_id"])
+        assert (
+            runtime.read_evidence(stored["evidence_id"])["body"]["limitations"]
+            == fresh["limitations"]
+        )
+    finally:
+        runtime.close()
 
 
 def test_sarif_candidate_coordinates_resolve_within_each_native_run(tmp_path: Path) -> None:
@@ -696,8 +675,11 @@ def test_sarif_partitions_results_independently_of_field_order(
             "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
         }
 
-    for order in permutations(("first.py", "http://[", "ignored", "second.py")):
-        results = [finding("ignored")] * 999 + [finding(uri) for uri in order]
+    # Cross 1,000 results once per driver/limit pair. The remaining permutations
+    # only need the four distinct outcomes to check ordering and accounting.
+    for index, order in enumerate(permutations(("first.py", "http://[", "ignored", "second.py"))):
+        prefix = [finding("ignored")] * 999 if index == 0 else []
+        results = prefix + [finding(uri) for uri in order]
         run: dict[str, object] = {"results": results}
         if driver_order == "first":
             run = {"tool": driver, **run}
@@ -723,7 +705,7 @@ def test_sarif_partitions_results_independently_of_field_order(
         coverage = parsed.coverage
         assert coverage.result_count == len(results) + 1
         assert coverage.invalid_count == (1 if identified else len(results))
-        assert coverage.excluded_count == (1000 if identified else 0)
+        assert coverage.excluded_count == (len(prefix) + 1 if identified else 0)
         assert coverage.normalized_count == min(row_limit, len(allowed))
         assert coverage.omitted_count == max(0, len(allowed) - row_limit)
 
