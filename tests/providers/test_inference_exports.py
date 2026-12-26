@@ -20,6 +20,7 @@ from flameox.runtime_contracts import (
     RequestLimits,
     RuntimeFailure,
 )
+from tests.support.revisions import assert_rejects_revision
 
 
 def _vllm_payload(*, throughput: float = 5.0, input_tokens: int = 20) -> dict[str, object]:
@@ -1175,9 +1176,7 @@ def test_sglang_unicode_escaping_preserves_aggregate_evidence(
 
 
 @pytest.mark.parametrize("format_name", ["vllm-benchmark", "sglang-benchmark", "mooncake-trace"])
-@settings(max_examples=7, deadline=None)
-@given(digit=st.integers(1, 8))
-def test_inference_export_readers_use_admitted_bytes(format_name: str, digit: int) -> None:
+def test_inference_export_readers_use_admitted_bytes(tmp_path: Path, format_name: str) -> None:
     def encode(value: int) -> bytes:
         if format_name == "vllm-benchmark":
             document = _vllm_payload(throughput=float(value))
@@ -1193,35 +1192,21 @@ def test_inference_export_readers_use_admitted_bytes(format_name: str, digit: in
             document = {"timestamp": 0, "input_length": value, "output_length": 2}
         return (json.dumps(document) + "\n").encode()
 
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        artifact = root / "native.json"
-        original, revised = encode(digit), encode(digit + 1)
-        assert len(original) == len(revised) and original != revised
-        artifact.write_bytes(original)
-        sources = [PathSource(path=str(artifact), format=format_name)]
-        runtime = AnalysisRuntime(evidence_directory=root / "store")
-        analyze = runtime.inference_exports.analyze
-
-        def substitute(*args: Any, **kwargs: Any) -> Any:
-            artifact.write_bytes(revised)
-            try:
-                return analyze(*args, **kwargs)
-            finally:
-                artifact.write_bytes(original)
-
-        try:
-            with pytest.MonkeyPatch.context() as patch:
-                patch.setattr(runtime.inference_exports, "analyze", substitute)
-                with pytest.raises(RuntimeFailure) as failure:
-                    runtime.analyze("summarize_inference", sources, {})
-                assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
-            projected = []
-            for payload in (original, revised):
-                artifact.write_bytes(payload)
-                result = runtime.analyze("summarize_inference", sources, {})
-                projected.append(result["blocks"][1]["rows"])
-                assert artifact.read_bytes() == payload
-            assert projected[0] != projected[1]
-        finally:
-            runtime.close()
+    artifact = tmp_path / "native.json"
+    original, revised = encode(2), encode(3)
+    artifact.write_bytes(original)
+    sources = [PathSource(path=str(artifact), format=format_name)]
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        assert_rejects_revision(
+            runtime, runtime.inference_exports, "summarize_inference", sources[0], artifact, revised
+        )
+        projected = []
+        for payload in (original, revised):
+            artifact.write_bytes(payload)
+            result = runtime.analyze("summarize_inference", sources, {})
+            projected.append(result["blocks"][1]["rows"])
+            assert artifact.read_bytes() == payload
+        assert projected[0] != projected[1]
+    finally:
+        runtime.close()
