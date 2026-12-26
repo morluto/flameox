@@ -550,13 +550,13 @@ async def test_scope_cancellation_across_transport_acquisition(
 async def test_child_environment_filters_inherited_values_and_preserves_native_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("SECRET_FOR_TEST", "must not reach child")
+    monkeypatch.setenv("FX_TEST_MARKER", "must not reach child")
     search_path = os.pathsep.join((f"{tmp_path}{os.sep}bin\udcff", "/usr/bin"))
     outcome = await SubprocessBroker().run(
         request(
             tmp_path,
             "-c",
-            "import json,os; print(json.dumps([os.getenv('SECRET_FOR_TEST'), os.environ['PATH']]))",
+            "import json,os; print(json.dumps([os.getenv('FX_TEST_MARKER'), os.environ['PATH']]))",
             environment_overrides={"PATH": search_path},
         )
     )
