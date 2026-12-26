@@ -23,6 +23,7 @@ from flameox.execution import ExecutionRequest
 from flameox.providers.environment import SetupFailure
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import CaptureTarget, PathSource, RuntimeFailure
+from tests.support.processes import wait_for_pid_file
 
 
 @pytest.mark.anyio
@@ -298,7 +299,7 @@ async def test_request_cancellation_joins_worker_before_releasing_state(
         executable_binding=ExecutableResolver().require_host_tool(sys.executable),
         cwd=tmp_path,
         allowed_working_roots=(tmp_path,),
-        timeout_seconds=5,
+        timeout_seconds=None,
         max_output_bytes=1024,
     )
 
@@ -330,8 +331,7 @@ async def test_request_cancellation_joins_worker_before_releasing_state(
     active = asyncio.create_task(request())
     try:
         with anyio.fail_after(10):
-            while not pid_path.exists():
-                await anyio.sleep(0.01)
+            pid = await wait_for_pid_file(pid_path)
             following = asyncio.create_task(runtime.run_in_request(settled.is_set))
             if cancellation == "task":
                 active.cancel()
@@ -342,7 +342,7 @@ async def test_request_cancellation_joins_worker_before_releasing_state(
                 await active
             assert settled.is_set()
             assert await following is True
-            assert not psutil.pid_exists(int(pid_path.read_text()))
+            assert not psutil.pid_exists(pid)
             assert not list(runtime.scratch.glob("capture-*"))
     finally:
         active.cancel()
