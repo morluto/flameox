@@ -511,124 +511,61 @@ def test_capture_preserves_the_settled_native_output_state(
 
 
 @pytest.mark.process
-@settings(max_examples=3, deadline=None)
-@given(
-    label=st.text(alphabet="abc012", min_size=1, max_size=12),
-    failure=st.sampled_from([errno.EIO, errno.EACCES]),
-)
+@pytest.mark.parametrize("failure", [errno.EIO, errno.EACCES, None], ids=["io", "denied", "copy"])
 def test_capture_preservation_read_failure_keeps_the_capture_for_retry(
-    label: str, failure: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: int | None
 ) -> None:
-    from flameox import repository, source_files
-
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        runtime = AnalysisRuntime(evidence_directory=root / "store")
-        workload_runs = root / "runs"
-        hash_file = source_files.sha256_file
-        failed: list[Path] = []
-
-        def unreadable_once(path: Path, *args: Any, **kwargs: Any) -> tuple[str, int]:
-            if not failed:
-                failed.append(path)
-                raise OSError(failure, "native input became unreadable while saving")
-            return hash_file(path, *args, **kwargs)
-
-        async def capture() -> dict[str, Any]:
-            return await runtime.capture_and_analyze(
-                CaptureTarget(
-                    argv=[
-                        sys.executable,
-                        "-c",
-                        "import sys; from pathlib import Path; from flameox.sdk import observe; "
-                        "Path(sys.argv[2]).open('a').write('run\\n'); observe(sys.argv[1])",
-                        label,
-                        str(workload_runs),
-                    ],
-                    cwd=str(root),
-                    provider_id="observations",
-                    console_output="full",
-                ),
-                "summarize_failures",
-                preserve=True,
-            )
-
-        try:
-            with pytest.MonkeyPatch.context() as patch:
-                patch.setattr(repository, "sha256_file", unreadable_once)
-                with pytest.raises(RuntimeFailure) as rejected:
-                    anyio.run(capture)
-            assert failed
-            assert rejected.value.code == "IO_FAILURE"
-            analysis_id = rejected.value.details["analysis_id"]
-            assert any("Retry publication" in step for step in rejected.value.remediation)
-            assert workload_runs.read_text().splitlines() == ["run"]
-
-            preserved = runtime.preserve_evidence(analysis_id)
-            manifest = runtime.read_evidence(preserved["evidence_id"])
-            assert manifest["body"]["capture_request"]["executions"][0]["status"] == "succeeded"
-            assert workload_runs.read_text().splitlines() == ["run"]
-        finally:
-            runtime.close()
-
-
-@pytest.mark.process
-@settings(max_examples=3, deadline=None)
-@given(label=st.text(alphabet="abc012", min_size=1, max_size=12))
-def test_capture_preservation_copy_read_failure_keeps_the_capture_for_retry(label: str) -> None:
     from flameox import repository
-    from flameox.source_files import NativeSourceIOError, copy_verified_file
+    from flameox.source_files import NativeSourceIOError
 
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        runtime = AnalysisRuntime(evidence_directory=root / "store")
-        workload_runs = root / "runs"
-        copy_file = copy_verified_file
-        failed: list[Path] = []
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    workload_runs = tmp_path / "runs"
+    operation = "copy_verified_file" if failure is None else "sha256_file"
+    original = getattr(repository, operation)
 
-        def unreadable_once(source: Any, target: Path) -> None:
-            if not failed:
-                failed.append(target)
-                raise NativeSourceIOError("native input became unreadable while copying")
-            copy_file(source, target)
+    def unreadable_once(*_args: object, **_kwargs: object) -> None:
+        monkeypatch.setattr(repository, operation, original)
+        if failure is None:
+            raise NativeSourceIOError("native input became unreadable while copying")
+        raise OSError(failure, "native input became unreadable while saving")
 
-        async def capture() -> dict[str, Any]:
-            return await runtime.capture_and_analyze(
-                CaptureTarget(
-                    argv=[
-                        sys.executable,
-                        "-c",
-                        "import sys; from pathlib import Path; from flameox.sdk import observe; "
-                        "Path(sys.argv[2]).open('a').write('run\\n'); observe(sys.argv[1])",
-                        label,
-                        str(workload_runs),
-                    ],
-                    cwd=str(root),
-                    provider_id="observations",
-                    console_output="full",
-                ),
-                "summarize_failures",
-                preserve=True,
-            )
+    async def capture() -> dict[str, Any]:
+        return await runtime.capture_and_analyze(
+            CaptureTarget(
+                argv=[
+                    sys.executable,
+                    "-c",
+                    "import sys; from pathlib import Path; from flameox.sdk import observe; "
+                    "Path(sys.argv[2]).open('a').write('run\\n'); observe(sys.argv[1])",
+                    "work",
+                    str(workload_runs),
+                ],
+                cwd=str(tmp_path),
+                provider_id="observations",
+                console_output="full",
+            ),
+            "summarize_failures",
+            preserve=True,
+        )
 
-        try:
-            with pytest.MonkeyPatch.context() as patch:
-                patch.setattr(repository, "copy_verified_file", unreadable_once)
-                with pytest.raises(RuntimeFailure) as rejected:
-                    anyio.run(capture)
-            assert failed
+    try:
+        monkeypatch.setattr(repository, operation, unreadable_once)
+        with pytest.raises(RuntimeFailure) as rejected:
+            anyio.run(capture)
+        assert getattr(repository, operation) is original
+        if failure is None:
             assert isinstance(rejected.value, NativeSourceIOError)
-            assert rejected.value.code == "IO_FAILURE"
-            analysis_id = rejected.value.details["analysis_id"]
-            assert any("Retry publication" in step for step in rejected.value.remediation)
-            assert workload_runs.read_text().splitlines() == ["run"]
+        assert rejected.value.code == "IO_FAILURE"
+        analysis_id = rejected.value.details["analysis_id"]
+        assert any("Retry publication" in step for step in rejected.value.remediation)
+        assert workload_runs.read_text().splitlines() == ["run"]
 
-            preserved = runtime.preserve_evidence(analysis_id)
-            manifest = runtime.read_evidence(preserved["evidence_id"])
-            assert manifest["body"]["capture_request"]["executions"][0]["status"] == "succeeded"
-            assert workload_runs.read_text().splitlines() == ["run"]
-        finally:
-            runtime.close()
+        preserved = runtime.preserve_evidence(analysis_id)
+        manifest = runtime.read_evidence(preserved["evidence_id"])
+        assert manifest["body"]["capture_request"]["executions"][0]["status"] == "succeeded"
+        assert workload_runs.read_text().splitlines() == ["run"]
+    finally:
+        runtime.close()
 
 
 @pytest.mark.process
