@@ -1958,8 +1958,7 @@ async def test_output_limit_retains_exit_when_group_is_already_zombie(
 @pytest.mark.anyio
 @pytest.mark.skipif(os.name != "posix", reason="Requires an escaping POSIX descendant")
 @pytest.mark.parametrize("identity_denied", [False, True], ids=["observed", "identity-denied"])
-@settings(max_examples=3, deadline=None)
-@given(exit_code=st.integers(0, 125))
+@pytest.mark.parametrize("exit_code", [0, 125])
 async def test_cleanup_requires_identity_of_a_descendant_observed_by_an_in_flight_sample(
     identity_denied: bool, exit_code: int
 ) -> None:
@@ -1975,7 +1974,8 @@ async def test_cleanup_requires_identity_of_a_descendant_observed_by_an_in_fligh
         program = f"""
 import os, sys, time
 from pathlib import Path
-time.sleep(.1)
+while not Path("start-fork").exists():
+    time.sleep(.005)
 if os.fork() == 0:
     Path('sample-candidate.pid').write_text(str(os.getpid()))
     while not Path('leave-group').exists():
@@ -1997,11 +1997,12 @@ sys.exit({exit_code})
             group_id = pid
 
         def pending_rss(process: psutil.Process) -> Any:
-            if threading.get_ident() != owner_thread and child_pid_path.exists():
-                candidate = child_pid_path.read_text().strip()
-                if candidate and process.pid == int(candidate):
-                    (tmp_path / "leave-group").touch()
-                    assert resume_sample.wait(3)
+            # Fork after the launch snapshot. Hold the very first sample that sees the child.
+            if process.pid == group_id:
+                (tmp_path / "start-fork").touch()
+            elif process.ppid() == group_id:
+                (tmp_path / "leave-group").touch()
+                assert resume_sample.wait(3)
             return memory_info(process)
 
         def resume_on_group_cleanup(pid: int, signum: int) -> None:
@@ -2050,8 +2051,8 @@ sys.exit({exit_code})
             assert process_is_alive(int(child_pid_path.read_text())) is identity_denied
         finally:
             resume_sample.set()
-            if child_pid_path.exists():
+            if child_pid_path.exists() and (pid := child_pid_path.read_text().strip()):
                 with suppress(psutil.NoSuchProcess):
-                    child = psutil.Process(int(child_pid_path.read_text()))
+                    child = psutil.Process(int(pid))
                     if program in child.cmdline():
                         child.kill()
