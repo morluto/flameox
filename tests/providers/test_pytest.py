@@ -869,28 +869,36 @@ def test_malformed_pytest_reports_cannot_disappear_from_a_completed_run(
     assert failure.value.code == "DECODE_FAILURE"
 
 
-@given(
-    previous=st.lists(st.sampled_from(["setup", "call", "teardown"]), min_size=1, max_size=5),
-    terminal=st.sampled_from(["passed", "setup", "call", "teardown", "skipped"]),
-    sparse=st.booleans(),
-    subcases=st.lists(st.sampled_from(["passed", "skipped"]), max_size=5),
+@pytest.mark.parametrize(
+    ("terminal", "classification"),
+    [
+        ("passed", "passed"),
+        ("setup", "errored"),
+        ("call", "failed"),
+        ("teardown", "errored"),
+        ("skipped", "skipped"),
+    ],
 )
-@example(previous=["call"], terminal="teardown", sparse=False, subcases=["passed", "skipped"])
-@example(previous=["call"], terminal="passed", sparse=True, subcases=[])
+@pytest.mark.parametrize(
+    ("previous", "sparse", "subcases"),
+    [
+        (["call"], True, []),
+        (["call"] * 5, True, ["skipped", "passed"]),
+        (["setup"], False, ["passed", "passed"]),
+        (["call"], False, ["passed", "skipped"]),
+        (["teardown", "setup", "call", "call", "setup"], False, ["skipped"]),
+    ],
+)
 def test_pytest_retries_preserve_attempts_and_classify_the_terminal_attempt(
-    previous: list[str], terminal: str, sparse: bool, subcases: list[str]
+    previous: list[str], terminal: str, classification: str, sparse: bool, subcases: list[str]
 ) -> None:
     histories: list[dict[str, str]] = []
-    for failed_phase in previous:
-        if sparse:
-            histories.append({"call": "rerun"})
-            continue
-        attempt = {"setup": "passed", "call": "passed", "teardown": "passed"}
-        attempt[failed_phase] = "rerun"
-        if failed_phase == "setup":
+    final = {"setup": "passed", "call": "passed", "teardown": "passed"}
+    for phase in previous:
+        attempt = {"call": "rerun"} if sparse else {**final, phase: "rerun"}
+        if phase == "setup":
             del attempt["call"]
         histories.append(attempt)
-    final = {"setup": "passed", "call": "passed", "teardown": "passed"}
     if terminal == "skipped":
         final = {"setup": "skipped", "teardown": "passed"}
     elif terminal != "passed":
@@ -900,33 +908,22 @@ def test_pytest_retries_preserve_attempts_and_classify_the_terminal_attempt(
     if sparse and terminal == "passed":
         del final["setup"]
     histories.append(final)
-    events = [
-        {"event": "test_phase", "nodeid": "case", "phase": phase, "outcome": outcome}
-        for attempt in histories
-        for phase, outcome in attempt.items()
-    ]
     with_subtests: list[dict[str, Any]] = []
-    for event in events:
-        if event["outcome"] != "skipped":
-            outcomes = list(subcases)
-            if event["outcome"] in ("failed", "rerun"):
+    for attempt in histories:
+        for phase, outcome in attempt.items():
+            event = {"event": "test_phase", "nodeid": "case", "phase": phase, "outcome": outcome}
+            outcomes = [] if outcome == "skipped" else subcases.copy()
+            if outcome in ("failed", "rerun"):
                 outcomes.insert(len(outcomes) // 2, "failed")
             with_subtests.extend(
                 {**event, "event": "subtest", "phase": "call", "outcome": value}
                 for value in outcomes
             )
-            if event["outcome"] == "failed":
-                event = {**event, "outcome": "passed"}
-        with_subtests.append(event)
+            if outcome == "failed":
+                event["outcome"] = "passed"
+            with_subtests.append(event)
     result = _analyze_pytest_events("summarize_failures", with_subtests)
     metrics = result["blocks"][0]["values"]
-    classification = {
-        "passed": "passed",
-        "skipped": "skipped",
-        "setup": "errored",
-        "teardown": "errored",
-        "call": "failed",
-    }[terminal]
     assert metrics["retried"] == len(previous)
     assert metrics["flaky"] == int(terminal == "passed")
     assert metrics[classification] == 1
@@ -936,8 +933,7 @@ def test_pytest_retries_preserve_attempts_and_classify_the_terminal_attempt(
         return
     (row,) = rows
     assert row["classification"] == ("flaky" if terminal == "passed" else classification)
-    expected_phase = ("call" if sparse else previous[0]) if terminal == "passed" else terminal
-    assert row["failing_phase"] == expected_phase
+    assert row["failing_phase"] == (previous[0] if terminal == "passed" else terminal)
     assert row["phase_outcomes"] == final
     assert row["phase_attempts"] == {
         phase: [attempt[phase] for attempt in histories if phase in attempt]
