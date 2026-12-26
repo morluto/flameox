@@ -154,14 +154,25 @@ def test_capture_rejects_missing_vendor_interface_before_execution(
     assert not marker.exists()
 
 
+_local_collector = pytest.mark.skipif(
+    sys.platform == "win32", reason="Uses a local collector script"
+)
+
+
 @pytest.mark.process
-@pytest.mark.skipif(sys.platform == "win32", reason="Uses a local collector script")
 @pytest.mark.parametrize(
-    ("reader_changed", "staging_errno"),
-    [(False, None), (True, None), (False, errno.ENOSPC), (False, errno.EACCES)],
+    ("scenario", "staging_errno"),
+    [
+        pytest.param("ambient", None, marks=_local_collector),
+        pytest.param("no-ambient", None, marks=_local_collector),
+        pytest.param("changed-at-capture", None, marks=_local_collector),
+        ("changed-at-continuation", None),
+        pytest.param("staging", errno.ENOSPC, marks=_local_collector),
+        pytest.param("staging", errno.EACCES, marks=_local_collector),
+    ],
 )
 def test_capture_and_continuation_use_the_admitted_vendor_reader(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader_changed: bool, staging_errno: int | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str, staging_errno: int | None
 ) -> None:
     from flameox.runtime_contracts import RequestLimits
 
@@ -187,13 +198,14 @@ def test_capture_and_continuation_use_the_admitted_vendor_reader(
         return executable.parent
 
     requested = install(tmp_path / "requested", "admitted")
-    ambient = install(tmp_path / "ambient", "other")
+    interface = requested.parent / "extras" / "python" / "ncu_report.py"
+    ambient = "" if scenario == "no-ambient" else str(install(tmp_path / "ambient", "other"))
     monkeypatch.setattr("flameox.providers.nsight_compute._INSTALL_ROOTS", ())
-    monkeypatch.setenv("PATH", str(ambient))
-    store = tmp_path / "store"
+    monkeypatch.setenv("PATH", ambient)
+    reader_changed = scenario == "changed-at-capture"
     limits = RequestLimits(max_rows=1)
     operation = "inspect_gpu_kernel_metrics"
-    runtime = AnalysisRuntime(evidence_directory=store)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
 
     def fail_staging(*_args: Any) -> None:
         raise OSError(staging_errno, "Staging failed")
@@ -202,7 +214,6 @@ def test_capture_and_continuation_use_the_admitted_vendor_reader(
         if completed != 1 or not message.startswith("captured"):
             return
         if reader_changed:
-            interface = requested.parent / "extras" / "python" / "ncu_report.py"
             interface.write_text(interface.read_text().replace("admitted", "replaced"))
         if staging_errno is not None:
             monkeypatch.setattr("flameox.workers.harness.copy_verified_file", fail_staging)
@@ -218,7 +229,7 @@ def test_capture_and_continuation_use_the_admitted_vendor_reader(
             operation,
             limits=limits,
             preserve=True,
-            progress=interrupt_analysis,
+            progress=interrupt_analysis if reader_changed or staging_errno is not None else None,
         )
         if reader_changed or staging_errno is not None:
             assert result["capture"]["executions"][0]["status"] == "succeeded"
@@ -239,149 +250,31 @@ def test_capture_and_continuation_use_the_admitted_vendor_reader(
         assert result["analysis_failure"] is None
         assert result["provider"]["version"] == "admitted"
         assert result["continuation"]
+        if scenario == "changed-at-continuation":
+            interface.write_text(interface.read_text().replace("admitted", "replaced"))
         handoff = runtime.next_analysis_request(result)
         assert handoff is not None
         sources = [EvidenceSource.model_validate(item) for item in handoff["sources"]]
+        if scenario == "changed-at-continuation":
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze(
+                    operation, sources, {}, limits=limits, continuation=result["continuation"]
+                )
+            assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+            return
         page = runtime.analyze(
             operation, sources, {}, limits=limits, continuation=result["continuation"]
         )
         assert page["provider"]["version"] == "admitted"
         assert page["coverage"]["rows_observed"] == 2
         assert page["continuation"] is None
+        if not ambient:
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze(operation, sources, {}, limits=limits)
+            assert failure.value.code == "UNAVAILABLE_CAPABILITY"
+            return
         offline = runtime.analyze(operation, sources, {}, limits=limits)
         assert offline["provider"]["version"] == "other"
-
-    try:
-        anyio.run(exercise)
-    finally:
-        runtime.close()
-
-
-@pytest.mark.process
-@pytest.mark.skipif(sys.platform == "win32", reason="Uses a local collector script")
-def test_capture_uses_the_admitted_reader_when_the_server_has_no_ambient_installation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from flameox.runtime_contracts import RequestLimits
-
-    def install(root: Path, version: str) -> Path:
-        executable = root / "bin" / "ncu"
-        executable.parent.mkdir(parents=True)
-        executable.write_text(
-            f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
-            "Path(sys.argv[sys.argv.index('--export') + 1]).write_bytes(b'observed report')\n"
-        )
-        executable.chmod(0o755)
-        interface = root / "extras" / "python" / "ncu_report.py"
-        interface.parent.mkdir(parents=True)
-        interface.write_text(
-            "class Range:\n"
-            "    def num_actions(self): return 0\n"
-            "class Report:\n"
-            f"    def get_version(self): return {version!r}\n"
-            "    def num_ranges(self): return 2\n"
-            "    def range_by_idx(self, index): return Range()\n"
-            "def load_report(path): return Report()\n"
-        )
-        return executable.parent
-
-    requested = install(tmp_path / "requested", "admitted")
-    monkeypatch.setattr("flameox.providers.nsight_compute._INSTALL_ROOTS", ())
-    monkeypatch.setenv("PATH", "")
-    limits = RequestLimits(max_rows=1)
-    operation = "inspect_gpu_kernel_metrics"
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-
-    async def exercise() -> None:
-        result = await runtime.capture_and_analyze(
-            CaptureTarget(
-                argv=[sys.executable, "-c", "pass"],
-                cwd=str(tmp_path),
-                provider_id="nsight-compute",
-                environment={"PATH": str(requested)},
-            ),
-            operation,
-            limits=limits,
-            preserve=True,
-        )
-        assert result["analysis_failure"] is None
-        assert result["provider"]["version"] == "admitted"
-        assert result["continuation"]
-        handoff = runtime.next_analysis_request(result)
-        assert handoff is not None
-        sources = [EvidenceSource.model_validate(item) for item in handoff["sources"]]
-        page = runtime.analyze(
-            operation, sources, {}, limits=limits, continuation=result["continuation"]
-        )
-        assert page["provider"]["version"] == "admitted"
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(operation, sources, {}, limits=limits)
-        assert failure.value.code == "UNAVAILABLE_CAPABILITY"
-
-    try:
-        anyio.run(exercise)
-    finally:
-        runtime.close()
-
-
-def test_continuation_rejects_a_replaced_reader_while_the_projection_is_cached(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from flameox.runtime_contracts import RequestLimits
-
-    def install(root: Path, version: str) -> tuple[Path, Path]:
-        executable = root / "bin" / "ncu"
-        executable.parent.mkdir(parents=True)
-        executable.write_text(
-            f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
-            "Path(sys.argv[sys.argv.index('--export') + 1]).write_bytes(b'observed report')\n"
-        )
-        executable.chmod(0o755)
-        interface = root / "extras" / "python" / "ncu_report.py"
-        interface.parent.mkdir(parents=True)
-        interface.write_text(
-            "class Range:\n"
-            "    def num_actions(self): return 0\n"
-            "class Report:\n"
-            f"    def get_version(self): return {version!r}\n"
-            "    def num_ranges(self): return 2\n"
-            "    def range_by_idx(self, index): return Range()\n"
-            "def load_report(path): return Report()\n"
-        )
-        return executable.parent, interface
-
-    requested, interface = install(tmp_path / "requested", "admitted")
-    ambient, _ = install(tmp_path / "ambient", "other")
-    monkeypatch.setattr("flameox.providers.nsight_compute._INSTALL_ROOTS", ())
-    monkeypatch.setenv("PATH", str(ambient))
-    limits = RequestLimits(max_rows=1)
-    operation = "inspect_gpu_kernel_metrics"
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-
-    async def exercise() -> None:
-        result = await runtime.capture_and_analyze(
-            CaptureTarget(
-                argv=[sys.executable, "-c", "pass"],
-                cwd=str(tmp_path),
-                provider_id="nsight-compute",
-                environment={"PATH": str(requested)},
-            ),
-            operation,
-            limits=limits,
-            preserve=True,
-        )
-        assert result["analysis_failure"] is None
-        assert result["provider"]["version"] == "admitted"
-        assert result["continuation"]
-        interface.write_text(interface.read_text().replace("admitted", "replaced"))
-        handoff = runtime.next_analysis_request(result)
-        assert handoff is not None
-        sources = [EvidenceSource.model_validate(item) for item in handoff["sources"]]
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(
-                operation, sources, {}, limits=limits, continuation=result["continuation"]
-            )
-        assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
 
     try:
         anyio.run(exercise)
