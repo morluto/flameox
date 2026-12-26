@@ -547,26 +547,28 @@ async def test_scope_cancellation_across_transport_acquisition(
 
 
 @pytest.mark.anyio
-async def test_environment_is_allowlisted_and_dangerous_overrides_fail(
-    tmp_path: Path,
+async def test_child_environment_filters_inherited_values_and_preserves_native_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("FX_TEST_MARKER", "must not reach child")
+    search_path = os.pathsep.join((f"{tmp_path}{os.sep}bin\udcff", "/usr/bin"))
     outcome = await SubprocessBroker().run(
         request(
             tmp_path,
             "-c",
-            "import os; print(os.getenv('SECRET_FOR_TEST'))",
+            "import json,os; print(json.dumps([os.getenv('FX_TEST_MARKER'), os.environ['PATH']]))",
+            environment_overrides={"PATH": search_path},
         )
     )
-    assert outcome.stdout == b"None\n"
+    assert json.loads(outcome.stdout) == [None, search_path]
 
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("overrides", [{"PYTHONPATH": "unsafe"}, {"PATH": "ok\x00bad"}])
+async def test_broker_rejects_invalid_overrides(tmp_path: Path, overrides: dict[str, str]) -> None:
     with pytest.raises(DomainError) as error:
         await SubprocessBroker().run(
-            request(
-                tmp_path,
-                "-c",
-                "pass",
-                environment_overrides={"PYTHONPATH": str(tmp_path / "unsafe")},
-            )
+            request(tmp_path, "-c", "pass", environment_overrides=overrides)
         )
     assert error.value.code is ErrorCode.INVALID_INPUT
 
