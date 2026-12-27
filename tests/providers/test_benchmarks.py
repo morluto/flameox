@@ -276,18 +276,31 @@ def test_pyperf_summary_replays_native_bytes_after_restart(
 
 @pytest.mark.process
 @settings(max_examples=5, deadline=None)
-@given(unit=st.sampled_from(["integer", "byte"]), quarters=st.integers(0, 100))
-@example(unit="byte", quarters=1)
-def test_pyperf_fractional_counts_survive_summary_and_comparison(unit: str, quarters: int) -> None:
+@given(
+    unit=st.sampled_from(["integer", "byte"]), quarters=st.integers(0, 100), extra=st.integers(1, 6)
+)
+@example(unit="byte", quarters=1, extra=1)
+def test_pyperf_fractional_counts_survive_summary_and_comparison(
+    unit: str, quarters: int, extra: int
+) -> None:
     baseline = quarters + 0.25
     candidate = quarters + 0.75
     with TemporaryDirectory() as directory:
         root = Path(directory)
-        sources = []
-        for name, value in (("base", baseline), ("candidate", candidate)):
-            path = root / f"{name}.json"
-            _write_pyperf_suite(path, [value, value], unit=unit)
-            sources.append(PathSource(path=str(path), format="pyperf"))
+        # Worker and value ordinals are local to each suite. The unmatched
+        # tail must contribute to the mean, even across unequal run sizes.
+        paths = [root / "base.json", root / "candidate.json"]
+        _write_pyperf_suite(paths[0], [baseline, baseline], unit=unit)
+        runs = [
+            pyperf.Run(
+                values,
+                metadata={"name": "workload", "unit": unit, "loops": 1},
+                collect_metadata=False,
+            )
+            for values in ([candidate - 0.25] * 2, [candidate + 0.25] * extra)
+        ]
+        pyperf.BenchmarkSuite([pyperf.Benchmark(runs)]).dump(str(paths[1]))
+        sources = [PathSource(path=str(path), format="pyperf") for path in paths]
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
             single = runtime.analyze("summarize_benchmarks", sources[:1], {})
@@ -297,10 +310,11 @@ def test_pyperf_fractional_counts_survive_summary_and_comparison(unit: str, quar
     samples = single["blocks"][1]["rows"]
     assert [(r["value_int"], r["value_float"]) for r in samples] == [(None, baseline)] * 2
     (row,) = comparison["blocks"][1]["rows"]
+    expected = Fraction(2 * (candidate - 0.25) + extra * (candidate + 0.25)) / (2 + extra)
     assert (row["baseline_mean"], row["candidate_mean"], row["ratio"]) == (
         baseline,
-        candidate,
-        candidate / baseline,
+        float(expected),
+        float(expected / Fraction(baseline)),
     )
 
 
