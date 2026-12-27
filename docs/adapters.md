@@ -440,7 +440,10 @@ When the installed reader lacks `rule_results_as_dicts`, the limitations identif
 missing interface. The absence of rule rows then says nothing about native warnings.
 Integer counters in Nsight Compute rule focus metrics use the same lossless projection as
 direct measurements. Compute Sanitizer classifies `InitcheckApiError` as uninitialized
-memory even when no diagnostic text accompanies the access fields.
+memory even when no diagnostic text accompanies the access fields. The v4 XML reader
+uses only the record kind for classification. Earlier readers could infer a category from
+words in a diagnostic. Missing or unfamiliar kinds now count as `unknown` and mark
+coverage incomplete, even outside the returned page. Raw diagnostics remain available.
 
 Provider ownership is explicit during capture. py-spy executes from a verified session binding
 prepared independently with `uvx --from py-spy==0.4.2`, or from beside the server interpreter.
