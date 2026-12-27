@@ -284,6 +284,18 @@ For ROCprof PFTrace, `corr_id` and `stream_ID` or `stream_id` supply the correla
 fields on relevant native slices. A kernel dispatch keeps its `agent` label in `device`.
 Queue IDs and copy endpoints do not establish a stream or a single device.
 An absent ID or disagreement between spellings of the same ID yields null for that field.
+On a `memory_copy` slice, the native `src_agent`, `dst_agent` and unsigned `copy_bytes`
+annotations are retained when available. Each is independent of `allocation_bytes`.
+
+For `perfetto` and `rocprof-pftrace` inputs, `summarize_trace` also reports
+`rocprof_memory_counters` when byte-unit tracks have ROCprof allocation, copy or scratch
+names. Each entry gives the track ID, name, sample count and highest recorded value in
+bytes. Perfetto already applies the track's unit multiplier. A peak sample describes one
+track and does not determine cumulative traffic or the number of allocations. The table
+and its pagination count slices only. A counter-only capture can have zero slices.
+At most 32 tracks in track ID order and 200 characters per name are retained. If either
+bound cuts off evidence, the result reports the provider limit. Consult the native trace
+for individual samples and unsupported tracks.
 
 Nsight Systems CUDA runtime, driver, and synchronization tables feed `summarize_trace_operations`.
 MPI rank and communicator mappings, OS runtime callchains and arguments, NVTX schema and scope

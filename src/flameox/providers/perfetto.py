@@ -123,6 +123,8 @@ class PerfettoProvider:
                 source=source,
                 reader=reader,
                 max_rows=max_rows,
+                read_memory_counters=admitted.format in {"rocprof-pftrace", "perfetto"}
+                and operation == "summarize_trace",
                 projection=(
                     "call_graph"
                     if operation == "inspect_trace_call_graph"
@@ -139,6 +141,8 @@ class PerfettoProvider:
             "Slice duration is inclusive and nested slices can overlap.",
             "Trace nesting does not by itself prove causal dependence.",
         ]
+        metrics: dict[str, Any]
+        counters_truncated = False
         if operation == "inspect_trace_call_graph" and isinstance(
             response, PerfettoCallGraphResult
         ):
@@ -167,6 +171,17 @@ class PerfettoProvider:
         elif operation == "summarize_trace" and isinstance(response, PerfettoSlicesResult):
             rows = [row.model_dump(mode="json") for row in response.rows]
             metrics = {"slice_count": response.total}
+            if response.memory_counters:
+                metrics["rocprof_memory_counters"] = [
+                    counter.model_dump(mode="json") for counter in response.memory_counters
+                ]
+                limitations.append(
+                    "ROCprof memory counters summarize sampled tracks, not individual events. "
+                    "Only slices contribute to row counts."
+                )
+            if response.counters_truncated:
+                counters_truncated = True
+                limitations.append("ROCprof memory tracks or their labels were truncated.")
         else:
             raise ProviderFailure("DECODE_FAILURE", "Perfetto returned another operation")
         if isinstance(response, PerfettoSlicesResult | PerfettoPytorchResult) and any(
@@ -184,7 +199,7 @@ class PerfettoProvider:
                 {"type": "table", "rows": rows},
             ],
             rows_observed=response.total,
-            complete=len(rows) == response.total,
+            complete=len(rows) == response.total and not counters_truncated,
             limitations=limitations,
         )
 
