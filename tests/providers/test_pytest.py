@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import venv
@@ -32,8 +33,16 @@ from tests.support.revisions import assert_rejects_revision
 @pytest.mark.process
 @pytest.mark.parametrize(
     "version",
-    [None, "0.1", "9" * (sys.int_info.str_digits_check_threshold + 1)],
-    ids=["missing", "unsupported", "unusable-version"],
+    [
+        None,
+        "0.1",
+        "9" * (sys.int_info.str_digits_check_threshold + 1),
+        pytest.param(
+            "metadata-only",
+            marks=pytest.mark.skipif(os.name != "posix", reason="POSIX interpreter launcher"),
+        ),
+    ],
+    ids=["missing", "unsupported", "unusable-version", "metadata-only"],
 )
 @pytest.mark.parametrize(
     ("provider", "operation", "requirement"),
@@ -49,7 +58,7 @@ def test_python_capture_checks_the_exact_workload_interpreter_dependency(
     tmp_path: Path, version: str | None, provider: str, operation: str, requirement: str
 ) -> None:
     environment = tmp_path / f"without-{provider}"
-    venv.EnvBuilder(with_pip=False).create(environment)
+    venv.EnvBuilder(with_pip=False, symlinks=os.name == "posix").create(environment)
     python = environment / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     if version is not None:
         site = Path(
@@ -60,7 +69,14 @@ def test_python_capture_checks_the_exact_workload_interpreter_dependency(
             ).strip()
         )
         distribution = requirement.split()[0]
-        (site / f"{distribution}.py").write_text("# importable workload fixture\n")
+        if version == "metadata-only":
+            version = requirement.split(">=")[1]
+            launcher = tmp_path / "python"
+            launcher.write_text(f'#!/bin/sh\nexec {shlex.quote(str(python))} -O "$@"\n')
+            launcher.chmod(0o755)
+            python = launcher
+        else:
+            (site / f"{distribution}.py").write_text("# importable workload fixture\n")
         metadata = site / f"{distribution}-0.dist-info"
         metadata.mkdir()
         (metadata / "METADATA").write_text(
