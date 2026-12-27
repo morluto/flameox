@@ -2114,3 +2114,44 @@ def test_snapshot_reports_missing_process_evidence(
         assert row.failures == (
             "process_unavailable" if reason == "unavailable" else "observation_budget_exceeded",
         )
+
+
+@pytest.mark.parametrize(
+    "phase", [ProcessSnapshotPhase.POST_ROOT_EXIT, ProcessSnapshotPhase.POST_CLEANUP]
+)
+@pytest.mark.parametrize("outcome", ["same", "gone", "denied"])
+def test_followup_identity_must_survive_the_sample(
+    monkeypatch: pytest.MonkeyPatch, phase: ProcessSnapshotPhase, outcome: str
+) -> None:
+    owner = psutil.Process()
+    born = owner.create_time()
+    sampled: psutil.Process | None = None
+    original = psutil.Process.is_running
+
+    def read_name(process: psutil.Process) -> str:
+        nonlocal sampled
+        sampled = process
+        return "observed"
+
+    def check_identity(process: psutil.Process) -> bool:
+        if process is not sampled:
+            return original(process)
+        if outcome == "denied":
+            raise psutil.AccessDenied(process.pid)
+        return outcome == "same"
+
+    monkeypatch.setattr(psutil.Process, "name", read_name)
+    monkeypatch.setattr(psutil.Process, "is_running", check_identity)
+    (receipt,) = SubprocessBroker()._snapshot_known_processes(
+        ((owner.pid, born, ProcessDiscoverySource.ROOT),), phase, False, None, None
+    )
+    assert sampled is not None
+    assert (receipt.pid, receipt.create_time, receipt.snapshot_phase) == (owner.pid, born, phase)
+    if outcome == "same":
+        assert receipt.name == "observed"
+        assert receipt.rss_bytes is not None
+    else:
+        assert receipt.name is None
+        assert receipt.rss_bytes is None
+        assert receipt.alive_before_cleanup is None
+        assert receipt.failures == ("identity_unavailable",)
