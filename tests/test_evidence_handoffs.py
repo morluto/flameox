@@ -977,36 +977,57 @@ def test_preserved_pages_reconstruct_exact_native_numbers(
 
 
 @pytest.mark.parametrize("evidence_first", [False, True])
+@settings(max_examples=4, deadline=None)
+@given(lines=st.lists(st.text(alphabet="abc λ", min_size=1, max_size=10), min_size=2, max_size=6))
 def test_path_and_evidence_selectors_keep_independent_handoffs(
-    tmp_path: Path, evidence_first: bool
+    lines: list[str], evidence_first: bool
 ) -> None:
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        path = tmp_path / "native.txt"
-        path.write_text("one\ntwo\nthree\n")
-        first = runtime.analyze("preview_artifact", [PathSource(path=str(path))], {})
-        ref = runtime.preserve_evidence(first["analysis_id"])
-        projection = runtime.read_evidence_agent_projection(ref["evidence_id"])
-        saved = EvidenceSource.model_validate(projection["analysis_sources"][0])
+    with (
+        TemporaryDirectory() as directory,
+        closing(AnalysisRuntime(evidence_directory=Path(directory) / "store")) as runtime,
+    ):
+        path = Path(directory) / "native.txt"
+        path.write_text("\n".join(lines))
+
+        def preserve(producer: str | None) -> EvidenceSource:
+            source = PathSource(path=str(path), producer=producer)
+            analysis = runtime.analyze("preview_artifact", [source], {})
+            ref = runtime.preserve_evidence(analysis["analysis_id"])
+            projection = runtime.read_evidence_agent_projection(ref["evidence_id"])
+            return EvidenceSource.model_validate(projection["analysis_sources"][0])
+
+        saved, other = preserve(None), preserve("other")
+        assert other.evidence_id != saved.evidence_id
+        # The bytes are shared, but a selector belongs to exactly one manifest (#325).
+        for owner, foreign in ((saved, other), (other, saved)):
+            mixed = EvidenceSource(
+                kind="evidence",
+                evidence_id=owner.evidence_id,
+                artifact_selector=foreign.artifact_selector,
+            )
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze("preview_artifact", [mixed], {})
+            assert failure.value.code == "MISSING_EVIDENCE"
         # Select the same stored file through its explicit path as an independent caller could.
         native = runtime.repository.select_source(
-            ref["evidence_id"], selector=saved.artifact_selector
+            saved.evidence_id, selector=saved.artifact_selector
         ).members[0][1]
         by_path = PathSource(path=str(native.path), format=native.format, producer=native.producer)
         handoffs = []
         selectors: list[PathSource | EvidenceSource] = (
-            [saved, by_path] if evidence_first else [by_path, saved]
+            [saved, by_path, other] if evidence_first else [by_path, other, saved]
         )
         for source in selectors:
             result = runtime.analyze(
                 "preview_artifact", [source], {}, limits=RequestLimits(max_rows=1)
             )
-            handoffs.append((result, source.kind))
-        for result, kind in handoffs:
+            handoffs.append((result, source))
+        for result, selected in handoffs:
             handoff = runtime.next_analysis_request(result)
-            assert handoff and handoff["sources"][0]["kind"] == kind
-    finally:
-        runtime.close()
+            assert handoff and len(handoff["sources"]) == 1
+            assert handoff["sources"][0]["kind"] == selected.kind
+            if isinstance(selected, EvidenceSource):
+                assert EvidenceSource.model_validate(handoff["sources"][0]) == selected
 
 
 @pytest.mark.parametrize("evict_analysis", [False, True])
