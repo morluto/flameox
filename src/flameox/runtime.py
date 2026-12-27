@@ -108,7 +108,7 @@ from flameox.repository import (
     RepositoryError,
     evidence_source,
 )
-from flameox.request_work import run_joined_thread, run_required_cleanup
+from flameox.request_work import report_progress, run_joined_thread, run_required_cleanup
 from flameox.runtime_contracts import (
     MAX_INPUTS,
     MAX_ROWS,
@@ -1215,8 +1215,10 @@ class AnalysisRuntime:
             for item in admitted.executions:
                 sequence_number, block, case = item.sequence_number, item.block, item.case
                 role_prefix = capture_role_prefix(sequence_number)
-                if progress:
-                    await progress(sequence_number - 1, total, f"capture {case.name} block {block}")
+                if progress is not None and not await report_progress(
+                    progress, sequence_number - 1, total, f"capture {case.name} block {block}"
+                ):
+                    progress = None
                 environment, directory = item.environment, item.directory
                 invocation = item.invocation
                 binding = item.collector_binding
@@ -1413,8 +1415,10 @@ class AnalysisRuntime:
                     executions=executions,
                     limit=selected_limits.max_provenance_bytes,
                 )
-                if progress:
-                    await progress(sequence_number, total, f"captured {case.name} block {block}")
+                if progress is not None and not await report_progress(
+                    progress, sequence_number, total, f"captured {case.name} block {block}"
+                ):
+                    progress = None
 
             def finish_analysis() -> tuple[dict[str, Any], dict[str, Any] | None] | RuntimeFailure:
                 self._active_capture_scratch[request_scratch] = _CaptureSettled()

@@ -43,7 +43,10 @@ records incomplete cleanup if the root exit or group settlement cannot be confir
 The broker signals the root, joins any resource sample in progress, and settles
 descendants whose identities became available during that sample. If a retained descendant's
 identity is unreadable at cleanup, the broker leaves that process alone and reports incomplete
-cleanup. In-progress work cannot be polled or resumed after restart. Analysis continuations
+cleanup. Progress delivery is optional. An ordinary callback exception disables further updates
+for that request and emits a generic warning without the exception text. It does not undo
+completed work or suppress preservation. Explicit cancellation still propagates.
+In-progress work cannot be polled or resumed after restart. Analysis continuations
 require available inputs with matching identities and analysis arguments. They do not resume execution.
 When format detection needs file content, it uses the prefix collected in the same read as the
 admitted SHA-256.

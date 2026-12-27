@@ -42,6 +42,7 @@ from flameox.mcp.result_contracts import (
 from flameox.mcp.tool_registry import tool_contracts
 from flameox.mcp.validation import normalize_schema_error, normalize_validation_error
 from flameox.repository import RepositoryError
+from flameox.request_work import report_progress
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
     OPERATION_BY_CAPTURE_TOOL,
@@ -342,7 +343,9 @@ class FlameoxServer(Server[AnalysisRuntime]):
         runtime = ctx.lifespan_context
         if name == "prepare_providers":
             prepare_args = cast(PrepareProvidersArguments, request)
-            await ctx.session.report_progress(0.0, message="preparing selected providers")
+            await report_progress(
+                ctx.session.report_progress, 0.0, message="preparing selected providers"
+            )
             try:
                 prepared = await runtime.dependencies.prepare(
                     prepare_args.provider_ids, prepare_args.timeout_seconds
@@ -387,7 +390,9 @@ class FlameoxServer(Server[AnalysisRuntime]):
             analysis_args = cast(AnalysisArguments, request)
             spec = OPERATION_BY_NAME[name]
             options = analysis_args.model_dump(include=set(spec.model.model_fields))
-            await ctx.session.report_progress(0.0, message=f"analyzing {spec.name}")
+            await report_progress(
+                ctx.session.report_progress, 0.0, message=f"analyzing {spec.name}"
+            )
             value, next_request = await runtime.run_in_request(
                 partial(
                     runtime.analyze_page,

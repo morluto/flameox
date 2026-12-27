@@ -28,31 +28,63 @@ from tests.support.processes import process_is_alive, wait_for_pid_file
 
 @pytest.mark.integration
 @pytest.mark.parametrize("cancelled", [False, True])
-def test_capture_unwinds_scratch_when_progress_fails(tmp_path: Path, cancelled: bool) -> None:
-    async def exercise() -> None:
+@pytest.mark.process
+@settings(max_examples=3, deadline=None)
+@given(fail_at=st.integers(1, 4))
+@example(fail_at=1)
+@example(fail_at=4)
+def test_progress_failure_cannot_discard_completed_capture(cancelled: bool, fail_at: int) -> None:
+    async def exercise(tmp_path: Path) -> None:
         runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+        calls = 0
 
         async def fail_progress(current: int, total: int, message: str) -> None:
-            if cancelled:
-                raise asyncio.CancelledError()
-            raise RuntimeError("progress callback failed")
+            nonlocal calls
+            calls += 1
+            if calls == fail_at:
+                if cancelled:
+                    raise asyncio.CancelledError()
+                raise RuntimeError("private progress diagnostic")
+
+        async def run() -> None:
+            result = await runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=[sys.executable, "-c", "print(1)"],
+                    cwd=str(tmp_path),
+                    provider_id="direct",
+                ),
+                "preview_artifact",
+                experiment=ExperimentDesign(
+                    cases=[ExperimentCase(name="before"), ExperimentCase(name="after")],
+                    blocks=1,
+                    seed=7,
+                    metric="wall_time_ns",
+                    estimand="mean_difference",
+                    practical_threshold=0,
+                ),
+                progress=fail_progress,
+                preserve=True,
+            )
+            manifest = runtime.read_evidence(result["preserved"]["evidence_id"])
+            assert "private progress" not in str(manifest)
+            assert [e["status"] for e in manifest["body"]["capture_request"]["executions"]] == [
+                "succeeded"
+            ] * 2
 
         try:
-            with pytest.raises(asyncio.CancelledError if cancelled else RuntimeError):
-                await runtime.capture_and_analyze(
-                    CaptureTarget(
-                        argv=[sys.executable, "-c", "print(1)"],
-                        cwd=str(tmp_path),
-                        provider_id="direct",
-                    ),
-                    "preview_artifact",
-                    progress=fail_progress,
-                )
-            assert not list(runtime.scratch.glob("capture-*"))
+            if cancelled:
+                with pytest.raises(asyncio.CancelledError):
+                    await run()
+                assert not list(runtime.scratch.glob("capture-*"))
+                assert runtime.query_evidence()["evidence"] == []
+            else:
+                await run()
+            assert calls == fail_at
         finally:
             runtime.close()
 
-    anyio.run(exercise)
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory))
 
 
 @pytest.mark.parametrize("fail_close", [False, True])
