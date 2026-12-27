@@ -16,21 +16,25 @@ concurrency:
 permissions: {}
 
 env:
+  RELEASE_UV_VERSION: "0.13.15"
   MCP_PUBLISHER_VERSION: "1.8.0"
   MCP_PUBLISHER_LINUX_AMD64_SHA256: "1370446bbe74d562608e8005a6ccce02d146a661fbd78674e11cc70b9618d6cf"
 
 jobs:
   build:
-    name: Build and verify release artifacts
+    name: Build release artifacts
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
+      source: ${{ steps.source.outputs.commit }}
+      archive: ${{ steps.archive.outputs.artifact-id }}
       mcp-publishing: ${{ steps.mcp.outputs.publishing }}
       version: ${{ steps.release.outputs.version }}
       publishing: ${{ steps.release.outputs.publishing }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        id: source
         with:
           ref: ${{ inputs.tag == 'dry-run' && github.sha || inputs.tag }}
           fetch-depth: 0
@@ -39,6 +43,8 @@ jobs:
 
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
+          version: ${{ env.RELEASE_UV_VERSION }}
+          enable-cache: false
           python-version: "3.12"
 
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -112,14 +118,56 @@ jobs:
       - name: Build release artifacts
         run: |
           mkdir -p dist/python dist/npm
-          uv build --out-dir dist/python
-          uvx --from twine==7.0.0 twine check dist/python/*
-          npm pack ./npm --pack-destination "$PWD/dist/npm" --json > dist/npm-pack.json
+          uv build --build-constraints .github/release-build.txt --require-hashes --out-dir dist/python
+          npm pack ./npm --ignore-scripts --pack-destination "$PWD/dist/npm" --json > dist/npm-pack.json
           bash tools/write_release_checksums.sh dist
+
+      - name: Upload release artifacts
+        id: archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: release-artifacts
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            dist/python/*
+            dist/npm/*.tgz
+            dist/npm-pack.json
+            dist/SHA256SUMS
+
+  # Validators run on a disposable download, without access to the build workspace.
+  verify:
+    name: Verify release artifacts
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.build.outputs.source }}
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          version: ${{ env.RELEASE_UV_VERSION }}
+          enable-cache: false
+          python-version: "3.12"
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24.15.0"
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.archive }}
+          merge-multiple: true
+          path: dist
 
       - name: Verify built wheel and npm archive
         env:
-          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
           wheel="dist/python/flameox-${RELEASE_VERSION}-py3-none-any.whl"
@@ -127,6 +175,7 @@ jobs:
           test -f "$wheel"
           test -f "$npm_archive"
 
+          uvx --from twine==7.0.0 twine check dist/python/*
           actual_version=$(
             uvx \
               --no-config \
@@ -160,21 +209,9 @@ jobs:
             exit 1
           fi
 
-      - name: Upload release artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: release-artifacts
-          if-no-files-found: error
-          retention-days: 14
-          path: |
-            dist/python/*
-            dist/npm/*.tgz
-            dist/npm-pack.json
-            dist/SHA256SUMS
-
   publish-pypi:
     name: Publish to PyPI
-    needs: build
+    needs: [build, verify]
     if: needs.build.outputs.publishing == 'true'
     runs-on: ubuntu-latest
     environment: pypi
@@ -184,7 +221,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          name: release-artifacts
+          artifact-ids: ${{ needs.build.outputs.archive }}
+          merge-multiple: true
           path: dist
 
       - name: Publish Python distributions
@@ -205,7 +243,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          name: release-artifacts
+          artifact-ids: ${{ needs.build.outputs.archive }}
+          merge-multiple: true
           path: dist
 
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -266,7 +305,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ needs.build.outputs.source }}
           persist-credentials: false
 
       - name: Verify published PyPI identity
@@ -374,7 +413,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          name: release-artifacts
+          artifact-ids: ${{ needs.build.outputs.archive }}
+          merge-multiple: true
           path: dist
 
       - name: Create GitHub release
