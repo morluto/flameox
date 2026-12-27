@@ -994,18 +994,28 @@ def test_trace_processor_query_returns_after_a_wrapper_without_exec() -> None:
 
 @pytest.mark.optional
 @pytest.mark.process
-def test_pytorch_kernel_links_require_unique_native_flow(tmp_path: Path) -> None:
+@settings(max_examples=5, deadline=None)
+@given(
+    api=st.sampled_from(("cuda_runtime", "cuda_driver", "other")),
+    shared_id=st.integers(0, 2**32 - 1),
+    tail=st.integers(0, 10),
+)
+@example(api="cuda_runtime", shared_id=3, tail=1_000)
+@example(api="cuda_driver", shared_id=0, tail=0)
+@example(api="other", shared_id=3, tail=1)
+def test_pytorch_kernel_links_require_unique_native_flow(
+    api: str, shared_id: int, tail: int
+) -> None:
     pytest.importorskip("perfetto")
     if _trace_processor() is None:
         pytest.skip("Trace Processor executable not found")
-    trace = tmp_path / "kineto.json"
+    # Numeric identities collide deliberately, including on the unlinked kernel.
+    ids = {"External id": shared_id, "correlation": shared_id}
     host = dict(pid=1, tid=1, ph="X")
-    gpu = dict(
-        pid=2, tid=7, ph="X", cat="kernel", dur=3, args={"device": 0, "stream": 7, "External id": 3}
-    )
+    gpu = dict(pid=2, tid=7, ph="X", cat="kernel", dur=3, args={"device": 0, "stream": 7, **ids})
     events = [
-        dict(host, name="aten::mm", cat="cpu_op", ts=1, dur=10, args={"External id": 3}),
-        dict(host, name="cudaLaunchKernel", cat="cuda_runtime", ts=2, dur=2),
+        dict(host, name="aten::mm", cat="cpu_op", ts=1, dur=10, args=ids),
+        dict(host, name="cudaLaunchKernel", cat=api, ts=2, dur=2),
         dict(host, name="ac2g", cat="ac2g", ph="s", id=9, ts=3),
         dict(gpu, name="gemm", ts=12),
         dict(pid=2, tid=7, name="ac2g", cat="ac2g", ph="f", bp="e", id=9, ts=13),
@@ -1014,26 +1024,28 @@ def test_pytorch_kernel_links_require_unique_native_flow(tmp_path: Path) -> None
         dict(gpu, name="ambiguous", ts=20),
         dict(gpu, name="copy", cat="gpu_memcpy", ts=24),
         dict(gpu, name="zero", cat="gpu_memset", ts=28),
-        # Exercise the worker bound as well as the smaller response page.
-        *[dict(gpu, name="tail", ts=32 + 4 * i) for i in range(1_000)],
+        *[dict(gpu, name="tail", ts=32 + 4 * i) for i in range(tail)],
         *[dict(host, name="ac2g", cat="ac2g", ph="s", id=t, ts=t) for t in [3, 6]],
         *[dict(pid=2, tid=7, name="ac2g", cat="ac2g", ph="f", bp="e", id=t, ts=21) for t in [3, 6]],
     ]
-    trace.write_text(json.dumps({"traceEvents": events}))
-    runtime = AnalysisRuntime()
-    try:
-        result = runtime.analyze(
-            "summarize_pytorch_trace",
-            [PathSource(path=str(trace), format="pytorch")],
-            {},
-            limits=RequestLimits(max_rows=6),
-        )
-    finally:
-        runtime.close()
-    assert result["blocks"][0]["values"]["gpu_kernel_count"] == 1_003
+    with TemporaryDirectory() as directory:
+        trace = Path(directory) / "kineto.json"
+        trace.write_text(json.dumps({"traceEvents": events}))
+        runtime = AnalysisRuntime()
+        try:
+            result = runtime.analyze(
+                "summarize_pytorch_trace",
+                [PathSource(path=str(trace), format="pytorch")],
+                {},
+                limits=RequestLimits(max_rows=6),
+            )
+        finally:
+            runtime.close()
+    assert result["blocks"][0]["values"]["gpu_kernel_count"] == 3 + tail
     op, linked, unlinked, ambiguous, copy, zero = result["blocks"][1]["rows"]
     assert linked["event_kind"] == "gpu_kernel"
-    assert linked["operator_slice_id"] == op["id"]
-    assert linked["operator_name"] == "aten::mm"
-    assert unlinked["operator_slice_id"] is ambiguous["operator_slice_id"] is None
+    expected = (op["id"], "aten::mm") if api != "other" else (None, None)
+    assert (linked["operator_slice_id"], linked["operator_name"]) == expected
+    for row in (unlinked, ambiguous):
+        assert row["operator_slice_id"] is row["operator_name"] is None
     assert (copy["event_kind"], zero["event_kind"]) == ("gpu_memcpy", "gpu_memset")
