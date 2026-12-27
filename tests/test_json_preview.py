@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from decimal import Decimal
 from pathlib import Path
@@ -70,17 +71,48 @@ def test_preview_releases_member_names_when_a_section_closes(tmp_path: Path, nes
         runtime.close()
 
 
-def test_preview_preserves_native_section_field(tmp_path: Path) -> None:
-    artifact = tmp_path / "native.json"
-    artifact.write_text(json.dumps({"actual": [{"section": "native", "answer": 42}]}))
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-        row = result["blocks"][1]["rows"][0]
-        assert row["section"] == "actual"
-        assert row["value"] == {"section": "native", "answer": 42}
-    finally:
-        runtime.close()
+@settings(max_examples=18, deadline=None)
+@given(
+    section=st.text(alphabet='a.λ"/', max_size=8),
+    values=st.lists(
+        st.none() | st.integers(-100, 100) | st.text(max_size=8), min_size=1, max_size=6
+    ),
+    page=st.integers(1, 4),
+)
+@example(section="actual", values=["native", None, 42], page=1)
+def test_preview_preserves_native_section_field(
+    section: str, values: list[str | int | None], page: int
+) -> None:
+    from flameox.runtime_contracts import RequestLimits
+
+    records = [
+        {"section": value, "value": i, **({"input_sha256": "native"} if i % 2 else {})}
+        for i, value in enumerate(values)
+    ]
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "native.json"
+        artifact.write_text(json.dumps({section: records}))
+        digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        token = None
+        try:
+            for offset in range(0, len(records), page):
+                result = runtime.analyze(
+                    "preview_artifact",
+                    [PathSource(path=str(artifact))],
+                    {},
+                    limits=RequestLimits(max_rows=page),
+                    continuation=token,
+                )
+                assert result["blocks"][1]["rows"] == [
+                    {"section": section, "value": record, "input_sha256": digest}
+                    for record in records[offset : offset + page]
+                ]
+                token = result["continuation"]
+                assert (token is not None) == (offset + page < len(records))
+        finally:
+            runtime.close()
 
 
 @given(
