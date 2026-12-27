@@ -133,6 +133,51 @@ def test_inference_ratios_require_a_nonempty_successful_population(
             runtime.close()
 
 
+@settings(max_examples=16, deadline=None)
+@given(
+    selected=st.sets(
+        st.sampled_from(("e2el", "client_queue_time", "e2el_including_client_queue")), min_size=1
+    ),
+    rank=st.sampled_from(("99", "99.5", "1e-05")),
+)
+@example(selected={"client_queue_time"}, rank="99")
+@example(selected={"e2el", "e2el_including_client_queue"}, rank="99.5")
+@example(selected={"e2el"}, rank="1e-05")
+def test_vllm_flat_export_preserves_selected_queue_and_latency_metrics(
+    selected: set[str], rank: str
+) -> None:
+    metrics = _vllm_payload()["metrics"]
+    assert isinstance(metrics, dict)
+    payload = {k: v for k, v in metrics.items() if not k.endswith("_ms")}
+    payload.update(duration=1, queue_times=[0.001, 0.002])
+    expected = {}
+    for i, (family, label) in enumerate(
+        (
+            ("e2el", "end_to_end_latency"),
+            ("client_queue_time", "client_queue_time"),
+            ("e2el_including_client_queue", "end_to_end_latency_including_client_queue"),
+        ),
+        start=1,
+    ):
+        if family in selected:
+            for stat, value in (("mean", i), ("median", i), ("std", 0), (f"p{rank}", i + 1)):
+                payload[f"{stat}_{family}_ms"] = value
+                expected[f"vllm.{label}.{stat}_ms"] = value
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "bench.json"
+        path.write_text(json.dumps(payload))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "summarize_inference", [PathSource(path=str(path), format="vllm-benchmark")], {}
+            )
+            rows = result["blocks"][1]["rows"]
+            assert {r["name"]: r["value"] for r in rows if r["unit"] == "ms"} == expected
+        finally:
+            runtime.close()
+
+
 @settings(max_examples=12, deadline=None)
 @given(
     family=st.sampled_from(("ttft", "tpot", "itl", "e2el")),
@@ -169,6 +214,7 @@ def test_vllm_fractional_ranks_and_invalid_aggregates(
                 dict(metrics, duration=1, failed=True),
                 {k: v for k, v in dict(metrics, duration=1).items() if k != f"mean_{family}_ms"},
                 dict(metrics, duration=1, **{f"p{low}_{family}_ms": 8}),
+                dict(metrics, duration=1, **{f"p1e-999_{family}_ms": 8}),
             ):
                 path.write_text(json.dumps(invalid))
                 with pytest.raises(RuntimeFailure) as failure:
