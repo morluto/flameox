@@ -2,7 +2,6 @@ name: Verify Darwin zombie group cleanup
 on:
   push:
     branches: [verify/darwin-zombie-9002716]
-    paths: [.github/workflows/darwin-zombie-probe.yml]
 permissions:
   contents: read
 jobs:
