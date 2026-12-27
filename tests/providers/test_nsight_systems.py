@@ -143,8 +143,27 @@ def test_nsight_graph_activity_is_separate_from_host_callbacks(
     assert ("no_accelerator_activity_observed" in result["limitations"]) == (device_table is None)
 
 
+@settings(max_examples=8, deadline=None)
+@given(
+    start=st.integers(0, 2**62),
+    duration=st.integers(0, 10**6),
+    gap=st.integers(0, 260),
+    reverse=st.booleans(),
+)
+@example(start=2**53 + 1, duration=1, gap=256, reverse=True)
+@example(start=0, duration=0, gap=0, reverse=False)
 def test_nsight_native_cuda_tables_separate_host_operations_from_device_activity(
-    tmp_path: Path,
+    start: int,
+    duration: int,
+    gap: int,
+    reverse: bool,
+) -> None:
+    with TemporaryDirectory() as directory:
+        _check_native_tables(Path(directory), start, duration, gap, reverse)
+
+
+def _check_native_tables(
+    tmp_path: Path, start: int, duration: int, gap: int, reverse: bool
 ) -> None:
     # Native table names and columns from Nsight Systems 2026.1 parquetdir exports.
     # Runtime/driver APIs can exist without a device launch; CUPTI is not a GPU-only family.
@@ -161,10 +180,21 @@ def test_nsight_native_cuda_tables_separate_host_operations_from_device_activity
     ):
         data = {"start": [1, 3], "end": [2, 4], "correlationId": [7, 8]}
         if table.endswith("_KERNEL"):
-            data.update(shortName=[4, 9], demangledName=[6, 6])
+            data.update(
+                start=[start, 3], end=[start + duration, 2], shortName=[4, 9], demangledName=[6, 6]
+            )
         pq.write_table(pa.table(data), parquetdir / f"{table}.parquet")
+    # Conflicting IDs can straddle reader batches, in either order.
+    names = ["first", "second"]
+    if reverse:
+        names.reverse()
     pq.write_table(
-        pa.table({"id": [4, 6, 6], "value": ["add_one", "first", "second"]}),
+        pa.table(
+            {
+                "id": [4, 6, *([7] * gap), 6],
+                "value": ["add_one", names[0], *(["other"] * gap), names[1]],
+            }
+        ),
         parquetdir / "StringIds.parquet",
     )
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
@@ -179,7 +209,7 @@ def test_nsight_native_cuda_tables_separate_host_operations_from_device_activity
     finally:
         runtime.close()
 
-    assert summary["coverage"]["rows_observed"] == 17
+    assert summary["coverage"]["rows_observed"] == 17 + gap
     assert {row["table"] for row in operations["blocks"][1]["rows"]} == {
         "CUPTI_ACTIVITY_KIND_RUNTIME",
         "CUPTI_ACTIVITY_KIND_DRIVER",
@@ -203,7 +233,8 @@ def test_nsight_native_cuda_tables_separate_host_operations_from_device_activity
     kernel, unknown = launches["blocks"][1]["rows"][:2]
     assert bounded["blocks"][1]["rows"] == [kernel]
     assert kernel["table"] == "CUPTI_ACTIVITY_KIND_KERNEL"
-    assert kernel["shortName"] == 4 and kernel["duration_ns"] == 1
+    assert kernel["shortName"] == 4 and kernel["duration_ns"] == duration
+    assert "duration_ns" not in unknown
     assert kernel["resolved_names"] == {"shortName": "add_one"}
     assert "resolved_names" not in unknown
     assert "unresolved_kernel_names" in launches["limitations"]

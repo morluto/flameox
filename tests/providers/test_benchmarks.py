@@ -507,7 +507,17 @@ def test_structured_benchmark_samples_are_isolated_and_comparable(tmp_path: Path
 
 
 @pytest.mark.process
-def test_benchmark_compare_retains_series_dimensions_and_timing_protocol(tmp_path: Path) -> None:
+@settings(max_examples=3, deadline=None)
+@given(clock=st.sampled_from(("hip_event", "device_event")), scale=st.integers(1, 10**6))
+@example(clock="cuda_event", scale=1)
+def test_benchmark_compare_retains_series_dimensions_and_timing_protocol(
+    clock: str, scale: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        _check_timing_protocol(Path(directory), clock, scale)
+
+
+def _check_timing_protocol(tmp_path: Path, device_clock: str, scale: int) -> None:
     baseline = tmp_path / "baseline.samples.json"
     candidate = tmp_path / "candidate.samples.json"
 
@@ -532,13 +542,13 @@ def test_benchmark_compare_retains_series_dimensions_and_timing_protocol(tmp_pat
             )
         )
 
-    write(baseline, 1, 100)
-    write(candidate, 2, 50)
+    write(baseline, scale, 100 * scale)
+    write(candidate, 2 * scale, 50 * scale)
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
         sources = [PathSource(path=str(path), format="samples") for path in (baseline, candidate)]
         comparison = runtime.analyze("compare_benchmarks", sources, {"metric": "operation"})
-        write(candidate, 2, 50, clock="cuda_event")
+        write(candidate, 2 * scale, 50 * scale, clock=device_clock)
         incompatible = runtime.analyze("compare_benchmarks", sources, {"metric": "operation"})
         events = runtime.analyze("summarize_benchmarks", sources[1:], {})
         for result in (events, incompatible):
