@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.pagination import analysis_continuation
@@ -365,10 +365,19 @@ def test_nvbench_compare_does_not_pair_different_states(tmp_path: Path) -> None:
     }
 
 
-@pytest.mark.parametrize(
-    ("baseline_samples", "candidate_samples"), [([], [1.0]), ([1.0], []), ([], [])]
-)
+@settings(max_examples=5, deadline=None)
+@given(samples=st.lists(st.integers(1, 65536).map(float), min_size=1, max_size=6))
+@example(samples=[1.0])
+@example(samples=[])
 def test_nvbench_comparison_does_not_match_series_without_observations(
+    samples: list[float],
+) -> None:
+    for baseline, candidate in (([], samples), (samples, [])) if samples else (([], []),):
+        with TemporaryDirectory() as directory:
+            _check_empty_series(Path(directory), baseline, candidate)
+
+
+def _check_empty_series(
     tmp_path: Path, baseline_samples: list[float], candidate_samples: list[float]
 ) -> None:
     bundles = [
@@ -660,30 +669,6 @@ def test_nvbench_validates_native_discriminators_and_collection_shapes(
         runtime.close()
 
 
-@pytest.mark.parametrize("count", ["9" * 5_000, "0" * 5_000 + "2"])
-def test_nvbench_checks_size_bounds_before_decimal_conversion(tmp_path: Path, count: str) -> None:
-    bundle = _bundle(tmp_path / "bundle", [1.0, 2.0])
-    primary = bundle / "results.json"
-    document = json.loads(primary.read_text())
-    document["benchmarks"][0]["states"][0]["summaries"][0]["data"][1]["value"] = count
-    primary.write_text(json.dumps(document))
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        if count.startswith("9"):
-            with pytest.raises(RuntimeFailure) as failure:
-                runtime.analyze(
-                    "summarize_benchmarks", [PathSource(path=str(bundle), format="nvbench")], {}
-                )
-            assert failure.value.code == "LIMIT_EXCEEDED"
-        else:
-            summary = runtime.analyze(
-                "summarize_benchmarks", [PathSource(path=str(bundle), format="nvbench")], {}
-            )
-            assert summary["blocks"][0]["values"]["measurement_count"] == 2
-    finally:
-        runtime.close()
-
-
 @pytest.mark.parametrize("index", [float("nan"), float("inf")])
 def test_nvbench_rejects_nonfinite_state_identity(tmp_path: Path, index: float) -> None:
     bundle = _bundle(tmp_path / "bundle", [1.0])
@@ -699,11 +684,15 @@ def test_nvbench_rejects_nonfinite_state_identity(tmp_path: Path, index: float) 
         st.floats(width=32, min_value=0, allow_infinity=False), min_size=1, max_size=12
     ),
     change=st.sampled_from((-1, 0, 1)),
-    leading_zeros=st.integers(0, 32),
+    leading_zeros=st.one_of(st.integers(0, 32), st.integers(4301, 5200)),
 )
+@example(samples=[1.0, 2.0], change=0, leading_zeros=5000)
+@example(samples=[1.0, 2.0], change="huge", leading_zeros=0)
+@example(samples=[1.0], change="limit", leading_zeros=5000)
+@example(samples=[1.0], change="overflow", leading_zeros=5000)
 @settings(max_examples=30, deadline=None)
 def test_nvbench_decodes_exact_declared_sidecar_population(
-    samples: list[float], change: int, leading_zeros: int
+    samples: list[float], change: int | str, leading_zeros: int
 ) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory)
@@ -711,7 +700,12 @@ def test_nvbench_decodes_exact_declared_sidecar_population(
         metadata = bundle / "results.json"
         document = json.loads(metadata.read_bytes())
         fields = document["benchmarks"][0]["states"][0]["summaries"][0]["data"]
-        fields[1]["value"] = "0" * leading_zeros + str(len(samples) + change)
+        digits = (
+            str(len(samples) + change)
+            if isinstance(change, int)
+            else {"limit": "1000000", "overflow": "1000001", "huge": "9" * 5000}[change]
+        )
+        fields[1]["value"] = "0" * leading_zeros + digits
         metadata.write_text(json.dumps(document))
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         source = PathSource(path=str(bundle), format="nvbench")
@@ -719,7 +713,8 @@ def test_nvbench_decodes_exact_declared_sidecar_population(
             if change:
                 with pytest.raises(RuntimeFailure) as failure:
                     runtime.analyze("summarize_benchmarks", [source], {})
-                assert failure.value.code == "DECODE_FAILURE"
+                expected = "LIMIT_EXCEEDED" if change in ("overflow", "huge") else "DECODE_FAILURE"
+                assert failure.value.code == expected
             else:
                 result = runtime.analyze("summarize_benchmarks", [source], {})
                 assert [row["value_float"] for row in result["blocks"][1]["rows"]] == samples
