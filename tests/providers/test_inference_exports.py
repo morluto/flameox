@@ -167,6 +167,8 @@ def test_vllm_fractional_ranks_and_invalid_aggregates(
                 dict(payload, metrics={**metrics, f"std_{family}_ms": negative}),
                 dict(metrics, duration=1, failed=negative),
                 dict(metrics, duration=1, failed=True),
+                {k: v for k, v in dict(metrics, duration=1).items() if k != f"mean_{family}_ms"},
+                dict(metrics, duration=1, **{f"p{low}_{family}_ms": 8}),
             ):
                 path.write_text(json.dumps(invalid))
                 with pytest.raises(RuntimeFailure) as failure:
@@ -363,8 +365,16 @@ def test_inference_compare_rejects_known_differences_unless_explicit(tmp_path: P
     candidate = tmp_path / "candidate.json"
     baseline_payload = _vllm_payload(throughput=5.0)
     baseline_payload.update({"model": "model-a", "dataset_name": "set-a"})
-    candidate_payload = _vllm_payload(throughput=10.0)
-    candidate_payload.update({"model": "model-b", "dataset_name": "set-b"})
+    metrics = _vllm_payload(throughput=10.0)["metrics"]
+    assert isinstance(metrics, dict)
+    # A flat bench serve export only reports the requested latency families.
+    candidate_payload = {
+        **{k: v for k, v in metrics.items() if not k.endswith("_e2el_ms")},
+        "model_id": "model-b",
+        "dataset_name": "set-b",
+        "duration": 1.0,
+        "p99.5_ttft_ms": 5.0,
+    }
     baseline.write_text(json.dumps(baseline_payload))
     candidate.write_text(json.dumps(candidate_payload))
     sources = [
@@ -373,6 +383,10 @@ def test_inference_compare_rejects_known_differences_unless_explicit(tmp_path: P
     ]
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
+        summary = runtime.analyze("summarize_inference", sources[1:], {})
+        values = {r["name"]: r["value"] for r in summary["blocks"][1]["rows"]}
+        assert values["vllm.time_to_first_token.p99.5_ms"] == 5.0
+        assert not any("end_to_end_latency" in name for name in values)
         with pytest.raises(RuntimeFailure) as failure:
             runtime.analyze(
                 "compare_inference",
@@ -548,6 +562,9 @@ def test_sglang_rejects_detailed_output_and_projects_scalars(tmp_path: Path) -> 
                 "request_throughput": 2.0,
                 "p95_ttft_ms": 9.0,
                 "unknown_metric": 999,
+                "accept_length": None,
+                "request_rate": math.inf,
+                "server_info": {"args": {"endpoint": "private server"}},
             }
         )
         + "\n"
@@ -584,6 +601,8 @@ def test_sglang_rejects_detailed_output_and_projects_scalars(tmp_path: Path) -> 
     names = {row["name"] for row in result["blocks"][1]["rows"]}
     assert "sglang.p95_ttft_ms" in names
     assert "sglang.unknown_metric" not in names
+    assert "sglang.accept_length" not in names and "private server" not in json.dumps(result)
+    assert "workload.request_rate" in result["blocks"][0]["values"]["comparison_identity"]
     assert next(
         row["value"]
         for row in result["blocks"][1]["rows"]
