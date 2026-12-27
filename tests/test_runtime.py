@@ -668,12 +668,26 @@ def test_experiment_runs_bounded_cases_and_semantic_oracle(tmp_path: Path, clipp
 
 @pytest.mark.process
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable fixture")
-def test_experiment_retains_completed_capture_when_later_executable_changes(tmp_path: Path) -> None:
+@settings(max_examples=5, deadline=None)
+@given(completed=st.integers(1, 5), seed=st.integers(-20, 20))
+@example(completed=1, seed=0)
+@example(completed=2, seed=-1)
+def test_experiment_retains_completed_capture_when_later_executable_changes(
+    completed: int, seed: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        _verify_partial_experiment(Path(directory), completed, seed)
+
+
+def _verify_partial_experiment(tmp_path: Path, completed: int, seed: int) -> None:
     workload = tmp_path / "workload"
     workload.write_text(
         f"#!{sys.executable}\nfrom pathlib import Path\n"
-        "print('observed')\nwith Path(__file__).open('a') as stream:\n"
-        "    stream.write('# changed\\n')\n"
+        "log = Path('runs')\n"
+        "with log.open('a') as stream: stream.write('x')\n"
+        "print('observed')\n"
+        f"if log.stat().st_size == {completed}:\n"
+        "    with Path(__file__).open('a') as stream: stream.write('# changed\\n')\n"
     )
     workload.chmod(0o755)
 
@@ -686,22 +700,26 @@ def test_experiment_retains_completed_capture_when_later_executable_changes(tmp_
                 preserve=True,
                 experiment=ExperimentDesign(
                     cases=[ExperimentCase(name="baseline"), ExperimentCase(name="candidate")],
-                    blocks=1,
-                    seed=0,
+                    blocks=completed // 2 + 1,
+                    seed=seed,
                     metric="wall_time_ns",
                     estimand="median_difference",
                     practical_threshold=0,
                 ),
             )
             executions = result["capture"]["executions"]
-            assert executions[0]["status"] == "succeeded"
-            assert executions[1]["status"] == "failed"
-            assert executions[1]["failure_code"] == "MISSING_OR_CHANGED_INPUT"
-            assert executions[1]["returncode"] is None
+            assert len(executions) == 2 * (completed // 2 + 1)
+            assert (tmp_path / "runs").read_text() == "x" * completed
+            assert all(item["status"] == "succeeded" for item in executions[:completed])
+            for failed in executions[completed:]:
+                assert failed["status"] == "failed"
+                assert failed["failure_code"] == "MISSING_OR_CHANGED_INPUT"
+                assert failed["returncode"] is None
+            assert result["blocks"][-1]["rows"][0]["paired_blocks"] == completed // 2
             assert result["blocks"][1]["rows"][0]["text"] == "observed"
             manifest = runtime.read_evidence(result["preserved"]["evidence_id"])
             assert manifest["body"]["capture_request"]["executions"] == executions
-            assert len(manifest["body"]["artifacts"]) == 2
+            assert len(manifest["body"]["artifacts"]) == 2 * completed
         finally:
             runtime.close()
 
