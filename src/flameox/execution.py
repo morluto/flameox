@@ -1047,54 +1047,41 @@ class SubprocessBroker:
         for pid, create_time, _source in identities:
             if time.monotonic() > started + 2.0:
                 break
-            try:
-                process = psutil.Process(pid)
-            except psutil.Error:
-                observations.append(
-                    ProcessObservation(
-                        pid=pid,
-                        create_time=create_time,
-                        discovery_source=ProcessDiscoverySource.PREVIOUSLY_OBSERVED,
-                        snapshot_phase=phase,
-                        alive_before_cleanup=alive_before_cleanup,
-                        cleanup_action=cleanup_action,
-                        cleanup_outcome=cleanup_outcome,
-                        failures=("process_unavailable",),
-                    )
-                )
-                continue
-            current_create_time: float | None
-            try:
-                current_create_time = process.create_time()
-            except psutil.Error:
-                current_create_time = None
-            if (
-                create_time is not None
-                and current_create_time is not None
-                and create_time != current_create_time
-            ):
-                observations.append(
-                    ProcessObservation(
-                        pid=pid,
-                        create_time=current_create_time,
-                        discovery_source=ProcessDiscoverySource.PREVIOUSLY_OBSERVED,
-                        snapshot_phase=phase,
-                        alive_before_cleanup=alive_before_cleanup,
-                        cleanup_action=cleanup_action,
-                        cleanup_outcome=cleanup_outcome,
-                        failures=("pid_reused",),
-                    )
-                )
-                continue
+            source = ProcessDiscoverySource.PREVIOUSLY_OBSERVED
+            failure = "identity_unavailable"
+            if create_time is not None:
+                try:
+                    process = psutil.Process(pid)
+                    if process.create_time() != create_time:
+                        failure = "pid_reused"
+                    else:
+                        observation = self._observe_process(
+                            process,
+                            source,
+                            phase,
+                            alive_before_cleanup,
+                            cleanup_action,
+                            cleanup_outcome,
+                            deadline=started + 2.0,
+                        )
+                        # Attribute the reads only if the same process survived the sample.
+                        if observation.create_time == create_time and process.is_running():
+                            observations.append(observation)
+                            continue
+                except psutil.NoSuchProcess:
+                    failure = "process_unavailable"
+                except (psutil.Error, OSError):
+                    failure = "identity_unavailable"
             observations.append(
-                self._observe_process(
-                    process,
-                    ProcessDiscoverySource.PREVIOUSLY_OBSERVED,
-                    phase,
-                    alive_before_cleanup,
-                    cleanup_action,
-                    cleanup_outcome,
-                    deadline=started + 2.0,
+                ProcessObservation(
+                    pid=pid,
+                    create_time=create_time,
+                    discovery_source=source,
+                    snapshot_phase=phase,
+                    alive_before_cleanup=alive_before_cleanup,
+                    cleanup_action=cleanup_action,
+                    cleanup_outcome=cleanup_outcome,
+                    failures=(failure,),
                 )
             )
         return tuple(observations)

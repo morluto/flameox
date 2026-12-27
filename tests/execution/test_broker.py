@@ -1814,9 +1814,11 @@ async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
                 assert identity == "denied"
                 assert failure.code is ErrorCode.EXECUTION_FAILURE
                 process = failure.process
+                observations = failure.process_observations
             else:
                 assert identity != "denied"
                 process = outcome.process
+                observations = outcome.process_observations
             finally:
                 monkeypatch.undo()
             resources = process.resources
@@ -1826,6 +1828,7 @@ async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
             assert ("peak_rss_bytes" in resources.unavailable_metrics) == (
                 identity in {"denied", "group-denied"}
             )
+            _check_retained_observation(observations, retained, identity)
             if identity == "reused":
                 assert 1 <= retained_lookups <= 2
             elif identity == "unknown":
@@ -1835,6 +1838,23 @@ async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
         finally:
             if candidate.poll() is None:
                 candidate.kill()
+
+
+def _check_retained_observation(
+    observations: tuple[ProcessObservation, ...], retained: ProcessObservation, identity: str
+) -> None:
+    if identity not in {"unknown", "denied", "reused"}:
+        return
+    (receipt,) = [
+        item
+        for item in observations
+        if item.pid == retained.pid
+        and item.discovery_source == ProcessDiscoverySource.PREVIOUSLY_OBSERVED
+    ]
+    assert receipt.rss_bytes is None
+    assert receipt.name is None
+    assert receipt.create_time == retained.create_time
+    assert receipt.failures == ("pid_reused" if identity == "reused" else "identity_unavailable",)
 
 
 @pytest.mark.anyio
