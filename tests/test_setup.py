@@ -656,6 +656,45 @@ def test_unlaunchable_or_duplicate_environment_is_rejected_during_planning(
     assert plan.path.read_text() == source
 
 
+@pytest.mark.parametrize("client", [SetupClient.CODEX, SetupClient.CURSOR])
+@settings(max_examples=6, deadline=None)
+@given(project=st.text(alphabet="abc雪 123", min_size=1, max_size=12))
+def test_project_bound_launchers_migrate_to_the_current_registration(
+    client: SetupClient, project: str
+) -> None:
+    with TemporaryDirectory() as directory:
+        home = Path(directory)
+        (fresh,) = plan_client_setup([client], [], home=home)
+        read = tomlkit.parse if client.is_toml else json.loads
+        document = read(fresh.content)
+        section = client.server_section
+        original = document[section]["flameox"]
+        original["command"] = "/opt/uv/bin/uvx"
+        original["args"] = [
+            "--python",
+            "3.12",
+            "--from",
+            "flameox==0.2.2",
+            "flameox",
+            "mcp",
+            "serve",
+            "--project-root",
+            f"/work/{project}",
+        ]
+        original["env"] = {"PROJECT_LABEL": project}
+        fresh.path.parent.mkdir(parents=True, exist_ok=True)
+        fresh.path.write_text(tomlkit.dumps(document) if client.is_toml else json.dumps(document))
+        (update,) = plan_client_setup([client], [], home=home)
+        assert update.action == "update"
+        apply_client_setup([update])
+        migrated = read(fresh.path.read_text())[section]["flameox"]
+        assert migrated["command"] == "uvx"
+        assert migrated["args"] == read(fresh.content)[section]["flameox"]["args"]
+        assert migrated["env"] == {"PROJECT_LABEL": project}
+        (again,) = plan_client_setup([client], [], home=home)
+        assert again.action == "already_current"
+
+
 @settings(deadline=None)
 @given(comment=st.text(alphabet="abc 123é", min_size=1, max_size=24))
 def test_codex_toml_setup_preserves_comments_and_unrelated_settings(comment: str) -> None:
