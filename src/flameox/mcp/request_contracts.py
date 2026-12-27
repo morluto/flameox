@@ -210,7 +210,13 @@ def analysis_example(spec: Operation) -> dict[str, Any]:
 
 
 def capture_example(spec: Operation) -> dict[str, Any]:
-    provider = compatible_capture_providers(spec)[0]
+    # pyperf command times one invocation and cannot supply an elements sweep.
+    providers = compatible_capture_providers(spec)
+    provider = (
+        next(item for item in providers if item.id == "benchmark-samples")
+        if spec.name == "analyze_benchmark_scaling"
+        else providers[0]
+    )
     executable = "node" if provider.id.startswith("node-") else "python"
     workload = "workload.js" if executable == "node" else "workload.py"
     argv = (
