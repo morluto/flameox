@@ -123,6 +123,44 @@ def test_page_alias_and_omitted_limits_obey_server_ceiling(
         }
 
 
+@pytest.mark.parametrize(
+    ("name", "provider", "fields", "length", "count"),
+    [
+        ("inspect_performance_candidates", None, ("include_paths", "exclude_paths"), 256, 128),
+        ("capture_and_summarize_coverage", "coverage", ("source", "include", "omit"), 256, 64),
+        ("capture_and_inspect_gpu_kernel_metrics", "nsight-compute", ("section",), 200, 32),
+    ],
+)
+def test_selector_bounds_agree_at_the_first_and_last_item(
+    name: str, provider: str | None, fields: tuple[str, ...], length: int, count: int
+) -> None:
+    from flameox.mcp.tool_registry import tool_contracts
+
+    tool = next(tool for tool in tool_contracts() if tool.name == name)
+    example = tool.input_schema["examples"][0]
+    cases = [([], True), (["x"] * (count + 1), False)]
+    for prefix in ([], ["x"] * (count - 1)):
+        cases.extend(
+            [
+                ([*prefix, ""], False),
+                ([*prefix, "🙂" * length], True),
+                ([*prefix, "a" * (length + 1)], False),
+                ([*prefix, "a\x00b"], False),
+            ]
+        )
+    for field, (values, expected) in product(fields, cases):
+        options: dict[str, object] = {field: values}
+        if provider:
+            options = {"provider": {"kind": provider, **options}}
+        request = {**example, **options}
+        assert tool.input_validator.is_valid(request) == expected, (field, values)
+        if expected:
+            tool.input_model.model_validate(request)
+        else:
+            with pytest.raises(ValidationError):
+                tool.input_model.model_validate(request)
+
+
 def test_applying_reported_ceilings_recovers_every_requested_limit() -> None:
     units = dict(
         max_rows=1,
