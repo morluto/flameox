@@ -450,6 +450,13 @@ def test_report_completeness_tracks_omitted_observations(
         runtime.close()
     assert result["coverage"]["rows_returned"] == min(500, ranges + extra_action)
     assert result["coverage"]["complete"] is (ranges + extra_action <= 500)
+    # Reaching the cap alone does not omit an observation. An unvisited range
+    # has its own diagnostic, distinct from a dropped action in a visited range.
+    notes = result["limitations"]
+    assert any("Observations were bounded" in note for note in notes) is (
+        ranges == 500 and extra_action
+    )
+    assert any("Ranges were truncated" in note for note in notes) is (ranges > 500)
 
 
 @pytest.mark.process
