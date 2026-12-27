@@ -1851,6 +1851,7 @@ def _check_retained_observation(
         if item.pid == retained.pid
         and item.discovery_source == ProcessDiscoverySource.PREVIOUSLY_OBSERVED
     ]
+    assert receipt.alive_before_cleanup is None
     assert receipt.rss_bytes is None
     assert receipt.name is None
     assert receipt.create_time == retained.create_time
@@ -2077,3 +2078,39 @@ sys.exit({exit_code})
                     child = psutil.Process(int(pid))
                     if program in child.cmdline():
                         child.kill()
+
+
+@pytest.mark.parametrize("phase", [ProcessSnapshotPhase.RUNNING, ProcessSnapshotPhase.PRE_CLEANUP])
+@pytest.mark.parametrize("reason", ["expired", "unavailable", "partial"])
+def test_snapshot_reports_missing_process_evidence(
+    phase: ProcessSnapshotPhase, reason: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broker = SubprocessBroker()
+    pid = os.getpid()
+    deadline = 0.0 if reason == "expired" else None
+    if reason == "unavailable":
+
+        def unavailable(pid: int) -> None:
+            raise psutil.NoSuchProcess(pid)
+
+        monkeypatch.setattr(psutil, "Process", unavailable)
+    elif reason == "partial":
+
+        def denied(process: psutil.Process, recursive: bool = False) -> None:
+            raise psutil.AccessDenied(process.pid)
+
+        monkeypatch.setattr(psutil.Process, "children", denied)
+
+    (row,) = broker._snapshot_processes(pid, phase, True, None, None, deadline=deadline)
+    assert row.pid == pid
+    assert row.snapshot_phase == phase
+    if reason == "partial":
+        assert row.create_time == psutil.Process(pid).create_time()
+        assert "descendant_enumeration_truncated" in row.failures
+    else:
+        assert row.alive_before_cleanup is None
+        assert row.create_time is None
+        assert row.rss_bytes is None
+        assert row.failures == (
+            "process_unavailable" if reason == "unavailable" else "observation_budget_exceeded",
+        )

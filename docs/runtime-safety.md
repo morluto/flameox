@@ -36,7 +36,9 @@ that group. Zombie processes count as settled when the broker can establish grou
 If the group still exists and enumeration is incomplete or finds no members, cleanup remains
 unconfirmed until a later sample establishes settlement. An incomplete cleanup retains the
 root's observed termination and console output.
-Follow-up process snapshots retain the original PID and creation time. When the broker
+If a launched root cannot be observed, its snapshot records the PID and a failure with
+unknown liveness. A partial enumeration marks the root so missing descendants cannot
+be mistaken for an exhaustive count. Follow-up process snapshots retain the original PID and creation time. When the broker
 cannot verify the same process across the sample, it records the failure and omits process
 details such as name and resident memory.
 
