@@ -15,10 +15,11 @@ from flameox.runtime_errors import DomainError, ErrorCode
 @pytest.mark.parametrize(
     "backend", ["native", "windows-policy"] if sys.platform == "linux" else ["native"]
 )
+@pytest.mark.parametrize("link", ["hard", "symbolic"])
 @settings(max_examples=8, deadline=None)
 @given(payload=st.binary(max_size=1024), depth=st.integers(1, 4))
 def test_bounded_read_rejects_links_even_within_the_root(
-    backend: str, payload: bytes, depth: int
+    backend: str, link: str, payload: bytes, depth: int
 ) -> None:
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
         root = Path(directory).resolve()
@@ -41,12 +42,19 @@ def test_bounded_read_rejects_links_even_within_the_root(
 
         assert read(source) == payload
         alias = root / "alias"
-        alias.hardlink_to(source)
-        with pytest.raises(DomainError) as linked:
-            read(source)
-        assert linked.value.code == ErrorCode.EXECUTION_FAILURE
+        try:
+            if link == "hard":
+                alias.hardlink_to(source)
+            else:
+                alias.symlink_to(source.parent, target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            pytest.skip(f"Cannot create a {link} link on this host: {error}")
+        if link == "hard":
+            with pytest.raises(DomainError) as linked:
+                read(source)
+            assert linked.value.code == ErrorCode.EXECUTION_FAILURE
+        else:
+            with pytest.raises(filesystem.UnavailablePath):
+                read(alias / source.name)
         alias.unlink()
-        alias.symlink_to(source.parent, target_is_directory=True)
-        with pytest.raises(filesystem.UnavailablePath):
-            read(alias / source.name)
         assert read(source) == payload
