@@ -1012,6 +1012,10 @@ def test_pytorch_kernel_links_require_unique_native_flow(tmp_path: Path) -> None
         dict(gpu, name="unlinked", ts=16),
         dict(host, name="cudaLaunchKernel", cat="cuda_runtime", ts=5, dur=3),
         dict(gpu, name="ambiguous", ts=20),
+        dict(gpu, name="copy", cat="gpu_memcpy", ts=24),
+        dict(gpu, name="zero", cat="gpu_memset", ts=28),
+        # Exercise the worker bound as well as the smaller response page.
+        *[dict(gpu, name="tail", ts=32 + 4 * i) for i in range(1_000)],
         *[dict(host, name="ac2g", cat="ac2g", ph="s", id=t, ts=t) for t in [3, 6]],
         *[dict(pid=2, tid=7, name="ac2g", cat="ac2g", ph="f", bp="e", id=t, ts=21) for t in [3, 6]],
     ]
@@ -1019,13 +1023,17 @@ def test_pytorch_kernel_links_require_unique_native_flow(tmp_path: Path) -> None
     runtime = AnalysisRuntime()
     try:
         result = runtime.analyze(
-            "summarize_pytorch_trace", [PathSource(path=str(trace), format="pytorch")], {}
+            "summarize_pytorch_trace",
+            [PathSource(path=str(trace), format="pytorch")],
+            {},
+            limits=RequestLimits(max_rows=6),
         )
     finally:
         runtime.close()
-    assert result["blocks"][0]["values"]["gpu_kernel_count"] == 3
-    op, linked, unlinked, ambiguous = result["blocks"][1]["rows"]
+    assert result["blocks"][0]["values"]["gpu_kernel_count"] == 1_003
+    op, linked, unlinked, ambiguous, copy, zero = result["blocks"][1]["rows"]
     assert linked["event_kind"] == "gpu_kernel"
     assert linked["operator_slice_id"] == op["id"]
     assert linked["operator_name"] == "aten::mm"
     assert unlinked["operator_slice_id"] is ambiguous["operator_slice_id"] is None
+    assert (copy["event_kind"], zero["event_kind"]) == ("gpu_memcpy", "gpu_memset")
