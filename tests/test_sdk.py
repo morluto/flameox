@@ -126,7 +126,18 @@ def test_capture_analyzes_real_sdk_observations(tmp_path: Path) -> None:
 @pytest.mark.e2e
 @pytest.mark.process
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires POSIX fork")
-def test_forked_workload_records_observations_while_parent_writer_is_active(tmp_path: Path) -> None:
+@settings(max_examples=3, deadline=None)
+@given(counts=st.lists(st.integers(1, 5), min_size=1, max_size=3))
+@example(counts=[1])
+@example(counts=[5, 1, 3])
+def test_forked_workload_records_observations_while_parent_writer_is_active(
+    counts: list[int],
+) -> None:
+    with TemporaryDirectory() as directory:
+        _fork_observers(Path(directory).resolve(), counts)
+
+
+def _fork_observers(tmp_path: Path, counts: list[int]) -> None:
     executable = str(Path(sys.executable).with_name("flameox"))
     script = (
         "import os, threading\n"
@@ -145,14 +156,19 @@ def test_forked_workload_records_observations_while_parent_writer_is_active(tmp_
         "writer = threading.Thread(target=observe, args=('parent',))\n"
         "writer.start()\n"
         "assert paused.wait(5)\n"
-        "child = os.fork()\n"
-        "if child == 0:\n"
-        "    observe('child')\n"
-        "    os._exit(0)\n"
+        "children = []\n"
+        f"for index, count in enumerate({counts!r}):\n"
+        "    child = os.fork()\n"
+        "    if child == 0:\n"
+        "        for seq in range(count):\n"
+        "            observe(f'child-{index}-{seq}')\n"
+        "        os._exit(0)\n"
+        "    children.append(child)\n"
         "release.set()\n"
         "writer.join()\n"
-        "_, status = os.waitpid(child, 0)\n"
-        "assert os.waitstatus_to_exitcode(status) == 0\n"
+        "for child in children:\n"
+        "    _, status = os.waitpid(child, 0)\n"
+        "    assert os.waitstatus_to_exitcode(status) == 0\n"
     )
     result = subprocess.run(
         [
@@ -181,7 +197,10 @@ def test_forked_workload_records_observations_while_parent_writer_is_active(tmp_
     assert result.returncode == 0, result.stdout + result.stderr
     capture = json.loads(result.stdout)
     assert capture["capture"]["executions"][0]["status"] == "succeeded"
-    assert sorted(row["name"] for row in capture["blocks"][1]["rows"]) == ["child", "parent"]
+    expected = ["parent"] + [
+        f"child-{index}-{seq}" for index, count in enumerate(counts) for seq in range(count)
+    ]
+    assert sorted(row["name"] for row in capture["blocks"][1]["rows"]) == sorted(expected)
 
 
 def _read_observation_values(path: Path) -> list[object]:
