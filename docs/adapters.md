@@ -98,6 +98,10 @@ include every invocation and primitive calls exclude recursive re-entry. The sta
 `profile` producer records only total calls for each caller edge. These edges report null
 primitive counts and timings and sort after edges with a measured cumulative time, including
 a measured zero. Function-level hotspot counts remain available from both producers.
+Flameox requires a top-level `samples` array for V8 CPU and sampling heap rankings.
+A CPU export may omit it, in which case sample counts are unavailable. An explicit
+empty array reports zero samples even if CPU nodes carry `hitCount` metadata.
+
 V8 CPU profiles must form a single connected call tree. The reader identifies its root from
 child references, so the node array can be reordered. For pstats function and cProfile edge
 measurements, primitive calls are a subset of total calls. An inconsistent pair invalidates the
