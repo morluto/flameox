@@ -126,7 +126,18 @@ def test_capture_analyzes_real_sdk_observations(tmp_path: Path) -> None:
 @pytest.mark.e2e
 @pytest.mark.process
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires POSIX fork")
-def test_forked_workload_records_observations_while_parent_writer_is_active(tmp_path: Path) -> None:
+@settings(max_examples=3, deadline=None)
+@given(counts=st.lists(st.integers(1, 5), min_size=1, max_size=3))
+@example(counts=[1])
+@example(counts=[5, 1, 3])
+def test_forked_workload_records_observations_while_parent_writer_is_active(
+    counts: list[int],
+) -> None:
+    with TemporaryDirectory() as directory:
+        _fork_observers(Path(directory).resolve(), counts)
+
+
+def _fork_observers(tmp_path: Path, counts: list[int]) -> None:
     executable = str(Path(sys.executable).with_name("flameox"))
     script = (
         "import os, threading\n"
@@ -145,14 +156,19 @@ def test_forked_workload_records_observations_while_parent_writer_is_active(tmp_
         "writer = threading.Thread(target=observe, args=('parent',))\n"
         "writer.start()\n"
         "assert paused.wait(5)\n"
-        "child = os.fork()\n"
-        "if child == 0:\n"
-        "    observe('child')\n"
-        "    os._exit(0)\n"
+        "children = []\n"
+        f"for index, count in enumerate({counts!r}):\n"
+        "    child = os.fork()\n"
+        "    if child == 0:\n"
+        "        for seq in range(count):\n"
+        "            observe(f'child-{index}-{seq}')\n"
+        "        os._exit(0)\n"
+        "    children.append(child)\n"
         "release.set()\n"
         "writer.join()\n"
-        "_, status = os.waitpid(child, 0)\n"
-        "assert os.waitstatus_to_exitcode(status) == 0\n"
+        "for child in children:\n"
+        "    _, status = os.waitpid(child, 0)\n"
+        "    assert os.waitstatus_to_exitcode(status) == 0\n"
     )
     result = subprocess.run(
         [
@@ -181,7 +197,10 @@ def test_forked_workload_records_observations_while_parent_writer_is_active(tmp_
     assert result.returncode == 0, result.stdout + result.stderr
     capture = json.loads(result.stdout)
     assert capture["capture"]["executions"][0]["status"] == "succeeded"
-    assert sorted(row["name"] for row in capture["blocks"][1]["rows"]) == ["child", "parent"]
+    expected = ["parent"] + [
+        f"child-{index}-{seq}" for index, count in enumerate(counts) for seq in range(count)
+    ]
+    assert sorted(row["name"] for row in capture["blocks"][1]["rows"]) == sorted(expected)
 
 
 def _read_observation_values(path: Path) -> list[object]:
@@ -413,11 +432,29 @@ def test_benchmark_append_preserves_changes_made_after_reading(
         assert names == ["original" if change == "replace-lock" else "independent", "retry"]
 
 
-def test_provider_profiler_envelope_round_trips_through_the_existing_sdk_format() -> None:
-    args = TorchProfilerCaptureArguments(activities=["cpu"], warmup=0)
+@given(
+    entry=st.sampled_from([["-m", "pytest"], ["-c", "raise SystemExit(0)"], ["script.py"]]),
+    tail=st.lists(
+        st.sampled_from(["-q", "--", "--output", "", "space here", "{literal}"]), max_size=8
+    ),
+    warmup=st.integers(0, 10000),
+)
+@example(entry=["-m", "pytest"], tail=["-q", "--", ""], warmup=0)
+def test_provider_profiler_envelope_round_trips_through_the_existing_sdk_format(
+    entry: list[str], tail: list[str], warmup: int
+) -> None:
+    from flameox.providers.capture import build_capture_invocation
+
+    args = TorchProfilerCaptureArguments(activities=["cpu"], warmup=warmup)
+    argv = [sys.executable, *entry, *tail]
+    invocation = build_capture_invocation(
+        "torch-profiler", argv.copy(), {}, args, Path.cwd(), lambda _, name: name
+    )
+    assert invocation.argv == tuple(argv)
+    assert invocation.returncode_scope == "workload"
     expected = json.loads(_LEGACY_PROFILER_CONFIG)
-    expected["schedule"]["repeat"] = 1
-    encoded = encode_config(args)
+    expected["schedule"].update(repeat=1, warmup=warmup)
+    encoded = invocation.environment["FLAMEOX_TORCH_PROFILER_CONFIG"]
     assert json.loads(encoded) == expected
     assert decode_config(encoded) == (args, 1)
 
@@ -872,16 +909,20 @@ assert os.waitstatus_to_exitcode(status) == 0
 
 @pytest.mark.optional
 @pytest.mark.requires_torch
-@pytest.mark.parametrize("interrupt", [False, True])
+@pytest.mark.parametrize("interrupt", [None, ArithmeticError, SystemExit])
 @settings(max_examples=6, deadline=None)
 @given(names=st.lists(st.text(alphabet="abc012", min_size=1, max_size=8), min_size=1, max_size=4))
 @example(names=["first", "second"])
-def test_profiler_handle_expires_across_later_sessions(names: list[str], interrupt: bool) -> None:
+def test_profiler_handle_expires_across_later_sessions(
+    names: list[str], interrupt: type[BaseException] | None
+) -> None:
     torch = pytest.importorskip("torch")
     with TemporaryDirectory() as directory:
         root = Path(directory)
         observations = root / "observations.jsonl"
-        config = TorchProfilerCaptureArguments(activities=["cpu"], warmup=0, active=len(names))
+        # Leave the last recording active on SystemExit so export must happen during cleanup.
+        active = len(names) + int(interrupt is SystemExit)
+        config = TorchProfilerCaptureArguments(activities=["cpu"], warmup=0, active=active)
         with patch.dict(
             os.environ,
             FLAMEOX_OBSERVATIONS_PATH=str(observations),
@@ -890,7 +931,7 @@ def test_profiler_handle_expires_across_later_sessions(names: list[str], interru
         ):
             with ExitStack() as workload:
                 if interrupt:
-                    workload.enter_context(pytest.raises(ArithmeticError))
+                    workload.enter_context(pytest.raises(interrupt))
                 with torch_profiler() as session:
                     deferred = []
                     for name in names:
@@ -899,7 +940,15 @@ def test_profiler_handle_expires_across_later_sessions(names: list[str], interru
                             torch.ones(1)
                         session.step()
                     if interrupt:
-                        raise ArithmeticError("first workload interrupted")
+                        raise interrupt(0)
+
+            # A successful SystemExit must finalize the same native trace as normal return (#311).
+            trace = json.loads((root / "first" / "torch-trace-cycle-0000.json").read_bytes())
+            assert [
+                event["name"]
+                for event in trace["traceEvents"]
+                if event.get("name", "").startswith("flameox.phase:")
+            ] == [f"flameox.phase:{name}" for name in names]
 
             before = observations.read_bytes()
             events = [json.loads(line) for line in before.splitlines()]

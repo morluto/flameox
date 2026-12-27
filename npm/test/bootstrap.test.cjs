@@ -59,6 +59,8 @@ test(
             env: { ...process.env, FLAMEOX_UV_EXECUTABLE: uvx, CHILD_STATUS: String(code) },
           });
           assert.equal(result.status, code, result.stderr);
+          assert.ok(result.stderr.includes(`flameox==${packageJson.version}`));
+          assert.match(result.stderr, /cached.*project/);
           const argv = JSON.parse(result.stdout);
           const pin = argv.indexOf("--from");
           assert.notEqual(pin, -1);

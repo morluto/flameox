@@ -24,6 +24,7 @@ from flameox.runtime_contracts import (
     RuntimeFailure,
     WindowArguments,
 )
+from flameox.validation import validation_failure
 
 
 @pytest.mark.parametrize(
@@ -122,6 +123,44 @@ def test_page_alias_and_omitted_limits_obey_server_ceiling(
         }
 
 
+@pytest.mark.parametrize(
+    ("name", "provider", "fields", "length", "count"),
+    [
+        ("inspect_performance_candidates", None, ("include_paths", "exclude_paths"), 256, 128),
+        ("capture_and_summarize_coverage", "coverage", ("source", "include", "omit"), 256, 64),
+        ("capture_and_inspect_gpu_kernel_metrics", "nsight-compute", ("section",), 200, 32),
+    ],
+)
+def test_selector_bounds_agree_at_the_first_and_last_item(
+    name: str, provider: str | None, fields: tuple[str, ...], length: int, count: int
+) -> None:
+    from flameox.mcp.tool_registry import tool_contracts
+
+    tool = next(tool for tool in tool_contracts() if tool.name == name)
+    example = tool.input_schema["examples"][0]
+    cases = [([], True), (["x"] * (count + 1), False)]
+    for prefix in ([], ["x"] * (count - 1)):
+        cases.extend(
+            [
+                ([*prefix, ""], False),
+                ([*prefix, "🙂" * length], True),
+                ([*prefix, "a" * (length + 1)], False),
+                ([*prefix, "a\x00b"], False),
+            ]
+        )
+    for field, (values, expected) in product(fields, cases):
+        options: dict[str, object] = {field: values}
+        if provider:
+            options = {"provider": {"kind": provider, **options}}
+        request = {**example, **options}
+        assert tool.input_validator.is_valid(request) == expected, (field, values)
+        if expected:
+            tool.input_model.model_validate(request)
+        else:
+            with pytest.raises(ValidationError):
+                tool.input_model.model_validate(request)
+
+
 def test_applying_reported_ceilings_recovers_every_requested_limit() -> None:
     units = dict(
         max_rows=1,
@@ -199,6 +238,15 @@ def test_each_operation_advertises_exact_source_bounds_and_formats() -> None:
         model.model_validate(example)
         source = example["sources"][0]
         minimum, maximum = operation.minimum_sources, operation.maximum_sources
+        for index in {0, minimum - 1}:
+            sources = [source] * minimum
+            sources[index] = {"kind": "?S?"}
+            with pytest.raises(ValidationError) as rejected:
+                model.model_validate({**example, "sources": sources})
+            failure = validation_failure(rejected.value)
+            assert failure["field_path"] == ["sources", index, "kind"]
+            assert set(failure["accepted_values"]) == {"path", "evidence"}
+            assert "?S?" not in json.dumps(failure)
         for count in {minimum - 1, minimum, maximum, maximum + 1}:
             fmt = operation.multiple_source_format or source["format"]
             request = {**example, "sources": [{**source, "format": fmt}] * count}
@@ -252,6 +300,12 @@ def test_experiment_seed_and_argv_round_trip_through_provenance(seed: int, tail:
         saved = json.loads(canonical_bytes(design.model_dump(mode="json")))
         assert saved["seed"] == seed
         assert saved["cases"][1]["argv"] == saved["semantic_oracle"] == argv
+        # The case argv and oracle must fail independently (#359).
+        for invalid in ([], ["", *tail], {"strength": "execution_check"}):
+            broken = {**payload, "semantic_oracle": invalid}
+            assert not schema.is_valid(broken)
+            with pytest.raises(ValidationError):
+                ExperimentDesign.model_validate(broken, strict=True)
         argv[0] = ""
         assert not schema.is_valid(payload)
     with pytest.raises(ValidationError):
@@ -277,7 +331,8 @@ def test_capture_examples_accept_exactly_compatible_collectors() -> None:
         assert tool.annotations.open_world_hint and not tool.annotations.read_only_hint
         example = tool.input_schema["examples"][0]
         assert ("experiment" in tool.input_schema["properties"]) == spec.supports_experiments
-        for name in (*CAPTURE_PROVIDER_CONTRACTS, "unknown", None):
+        accepted = tool.input_schema["properties"]["provider"]["discriminator"]["mapping"]
+        for name in (*CAPTURE_PROVIDER_CONTRACTS, "?C?", None):
             provider = {"kind": name} if name else {}
             request = {**example, "provider": provider}
             expected = (
@@ -291,5 +346,10 @@ def test_capture_examples_accept_exactly_compatible_collectors() -> None:
             if expected:
                 tool.input_model.model_validate(request)
             else:
-                with pytest.raises(ValidationError):
+                with pytest.raises(ValidationError) as rejected:
                     tool.input_model.model_validate(request)
+                failure = validation_failure(rejected.value)
+                assert failure["field_path"] == ["provider", "kind"]
+                if name is not None:
+                    assert set(failure["accepted_values"]) == set(accepted)
+                assert "?C?" not in json.dumps(failure)

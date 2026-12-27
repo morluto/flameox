@@ -301,6 +301,7 @@ def test_memray_worker_emits_only_frames_referenced_by_bounded_measurements(
     assert rejected.value.code is ErrorCode.LIMIT_EXCEEDED
 
 
+@pytest.mark.anyio
 @pytest.mark.process
 @pytest.mark.requires_memray
 @settings(max_examples=4, deadline=None)
@@ -311,7 +312,7 @@ def test_memray_worker_emits_only_frames_referenced_by_bounded_measurements(
 )
 @example(retained_pages=4, extra_pages=8, aggregated=False)
 @example(retained_pages=8, extra_pages=4, aggregated=True)
-def test_memray_retained_projection_uses_its_own_bounds_and_preserves_totals(
+async def test_memray_retained_projection_uses_its_own_bounds_and_preserves_totals(
     retained_pages: int, extra_pages: int, aggregated: bool
 ) -> None:
     import json
@@ -352,15 +353,23 @@ def test_memray_retained_projection_uses_its_own_bounds_and_preserves_totals(
             )
             reported = json.loads(stats.read_bytes())
             expected_totals = reported["total_bytes_allocated"], reported["total_num_allocations"]
-        runtime = AnalysisRuntime(evidence_directory=root / "store")
-        try:
-            sources = [PathSource(path=str(capture), format="memray")]
-            limits = RequestLimits(max_rows=1)
-            peak = runtime.analyze("rank_allocation_hotspots", sources, {}, limits=limits)
-            end = runtime.analyze("rank_retained_memory", sources, {}, limits=limits)
-        finally:
-            runtime.close()
+        # Two readers of one capture must get their own metrics on the same MCP session (#305).
+        from mcp import Client
 
+        from flameox.mcp.server import FlameoxServer
+
+        server = FlameoxServer(evidence_directory=root / "store", limits=RequestLimits(max_rows=1))
+        args = {"sources": [{"path": str(capture), "format": "memray"}], "page_size": 1}
+        async with Client(server, raise_exceptions=True) as client:
+            first, second = await asyncio.gather(
+                client.call_tool("rank_allocation_hotspots", args),
+                client.call_tool("rank_retained_memory", args),
+            )
+            assert not first.is_error and not second.is_error
+            peak, end = first.structured_content, second.structured_content
+            assert peak is not None and end is not None
+
+    assert peak["blocks"][1]["rows"][0]["function"] == "transient_leaf"
     assert end["blocks"][1]["rows"][0]["function"] == "retained_leaf"
     for result in (peak, end):
         metrics = result["blocks"][0]["values"]
@@ -448,3 +457,85 @@ def test_memray_accounts_for_selected_records_without_python_stacks(
                 assert metrics["selected_records_without_python_stack"] == len(missing)
         finally:
             runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.requires_memray
+@settings(max_examples=4, deadline=None)
+@given(depth=st.integers(12, 64), limit=st.integers(1, 3))
+@example(depth=40, limit=1)
+def test_memray_tied_callers_cannot_displace_the_allocating_leaf(depth: int, limit: int) -> None:
+    memray = pytest.importorskip("memray")
+    # Give every caller the same inclusive weight and a distinct relative source location.
+    code = ["def leaf(): return bytearray(999999)"]
+    for i in range(depth):
+        caller = "leaf" if i == 0 else f"f{i - 1}"
+        code.append(f"def f{i}(): return {caller}()")
+    scope: dict[str, Callable[[], bytearray]] = {}
+    exec(compile("\n".join(code), "sample.py", "exec"), scope)
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        capture = root / "memory.bin"
+        with memray.Tracker(str(capture)):
+            retained = scope[f"f{depth - 1}"]()
+        source = NativeSource(capture, *sha256_file(capture), "memray", None, "memory")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            for operation in ("rank_retained_memory", "rank_allocation_hotspots"):
+                result = runtime.memray.analyze(
+                    operation,
+                    source,
+                    max_rows=limit,
+                    max_input_bytes=1 << 20,
+                    max_output_bytes=1 << 20,
+                    timeout_seconds=30,
+                    maximum_rss_bytes=1 << 30,
+                )
+                first = result.blocks[1]["rows"][0]
+                assert (first["function"], first["file"]) == ("leaf", "sample.py")
+                assert first["self_bytes"] == first["inclusive_bytes"] >= len(retained)
+        finally:
+            runtime.close()
+
+
+@settings(max_examples=6, deadline=None)
+@given(count=st.sampled_from([2, 511, 512, 513]), size=st.integers(2**31, 2**32))
+@example(count=513, size=2**31)
+def test_recursive_memray_batches_preserve_wide_totals(count: int, size: int) -> None:
+    from types import SimpleNamespace
+
+    from flameox.workers.memray import _aggregate, _AggregationState
+
+    # Each record credits two distinct frames. Cross the 1024-contribution flush
+    # with a repeated leaf and a sample count that exceeds signed 64-bit range.
+    leaf = ("allocate", "work.py", 2)
+    caller = ("caller", "work.py", 1)
+    records = (
+        SimpleNamespace(
+            size=size,
+            n_allocations=2**63 if i == 0 else 1,
+            stack_trace=lambda: [leaf, caller, leaf],
+        )
+        for i in range(count)
+    )
+    limits = MemrayExtractionLimits(
+        max_input_bytes=1 << 20,
+        max_provider_records=count,
+        max_frames=2,
+        max_stack_depth=3,
+        max_aggregate_rows=2,
+        max_output_bytes=1 << 20,
+    )
+    state = _AggregationState(limits=limits)
+    try:
+        total, coverage = _aggregate(records, metric="memory.retained_end", state=state)
+        projection = state.finalize()
+    finally:
+        state.close()
+    assert total == count * size
+    assert coverage.within_limits
+    samples = 2**63 + count - 1
+    assert sorted(row[2:] for row in projection.aggregates) == [
+        (0, total, samples),
+        (total, total, samples),
+    ]

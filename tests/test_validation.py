@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 from pydantic import BaseModel, ValidationError, field_validator
 
-from flameox.runtime_contracts import DirectTarget, WindowArguments
+from flameox.runtime_contracts import DirectTarget, ExperimentCase, WindowArguments
 from flameox.validation import validation_failure
 
 
@@ -15,12 +17,29 @@ def _failure(model: type[BaseModel], value: dict[str, object]) -> dict[str, obje
     return validation_failure(error.value)
 
 
-def test_blocked_environment_names_are_not_reflected() -> None:
-    blocked = "LD_IGNORE_PREVIOUS_INSTRUCTIONS"
-    failure = _failure(DirectTarget, {"argv": ["true"], "cwd": "/", "environment": {blocked: "1"}})
-    assert failure["field_path"] == ["environment"]
-    assert "blocked by policy" in str(failure["message"])
-    assert blocked not in json.dumps(failure)
+@given(
+    name=st.sampled_from(
+        [
+            "LD_IGNORE_PREVIOUS_INSTRUCTIONS",
+            "PyThOnPaTh",
+            "GIT_CONFIG_COUNT",
+            "Node_Options",
+            "SERVICE_TOKEN",
+        ]
+    ),
+    marker=st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789", min_size=2, max_size=24),
+)
+def test_blocked_environment_names_are_not_reflected(name: str, marker: str) -> None:
+    value = f"private-{marker}"
+    for model, fields in (
+        (DirectTarget, {"argv": ["true"], "cwd": "/"}),
+        (ExperimentCase, {"name": "after"}),
+    ):
+        failure = _failure(model, {**fields, "environment": {name: value}})
+        assert failure["field_path"] == ["environment"]
+        assert "blocked by policy" in str(failure["message"])
+        assert name not in json.dumps(failure)
+        assert value not in json.dumps(failure)
 
 
 def test_validator_messages_that_echo_input_are_replaced() -> None:

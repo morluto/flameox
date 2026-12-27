@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import importlib.metadata
 import json
 import os
@@ -191,7 +192,9 @@ def detect_cli_installation(
 
     env = environment if environment is not None else os.environ
     resolved_prefix = (prefix if prefix is not None else Path(sys.prefix)).resolve()
-    if editable if editable is not None else _distribution_is_editable():
+    if editable is None:
+        editable = _distribution_is_editable()
+    if editable is not False:
         return None
     receipt = resolved_prefix / "uv-receipt.toml"
     if receipt.is_file():
@@ -441,19 +444,38 @@ def _command_environment(
     return tuple(sorted(names)), overrides
 
 
-def _distribution_is_editable() -> bool:
+def _distribution_is_editable() -> bool | None:
+    """Treat unreadable or malformed metadata as unknown, never a managed install."""
     try:
-        raw = importlib.metadata.distribution(PACKAGE_NAME).read_text("direct_url.json")
+        dist = importlib.metadata.distribution(PACKAGE_NAME)
+        raw = dist.read_text("direct_url.json")
+        if raw is None:
+            # read_text also suppresses PermissionError and IsADirectoryError.
+            # Only a confirmed missing entry beside this wheel's METADATA is safe.
+            metadata = [
+                entry.locate()
+                for entry in dist.files or ()
+                if entry.name == "METADATA" and entry.parent.name.endswith(".dist-info")
+            ]
+            if len(metadata) != 1 or not isinstance(metadata[0], Path) or not metadata[0].is_file():
+                return None
+            try:
+                metadata[0].with_name("direct_url.json").lstat()
+            except FileNotFoundError:
+                return False
+            return None
+        data = json.loads(raw, object_pairs_hook=unique_json_object)
     except importlib.metadata.PackageNotFoundError:
         return False
-    if not raw:
-        return False
-    try:
-        data = json.loads(raw, object_pairs_hook=unique_json_object)
-    except (ValueError, TypeError, RecursionError):
-        return False
-    dir_info = data.get("dir_info")
-    return isinstance(dir_info, dict) and dir_info.get("editable") is True
+    except (OSError, ValueError, TypeError, RecursionError, csv.Error):
+        return None
+    if not isinstance(data, dict):
+        return None
+    info = data.get("dir_info", {})
+    if not isinstance(info, dict):
+        return None
+    editable = info.get("editable", False)
+    return editable if isinstance(editable, bool) else None
 
 
 def _installation_from_uv_receipt(prefix: Path, receipt_path: Path) -> CliInstallation | None:
@@ -467,24 +489,19 @@ def _installation_from_uv_receipt(prefix: Path, receipt_path: Path) -> CliInstal
     items = tool.get("requirements")
     if not isinstance(items, list):
         return None
-    main: dict[str, object] | None = None
-    extras: tuple[str, ...] = ()
+    extras: tuple[str, ...] | None = None
     with_requirements: list[str] = []
     for item in items:
-        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
-            return None
-        if item.get("url") or item.get("path"):
-            return None
-        name = str(item["name"])
-        if canonicalize_name(name) == PACKAGE_NAME and main is None:
-            main = dict(item)
-            extras = _string_tuple(item.get("extras"))
-            continue
-        requirement = _pep508(item)
+        requirement = _uv_requirement(item)
         if requirement is None:
             return None
-        with_requirements.append(requirement)
-    if main is None:
+        if canonicalize_name(requirement.name) == PACKAGE_NAME:
+            if extras is not None:
+                return None
+            extras = tuple(sorted(requirement.extras))
+        else:
+            with_requirements.append(str(requirement))
+    if extras is None:
         return None
     python = tool.get("python")
     python_value = python if isinstance(python, str) and python else None
@@ -678,22 +695,30 @@ def _pipx_executable(main: Mapping[str, object]) -> Path | None:
     return None
 
 
-def _string_tuple(value: object) -> tuple[str, ...]:
-    if not isinstance(value, list):
-        return ()
-    extras = [item for item in value if isinstance(item, str) and item]
-    return tuple(extras)
-
-
-def _pep508(item: Mapping[str, object]) -> str | None:
-    name = item.get("name")
-    if not isinstance(name, str) or not name:
+def _uv_requirement(item: object) -> Requirement | None:
+    """Read legacy strings and structured index requirements without losing source data."""
+    if isinstance(item, str):
+        text = item
+    elif isinstance(item, dict) and item.keys() <= {"name", "extras", "specifier"}:
+        name = item.get("name")
+        extras = item.get("extras", [])
+        specifier = item.get("specifier", "")
+        if not isinstance(name, str) or not isinstance(specifier, str):
+            return None
+        if not isinstance(extras, list) or not all(isinstance(e, str) and e for e in extras):
+            return None
+        suffix = f"[{','.join(extras)}]" if extras else ""
+        text = f"{name}{suffix}{specifier}"
+    else:
         return None
-    extras = _string_tuple(item.get("extras"))
-    extra = f"[{','.join(extras)}]" if extras else ""
-    specifier = item.get("specifier")
-    if specifier is None:
-        return f"{name}{extra}"
-    if not isinstance(specifier, str):
+    try:
+        requirement = Requirement(text)
+    except ValueError:
         return None
-    return f"{name}{extra}{specifier}"
+    if requirement.url is not None or requirement.marker is not None:
+        return None
+    if isinstance(item, dict) and (
+        requirement.name != item["name"] or requirement.extras != set(item.get("extras", []))
+    ):
+        return None
+    return requirement

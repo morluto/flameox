@@ -138,12 +138,27 @@ def test_compute_sanitizer_nested_stack_omission_marks_coverage_incomplete(
         runtime.close()
 
 
+# #200: native kind determines the category, including when the message disagrees.
+_KIND_CASES = {
+    "Precise": "memory_access",
+    "Race": "race",
+    "Api": "api_error",
+    "Sanitizer": "sanitizer_error",
+    "Synccheck": "synchronization",
+    "InitcheckApiError": "uninitialized_memory",
+    "New API Kind": "unknown",
+    "": "unknown",
+}
+
+
 @pytest.mark.process
 @settings(max_examples=12, deadline=None)
-@given(st.lists(st.sampled_from(("Race", "Precise", "Api")), max_size=12), st.integers(1, 8))
+@given(st.lists(st.sampled_from(tuple(_KIND_CASES)), max_size=12), st.integers(1, 8))
 @example(["Precise", "Race"], 1)
 @example(["Race", "Precise"], 2)
 @example(["Api"], 2)
+@example(list(_KIND_CASES), len(_KIND_CASES))
+@example(["Api", "New API Kind"], 1)
 @example([], 1)
 def test_sanitizer_histogram_counts_records_beyond_the_retained_witnesses(
     kinds: list[str], cap: int
@@ -153,17 +168,19 @@ def test_sanitizer_histogram_counts_records_beyond_the_retained_witnesses(
         artifact.write_text(
             "<ComputeSanitizerOutput><saveLocation><record><kind>Race</kind></record></saveLocation>"
             + "".join(
-                f"<record><kind>{kind}</kind><what><text>{index}</text>"
+                f"<record><kind>{kind}</kind><what><text>race {index}</text>"
+                "<error>misaligned memory</error>"
                 "<record><kind>Api</kind></record></what></record>"
                 for index, kind in enumerate(kinds)
             )
             + "</ComputeSanitizerOutput>"
         )
         result = _analyze_with_cap(artifact, cap)
-    classes = [{"Precise": "memory_access", "Race": "race", "Api": "api_error"}[k] for k in kinds]
+    classes = [_KIND_CASES[k] for k in kinds]
+    assert result.source_complete == ("unknown" not in classes)
     assert result.blocks[0]["values"] == Counter(classes)
     assert [(r["message"], r["classification"]) for r in result.blocks[1]["rows"]] == [
-        (str(index), label) for index, label in enumerate(classes[:cap])
+        (f"race {index}", label) for index, label in enumerate(classes[:cap])
     ]
     assert result.rows_observed == len(kinds)
     assert result.complete is (len(kinds) <= cap)

@@ -14,7 +14,7 @@ import json5
 import pytest
 import tomlkit
 from click import unstyle
-from hypothesis import given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from typer.testing import CliRunner
 
@@ -302,6 +302,8 @@ def test_release_check_rejects_invalid_pypi_metadata(
 
 _RELEASE_RESPONSE_BODY = b'{"info":{"name":"flameox","version":"1.2.3"}}'
 
+_BODY_LENGTH = len(_RELEASE_RESPONSE_BODY)
+
 
 @pytest.mark.parametrize(
     ("wire", "complete"),
@@ -312,16 +314,23 @@ _RELEASE_RESPONSE_BODY = b'{"info":{"name":"flameox","version":"1.2.3"}}'
             False,
             id="closed-during-chunk",
         ),
-        pytest.param(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + _RELEASE_RESPONSE_BODY,
-            False,
-            id="valid-json-before-declared-end",
-        ),
-        pytest.param(
-            f"HTTP/1.1 200 OK\r\nContent-Length: {len(_RELEASE_RESPONSE_BODY)}\r\n\r\n".encode()
-            + _RELEASE_RESPONSE_BODY,
-            True,
-            id="complete-response",
+        *(
+            pytest.param(
+                f"HTTP/1.1 {status}\r\nContent-Length: {_BODY_LENGTH + missing}\r\n".encode()
+                + extra
+                + b"\r\n"
+                + _RELEASE_RESPONSE_BODY,
+                status == "200 OK" and missing == 0,
+                id=f"{status}-missing-{missing}",
+            )
+            for status, extra in [
+                ("200 OK", b""),
+                (
+                    "206 Partial Content",
+                    f"Content-Range: bytes 0-{_BODY_LENGTH - 1}/{_BODY_LENGTH + 10}\r\n".encode(),
+                ),
+            ]
+            for missing in [0, 1]
         ),
     ],
 )
@@ -428,11 +437,18 @@ def test_update_checks_from_development_build_and_rejects_intervening_config_rem
     assert not config.exists()
 
 
-@pytest.mark.parametrize("excess", [-1, 0, 1, 1024 * 1024])
-def test_release_check_bounds_metadata_bytes(monkeypatch: pytest.MonkeyPatch, excess: int) -> None:
+@settings(max_examples=12, deadline=None)
+@given(excess=st.integers(_BODY_LENGTH - 2**20, 2**20))
+@example(excess=-1)
+@example(excess=0)
+@example(excess=1)
+@example(excess=2**20)
+def test_release_check_bounds_metadata_bytes(excess: int) -> None:
     limit = 1024 * 1024
-    metadata = b'{"info":{"name":"flameox","version":"1.2.3"}}'
-    with io.BytesIO(metadata.ljust(limit + excess)) as response:
+    with (
+        pytest.MonkeyPatch.context() as monkeypatch,
+        io.BytesIO(_RELEASE_RESPONSE_BODY.ljust(limit + excess)) as response,
+    ):
         monkeypatch.setattr(
             "flameox.updates.urlopen", lambda *_args, **_kwargs: nullcontext(response)
         )

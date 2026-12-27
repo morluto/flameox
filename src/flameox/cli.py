@@ -167,6 +167,8 @@ def setup(
         if dry_run and not (all_clients or explicit_clients) and (not interactive or json_output):
             raise SetupFailure("--dry-run requires --client or --all.")
 
+        if interactive and not yes:
+            typer.echo(f"◆ Flameox {__version__} setup")
         selected_clients = default_setup_clients() if all_clients else explicit_clients
         if not selected_clients:
             if not interactive or json_output:
@@ -392,7 +394,6 @@ def _write_advisories(value: dict[str, object]) -> None:
 def _select_setup_clients(detected: list[SetupClient]) -> list[SetupClient]:
     import questionary
 
-    typer.echo("◆ Flameox\n  Runtime evidence for coding agents\n")
     choices = [
         questionary.Choice(
             title=_setup_client_choice_title(item, item in detected),
@@ -766,6 +767,7 @@ def mcp_inspect(
     ] = False,
 ) -> None:
     """Inspect the MCP catalog without starting a transport."""
+    from flameox.mcp.descriptions import SERVER_INSTRUCTIONS
     from flameox.mcp.tool_registry import operation_descriptor, operation_detail, tool_contracts
 
     if tool_name is not None and full:
@@ -811,7 +813,7 @@ def mcp_inspect(
         spec = OPERATION_BY_NAME.get(tool_name) or OPERATION_BY_CAPTURE_TOOL.get(tool_name)
         if spec is not None:
             catalog["operation"] = operation_detail(spec)
-    _write(catalog)
+    _write({**catalog, "instructions": SERVER_INSTRUCTIONS})
 
 
 def _evidence_destination(

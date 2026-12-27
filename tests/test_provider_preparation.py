@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 import anyio
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from mcp import Client, StdioServerParameters
 from mcp.client.session import ClientSession
@@ -210,8 +210,16 @@ def test_stdio_reconnect_preserves_server_limits_and_activates_prepared_dependen
 @pytest.mark.integration
 @pytest.mark.process
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable fixture")
-def test_preparation_detects_collector_replaced_during_version_check(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@settings(max_examples=3, deadline=None)
+@given(suffix=st.text(alphabet="abcdef", min_size=1, max_size=16))
+@example(suffix="abcdefgh")
+def test_preparation_detects_collector_replaced_during_version_check(suffix: str) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        _verify_replaced_collector(Path(directory), patch, suffix)
+
+
+def _verify_replaced_collector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
 ) -> None:
     interpreter = sys.executable
     (tmp_path / "python").symlink_to(interpreter)
@@ -219,8 +227,10 @@ def test_preparation_detects_collector_replaced_during_version_check(
     collector = tmp_path / "py-spy"
     collector.write_text(
         f"#!{interpreter}\nfrom pathlib import Path\n"
-        "path = Path(__file__)\n"
-        "path.write_text(path.read_text() + '# updated during probe\\n')\n"
+        "import os\npath = Path(__file__)\nbefore = path.stat()\n"
+        f"path.write_text(path.read_text().replace('X'*8, '{suffix}'))\n"
+        "os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))\n"
+        "# XXXXXXXX\n"
         f"print('py-spy {PY_SPY_VERSION}')\n"
     )
     collector.chmod(0o755)
@@ -235,11 +245,30 @@ def test_preparation_detects_collector_replaced_during_version_check(
     anyio.run(exercise)
 
 
+# Keep public host IDs independent of the registry under test.
+_HOST_TOOLS = (
+    "compute-sanitizer",
+    "nsight-compute",
+    "nsight-systems",
+    "nvbench",
+    "perf",
+    "rocprofv3",
+    "triton",
+    "xctrace",
+)
+
+
 @pytest.mark.integration
-def test_host_provider_preparation_reports_requirements_without_installing(tmp_path: Path) -> None:
-    async def exercise() -> None:
+@settings(max_examples=6, deadline=None)
+@given(providers=st.lists(st.sampled_from(_HOST_TOOLS), min_size=1, max_size=16))
+@example(providers=["xctrace"])
+@example(providers=[*_HOST_TOOLS, *reversed(_HOST_TOOLS)])
+def test_host_provider_preparation_reports_requirements_without_installing(
+    providers: list[str],
+) -> None:
+    async def exercise(tmp_path: Path) -> None:
         async with Client(FlameoxServer(evidence_directory=tmp_path / "store")) as client:
-            result = await client.call_tool("prepare_providers", {"provider_ids": ["xctrace"]})
+            result = await client.call_tool("prepare_providers", {"provider_ids": providers})
             assert not result.is_error
             value = result.structured_content
             inline = result.content[0]
@@ -247,12 +276,17 @@ def test_host_provider_preparation_reports_requirements_without_installing(tmp_p
             assert json.loads(inline.text) == value
             assert value["preparation"]["status"] == "not_applicable"
             assert value["prepared_managed_providers"] == []
-            assert value["external_requirements"][0]["provider_id"] == "xctrace"
-            assert "Xcode" in value["external_requirements"][0]["guidance"]
+            requirements = value["external_requirements"]
+            assert [item["provider_id"] for item in requirements] == list(dict.fromkeys(providers))
+            guidance = {item["provider_id"]: item["guidance"] for item in requirements}
+            assert all(line.strip() for line in guidance.values())
+            if "xctrace" in guidance:
+                assert "Xcode" in guidance["xctrace"]
             assert value["next_action"] is None
 
-    anyio.run(exercise)
-    assert not (tmp_path / "store").exists()
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory))
+        assert not (Path(directory) / "store").exists()
 
 
 @pytest.mark.integration

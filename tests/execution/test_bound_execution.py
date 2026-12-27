@@ -317,7 +317,17 @@ signal.alarm(0)
 
 @pytest.mark.anyio
 @pytest.mark.skipif(os.name == "nt", reason="POSIX symlink fixture")
-async def test_executable_symlink_loops_return_typed_failures_before_launch(tmp_path: Path) -> None:
+@settings(max_examples=5, deadline=None)
+@given(length=st.integers(1, 8), relative=st.booleans())
+@example(length=1, relative=False)
+async def test_executable_symlink_loops_return_typed_failures_before_launch(
+    length: int, relative: bool
+) -> None:
+    with TemporaryDirectory() as directory:
+        await _verify_loop(Path(directory), length, relative)
+
+
+async def _verify_loop(tmp_path: Path, length: int, relative: bool) -> None:
     from flameox.runtime import AnalysisRuntime
     from flameox.runtime_contracts import CaptureTarget, RuntimeFailure
 
@@ -326,7 +336,10 @@ async def test_executable_symlink_loops_return_typed_failures_before_launch(tmp_
     resolver = ExecutableResolver()
     binding = resolver.require_host_tool(str(executable), cwd=tmp_path)
     executable.unlink()
-    executable.symlink_to(executable)
+    chain = [executable, *(tmp_path / f"link-{i}" for i in range(1, length))]
+    for i, link in enumerate(chain):
+        target = chain[(i + 1) % length]
+        link.symlink_to(target.name if relative else target)
     with pytest.raises(DomainError) as changed:
         await SubprocessBroker().run(
             ExecutionRequest(

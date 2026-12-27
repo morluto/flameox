@@ -10,6 +10,8 @@ from typing import Any, NoReturn
 
 import anyio
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from jsonschema import Draft202012Validator
 from mcp import Client, StdioServerParameters
 from mcp.client.session import ClientSession
@@ -17,6 +19,7 @@ from mcp.client.stdio import stdio_client
 from mcp_types import CallToolResult, TextContent
 
 from flameox import __version__
+from flameox.mcp.descriptions import SERVER_INSTRUCTIONS
 from flameox.mcp.server import FlameoxServer
 from flameox.providers.cpu import CpuProfileProvider
 from flameox.runtime import AnalysisRuntime
@@ -29,13 +32,25 @@ from flameox.runtime_errors import DomainError, ErrorCode
 
 
 @pytest.mark.process
-def test_pyperf_name_schema_agrees_with_ecmascript() -> None:
+@settings(max_examples=6, deadline=None)
+@given(number=st.integers(0, 10**15), digit=st.characters(categories=["Nd"], min_codepoint=128))
+def test_pyperf_name_schema_agrees_with_ecmascript(number: int, digit: str) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is needed to check ECMAScript schema patterns")
     schema = PyperfCaptureArguments.model_json_schema()["properties"]["name"]
     names = ["-12", "-.25", "-0.5", "١٢", "-١٢", "-.٢٥", "-1.\uff12", "--quiet"]
     expected = [True] * 4 + [False] * 4
+    names.extend(
+        [f"-{number}", f"-.{number}", f"{digit}{number}", f"-{digit}{number}", f"-{number}.{digit}"]
+    )
+    expected.extend([True, True, True, False, False])
+    for name, valid in zip(names, expected, strict=True):
+        if valid:
+            assert PyperfCaptureArguments(name=name).name == name
+        else:
+            with pytest.raises(ValueError):
+                PyperfCaptureArguments(name=name)
     validator = Draft202012Validator(schema)
     assert [validator.is_valid(name) for name in names] == expected
     script = """
@@ -165,7 +180,8 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
             by_name = {tool.name: tool for tool in listed.tools}
 
             assert initialized.server_info.version == __version__
-            assert initialized.instructions and "native artifacts" in initialized.instructions
+            assert initialized.instructions == SERVER_INSTRUCTIONS
+            assert "native artifacts" in initialized.instructions
             expected = (
                 set(OPERATION_BY_NAME)
                 | set(OPERATION_BY_CAPTURE_TOOL)
@@ -189,6 +205,10 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
                 input_validator = Draft202012Validator(tool.input_schema)
                 for example in tool.input_schema.get("examples", []):
                     assert input_validator.is_valid(example), (tool.name, example)
+            preparation = Draft202012Validator(by_name["prepare_providers"].input_schema)
+            for managed in ("aiperf", "memray", "otlp", "perfetto", "py-spy", "torch"):
+                assert preparation.is_valid({"provider_ids": [managed]}), managed
+            assert not preparation.is_valid({"provider_ids": ["not-a-provider"]})
             for name in OPERATION_BY_NAME:
                 assert by_name[name].input_schema["additionalProperties"] is False
                 assert "sources" in by_name[name].input_schema["required"]

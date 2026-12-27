@@ -3,11 +3,14 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, cast
 
 import anyio
 import pytest
 from coverage import CoverageData
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from mcp import Client
 from mcp_types import TextContent
 
@@ -39,7 +42,8 @@ async def test_embedded_server_keeps_its_startup_ceiling_across_connections(tmp_
 
 
 @pytest.mark.process
-def test_mcp_terminal_provider_limit_is_visible_inline(tmp_path: Path) -> None:
+@pytest.mark.parametrize("page_size", [100, MAX_ROWS - 1, MAX_ROWS])
+def test_mcp_terminal_provider_limit_is_visible_inline(tmp_path: Path, page_size: int) -> None:
     source = tmp_path / "module.py"
     source.write_text("\n" * (MAX_ROWS + 204))
     artifact = tmp_path / ".coverage"
@@ -49,15 +53,19 @@ def test_mcp_terminal_provider_limit_is_visible_inline(tmp_path: Path) -> None:
 
     async def exercise() -> None:
         async with Client(
-            FlameoxServer(evidence_directory=tmp_path / ".flameox"), raise_exceptions=True
+            FlameoxServer(
+                evidence_directory=tmp_path / ".flameox", limits=RequestLimits(max_rows=MAX_ROWS)
+            ),
+            raise_exceptions=True,
         ) as client:
             arguments: dict[str, Any] = {
                 "sources": [{"kind": "path", "path": str(artifact), "format": "coverage"}],
-                "page_size": 100,
+                "page_size": page_size,
             }
             terminal = None
-            for _ in range(12):
+            for _ in range(MAX_ROWS // page_size + 2):
                 terminal = await client.call_tool("summarize_coverage", arguments)
+                assert not terminal.is_error, terminal.structured_content
                 next_page = terminal.structured_content.get("next_page")
                 if next_page is None:
                     break
@@ -453,13 +461,17 @@ def test_mcp_rescues_live_analysis_from_unusable_configured_store(
         reopened.close()
 
 
+@pytest.mark.process
 @pytest.mark.integration
-def test_mcp_evidence_inspection_redacts_capture_provenance(tmp_path: Path) -> None:
-    secret_argument = "known-safe-argument-placeholder"
-    secret_environment = "known-safe-environment-placeholder"
-    secret_path = str(tmp_path.resolve())
+@settings(max_examples=5, deadline=None)
+@given(marker=st.text(alphabet="abcABC0123", min_size=3, max_size=18))
+def test_mcp_evidence_inspection_redacts_capture_provenance(marker: str) -> None:
+    # #270: inspect both transport channels, including values echoed to the console.
+    secret_argument = f"argument-{marker}"
+    secret_environment = f"environment-{marker}"
 
-    async def exercise() -> None:
+    async def exercise(tmp_path: Path) -> None:
+        secret_path = str(tmp_path.resolve())
         async with Client(
             FlameoxServer(evidence_directory=tmp_path / ".flameox"), raise_exceptions=True
         ) as client:
@@ -467,7 +479,12 @@ def test_mcp_evidence_inspection_redacts_capture_provenance(tmp_path: Path) -> N
                 "capture_and_preview_artifact",
                 {
                     "target": {
-                        "argv": [sys.executable, "-c", "print('ok')", secret_argument],
+                        "argv": [
+                            sys.executable,
+                            "-c",
+                            "import sys; print(sys.argv[1])",
+                            secret_argument,
+                        ],
                         "cwd": str(tmp_path),
                         "environment": {"FLAMEOX_TEST_MARKER": secret_environment},
                     },
@@ -484,7 +501,8 @@ def test_mcp_evidence_inspection_redacts_capture_provenance(tmp_path: Path) -> N
             assert inspected.is_error is False
             content = inspected.content[0]
             assert isinstance(content, TextContent)
-            projection = content.text
+            assert inspected.structured_content["evidence_id"] == evidence_id
+            projection = content.text + json.dumps(inspected.structured_content)
             assert secret_argument not in projection
             assert secret_environment not in projection
             assert secret_path not in projection
@@ -503,7 +521,8 @@ def test_mcp_evidence_inspection_redacts_capture_provenance(tmp_path: Path) -> N
             assert secret_environment in manifest
             assert secret_path in manifest
 
-    anyio.run(exercise)
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory))
 
 
 @pytest.mark.integration

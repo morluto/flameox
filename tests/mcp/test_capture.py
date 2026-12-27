@@ -10,10 +10,47 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from mcp import Client
+from mcp.server.session import ServerSession
 from mcp_types import TextContent
 
 from flameox.mcp.server import FlameoxServer
 from flameox.repository import EvidenceRepository
+
+
+@pytest.mark.integration
+def test_mcp_progress_errors_do_not_replace_provider_or_analysis_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def exercise() -> None:
+        calls: list[str | None] = []
+
+        async def broken(
+            self: ServerSession,
+            current: float,
+            total: float | None = None,
+            message: str | None = None,
+        ) -> None:
+            calls.append(message)
+            raise OSError("private transport error")
+
+        source = tmp_path / "sample.txt"
+        source.write_text("kept")
+        async with Client(FlameoxServer(evidence_directory=tmp_path / "store")) as client:
+            for tool, args in (
+                ("prepare_providers", {"provider_ids": ["xctrace"]}),
+                ("preview_artifact", {"sources": [{"path": str(source)}]}),
+            ):
+                expected = await client.call_tool(tool, args)
+                with monkeypatch.context() as patch:
+                    patch.setattr(ServerSession, "report_progress", broken)
+                    actual = await client.call_tool(tool, args)
+                assert not actual.is_error
+                assert actual.structured_content == expected.structured_content
+            assert len(calls) == 2
+
+    anyio.run(exercise)
+    assert caplog.text.count("Progress delivery failed") == 2
+    assert "private transport error" not in caplog.text
 
 
 @pytest.mark.integration
@@ -82,6 +119,20 @@ def test_mcp_oracle_failure_does_not_become_a_workload_failure(tmp_path: Path) -
                 },
             )
 
+            preserved = await client.call_tool(
+                "preserve_evidence", {"analysis_id": result.structured_content["analysis_id"]}
+            )
+        async with Client(FlameoxServer(evidence_directory=tmp_path / "store")) as restarted:
+            inspected = await restarted.call_tool(
+                "inspect_evidence", {"evidence_id": preserved.structured_content["evidence_id"]}
+            )
+            projection = inspected.structured_content["body"]["capture_request"]
+            (comparison,) = projection["paired_comparisons"]
+            assert comparison["paired_blocks"] == 0
+            assert comparison["point_estimate_classification"] == "inconclusive"
+            assert comparison["estimate"] is None
+            assert '"baseline"' not in json.dumps(projection)
+            assert '"candidate"' not in json.dumps(projection)
         assert result.is_error is False
         value = result.structured_content
         assert value["status"] == "partial"

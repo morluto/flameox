@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import venv
@@ -30,21 +31,36 @@ from tests.support.revisions import assert_rejects_revision
 
 
 @pytest.mark.process
-@pytest.mark.parametrize("has_unusable_release", [False, True], ids=["missing", "unusable-version"])
+@pytest.mark.parametrize(
+    "version",
+    [
+        None,
+        "0.1",
+        "9" * (sys.int_info.str_digits_check_threshold + 1),
+        pytest.param(
+            "metadata-only",
+            marks=pytest.mark.skipif(os.name != "posix", reason="POSIX interpreter launcher"),
+        ),
+    ],
+    ids=["missing", "unsupported", "unusable-version", "metadata-only"],
+)
 @pytest.mark.parametrize(
     ("provider", "operation", "requirement"),
     [
         ("pytest", "summarize_failures", "pytest >=8.3"),
         ("coverage", "summarize_coverage", "coverage >=7.14"),
+        ("memray", "rank_allocation_hotspots", "memray >=1.17"),
+        ("torch-profiler", "summarize_pytorch_trace", "torch >=2.7"),
+        ("triton", "inspect_triton_autotune", "triton >=3.7"),
     ],
 )
-def test_pytest_capture_checks_the_exact_workload_interpreter_dependency(
-    tmp_path: Path, has_unusable_release: bool, provider: str, operation: str, requirement: str
+def test_python_capture_checks_the_exact_workload_interpreter_dependency(
+    tmp_path: Path, version: str | None, provider: str, operation: str, requirement: str
 ) -> None:
     environment = tmp_path / f"without-{provider}"
-    venv.EnvBuilder(with_pip=False).create(environment)
+    venv.EnvBuilder(with_pip=False, symlinks=os.name == "posix").create(environment)
     python = environment / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
-    if has_unusable_release:
+    if version is not None:
         site = Path(
             subprocess.check_output(
                 [str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
@@ -52,12 +68,19 @@ def test_pytest_capture_checks_the_exact_workload_interpreter_dependency(
                 timeout=10,
             ).strip()
         )
-        (site / f"{provider}.py").write_text("# importable workload fixture\n")
-        metadata = site / f"{provider}-0.dist-info"
+        distribution = requirement.split()[0]
+        if version == "metadata-only":
+            version = requirement.split(">=")[1]
+            launcher = tmp_path / "python"
+            launcher.write_text(f'#!/bin/sh\nexec {shlex.quote(str(python))} -O "$@"\n')
+            launcher.chmod(0o755)
+            python = launcher
+        else:
+            (site / f"{distribution}.py").write_text("# importable workload fixture\n")
+        metadata = site / f"{distribution}-0.dist-info"
         metadata.mkdir()
-        version = "9" * (sys.int_info.str_digits_check_threshold + 1)
         (metadata / "METADATA").write_text(
-            f"Metadata-Version: 2.3\nName: {provider}\nVersion: {version}\n"
+            f"Metadata-Version: 2.3\nName: {distribution}\nVersion: {version}\n"
         )
     marker = tmp_path / "collected"
     test_file = tmp_path / "test_marker.py"
@@ -237,44 +260,55 @@ def test_pytest_stream_has_typed_summary_and_bounded_rows(tmp_path: Path) -> Non
 
 
 @pytest.mark.golden
-def test_pytest_failure_identities_precede_large_successful_population(tmp_path: Path) -> None:
-    events = tmp_path / "pytest.jsonl"
-    nodeids = [f"tests/test_large.py::test_{index:04d}" for index in range(1_472)]
-    failing = set(nodeids[-15:])
-    payloads = [{"event": "test_collected", "nodeid": nodeid} for nodeid in nodeids]
-    payloads.extend(
-        {
-            "event": "test_phase",
-            "nodeid": nodeid,
-            "phase": "call",
-            "outcome": "failed" if nodeid in failing else "passed",
-        }
-        for nodeid in nodeids
-    )
-    payloads.append({"event": "run_finished"})
-    events.write_text("\n".join(json.dumps(item) for item in payloads) + "\n")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "summarize_failures",
-            [PathSource(path=str(events), format="pytest")],
-            {},
-            limits=RequestLimits(max_rows=10),
+@settings(max_examples=6, deadline=None)
+@given(size=st.integers(1, 24), successes=st.integers(1002, 1600))
+@example(size=10, successes=1457)
+def test_pytest_failure_identities_precede_large_successful_population(
+    size: int, successes: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        events = tmp_path / "pytest.jsonl"
+        nodeids = [
+            f"tests/test_large.py::test_{index:04d}"
+            for index in range(successes + size + (size + 1) // 2)
+        ]
+        failing = set(nodeids[successes:])
+        payloads = [{"event": "test_collected", "nodeid": nodeid} for nodeid in nodeids]
+        payloads.extend(
+            {
+                "event": "test_phase",
+                "nodeid": nodeid,
+                "phase": "call",
+                "outcome": "failed" if nodeid in failing else "passed",
+            }
+            for nodeid in nodeids
         )
-        second = runtime.analyze(
-            "summarize_failures",
-            [PathSource(path=str(events), format="pytest")],
-            {},
-            limits=RequestLimits(max_rows=10),
-            continuation=result["continuation"],
-        )
-    finally:
-        runtime.close()
+        payloads.append({"event": "run_finished"})
+        events.write_text("\n".join(json.dumps(item) for item in payloads) + "\n")
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+        try:
+            result = runtime.analyze(
+                "summarize_failures",
+                [PathSource(path=str(events), format="pytest")],
+                {},
+                limits=RequestLimits(max_rows=size),
+            )
+            second = runtime.analyze(
+                "summarize_failures",
+                [PathSource(path=str(events), format="pytest")],
+                {},
+                limits=RequestLimits(max_rows=size),
+                continuation=result["continuation"],
+            )
+        finally:
+            runtime.close()
 
-    rows = [*result["blocks"][1]["rows"], *second["blocks"][1]["rows"]]
-    assert {row["nodeid"] for row in rows} == failing
-    assert all(row["classification"] == "failed" for row in rows)
-    assert second["coverage"]["complete"] is True
+        rows = [*result["blocks"][1]["rows"], *second["blocks"][1]["rows"]]
+        assert len(rows) == len(failing)
+        assert {row["nodeid"] for row in rows} == failing
+        assert all(row["classification"] == "failed" for row in rows)
+        assert second["coverage"]["complete"] is True
 
 
 @pytest.mark.process
@@ -455,7 +489,10 @@ def shadow_workload_flameox(tmp_path: Path) -> None:
 
 @pytest.mark.process
 @pytest.mark.usefixtures("shadow_workload_flameox")
-def test_pytest_capture_uses_its_plugin_without_importing_workload_flameox(tmp_path: Path) -> None:
+@pytest.mark.parametrize("import_mode", ["prepend", "append", "importlib"])
+def test_pytest_capture_uses_its_plugin_without_importing_workload_flameox(
+    tmp_path: Path, import_mode: str
+) -> None:
     (tmp_path / "workload_dependency.py").write_text("VALUE = 7\n")
     suite = tmp_path / "suite"
     suite.mkdir()
@@ -475,7 +512,14 @@ def test_pytest_capture_uses_its_plugin_without_importing_workload_flameox(tmp_p
         try:
             return await runtime.capture_and_analyze(
                 CaptureTarget(
-                    argv=[sys.executable, "-m", "pytest", "-q", str(test_file)],
+                    argv=[
+                        sys.executable,
+                        "-m",
+                        "pytest",
+                        "-q",
+                        f"--import-mode={import_mode}",
+                        str(test_file),
+                    ],
                     cwd=str(tmp_path),
                     provider_id="pytest",
                 ),
@@ -1001,79 +1045,77 @@ def test_fixture_import_accepts_ordered_partial_invocations(
 
 
 @pytest.mark.golden
+@settings(max_examples=12, deadline=None)
+@given(
+    times=st.lists(
+        st.tuples(st.integers(0, 10000), st.none() | st.integers(0, 10000)), min_size=2, max_size=8
+    )
+)
+@example(times=[(10, 5), (12, None)])
 def test_pytest_fixture_projection_aggregates_workers_and_preserves_incomplete_runs(
-    tmp_path: Path,
+    times: list[tuple[int, int | None]],
 ) -> None:
-    events = tmp_path / "pytest.jsonl"
-    fixture_events = [
-        {
-            "event": "fixture_phase",
-            "fixture": "database",
-            "scope": "session",
-            "phase": "setup",
-            "outcome": "passed",
-            "duration_ns": 10,
-            "worker_id": "gw0",
-            "invocation_id": "gw0:1",
-            "nodeid": "",
-        },
-        {
-            "event": "fixture_phase",
-            "fixture": "database",
-            "scope": "session",
-            "phase": "teardown",
-            "outcome": "observed",
-            "duration_ns": 5,
-            "worker_id": "gw0",
-            "invocation_id": "gw0:1",
-            "nodeid": "",
-        },
-        {
-            "event": "fixture_phase",
-            "fixture": "database",
-            "scope": "session",
-            "phase": "setup",
-            "outcome": "passed",
-            "duration_ns": 12,
-            "worker_id": "gw1",
-            "invocation_id": "gw1:1",
-            "nodeid": "",
-        },
-        {
-            "event": "test_phase",
-            "phase": "teardown",
-            "outcome": "failed",
-            "worker_id": "gw1",
-            "nodeid": "test_other_worker",
-        },
-        {"event": "interrupted"},
-    ]
-    events.write_text("\n".join(json.dumps(event) for event in fixture_events) + "\n")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "inspect_pytest_fixtures", [PathSource(path=str(events), format="pytest")], {}
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        events = tmp_path / "pytest.jsonl"
+        fixture_events: list[dict[str, Any]] = []
+        for index, (setup, teardown) in enumerate(times):
+            identity = dict(
+                event="fixture_phase",
+                fixture="database",
+                scope="session",
+                worker_id=f"gw{index}",
+                invocation_id=f"gw{index}:1",
+                nodeid="",
+            )
+            fixture_events.append(
+                dict(identity, phase="setup", outcome="passed", duration_ns=setup)
+            )
+            if teardown is not None:
+                fixture_events.append(
+                    dict(identity, phase="teardown", outcome="observed", duration_ns=teardown)
+                )
+        fixture_events.extend(
+            [
+                dict(
+                    event="test_phase",
+                    phase="teardown",
+                    outcome="failed",
+                    worker_id="gw1",
+                    nodeid="test_other_worker",
+                ),
+                dict(event="interrupted"),
+            ]
         )
-    finally:
-        runtime.close()
+        setup_total = sum(t[0] for t in times)
+        teardown_total = sum(t[1] or 0 for t in times)
+        incomplete = sum(i == 1 or t[1] is None for i, t in enumerate(times))
+        events.write_text("\n".join(json.dumps(event) for event in fixture_events) + "\n")
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+        try:
+            result = runtime.analyze(
+                "inspect_pytest_fixtures", [PathSource(path=str(events), format="pytest")], {}
+            )
+        finally:
+            runtime.close()
 
-    metrics = result["blocks"][0]["values"]
-    assert metrics["completion"] == "interrupted"
-    assert metrics["worker_count"] == 2
-    assert metrics["invocation_count"] == 2
-    assert metrics["incomplete_invocation_count"] == 1
-    aggregate = result["blocks"][1]["rows"][0]
-    assert aggregate == {
-        "row_kind": "fixture_aggregate",
-        "fixture": "database",
-        "scope": "session",
-        "invocation_count": 2,
-        "worker_count": 2,
-        "setup_work_ns": 22,
-        "teardown_work_ns": 5,
-        "known_work_ns": 27,
-        "incomplete_invocation_count": 1,
-    }
+        metrics = result["blocks"][0]["values"]
+        assert metrics["completion"] == "interrupted"
+        assert metrics["worker_count"] == len(times)
+        assert metrics["invocation_count"] == len(times)
+        assert metrics["incomplete_invocation_count"] == incomplete
+        aggregate = result["blocks"][1]["rows"][0]
+        assert aggregate == {
+            "row_kind": "fixture_aggregate",
+            "fixture": "database",
+            "scope": "session",
+            "invocation_count": len(times),
+            "worker_count": len(times),
+            "setup_work_ns": setup_total,
+            "teardown_work_ns": teardown_total,
+            "known_work_ns": setup_total + teardown_total,
+            "incomplete_invocation_count": incomplete,
+        }
 
 
 @pytest.mark.process

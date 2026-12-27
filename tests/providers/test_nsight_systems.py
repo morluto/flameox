@@ -71,6 +71,16 @@ def test_nsight_systems_projects_native_uint64_identifiers_losslessly(
             ),
             parquetdir / "CUDA_GPU_KERN_SUM.parquet",
         )
+        # Instant NVTX events have no end. Keep them distinct from a range ending at zero.
+        pq.write_table(
+            pa.table(
+                {
+                    "end": pa.array([None, 0, native_id], type=pa.uint64()),
+                    "payload": [b"abc", None, b""],
+                }
+            ),
+            parquetdir / "NVTX_EVENTS.parquet",
+        )
         runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
         try:
             result = runtime.analyze(
@@ -78,6 +88,16 @@ def test_nsight_systems_projects_native_uint64_identifiers_losslessly(
                 [PathSource(path=str(parquetdir), format="nsys-parquet")],
                 {},
             )
+            events = runtime.analyze(
+                "summarize_trace_operations",
+                [PathSource(path=str(parquetdir), format="nsys-parquet")],
+                {},
+            )
+            assert events["blocks"][1]["rows"] == [
+                {"table": "NVTX_EVENTS", "end": None, "payload": "b'abc'"},
+                {"table": "NVTX_EVENTS", "end": 0, "payload": None},
+                {"table": "NVTX_EVENTS", "end": str(native_id), "payload": "b''"},
+            ]
             preserved = runtime.preserve_evidence(result["analysis_id"])
         finally:
             runtime.close()
@@ -342,6 +362,11 @@ def test_nsight_pages_and_warm_reads_use_the_whole_table_inventory(
                 assert page["provider"]["id"] == "nsight-systems-parquetdir"
                 assert page["coverage"]["rows_observed"] == len(tables)
                 names.extend(row["table"] for row in page["blocks"][1]["rows"])
+                assert page["blocks"][0]["values"]["row_count"] == len(tables)
+                assert "caller mutation" not in page["limitations"]
+                page["blocks"][0]["values"].clear()
+                page["blocks"][1]["rows"][0].clear()
+                page["limitations"].append("caller mutation")
                 token = page["continuation"]
                 if token is None:
                     break
@@ -489,3 +514,34 @@ def test_nsight_lifecycle_counts_only_event_tables(
             assert {row["table"] for row in full["blocks"][1]["rows"]} == metadata | events
         finally:
             runtime.close()
+
+
+@given(
+    domains=st.lists(
+        st.sampled_from(["cuda", "nvtx", "osrt", "cublas", "cudnn"]),
+        min_size=1,
+        max_size=5,
+        unique=True,
+    ),
+    tail=st.lists(st.sampled_from(["--resolve-symbols=true", "--", "", "two words"]), max_size=5),
+)
+@example(domains=["cuda"], tail=["--resolve-symbols=true"])
+def test_nsight_capture_disables_symbol_downloads_only_for_the_profiler(
+    domains: list[str], tail: list[str]
+) -> None:
+    from flameox.providers.capture import build_capture_invocation
+    from flameox.runtime_contracts import NsightSystemsCaptureArguments
+
+    target = ["./workload", *tail]
+    argv = build_capture_invocation(
+        "nsight-systems",
+        target,
+        {},
+        NsightSystemsCaptureArguments.model_validate({"trace": domains}),
+        Path.cwd(),
+        lambda _, name: name,
+    ).argv
+    assert argv[-len(target) :] == tuple(target)
+    options = argv[: -len(target)]
+    assert [s for s in options if s.startswith("--resolve-symbols")] == ["--resolve-symbols=false"]
+    assert f"--trace={','.join(domains)}" in options

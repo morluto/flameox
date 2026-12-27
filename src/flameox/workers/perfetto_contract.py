@@ -35,6 +35,7 @@ class PerfettoExtractRequest(ContractModel):
     reader: PerfettoReader
     max_rows: Annotated[int, Field(gt=0, le=100_000_000)]
     projection: Literal["slices", "call_graph", "pytorch"] = "slices"
+    read_memory_counters: bool = False
 
 
 class PerfettoWindowRequest(ContractModel):
@@ -67,6 +68,9 @@ class PerfettoSliceRow(ContractModel):
     input_shapes: str | None
     input_shapes_status: Literal["text", "indexed_only", "unavailable"]
     allocation_bytes: int | None
+    copy_bytes: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    src_agent: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    dst_agent: str | None = Field(default=None, exclude_if=lambda value: value is None)
     phase: str | None
     correlation_id: str | None
     external_id: str | None
@@ -102,8 +106,20 @@ class PerfettoPage[Row](ContractModel):
         return self
 
 
+MAX_MEMORY_TRACKS = 32
+
+
+class PerfettoMemoryCounter(ContractModel):
+    track_id: int
+    name: str = Field(max_length=200)
+    sample_count: int = Field(gt=0)
+    peak_sample_bytes: float = Field(allow_inf_nan=False)
+
+
 class PerfettoSlicesResult(PerfettoPage[PerfettoSliceRow]):
     operation: Literal["slices"] = "slices"
+    memory_counters: tuple[PerfettoMemoryCounter, ...] = Field(max_length=MAX_MEMORY_TRACKS)
+    counters_truncated: bool
 
 
 class PerfettoPytorchRow(PerfettoSliceRow):

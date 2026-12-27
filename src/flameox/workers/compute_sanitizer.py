@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
@@ -80,34 +79,20 @@ def _axes(element: ET.Element | None) -> dict[str, int] | None:
     return values or None
 
 
-def _classification(kind: str | None, message: str | None, error: str | None) -> str:
-    normalized_kind = (kind or "").casefold()
-    combined = " ".join(item for item in (kind, message, error) if item).casefold()
-    if normalized_kind in {"api", "api error"}:
-        return "api_error"
-    if normalized_kind in {"sanitizer", "sanitizer error"}:
-        return "sanitizer_error"
-    if normalized_kind in {"race", "hazard"}:
-        return "race"
-    if normalized_kind in {"initcheck", "initcheckapierror", "uninitialized"}:
-        return "uninitialized_memory"
-    if normalized_kind in {"synccheck", "synchronization"}:
-        return "synchronization"
-    if normalized_kind == "precise":
-        return "memory_access"
-    if re.search(r"\b(race|hazard)\b", combined):
-        return "race"
-    if re.search(r"\b(uninitialized|initcheck)\b", combined):
-        return "uninitialized_memory"
-    if re.search(r"\b(sync|synccheck|barrier)\b", combined):
-        return "synchronization"
-    if re.search(r"\bapi\b", combined):
-        return "api_error"
-    if any(item in combined for item in ("out of bounds", "misaligned", "memory", "leak")):
-        return "memory_access"
-    if re.search(r"\b(sanitizer|internal)\b", combined):
-        return "sanitizer_error"
-    return "unknown"
+_CLASSIFICATION = {
+    "api": "api_error",
+    "api error": "api_error",
+    "sanitizer": "sanitizer_error",
+    "sanitizer error": "sanitizer_error",
+    "race": "race",
+    "hazard": "race",
+    "initcheck": "uninitialized_memory",
+    "initcheckapierror": "uninitialized_memory",
+    "uninitialized": "uninitialized_memory",
+    "synccheck": "synchronization",
+    "synchronization": "synchronization",
+    "precise": "memory_access",
+}
 
 
 def _record(
@@ -164,7 +149,7 @@ def _record(
         {
             "kind": kind,
             "level": level,
-            "classification": _classification(kind, message, error),
+            "classification": _CLASSIFICATION.get((kind or "").casefold(), "unknown"),
             "message": message,
             "memory_space": _text(what, "space"),
             "access_address": access_address,
@@ -252,6 +237,8 @@ def _parse_report(
             limitations[f"Unknown Compute Sanitizer XML element: {element.tag}."] = None
         if len(ancestors) == 1:
             ancestors[0].remove(element)
+    if classifications["unknown"]:
+        limitations["Records with missing or unrecognized kinds are unclassified."] = None
     if classifications.total() > len(records):
         limitations[f"Sanitizer records were truncated to {request.max_records}."] = None
     return ComputeSanitizerWorkerResult(

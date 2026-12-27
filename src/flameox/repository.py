@@ -42,10 +42,12 @@ from flameox.evidence_models import (
     VersionHeader,
 )
 from flameox.evidence_query import EvidenceQueryFilters, creation_bounds_reversed
+from flameox.experiments import experiment_blocks
 from flameox.filesystem import BoundedFileSystem, rename_exclusive
 from flameox.native_input import NativeInputOrigin
 from flameox.pagination import decode_page_token, encode_page_token, page_offset
 from flameox.paths import resolve_parent_traversal
+from flameox.providers.contracts import canonical_result_value
 from flameox.runtime_contracts import (
     LOWERCASE_SHA256_PATTERN,
     MAX_INPUTS,
@@ -53,7 +55,7 @@ from flameox.runtime_contracts import (
     EvidenceSource,
     RuntimeFailure,
 )
-from flameox.runtime_errors import DomainError
+from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.source_files import (
     InvalidDirectoryMember,
     NativeSource,
@@ -64,6 +66,9 @@ from flameox.source_files import (
     native_source_mode,
     sha256_file,
 )
+
+MAX_METADATA_BYTES = 64 * 1024
+MAX_MANIFEST_BYTES = 64 * 1024 * 1024
 
 
 class RepositoryError(RuntimeError):
@@ -272,6 +277,9 @@ class EvidenceRepository:
         artifacts, _layout, artifact_refs, analysis_bytes, manifest = self._publication_plan(
             manifest_body, sources, analysis_source_indices, analysis
         )
+        manifest_bytes = canonical_bytes(manifest)
+        if len(manifest_bytes) > MAX_MANIFEST_BYTES:
+            raise RepositoryError("LIMIT_EXCEEDED", "Evidence manifest exceeds the byte limit.")
         self.initialize()
         published_refs = [self._publish_artifact(item) for item in artifacts]
         if published_refs != artifact_refs:
@@ -292,7 +300,7 @@ class EvidenceRepository:
                 )
                 atomic_write_bytes(
                     stage / "manifest.json",
-                    canonical_bytes(manifest),
+                    manifest_bytes,
                     replace_existing=False,
                     create_parent=False,
                 )
@@ -625,7 +633,7 @@ class EvidenceRepository:
         manifest = self._read_manifest(evidence_id)
         body = manifest.body
         capture = body.capture_request
-        safe_capture = None
+        safe_capture: dict[str, Any] | None = None
         if capture is not None:
             safe_capture = {
                 "request_sha256": hashlib.sha256(
@@ -647,6 +655,27 @@ class EvidenceRepository:
                     self._safe_execution_projection(item) for item in capture.executions
                 ],
             }
+            if capture.experiment is not None:
+                # Recompute from validated receipts. Use declaration order, never private labels.
+                indices = {case.name: i for i, case in enumerate(capture.experiment.cases)}
+                for projected, receipt in zip(
+                    safe_capture["executions"], capture.executions, strict=True
+                ):
+                    projected["case_index"] = indices[receipt.case]
+                blocks, _ = experiment_blocks(
+                    capture.experiment,
+                    [
+                        item.model_dump(
+                            include={"case", "block", "status", "returncode_scope", "wall_time_ns"}
+                        )
+                        for item in capture.executions
+                    ],
+                )
+                rows = blocks[1]["rows"]
+                for row in rows:
+                    for key in ("baseline_case", "candidate_case"):
+                        row[key] = indices[row[key]]
+                safe_capture["paired_comparisons"] = canonical_result_value(rows)
         analysis = body.analysis_request
         failure = {"code": analysis.failure.code} if analysis.failure is not None else None
         # Reconstruct the allowlisted signal even for captures saved by older versions.
@@ -812,9 +841,10 @@ class EvidenceRepository:
                 "match_status": "no_matches",
             }
         evidence_root = self.root / "evidence" / "sha256"
-        inventory = sorted(self._validate_inventory_layout(evidence_root))
-        inventory_ids = [path.parent.name for path in inventory]
-        inventory_digest = hashlib.sha256("\n".join(inventory_ids).encode()).hexdigest()
+        inventory = self._validate_inventory_layout(evidence_root)
+        # The validated shard is the first two hex digits, so ID order is also path order.
+        inventory.sort()
+        inventory_digest = hashlib.sha256("\n".join(inventory).encode()).hexdigest()
         filters = EvidenceQueryFilters(
             evidence_kind=evidence_kind,
             operation=operation,
@@ -831,8 +861,8 @@ class EvidenceRepository:
             )
         matches: list[dict[str, Any]] = []
         next_offset: int | None = None
-        for index, path in enumerate(inventory[offset:], offset):
-            manifest = self._validate_evidence(path.parent)
+        for index in range(offset, len(inventory)):
+            manifest = self._validate_evidence(self._evidence_path(inventory[index]))
             if not filters.matches(manifest.body):
                 continue
             if len(matches) == limit:
@@ -991,15 +1021,20 @@ class EvidenceRepository:
     def _read_document[M: BaseModel](self, path: Path, model: type[M]) -> M:
         with _verify_repository_component("Evidence metadata is invalid."):
             self._assert_no_symlink_path(path)
-            with (
-                BoundedFileSystem((self.root,)).open_regular(path) as descriptor,
-                os.fdopen(descriptor, "rb", closefd=False) as stream,
-            ):
-                value = json.load(
-                    stream,
-                    object_pairs_hook=unique_json_object,
-                    parse_int=_manifest_integer if model is EvidenceManifest else int,
-                )
+            limit = MAX_MANIFEST_BYTES if model is EvidenceManifest else MAX_METADATA_BYTES
+            try:
+                payload = BoundedFileSystem((self.root,)).read_bytes(path, max_bytes=limit)
+            except DomainError as error:
+                if error.code == ErrorCode.LIMIT_EXCEEDED:
+                    raise RepositoryError(
+                        "LIMIT_EXCEEDED", f"Evidence metadata exceeds {limit} bytes."
+                    ) from error
+                raise
+            value = json.loads(
+                payload.decode("utf-8"),
+                object_pairs_hook=unique_json_object,
+                parse_int=_manifest_integer if model is EvidenceManifest else int,
+            )
             header = VersionHeader.model_validate(value)
             if header.format_version != REPOSITORY_FORMAT:
                 raise RepositoryError(
@@ -1077,8 +1112,8 @@ class EvidenceRepository:
                         "REPOSITORY_CORRUPTION", "Evidence repository layout is incomplete."
                     )
 
-    def _validate_inventory_layout(self, evidence_root: Path) -> list[Path]:
-        manifests: list[Path] = []
+    def _validate_inventory_layout(self, evidence_root: Path) -> list[str]:
+        ids: list[str] = []
         with _verify_repository_component("Evidence inventory is incomplete."):
             for prefix in evidence_root.iterdir():
                 self._assert_no_symlink_path(prefix)
@@ -1102,8 +1137,8 @@ class EvidenceRepository:
                         raise RepositoryError(
                             "REPOSITORY_CORRUPTION", "Evidence inventory bundle is invalid."
                         )
-                    manifests.append(manifest)
-        return manifests
+                    ids.append(bundle.name)
+        return ids
 
     def _assert_no_symlink_path(self, path: Path) -> None:
         self._require_resolved_root()

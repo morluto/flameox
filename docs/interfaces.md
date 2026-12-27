@@ -14,6 +14,7 @@ effect annotations. Lifecycle tools prepare providers or manage immutable eviden
 The operation registry supplies analysis task names; capturable operations also expose
 `capture_and_` tools with the same task name. Lifecycle tools are `prepare_providers`,
 `preserve_evidence`, `rescue_evidence`, `query_evidence`, and `inspect_evidence`.
+All inspection modes return the same `instructions` as MCP initialization.
 Use `flameox mcp inspect` for the current catalog and annotations, `--tool TOOL_NAME` for one
 tool's exact input/output schemas, examples, and provider fields, or `--full` for all schemas.
 There are no gateway tools, opaque operation selectors, or aliases.
@@ -158,7 +159,11 @@ operation/provider pairs before execution.
 
 `inspect_evidence` accepts an exact `evidence_id` and returns a validated, redacted projection of
 its canonical manifest inline. It includes ordered `analysis_sources`, logical source selectors,
-artifact identities, coverage, and capture/analysis status. Pass `analysis_sources` unchanged to a
+artifact identities, coverage, and capture/analysis status. For experiments,
+`body.capture_request.paired_comparisons` recomputes paired wall-time estimates from the
+validated receipts with the current estimator. The baseline and candidate fields reference
+zero-based declaration positions, matching each execution’s `case_index`. Case names remain
+private. These descriptive estimates do not establish semantic equivalence. Pass `analysis_sources` unchanged to a
 named analysis tool to replay native artifacts. If the original input set exceeds the request limit,
 `analysis_sources` is empty. Choose a bounded subset from `logical_sources`. The projection omits argv, environment values,
 working directories, and host paths. The local CLI `evidence show` command is the explicit
@@ -525,7 +530,7 @@ version, including prereleases and intentional rollback. Automatic
 selection never downgrades a newer configured release or a newer CLI install. `--check` and
 `--dry-run` report the planned CLI install command, paths, old versions, and planned
 requirements without installing, preparing environments, or writing configuration.
-An interrupted release lookup exits before changing the selected CLI install or configurations
+An interrupted release lookup or HTTP 206 response stops the update before any changes
 and suggests retrying or supplying an explicit `--version`. No startup or MCP request performs
 a background update check. A CLI-only install can be updated when no MCP clients are configured;
 an unmanaged copy still requires `flameox setup` first.
@@ -557,7 +562,9 @@ install to the selected release before changing MCP pins. It preserves uv extras
 requirements, and the receipt's Python version, then verifies the new executable with
 `flameox --version`. Exact version pins are replaced with `uv tool install --force` or
 `pipx install --force` so a new pin can be selected, including rollback with `--version`.
-A CLI install failure leaves MCP registrations unchanged. An editable checkout, `uvx` or
+Both legacy requirement strings and structured uv index requirements are supported. Ambiguous
+receipts, direct references in uv requirements and unreadable editable-install metadata leave
+the installation unmanaged. A CLI install failure leaves MCP registrations unchanged. An editable checkout, `uvx` or
 `npx` copy, project virtualenv, or system install is left unmanaged; update those copies
 with the tool that owns them, or rerun `npx flameox@latest update`. pipx injected packages
 are not preserved. Setup still never upgrades or removes an independently managed PATH CLI.

@@ -662,28 +662,49 @@ def test_repository_read_io_failure_retains_evidence_for_retry(
             runtime.close()
 
 
+@settings(max_examples=6, deadline=None)
+@given(
+    values=st.lists(st.integers(0, 100), min_size=1, max_size=4, unique=True),
+    attempts=st.integers(1, 3),
+)
+@example(values=[1], attempts=1)
 def test_interrupted_evidence_publication_never_exposes_partial_manifest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    values: list[int], attempts: int
 ) -> None:
-    artifact = tmp_path / "samples.json"
-    artifact.write_text('[{"value":1}]')
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        store = root / "store"
+        source = root / "bundle"
+        source.mkdir()
+        for i, value in enumerate(values):
+            (source / f"{i}.json").write_text(json.dumps([{"value": value}]))
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            result = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
 
-    def interrupt_evidence(stage: Path, destination: Path, **kwargs: Any) -> None:
-        if "evidence" in destination.parts:
-            raise OSError(errno.EIO, "injected evidence publication interruption")
-        rename_exclusive(stage, destination, **kwargs)
+            def interrupt_evidence(stage: Path, destination: Path, **kwargs: Any) -> None:
+                if "evidence" in destination.relative_to(store).parts:
+                    raise OSError(errno.EIO, "injected evidence publication interruption")
+                rename_exclusive(stage, destination, **kwargs)
 
-    monkeypatch.setattr(repository_module, "rename_exclusive", interrupt_evidence)
-    try:
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.preserve_evidence(result["analysis_id"])
-        assert failure.value.code == "REPOSITORY_IO_FAILURE"
-        assert runtime.query_evidence()["evidence"] == []
-        assert not list((tmp_path / ".flameox" / "evidence").rglob("manifest.json"))
-    finally:
-        runtime.close()
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(repository_module, "rename_exclusive", interrupt_evidence)
+                for _ in range(attempts):
+                    with pytest.raises(RuntimeFailure) as failure:
+                        runtime.preserve_evidence(result["analysis_id"])
+                    assert failure.value.code == "REPOSITORY_IO_FAILURE"
+                    assert runtime.query_evidence()["evidence"] == []
+                    assert not list((store / "evidence").rglob("manifest.json"))
+
+            saved = runtime.preserve_evidence(result["analysis_id"])
+            (item,) = runtime.query_evidence()["evidence"]
+            assert item["evidence_id"] == saved["evidence_id"]
+            files = runtime.read_evidence(saved["evidence_id"])["body"]["artifacts"]
+            assert {f["sha256"] for f in files} == {
+                hashlib.sha256(p.read_bytes()).hexdigest() for p in source.iterdir()
+            }
+        finally:
+            runtime.close()
 
 
 def test_unpreserved_operations_create_no_durable_state(tmp_path: Path) -> None:
@@ -704,14 +725,22 @@ def test_unpreserved_operations_create_no_durable_state(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "mutation", ["file_contents", "directory_contents", "directory_member_symlink"]
 )
-def test_preservation_rejects_input_mutation(tmp_path: Path, mutation: str) -> None:
+@settings(max_examples=4, deadline=None)
+@given(value=st.integers(0, 9999))
+@example(value=0)
+def test_preservation_rejects_input_mutation(mutation: str, value: int) -> None:
+    with TemporaryDirectory() as directory:
+        _mutate_before_publication(Path(directory), mutation, value)
+
+
+def _mutate_before_publication(tmp_path: Path, mutation: str, value: int) -> None:
     artifact = tmp_path / "samples.json"
     source = artifact
     if mutation.startswith("directory"):
         source = tmp_path / "bundle"
         source.mkdir()
         artifact = source / "samples.json"
-    artifact.write_text("[]")
+    artifact.write_text(f'["{value:04}"]')
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
         result = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
@@ -724,7 +753,9 @@ def test_preservation_rejects_input_mutation(tmp_path: Path, mutation: str) -> N
             except (OSError, NotImplementedError):
                 pytest.skip("The filesystem does not allow symlinks")
         else:
-            artifact.write_text('[{"changed":true}]')
+            before = artifact.stat()
+            artifact.write_text(f'["{9999 - value:04}"]')
+            os.utime(artifact, ns=(before.st_atime_ns, before.st_mtime_ns))
         with pytest.raises(RuntimeFailure) as failure:
             runtime.preserve_evidence(result["analysis_id"])
         assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
@@ -828,6 +859,62 @@ def test_exact_evidence_reads_distinguish_absence_from_corruption(
         )
     finally:
         runtime.close()
+
+
+@settings(max_examples=5, deadline=None)
+@given(limit=st.integers(1, 128))
+def test_manifest_size_failure_precedes_publication_and_allows_retry(limit: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / "source.txt"
+        source.write_text("sample")
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            result = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(repository_module, "MAX_MANIFEST_BYTES", limit)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.preserve_evidence(result["analysis_id"])
+                assert failure.value.code == "LIMIT_EXCEEDED"
+                assert not store.exists()
+            evidence_id = runtime.preserve_evidence(result["analysis_id"])["evidence_id"]
+            assert runtime.read_evidence(evidence_id)["evidence_id"] == evidence_id
+        finally:
+            runtime.close()
+
+
+@pytest.mark.parametrize("filename", ["repository.json", "artifact.json", "manifest.json"])
+@settings(max_examples=6, deadline=None)
+@given(slack=st.integers(0, 256), extra=st.integers(1, 64))
+@example(slack=0, extra=1)
+def test_metadata_byte_budget_precedes_json_decoding(filename: str, slack: int, extra: int) -> None:
+    # #212: valid JSON whitespace counts toward the same limit as malformed bytes.
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        native = root / "source.txt"
+        native.write_text("sample")
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            result = runtime.analyze("preview_artifact", [PathSource(path=str(native))], {})
+            evidence_id = runtime.preserve_evidence(result["analysis_id"])["evidence_id"]
+            metadata = next(store.rglob(filename))
+            original = metadata.read_bytes()
+            limit = max(1024, len(original)) + slack
+            name = "MAX_MANIFEST_BYTES" if filename == "manifest.json" else "MAX_METADATA_BYTES"
+            patch.setattr(repository_module, name, limit)
+            metadata.write_bytes(original.ljust(limit))
+            assert runtime.read_evidence(evidence_id)["evidence_id"] == evidence_id
+            for suffix in (b" " * extra, b"\xff" * extra):
+                metadata.write_bytes(original.ljust(limit) + suffix)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.read_evidence(evidence_id)
+                assert failure.value.code == "LIMIT_EXCEEDED"
+            metadata.write_bytes(original)
+            assert runtime.read_evidence(evidence_id)["evidence_id"] == evidence_id
+        finally:
+            runtime.close()
 
 
 @pytest.mark.parametrize("filename", ["repository.json", "manifest.json", "artifact.json"])
@@ -1139,20 +1226,34 @@ def test_cleanup_preserves_an_occupied_claim(claim_id: UUID, native: bytes) -> N
             runtime.close()
 
 
-@pytest.mark.parametrize("owner", ["999999999999999999999-owner", "²-owner"])
+@settings(max_examples=10, deadline=None)
+@given(
+    owner=st.sampled_from(("0", "²", "999999999999999999999", "unknown")),
+    native=st.binary(max_size=32),
+)
+@example(owner="²", native=b"keep")
+@example(owner="999999999999999999999", native=b"keep")
 def test_cleanup_retains_staging_with_unverifiable_process_identity(
-    tmp_path: Path, owner: str
+    owner: str, native: bytes
 ) -> None:
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        runtime.repository.initialize()
-        path = runtime.repository.root / ".staging" / owner
-        path.mkdir()
-        (path / "keep").write_text("unverifiable owner")
-        runtime.repository.cleanup_abandoned_staging()
-        assert (path / "keep").read_text() == "unverifiable owner"
-    finally:
-        runtime.close()
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            runtime.repository.initialize()
+            staging = runtime.repository.root / ".staging"
+            path = staging / f"{owner}-owner"
+            path.mkdir()
+            (path / "keep").write_bytes(native)
+            link = staging / "2147483647-link"
+            if os.name == "posix":
+                link.symlink_to(path, target_is_directory=True)
+            runtime.repository.cleanup_abandoned_staging()
+            assert (path / "keep").read_bytes() == native
+            if os.name == "posix":
+                assert link.readlink() == path
+        finally:
+            runtime.close()
 
 
 def _rehash_bundle(bundle: Path, manifest: dict[str, Any]) -> Path:
@@ -1396,28 +1497,52 @@ def test_inventory_rejects_rehashed_manifests_with_inconsistent_fields(
             runtime.close()
 
 
+@settings(max_examples=12, deadline=None)
+@given(native=st.binary(min_size=1, max_size=128), offset=st.integers(0, 127))
+@example(native=b"[]", offset=0)
 def test_repeated_preservation_revalidates_bundle_and_returns_defensive_reference(
-    tmp_path: Path,
+    native: bytes, offset: int
 ) -> None:
-    artifact = tmp_path / "samples.json"
-    artifact.write_text("[]")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-        first = runtime.preserve_evidence(result["analysis_id"])
-        evidence_id = first["evidence_id"]
-        first["evidence_id"] = "0" * 64
+    # #205: verify the bytes on both cached preservation and a new publication.
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / "source.txt"
+        source.write_bytes(native.hex().encode())
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
 
-        assert runtime.preserve_evidence(result["analysis_id"])["evidence_id"] == evidence_id
+            def analyze() -> str:
+                return str(
+                    runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})[
+                        "analysis_id"
+                    ]
+                )
 
-        bundle = tmp_path / ".flameox" / "evidence" / "sha256" / evidence_id[:2] / evidence_id
-        (bundle / "data" / "analysis.json").write_text("corrupt")
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.preserve_evidence(result["analysis_id"])
-
-        assert failure.value.code == "REPOSITORY_CORRUPTION"
-    finally:
-        runtime.close()
+            analysis_id = analyze()
+            first = runtime.preserve_evidence(analysis_id)
+            evidence_id = first["evidence_id"]
+            first["evidence_id"] = "0" * 64
+            assert runtime.preserve_evidence(analysis_id)["evidence_id"] == evidence_id
+            fresh = analyze()
+            payload = next(store.rglob("payload"))
+            changed = bytearray(payload.read_bytes())
+            changed[offset % len(changed)] ^= 1
+            payload.write_bytes(changed)
+            for request in (fresh, analysis_id):
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.preserve_evidence(request)
+                assert failure.value.code == "REPOSITORY_CORRUPTION"
+            assert payload.read_bytes() == changed
+            payload.write_bytes(source.read_bytes())
+            runtime.preserve_evidence(fresh)
+            bundle = store / "evidence" / "sha256" / evidence_id[:2] / evidence_id
+            (bundle / "data" / "analysis.json").write_text("corrupt")
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.preserve_evidence(analysis_id)
+            assert failure.value.code == "REPOSITORY_CORRUPTION"
+        finally:
+            runtime.close()
 
 
 @settings(max_examples=30, deadline=None)
@@ -1509,6 +1634,8 @@ def test_query_pages_survive_restart_and_expire_on_publication(
             assert unmatched["match_status"] == "no_matches"
             assert unmatched["evidence"] == [] and unmatched["continuation"] is None
             first = runtime.query_evidence(limit=1)
+            expected_digest = hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()
+            assert first["inventory_digest"] == expected_digest
         finally:
             runtime.close()
         cursor = first["continuation"]
@@ -1519,6 +1646,7 @@ def test_query_pages_survive_restart_and_expire_on_publication(
             for index in range(count):
                 size = sizes[index % len(sizes)]
                 page = runtime.query_evidence(limit=size, cursor=cursor)
+                assert page["inventory_digest"] == expected_digest
                 assert page["match_status"] == "matched"
                 assert page["inventory_size"] == count
                 assert 1 <= len(page["evidence"]) <= size

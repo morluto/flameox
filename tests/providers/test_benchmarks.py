@@ -276,18 +276,31 @@ def test_pyperf_summary_replays_native_bytes_after_restart(
 
 @pytest.mark.process
 @settings(max_examples=5, deadline=None)
-@given(unit=st.sampled_from(["integer", "byte"]), quarters=st.integers(0, 100))
-@example(unit="byte", quarters=1)
-def test_pyperf_fractional_counts_survive_summary_and_comparison(unit: str, quarters: int) -> None:
+@given(
+    unit=st.sampled_from(["integer", "byte"]), quarters=st.integers(0, 100), extra=st.integers(1, 6)
+)
+@example(unit="byte", quarters=1, extra=1)
+def test_pyperf_fractional_counts_survive_summary_and_comparison(
+    unit: str, quarters: int, extra: int
+) -> None:
     baseline = quarters + 0.25
     candidate = quarters + 0.75
     with TemporaryDirectory() as directory:
         root = Path(directory)
-        sources = []
-        for name, value in (("base", baseline), ("candidate", candidate)):
-            path = root / f"{name}.json"
-            _write_pyperf_suite(path, [value, value], unit=unit)
-            sources.append(PathSource(path=str(path), format="pyperf"))
+        # Worker and value ordinals are local to each suite. The unmatched
+        # tail must contribute to the mean, even across unequal run sizes.
+        paths = [root / "base.json", root / "candidate.json"]
+        _write_pyperf_suite(paths[0], [baseline, baseline], unit=unit)
+        runs = [
+            pyperf.Run(
+                values,
+                metadata={"name": "workload", "unit": unit, "loops": 1},
+                collect_metadata=False,
+            )
+            for values in ([candidate - 0.25] * 2, [candidate + 0.25] * extra)
+        ]
+        pyperf.BenchmarkSuite([pyperf.Benchmark(runs)]).dump(str(paths[1]))
+        sources = [PathSource(path=str(path), format="pyperf") for path in paths]
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
             single = runtime.analyze("summarize_benchmarks", sources[:1], {})
@@ -297,10 +310,11 @@ def test_pyperf_fractional_counts_survive_summary_and_comparison(unit: str, quar
     samples = single["blocks"][1]["rows"]
     assert [(r["value_int"], r["value_float"]) for r in samples] == [(None, baseline)] * 2
     (row,) = comparison["blocks"][1]["rows"]
+    expected = Fraction(2 * (candidate - 0.25) + extra * (candidate + 0.25)) / (2 + extra)
     assert (row["baseline_mean"], row["candidate_mean"], row["ratio"]) == (
         baseline,
-        candidate,
-        candidate / baseline,
+        float(expected),
+        float(expected / Fraction(baseline)),
     )
 
 
@@ -727,6 +741,7 @@ def test_scaling_distinguishes_wide_input_coordinates_that_have_the_same_log(
     assert row["point_count"] == 2
     assert (int(row["input_min"]), int(row["input_max"])) == (minimum, maximum)
     assert row["status"] == "inconclusive" and "separation" in row["reason"]
+    assert "widely spaced" in row["recovery"] and "'N'" in row["recovery"]
     assert all("No benchmark series had two distinct" not in item for item in result["limitations"])
 
 
@@ -765,28 +780,34 @@ def test_benchmark_aggregates_report_inconclusive_or_limit_for_exact_large_integ
 
 
 @pytest.mark.process
-def test_benchmark_compare_aggregates_beyond_the_sample_row_ceiling(tmp_path: Path) -> None:
-    baseline = tmp_path / "baseline.samples.json"
-    candidate = tmp_path / "candidate.samples.json"
-    _write_benchmark_samples(baseline, [10] * 1_002)
-    _write_benchmark_samples(candidate, [5] * 1_002)
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "compare_benchmarks",
-            [
-                PathSource(path=str(baseline), format="samples"),
-                PathSource(path=str(candidate), format="samples"),
-            ],
-            {"metric": "operation"},
-        )
-    finally:
-        runtime.close()
+@settings(max_examples=5, deadline=None)
+@given(count=st.integers(1002, 1200), tail=st.integers(1, 200))
+@example(count=1002, tail=5)
+def test_benchmark_compare_aggregates_beyond_the_sample_row_ceiling(count: int, tail: int) -> None:
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        baseline = tmp_path / "baseline.samples.json"
+        candidate = tmp_path / "candidate.samples.json"
+        _write_benchmark_samples(baseline, [10] * count)
+        _write_benchmark_samples(candidate, [5] * (count - 1) + [tail])
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+        try:
+            result = runtime.analyze(
+                "compare_benchmarks",
+                [
+                    PathSource(path=str(baseline), format="samples"),
+                    PathSource(path=str(candidate), format="samples"),
+                ],
+                {"metric": "operation"},
+            )
+        finally:
+            runtime.close()
 
-    row = result["blocks"][1]["rows"][0]
-    assert row["baseline_mean"] == 10
-    assert row["candidate_mean"] == 5
-    assert row["ratio"] == 0.5
+        row = result["blocks"][1]["rows"][0]
+        assert row["baseline_mean"] == 10
+        total = 5 * (count - 1) + tail
+        assert row["candidate_mean"] == total / count
+        assert row["ratio"] == pytest.approx(total / (10 * count))
 
 
 @pytest.mark.process
@@ -834,56 +855,76 @@ def test_benchmark_scaling_reports_inconclusive_without_declared_dimension_value
             [PathSource(path=str(artifact), format="pyperf")],
             {"input_dimension": "elements"},
         )
+        missing = runtime.analyze(
+            "analyze_benchmark_scaling",
+            [PathSource(path=str(artifact), format="pyperf")],
+            {"input_dimension": "elements", "metric": "absent"},
+        )
+        assert not missing["blocks"][1]["rows"]
+        assert any("omit metric" in item for item in missing["limitations"])
     finally:
         runtime.close()
 
     assert result["blocks"][0]["values"]["scaling_status"] == "inconclusive"
     assert result["blocks"][1]["rows"][0]["status"] == "inconclusive"
     assert result["blocks"][1]["rows"][0]["exponent"] is None
+    recovery = result["blocks"][1]["rows"][0]["recovery"]
+    assert "two or more" in recovery and "'elements'" in recovery
     assert any(item.startswith("2 measurement(s) lacked") for item in result["limitations"])
 
 
 @pytest.mark.process
-def test_benchmark_scaling_keeps_non_axis_dimensions_as_distinct_series(tmp_path: Path) -> None:
-    artifact = tmp_path / "variants.samples.json"
-    artifact.write_text(
-        json.dumps(
-            {
-                "schema_version": "flameox.benchmark-samples.v1",
-                "producer": "example-benchmark",
-                "producer_version": "1.0",
-                "benchmarks": [
-                    {
-                        "name": "operation",
-                        "unit": "ns",
-                        "measurement_clock": "host_monotonic",
-                        "synchronization": "not_required",
-                        "dimensions": {"elements": str(size), "dtype": dtype},
-                        "samples": [duration],
-                    }
-                    for dtype, size, duration in (
-                        ("float32", 10, 100),
-                        ("float32", 20, 400),
-                        ("float64", 10, 1_000),
-                        ("float64", 20, 2_000),
-                    )
-                ],
-            }
+@settings(max_examples=5, deadline=None)
+@given(value=st.integers(1, 1_000_000), sizes=st.permutations((1, 2, 4)), device=st.integers(0, 6))
+@example(value=6, sizes=(1, 2, 4), device=0)
+def test_benchmark_scaling_keeps_non_axis_dimensions_as_distinct_series(
+    value: int, sizes: Sequence[int], device: int
+) -> None:
+    # Same dtype on two devices, and two dtypes on the same device (#262).
+    powers = {("float32", device): 2, ("float64", device): 1, ("float32", device + 1): 0}
+    series = [
+        {
+            "name": "operation",
+            "unit": "ns",
+            "measurement_clock": "host_monotonic",
+            "synchronization": "not_required",
+            "device": {"type": "cuda", "index": index},
+            "dimensions": {"elements": str(size), "dtype": dtype},
+            "samples": [value * size**power],
+        }
+        for (dtype, index), power in powers.items()
+        for size in sizes
+    ]
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "variants.samples.json"
+        artifact.write_text(
+            json.dumps(
+                {
+                    "schema_version": "flameox.benchmark-samples.v1",
+                    "producer": "example-benchmark",
+                    "benchmarks": series,
+                }
+            )
         )
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "analyze_benchmark_scaling",
-            [PathSource(path=str(artifact), format="samples")],
-            {"input_dimension": "elements"},
-        )
-    finally:
-        runtime.close()
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "analyze_benchmark_scaling",
+                [PathSource(path=str(artifact), format="samples")],
+                {"input_dimension": "elements"},
+            )
+        finally:
+            runtime.close()
 
     rows = result["blocks"][1]["rows"]
-    assert {row["dimensions"]["dtype"] for row in rows} == {"float32", "float64"}
-    assert sorted(row["exponent"] for row in rows) == pytest.approx([1.0, 2.0])
+    assert len(rows) == len(powers)
+    for row in rows:
+        dimensions = row["dimensions"]
+        power = powers.pop((dimensions["dtype"], int(dimensions["device.index"])))
+        assert row["exponent"] == pytest.approx(power)
+        assert row["coefficient"] == pytest.approx(value)
+        assert row["r_squared"] == pytest.approx(1.0)
 
 
 @pytest.mark.process
@@ -1191,19 +1232,21 @@ def test_benchmark_comparison_is_invariant_to_sample_grouping(
 @settings(max_examples=3, deadline=None)
 @given(
     separators=st.integers(1, 4),
+    loops=st.integers(1, 3),
     tail=st.lists(st.sampled_from(["", "λ", "-o", "--", "two words", "line\nbreak"]), max_size=4),
 )
-@example(separators=1, tail=["abc"])
-@example(separators=2, tail=["abc"])
+@example(separators=1, loops=1, tail=["abc"])
+@example(separators=2, loops=2, tail=["abc"])
 def test_pyperf_workload_receives_literal_argument_separators(
-    separators: int, tail: list[str]
+    separators: int, loops: int, tail: list[str]
 ) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory)
         script = root / "work"
         script.write_text(
-            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
-            "Path('received').write_text(json.dumps(sys.argv[1:]))"
+            f"#!{sys.executable}\nimport json, os, sys\n"
+            "with open('received', 'a') as output:\n"
+            "    print(json.dumps([os.getpid(), sys.argv[1:]]), file=output)"
         )
         script.chmod(0o755)
         args = ["--"] * separators + tail
@@ -1211,12 +1254,14 @@ def test_pyperf_workload_receives_literal_argument_separators(
             argv=[str(script), *args],
             cwd=directory,
             provider_id="pyperf",
-            capture_arguments={"values": 1, "warmups": 0, "loops": 1},
+            capture_arguments={"values": 1, "warmups": 0, "loops": loops},
         )
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
             result = anyio.run(runtime.capture_and_analyze, target, "summarize_benchmarks")
             assert result["capture"]["executions"][0]["status"] == "succeeded"
-            assert json.loads((root / "received").read_text()) == args
+            runs = [json.loads(line) for line in (root / "received").read_text().splitlines()]
+            assert len(runs) == len({pid for pid, _ in runs}) == loops
+            assert all(received == args for _, received in runs)
         finally:
             runtime.close()

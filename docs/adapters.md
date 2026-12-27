@@ -183,7 +183,8 @@ Support is honest rather than substitutive. A missing Trace Processor does not
 turn a Perfetto request into a JSON preview; a missing `ncu` does not become an
 empty kernel report.
 
-Memray attributes selected allocation records to their recorded Python frames. Selected records
+Memray attributes selected allocation records to their recorded Python frames. Rankings use descending
+inclusive bytes, descending self bytes and then frame ID, including at worker cutoffs. Records
 without a Python stack contribute to native byte totals and mark frame attribution incomplete.
 The native reader consumes a request-owned copy verified against the admitted size and digest.
 The copy stays available until verified worker outputs have been read.
@@ -284,6 +285,18 @@ For ROCprof PFTrace, `corr_id` and `stream_ID` or `stream_id` supply the correla
 fields on relevant native slices. A kernel dispatch keeps its `agent` label in `device`.
 Queue IDs and copy endpoints do not establish a stream or a single device.
 An absent ID or disagreement between spellings of the same ID yields null for that field.
+On a `memory_copy` slice, the native `src_agent`, `dst_agent` and unsigned `copy_bytes`
+annotations are retained when available. Each is independent of `allocation_bytes`.
+
+For `perfetto` and `rocprof-pftrace` inputs, `summarize_trace` also reports
+`rocprof_memory_counters` when byte-unit tracks have ROCprof allocation, copy or scratch
+names. Each entry gives the track ID, name, sample count and highest recorded value in
+bytes. Perfetto already applies the track's unit multiplier. A peak sample describes one
+track and does not determine cumulative traffic or the number of allocations. The table
+and its pagination count slices only. A counter-only capture can have zero slices.
+At most 32 tracks in track ID order and 200 characters per name are retained. If either
+bound cuts off evidence, the result reports the provider limit. Consult the native trace
+for individual samples and unsupported tracks.
 
 Nsight Systems CUDA runtime, driver, and synchronization tables feed `summarize_trace_operations`.
 MPI rank and communicator mappings, OS runtime callchains and arguments, NVTX schema and scope
@@ -374,6 +387,10 @@ descriptor-bound reads. Workers receive only declared inputs and budgets.
 Conversions are cached for the server session by input digest and provider
 version.
 
+A zero-byte `perf.data` cannot supply a CPU profile. A valid sample-free profile still has
+a header. A failed collector's empty file remains available as evidence alongside the
+capture receipt and console diagnostics. A successful exit with an empty file counts as a
+missing profile.
 Perf conversion accepts output only after `perf script` exits successfully. Native reports use
 the perf executable digest as the provider version. Flameox requests instruction pointers, symbols, and offsets.
 Each standalone instruction pointer or first callchain frame contributes one sample. Keeping library names out of the decoder output preserves exact
@@ -434,7 +451,10 @@ line number when available, otherwise null. A saved page whose source projection
 changed across versions must be restarted from the first page of the preserved report.
 Integer counters in Nsight Compute rule focus metrics use the same lossless projection as
 direct measurements. Compute Sanitizer classifies `InitcheckApiError` as uninitialized
-memory even when no diagnostic text accompanies the access fields.
+memory even when no diagnostic text accompanies the access fields. The v4 XML reader
+uses only the record kind for classification. Earlier readers could infer a category from
+words in a diagnostic. Missing or unfamiliar kinds now count as `unknown` and mark
+coverage incomplete, even outside the returned page. Raw diagnostics remain available.
 
 Provider ownership is explicit during capture. py-spy executes from a verified session binding
 prepared independently with `uvx --from py-spy==0.4.2`, or from beside the server interpreter.
@@ -470,6 +490,11 @@ The pyperf reader recognizes plain JSON and gzip suites from their bytes, includ
 preservation removes the original filename. It finishes verifying admitted bytes before reporting
 a decoder failure. The reader validates warmup values across the whole suite before applying the
 sample page or series projection.
+
+Pyperf command timing starts a fresh target process for every loop, including warmups.
+Interpreter, framework and device initialization count toward elapsed time. For a warmed
+accelerator operation, use `benchmark-samples` with the in-process SDK and record the
+measurement clock and synchronization method.
 
 Pyperf benchmark names must fit on one line without leading or trailing whitespace.
 Capture validates the name before starting the workload.

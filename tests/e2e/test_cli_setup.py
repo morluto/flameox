@@ -65,9 +65,9 @@ def test_inaccessible_profiles_have_a_cli_diagnostic(
     assert list(profile.iterdir()) == []
 
 
-@pytest.mark.parametrize("redirect_stderr", [False, True])
+@pytest.mark.parametrize("mode", ["interactive", "redirect_stderr", "json"])
 def test_interactive_setup_reviews_changes_and_cancellation_never_prepares(
-    tmp_path: Path, redirect_stderr: bool
+    tmp_path: Path, mode: str
 ) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -76,18 +76,21 @@ def test_interactive_setup_reviews_changes_and_cancellation_never_prepares(
     uvx.write_text(f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\n")
     uvx.chmod(0o755)
     environment = {**os.environ, "HOME": str(tmp_path), "PATH": str(bin_dir), "NO_COLOR": "1"}
+    command = [str(Path(sys.executable).with_name("flameox")), "setup", "--client", "cursor"]
+    if mode == "json":
+        command.extend(["--dry-run", "--json"])
     master, slave = os.openpty()
     output = b""
     process = subprocess.Popen(
-        [str(Path(sys.executable).with_name("flameox")), "setup", "--client", "cursor"],
+        command,
         env=environment,
         stdin=slave,
         stdout=slave,
-        stderr=subprocess.PIPE if redirect_stderr else slave,
+        stderr=subprocess.PIPE if mode == "redirect_stderr" else slave,
     )
     os.close(slave)
     try:
-        if redirect_stderr:
+        if mode == "redirect_stderr":
             # This case must exit without a prompt. Drain the pipe while waiting.
             _, diagnostic = process.communicate(timeout=30)
             assert process.returncode == 2
@@ -107,7 +110,9 @@ def test_interactive_setup_reviews_changes_and_cancellation_never_prepares(
                     break
                 output += chunk
                 if b"Apply these changes?" in output and not answered:
-                    assert b"setup plan" in output
+                    assert output.index(f"Flameox {__version__} setup".encode()) < output.index(
+                        b"setup plan"
+                    )
                     assert str(tmp_path / ".cursor" / "mcp.json").encode() in output
                     assert b"uvx" in output
                     assert not marker.exists()
@@ -117,8 +122,12 @@ def test_interactive_setup_reviews_changes_and_cancellation_never_prepares(
                 break
         process.wait(timeout=2)
         assert process.returncode == 0, output.decode(errors="replace")
-        assert answered
-        assert b"cancelled" in output
+        if mode == "json":
+            assert not answered
+            assert json.loads(output)["dry_run"] is True
+        else:
+            assert answered
+            assert b"cancelled" in output
         assert not marker.exists()
         assert not (tmp_path / ".cursor").exists()
     finally:
@@ -303,8 +312,9 @@ def test_setup_verifies_release_before_publishing_and_settles_installer_children
 
 
 @pytest.mark.parametrize("command", ["setup", "update"])
+@pytest.mark.parametrize("columns", ["60", "100"])
 def test_conflicting_client_writes_are_rejected_before_preparation(
-    tmp_path: Path, command: str
+    tmp_path: Path, command: str, columns: str
 ) -> None:
     shared = tmp_path / ".claude.json"
     launcher = [
@@ -337,6 +347,7 @@ def test_conflicting_client_writes_are_rejected_before_preparation(
         "HOME": str(tmp_path),
         "CLAUDE_CONFIG_DIR": str(tmp_path),
         "OPENCODE_CONFIG": str(alternate / ".." / shared.name),
+        "COLUMNS": columns,
         "PATH": str(tmp_path),
     }
     env.pop("OPENCODE_CONFIG_DIR", None)
@@ -350,6 +361,8 @@ def test_conflicting_client_writes_are_rejected_before_preparation(
         timeout=15,
     )
     assert result.returncode == 2
-    assert "distinct configuration files" in unstyle(result.stderr)
+    # Rich wraps the remediation according to both terminal width and path length.
+    message = " ".join(unstyle(result.stderr).replace("│", " ").split())
+    assert "distinct configuration files" in message
     assert not marker.exists()
     assert shared.read_bytes() == original

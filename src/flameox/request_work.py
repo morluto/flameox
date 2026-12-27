@@ -2,11 +2,25 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
 from functools import partial
 
 import anyio
+
+
+async def report_progress[**P](
+    notify: Callable[P, Awaitable[None]], *args: P.args, **kwargs: P.kwargs
+) -> bool:
+    """Return whether to keep notifying. Request cancellation must propagate."""
+    try:
+        await notify(*args, **kwargs)
+    except Exception:
+        # Callback exceptions can contain private client diagnostics.
+        logging.getLogger(__name__).warning("Progress delivery failed. Continuing without updates.")
+        return False
+    return True
 
 
 async def run_joined_thread[T](operation: Callable[[], T]) -> T:

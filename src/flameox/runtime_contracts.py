@@ -592,7 +592,8 @@ class PyperfCaptureArguments(StrictModel):
     )
     loops: _JsonInteger = Field(
         default=0,
-        description="Loops per value; zero lets pyperf calibrate automatically.",
+        description="Each loop times a fresh process including startup. Zero enables calibration. "
+        "Use benchmark-samples for in-process accelerator timing.",
         ge=0,
         le=1_000_000_000,
     )

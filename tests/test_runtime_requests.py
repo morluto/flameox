@@ -282,8 +282,23 @@ async def test_provider_publication_waits_for_active_admission(
 @pytest.mark.anyio
 @pytest.mark.parametrize("cancellation", ["task", "scope"])
 @pytest.mark.parametrize("request_kind", ["analysis", "capture_finalization"])
+@settings(max_examples=3, deadline=None)
+@given(withdrawn=st.lists(st.booleans(), min_size=1, max_size=5))
+@example(withdrawn=[False])
+@example(withdrawn=[True, False, True, False])
 async def test_request_cancellation_joins_worker_before_releasing_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancellation: str, request_kind: str
+    cancellation: str, request_kind: str, withdrawn: list[bool]
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        await _cancel_with_waiters(Path(directory), patch, cancellation, request_kind, withdrawn)
+
+
+async def _cancel_with_waiters(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancellation: str,
+    request_kind: str,
+    withdrawn: list[bool],
 ) -> None:
     runtime = AnalysisRuntime(evidence_directory=tmp_path / "evidence")
     settled = threading.Event()
@@ -328,11 +343,26 @@ async def test_request_cancellation_joins_worker_before_releasing_state(
                     "preview_artifact",
                 )
 
+    admitted: list[int] = []
+
+    async def follow(index: int) -> bool:
+        def read_state() -> bool:
+            admitted.append(index)
+            return settled.is_set()
+
+        return await runtime.run_in_request(read_state)
+
+    following: list[asyncio.Task[bool]] = []
     active = asyncio.create_task(request())
     try:
         with anyio.fail_after(10):
             pid = await wait_for_pid_file(pid_path)
-            following = asyncio.create_task(runtime.run_in_request(settled.is_set))
+            following = [asyncio.create_task(follow(i)) for i in range(len(withdrawn))]
+            await asyncio.sleep(0)
+            assert not admitted
+            for task, cancel in zip(following, withdrawn, strict=True):
+                if cancel:
+                    task.cancel()
             if cancellation == "task":
                 active.cancel()
                 with pytest.raises(asyncio.CancelledError):
@@ -341,13 +371,21 @@ async def test_request_cancellation_joins_worker_before_releasing_state(
                 scopes[0].cancel()
                 await active
             assert settled.is_set()
-            assert await following is True
+            results = await asyncio.gather(*following, return_exceptions=True)
+            for result, cancel in zip(results, withdrawn, strict=True):
+                if cancel:
+                    assert isinstance(result, asyncio.CancelledError)
+                else:
+                    assert result is True
+            assert sorted(admitted) == [i for i, cancel in enumerate(withdrawn) if not cancel]
             assert not psutil.pid_exists(pid)
             assert not list(runtime.scratch.glob("capture-*"))
     finally:
+        for task in following:
+            task.cancel()
         active.cancel()
         with anyio.CancelScope(shield=True):
-            await asyncio.gather(active, return_exceptions=True)
+            await asyncio.gather(active, *following, return_exceptions=True)
         runtime.close()
 
 
