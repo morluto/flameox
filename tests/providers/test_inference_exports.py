@@ -60,6 +60,111 @@ def _vllm_payload(*, throughput: float = 5.0, input_tokens: int = 20) -> dict[st
     }
 
 
+@settings(max_examples=18, deadline=None)
+@given(
+    layout=st.sampled_from(("flat", "nested", "sglang")),
+    completed=st.integers(0, 10),
+    failed=st.integers(0, 100),
+    exploratory=st.booleans(),
+)
+@example(layout="flat", completed=1, failed=99, exploratory=False)
+@example(layout="sglang", completed=1, failed=99, exploratory=True)
+@example(layout="nested", completed=1, failed=99, exploratory=False)
+@example(layout="flat", completed=2, failed=0, exploratory=False)
+def test_inference_ratios_require_a_nonempty_successful_population(
+    layout: str, completed: int, failed: int, exploratory: bool
+) -> None:
+    # #252: failed requests must not disappear from a throughput comparison.
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sources = []
+        for i, throughput in enumerate((1, 10)):
+            payload = _vllm_payload(throughput=throughput)
+            metrics = payload["metrics"]
+            assert isinstance(metrics, dict)
+            metrics["completed"] = completed
+            if layout == "flat":
+                payload = dict(metrics, duration=1, failed=failed)
+            elif layout == "nested":
+                payload.update(
+                    successful_requests=completed,
+                    failed_requests=failed,
+                    total_requests=completed + failed,
+                )
+            else:
+                payload = dict(
+                    duration=1,
+                    completed=completed,
+                    num_prompts=completed + failed,
+                    total_input_tokens=20,
+                    total_output_tokens=8,
+                    request_throughput=throughput,
+                )
+            path = root / f"{i}.json"
+            path.write_text(json.dumps(payload))
+            fmt = "sglang-benchmark" if layout == "sglang" else "vllm-benchmark"
+            sources.append(PathSource(path=str(path), format=fmt))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            options = {"allow_heterogeneous": exploratory}
+            if failed or not completed:
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("compare_inference", sources, options)
+                assert failure.value.code == "INVALID_INPUT"
+            else:
+                result = runtime.analyze("compare_inference", sources, options)
+                assert result["blocks"][1]["rows"][0]["ratio"] == 10
+            summary = runtime.analyze("summarize_inference", sources[:1], {})
+            assert summary["coverage"]["complete"] == (completed > 0 and failed == 0)
+            if layout != "sglang":
+                assert summary["blocks"][0]["values"]["failed_requests"] == failed
+        finally:
+            runtime.close()
+
+
+@settings(max_examples=12, deadline=None)
+@given(
+    family=st.sampled_from(("ttft", "tpot", "itl", "e2el")),
+    rank=st.integers(1, 99),
+    negative=st.integers(-10000, -1),
+)
+def test_vllm_fractional_ranks_and_invalid_aggregates(
+    family: str, rank: int, negative: int
+) -> None:
+    # #287: two adjacent fractional ranks must survive as distinct observations.
+    payload = _vllm_payload()
+    metrics = payload["metrics"]
+    assert isinstance(metrics, dict)
+    low = rank + 0.25
+    high = math.nextafter(low, math.inf)
+    metrics[f"percentiles_{family}_ms"] = [[low, 7], [high, 9]]
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "export.json"
+        source = PathSource(path=str(path), format="vllm-benchmark")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            path.write_text(json.dumps(payload))
+            result = runtime.analyze("summarize_inference", [source], {})
+            rows = result["blocks"][1]["rows"]
+            for percentile, value in ((low, 7), (high, 9)):
+                assert [r["value"] for r in rows if r["name"].endswith(f".p{percentile}_ms")] == [
+                    value
+                ]
+            for invalid in (
+                {k: v for k, v in payload.items() if k != "actual_duration"},
+                dict(payload, metrics={**metrics, f"std_{family}_ms": negative}),
+                dict(metrics, duration=1, failed=negative),
+                dict(metrics, duration=1, failed=True),
+            ):
+                path.write_text(json.dumps(invalid))
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("summarize_inference", [source], {})
+                assert failure.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
+
+
 def test_vllm_summary_and_comparison_are_prompt_free(tmp_path: Path) -> None:
     baseline = tmp_path / "baseline.json"
     candidate = tmp_path / "candidate.json"
