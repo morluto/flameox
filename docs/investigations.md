@@ -158,6 +158,8 @@ Each comparison row describes its baseline and candidate, with the baseline dige
 differing axis. vLLM and SGLang comparisons select a named metric. Within each vLLM latency metric, repeated
 entries for the same percentile rank count once. Conflicting values for one rank invalidate the
 export. Flat `vllm bench serve` summaries include only the selected latency families.
+Client queue time and queue-inclusive end-to-end latency are separate metrics from ordinary
+end-to-end latency. Raw per-request arrays do not supply missing summaries.
 A reported family must have a mean, median and standard deviation. The reader accepts
 flat ranks such as `p99.5_ttft_ms` and validates them alongside percentile arrays.
 Omitted families have no rows. Native `model_id` and `tokenizer_id` supply missing identity

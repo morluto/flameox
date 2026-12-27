@@ -78,15 +78,33 @@ class _VllmLatency(_Model):
         return list(by_rank.values())
 
 
+_VLLM_LATENCIES = {
+    "ttft": "time_to_first_token",
+    "tpot": "time_per_output_token",
+    "itl": "inter_token_latency",
+    "e2el": "end_to_end_latency",
+}
+_VLLM_FLAT_LATENCIES = {
+    **_VLLM_LATENCIES,
+    "client_queue_time": "client_queue_time",
+    "e2el_including_client_queue": "end_to_end_latency_including_client_queue",
+}
+
+
 def _vllm_latencies(raw: dict[str, Any], *, flat: bool) -> dict[str, _VllmLatency]:
     """bench serve selects entire families and names percentile ranks in flat keys."""
     ranks: dict[str, list[list[Any]]] = {}
     if flat:
         for key, value in raw.items():
-            if match := re.fullmatch(r"p([0-9]+(?:\.[0-9]+)?)_(ttft|tpot|itl|e2el)_ms", key):
-                ranks.setdefault(match[2], []).append([float(match[1]), value])
+            # bench serve uses str(float) for fractional ranks, including e.g. 1e-05.
+            match = re.fullmatch(r"p([0-9]+(?:\.[0-9]+)?(?:e-[0-9]+)?)_([a-z0-9_]+)_ms", key)
+            if match and match[2] in _VLLM_FLAT_LATENCIES:
+                rank = float(match[1])
+                if rank == 0 and "e-" in match[1]:
+                    raise ValueError("Unrepresentable vLLM percentile rank")
+                ranks.setdefault(match[2], []).append([rank, value])
     families = {}
-    for family in ("ttft", "tpot", "itl", "e2el"):
+    for family in _VLLM_FLAT_LATENCIES if flat else _VLLM_LATENCIES:
         stats = {
             stat: raw[key]
             for stat in ("mean", "median", "std")
@@ -359,15 +377,8 @@ class InferenceExportProvider:
         add("vllm.failed_requests", document.failed_requests, "requests", "count")
         add("vllm.total_requests", document.total_requests, "requests", "count")
         add("vllm.duration_seconds", document.actual_duration, "s", "aggregate")
-        for short_name, long_name in (
-            ("ttft", "time_to_first_token"),
-            ("tpot", "time_per_output_token"),
-            ("itl", "inter_token_latency"),
-            ("e2el", "end_to_end_latency"),
-        ):
-            if short_name not in latencies:
-                continue
-            latency = latencies[short_name]
+        for short_name, latency in latencies.items():
+            long_name = _VLLM_FLAT_LATENCIES[short_name]
             add(f"vllm.{long_name}.mean_ms", latency.mean, "ms", "mean")
             add(f"vllm.{long_name}.median_ms", latency.median, "ms", "median")
             add(f"vllm.{long_name}.std_ms", latency.std, "ms", "std")
