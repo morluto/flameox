@@ -75,20 +75,6 @@ _SLICE_QUERY = f"""
         s.dur,
         s.track_id,
         s.category,
-        coalesce(
-            nullif(t.name, ''),
-            nullif(tt.name, ''),
-            CASE WHEN t.tid IS NOT NULL THEN printf('tid:%d', t.tid) END
-        ) AS thread_name,
-        coalesce(
-            nullif(p.name, ''),
-            nullif(pp.name, ''),
-            nullif(pt.name, ''),
-            CASE
-                WHEN coalesce(p.pid, pp.pid) IS NOT NULL
-                THEN printf('pid:%d', coalesce(p.pid, pp.pid))
-            END
-        ) AS process_name,
         max(CASE WHEN a.key = 'args.filename' THEN a.string_value END) AS filename,
         max(CASE WHEN a.key = 'args.line' THEN a.int_value END) AS line,
         max(CASE WHEN a.key IN ('args.Input Dims', 'args.Input Shapes')
@@ -107,14 +93,8 @@ _SLICE_QUERY = f"""
         {_slice_identifier("stream", "streamId", "Stream", rocprof=_ROCPROF_STREAM)} AS stream
     FROM slice AS s
     LEFT JOIN args AS a ON a.arg_set_id = s.arg_set_id
-    LEFT JOIN thread_track AS tt ON tt.id = s.track_id
-    LEFT JOIN thread AS t ON t.utid = tt.utid
-    LEFT JOIN process AS p ON p.upid = t.upid
-    LEFT JOIN process_track AS pt ON pt.id = s.track_id
-    LEFT JOIN process AS pp ON pp.upid = pt.upid
     WHERE s.dur > 0
-    GROUP BY s.id, s.parent_id, s.name, s.ts, s.dur, s.track_id, s.category,
-        t.name, tt.name, t.tid, p.name, p.pid, pp.name, pp.pid, pt.name
+    GROUP BY s.id
 """
 
 _DURATION_CHUNK_BITS = 21
@@ -151,17 +131,44 @@ _CALL_GRAPH_QUERY = f"""
     LIMIT {{limit:d}}
 """
 
+# Only arguments can multiply a slice. Look up track metadata once per
+# returned slice, after selection, population counts and the page bound.
 _SLICE_PAGE = f"""
-    SELECT *, count(*) OVER () AS total, {{metrics}}
-        CASE WHEN min_bytes = max_bytes THEN min_bytes END AS allocation_bytes,
-        CASE WHEN input_shapes IS NOT NULL THEN 'text'
-             WHEN has_indexed_shapes THEN 'indexed_only'
-             ELSE 'unavailable' END AS input_shapes_status
-    FROM ({_SLICE_QUERY})
-    {{selection}}
-    ORDER BY ts, depth, id
-    LIMIT {{limit:d}}
+    WITH selected AS (
+        SELECT *, count(*) OVER () AS total, {{metrics}}
+            CASE WHEN min_bytes = max_bytes THEN min_bytes END AS allocation_bytes,
+            CASE WHEN input_shapes IS NOT NULL THEN 'text'
+                 WHEN has_indexed_shapes THEN 'indexed_only'
+                 ELSE 'unavailable' END AS input_shapes_status
+        FROM ({_SLICE_QUERY})
+        {{selection}}
+        ORDER BY ts, depth, id
+        LIMIT {{limit:d}}
+    )
+    SELECT s.*,
+        coalesce(
+            nullif(t.name, ''),
+            nullif(tt.name, ''),
+            CASE WHEN t.tid IS NOT NULL THEN printf('tid:%d', t.tid) END
+        ) AS thread_name,
+        coalesce(
+            nullif(p.name, ''),
+            nullif(pp.name, ''),
+            nullif(pt.name, ''),
+            CASE
+                WHEN coalesce(p.pid, pp.pid) IS NOT NULL
+                THEN printf('pid:%d', coalesce(p.pid, pp.pid))
+            END
+        ) AS process_name
+    FROM selected AS s
+    LEFT JOIN thread_track AS tt ON tt.id = s.track_id
+    LEFT JOIN thread AS t ON t.utid = tt.utid
+    LEFT JOIN process AS p ON p.upid = t.upid
+    LEFT JOIN process_track AS pt ON pt.id = s.track_id
+    LEFT JOIN process AS pp ON pp.upid = pt.upid
+    ORDER BY s.ts, s.depth, s.id
 """
+
 
 _HAS_DEVICE = "(device IS NOT NULL OR stream IS NOT NULL)"
 _GPU_SLICE = f"category IN ('kernel', 'gpu_memcpy', 'gpu_memset') AND {_HAS_DEVICE}"

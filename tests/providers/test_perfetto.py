@@ -138,51 +138,23 @@ def test_chrome_trace_projects_native_perfetto_evidence(tmp_path: Path) -> None:
         pytest.skip("Trace Processor executable not found on PATH or FLAMEOX_TRACE_PROCESSOR")
 
     trace = tmp_path / "trace.json"
-    trace.write_text(
-        json.dumps(
-            {
-                "traceEvents": [
-                    {
-                        "name": "request",
-                        "cat": "python",
-                        "ph": "X",
-                        "ts": 100,
-                        "dur": 600,
-                        "pid": 1,
-                        "tid": 7,
-                    },
-                    {
-                        "name": "load_model",
-                        "cat": "python",
-                        "ph": "X",
-                        "ts": 150,
-                        "dur": 300,
-                        "pid": 1,
-                        "tid": 7,
-                    },
-                    {
-                        "name": "aten::matmul",
-                        "cat": "cpu_op",
-                        "ph": "X",
-                        "ts": 200,
-                        "dur": 100,
-                        "pid": 1,
-                        "tid": 7,
-                        "args": {"Input Shapes": "[2, 3]", "filename": "model.py", "line": 42},
-                    },
-                    {
-                        "name": "event_loop",
-                        "cat": "python",
-                        "ph": "X",
-                        "ts": 800,
-                        "dur": 50,
-                        "pid": 1,
-                        "tid": 7,
-                    },
-                ]
-            }
-        )
-    )
+    host = dict(pid=1, tid=7, ph="X", cat="python")
+    events = [
+        dict(host, name="process_name", ph="M", args={"name": "server"}),
+        dict(host, name="thread_name", ph="M", args={"name": "worker"}),
+        dict(host, name="request", ts=100, dur=600),
+        dict(host, name="load_model", ts=150, dur=300),
+        dict(
+            host,
+            name="aten::matmul",
+            cat="cpu_op",
+            ts=200,
+            dur=100,
+            args={"Input Shapes": "[2, 3]", "filename": "model.py", "line": 42},
+        ),
+        dict(host, name="event_loop", pid=2, tid=9, ts=800, dur=50),
+    ]
+    trace.write_text(json.dumps({"traceEvents": events}))
 
     runtime = AnalysisRuntime(
         evidence_directory=tmp_path / ".flameox", limits=RequestLimits(max_rows=1_000)
@@ -231,6 +203,12 @@ def test_chrome_trace_projects_native_perfetto_evidence(tmp_path: Path) -> None:
         "load_model",
         "aten::matmul",
         "event_loop",
+    ]
+    assert [(row["process_name"], row["thread_name"]) for row in summary_rows] == [
+        ("server", "worker"),
+        ("server", "worker"),
+        ("server", "worker"),
+        ("pid:2", "tid:9"),
     ]
     assert summary_rows[2]["input_shapes"] == "[2, 3]"
     assert summary_rows[2]["input_shapes_status"] == "text"
