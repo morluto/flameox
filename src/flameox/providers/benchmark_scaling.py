@@ -59,18 +59,33 @@ class _NoFit(StrEnum):
     INDISTINGUISHABLE_INPUTS = "insufficient log-space input separation"
     NUMERIC_RANGE = "power-law coefficients exceed finite numeric range"
 
+    def recovery(self, axis: str) -> str:
+        if self is _NoFit.INSUFFICIENT_POINTS:
+            return (
+                f"Collect positive measurements at two or more distinct positive "
+                f"{axis!r} values with the other dimensions fixed."
+            )
+        if self is _NoFit.INDISTINGUISHABLE_INPUTS:
+            return f"Use more widely spaced positive {axis!r} values."
+        return "Rescale the input or measurement units consistently and retry."
+
 
 def _fit_power_law(points: Sequence[tuple[Decimal, float]]) -> _PowerLawFit | _NoFit:
     if len(points) < 2:
         return _NoFit.INSUFFICIENT_POINTS
     log_inputs = [math.log(point[0]) for point in points]
-    log_measurements = [math.log(point[1]) for point in points]
     mean_input = fmean(log_inputs)
-    mean_measurement = fmean(log_measurements)
     input_variance = math.fsum((value - mean_input) ** 2 for value in log_inputs)
     separation_floor = math.ulp(mean_input) ** 2 * len(log_inputs)
     if not math.isfinite(input_variance) or input_variance <= separation_floor:
         return _NoFit.INDISTINGUISHABLE_INPUTS
+    # A rounded mean of identical logarithms can differ from each one by an ulp,
+    # inventing variance and scoring a perfect constant prediction as zero.
+    level = points[0][1]
+    if all(measurement == level for _, measurement in points):
+        return _PowerLawFit(0.0, level, 1.0)
+    log_measurements = [math.log(point[1]) for point in points]
+    mean_measurement = fmean(log_measurements)
     exponent = (
         math.fsum(
             (input_value - mean_input) * (measurement - mean_measurement)
@@ -161,6 +176,7 @@ def scaling_projection(
             outcome = {
                 "status": "inconclusive",
                 "reason": fit.value,
+                "recovery": fit.recovery(input_dimension),
                 "exponent": None,
                 "coefficient": None,
                 "r_squared": None,
@@ -189,7 +205,9 @@ def scaling_projection(
         limitations.append(
             f"{out_of_range_points} pooled coordinate mean(s) exceeded finite numeric range."
         )
-    if all(row["point_count"] < 2 for row in output):
+    if not output and requested_metric is not None:
+        limitations.append("No matching benchmark series. Select a measured metric or omit metric.")
+    elif all(row["point_count"] < 2 for row in output):
         limitations.append(
             f"No benchmark series had two distinct positive numeric {input_dimension!r} values "
             "with representable means."
