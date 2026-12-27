@@ -1858,8 +1858,8 @@ class AnalysisRuntime:
                         "-c",
                         (
                             "import importlib.metadata as m,importlib.util as u;"
-                            f"assert u.find_spec({module!r}) is not None;"
-                            f"print(m.version({distribution!r}))"
+                            f"print(m.version({distribution!r}) "
+                            f"if u.find_spec({module!r}) is not None else '')"
                         ),
                     ),
                     executable_binding=binding,
