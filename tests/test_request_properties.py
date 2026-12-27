@@ -24,6 +24,7 @@ from flameox.runtime_contracts import (
     RuntimeFailure,
     WindowArguments,
 )
+from flameox.validation import validation_failure
 
 
 @pytest.mark.parametrize(
@@ -199,6 +200,15 @@ def test_each_operation_advertises_exact_source_bounds_and_formats() -> None:
         model.model_validate(example)
         source = example["sources"][0]
         minimum, maximum = operation.minimum_sources, operation.maximum_sources
+        for index in {0, minimum - 1}:
+            sources = [source] * minimum
+            sources[index] = {"kind": "?S?"}
+            with pytest.raises(ValidationError) as rejected:
+                model.model_validate({**example, "sources": sources})
+            failure = validation_failure(rejected.value)
+            assert failure["field_path"] == ["sources", index, "kind"]
+            assert set(failure["accepted_values"]) == {"path", "evidence"}
+            assert "?S?" not in json.dumps(failure)
         for count in {minimum - 1, minimum, maximum, maximum + 1}:
             fmt = operation.multiple_source_format or source["format"]
             request = {**example, "sources": [{**source, "format": fmt}] * count}
@@ -277,7 +287,8 @@ def test_capture_examples_accept_exactly_compatible_collectors() -> None:
         assert tool.annotations.open_world_hint and not tool.annotations.read_only_hint
         example = tool.input_schema["examples"][0]
         assert ("experiment" in tool.input_schema["properties"]) == spec.supports_experiments
-        for name in (*CAPTURE_PROVIDER_CONTRACTS, "unknown", None):
+        accepted = tool.input_schema["properties"]["provider"]["discriminator"]["mapping"]
+        for name in (*CAPTURE_PROVIDER_CONTRACTS, "?C?", None):
             provider = {"kind": name} if name else {}
             request = {**example, "provider": provider}
             expected = (
@@ -291,5 +302,10 @@ def test_capture_examples_accept_exactly_compatible_collectors() -> None:
             if expected:
                 tool.input_model.model_validate(request)
             else:
-                with pytest.raises(ValidationError):
+                with pytest.raises(ValidationError) as rejected:
                     tool.input_model.model_validate(request)
+                failure = validation_failure(rejected.value)
+                assert failure["field_path"] == ["provider", "kind"]
+                if name is not None:
+                    assert set(failure["accepted_values"]) == set(accepted)
+                assert "?C?" not in json.dumps(failure)
