@@ -73,8 +73,6 @@ class NvbenchProvider:
                 0, skip - (bundle.counts[selected] if selected else bundle.measurement_count)
             )
             remaining -= len(bundle.rows)
-        if skip:
-            raise ProviderFailure("INVALID_INPUT", "nvbench_offset exceeds the sample count.")
         if operation == "compare_benchmarks":
             return compare_series(
                 [bundle.series for bundle in parsed],
@@ -107,6 +105,10 @@ class NvbenchProvider:
             counts.update(bundle.counts)
             rows.extend({"input_index": input_index, **row} for row in bundle.rows)
         observed = (counts[selected] if selected else counts.total()) - offset
+        if arguments.get("nvbench_offset") is not None and observed <= 0:
+            raise ProviderFailure(
+                "INVALID_INPUT", "nvbench_offset is outside the selected samples."
+            )
         next_offset = offset + len(rows) if len(rows) < observed else None
         return ProviderAnalysis(
             provider_id="nvbench",

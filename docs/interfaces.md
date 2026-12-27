@@ -288,7 +288,7 @@ provider never returned.
 
 For NVBench, `summarize_benchmarks` accepts `nvbench_series` (`sample_times` or
 `sample_freqs`) and a zero-based `nvbench_offset` within that selection across inputs.
-Follow ordinary continuations within the current window. At `provider_limit`, start
+An explicit offset must identify a sample. Follow ordinary continuations within the current window. At `provider_limit`, start
 another summary with the same inputs and selection, setting `nvbench_offset` to
 `next_nvbench_offset` from the metrics. For example, a 1,438-sample capture with
 a first window of 1,001 rows resumes with `{"nvbench_offset":1001}`. Use preserved

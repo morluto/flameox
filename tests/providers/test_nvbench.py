@@ -865,6 +865,10 @@ def test_nvbench_resume_across_inputs_preserves_native_positions(tmp_path: Path)
         args = {"nvbench_series": "sample_freqs", "nvbench_offset": 1001}
         selected = runtime.analyze("summarize_benchmarks", sources, args)
         assert selected["blocks"][1]["rows"] == tail["blocks"][1]["rows"][-1:]
+        for end in ({"nvbench_offset": 1003}, {**args, "nvbench_offset": 1002}):
+            with pytest.raises(RuntimeFailure) as boundary:
+                runtime.analyze("summarize_benchmarks", sources, end)
+            assert boundary.value.code == "INVALID_INPUT"
         next(first.rglob("*.bin")).write_bytes(struct.pack("<f", float("nan")))
         with pytest.raises(RuntimeFailure) as error:
             runtime.analyze("summarize_benchmarks", sources, args)
