@@ -787,9 +787,10 @@ class EvidenceRepository:
                 "match_status": "no_matches",
             }
         evidence_root = self.root / "evidence" / "sha256"
-        inventory = sorted(self._validate_inventory_layout(evidence_root))
-        inventory_ids = [path.parent.name for path in inventory]
-        inventory_digest = hashlib.sha256("\n".join(inventory_ids).encode()).hexdigest()
+        inventory = self._validate_inventory_layout(evidence_root)
+        # The validated shard is the first two hex digits, so ID order is also path order.
+        inventory.sort()
+        inventory_digest = hashlib.sha256("\n".join(inventory).encode()).hexdigest()
         filters = EvidenceQueryFilters(
             evidence_kind=evidence_kind,
             operation=operation,
@@ -806,8 +807,8 @@ class EvidenceRepository:
             )
         matches: list[dict[str, Any]] = []
         next_offset: int | None = None
-        for index, path in enumerate(inventory[offset:], offset):
-            manifest = self._validate_evidence(path.parent)
+        for index in range(offset, len(inventory)):
+            manifest = self._validate_evidence(self._evidence_path(inventory[index]))
             if not filters.matches(manifest.body):
                 continue
             if len(matches) == limit:
@@ -1052,8 +1053,8 @@ class EvidenceRepository:
                         "REPOSITORY_CORRUPTION", "Evidence repository layout is incomplete."
                     )
 
-    def _validate_inventory_layout(self, evidence_root: Path) -> list[Path]:
-        manifests: list[Path] = []
+    def _validate_inventory_layout(self, evidence_root: Path) -> list[str]:
+        ids: list[str] = []
         with _verify_repository_component("Evidence inventory is incomplete."):
             for prefix in evidence_root.iterdir():
                 self._assert_no_symlink_path(prefix)
@@ -1077,8 +1078,8 @@ class EvidenceRepository:
                         raise RepositoryError(
                             "REPOSITORY_CORRUPTION", "Evidence inventory bundle is invalid."
                         )
-                    manifests.append(manifest)
-        return manifests
+                    ids.append(bundle.name)
+        return ids
 
     def _assert_no_symlink_path(self, path: Path) -> None:
         self._require_resolved_root()
