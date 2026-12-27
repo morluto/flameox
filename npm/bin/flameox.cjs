@@ -36,7 +36,9 @@ const childArgs = [
   "flameox",
   ...args,
 ];
-process.stderr.write("Preparing the matching ephemeral Flameox Python runtime.\n");
+process.stderr.write(
+  `Preparing ${pythonPackage} in a cached Python environment outside your project.\n`,
+);
 const child = spawn(executable, childArgs, { stdio: "inherit" });
 
 const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
