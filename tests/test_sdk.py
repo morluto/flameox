@@ -413,11 +413,29 @@ def test_benchmark_append_preserves_changes_made_after_reading(
         assert names == ["original" if change == "replace-lock" else "independent", "retry"]
 
 
-def test_provider_profiler_envelope_round_trips_through_the_existing_sdk_format() -> None:
-    args = TorchProfilerCaptureArguments(activities=["cpu"], warmup=0)
+@given(
+    entry=st.sampled_from([["-m", "pytest"], ["-c", "raise SystemExit(0)"], ["script.py"]]),
+    tail=st.lists(
+        st.sampled_from(["-q", "--", "--output", "", "space here", "{literal}"]), max_size=8
+    ),
+    warmup=st.integers(0, 10000),
+)
+@example(entry=["-m", "pytest"], tail=["-q", "--", ""], warmup=0)
+def test_provider_profiler_envelope_round_trips_through_the_existing_sdk_format(
+    entry: list[str], tail: list[str], warmup: int
+) -> None:
+    from flameox.providers.capture import build_capture_invocation
+
+    args = TorchProfilerCaptureArguments(activities=["cpu"], warmup=warmup)
+    argv = [sys.executable, *entry, *tail]
+    invocation = build_capture_invocation(
+        "torch-profiler", argv.copy(), {}, args, Path.cwd(), lambda _, name: name
+    )
+    assert invocation.argv == tuple(argv)
+    assert invocation.returncode_scope == "workload"
     expected = json.loads(_LEGACY_PROFILER_CONFIG)
-    expected["schedule"]["repeat"] = 1
-    encoded = encode_config(args)
+    expected["schedule"].update(repeat=1, warmup=warmup)
+    encoded = invocation.environment["FLAMEOX_TORCH_PROFILER_CONFIG"]
     assert json.loads(encoded) == expected
     assert decode_config(encoded) == (args, 1)
 

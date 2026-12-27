@@ -615,6 +615,9 @@ def resolve_capture_artifacts(
         inventory = inventory_native_source(
             member, max_bytes=remaining_bytes, max_files=remaining_files
         )
+        # Even a sample-free perf.data has a header. An empty placeholder is no profile.
+        if format_name == "perf-data" and inventory.size_bytes == 0:
+            continue
         remaining_bytes -= inventory.size_bytes
         remaining_files -= inventory.file_count
         if inventory.file_count:

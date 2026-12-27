@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -268,6 +269,13 @@ def test_capture_oracle_gets_full_workload_logs_but_keeps_its_own_diagnostics(
     ("provider_id", "operation", "analysis_arguments", "missing_role"),
     [
         ("observations", "summarize_failures", {}, "observations"),
+        pytest.param(
+            "perf",
+            "rank_cpu_hotspots",
+            {},
+            "cpu-profile",
+            marks=pytest.mark.skipif(os.name != "posix", reason="executable collector fixture"),
+        ),
         (
             "benchmark-samples",
             "analyze_benchmark_scaling",
@@ -277,6 +285,7 @@ def test_capture_oracle_gets_full_workload_logs_but_keeps_its_own_diagnostics(
     ],
 )
 def test_missing_native_artifact_keeps_capture_diagnostics_for_recovery(
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     preserve: bool,
     console_output: Literal["diagnostics", "full"],
@@ -291,6 +300,17 @@ def test_missing_native_artifact_keeps_capture_diagnostics_for_recovery(
         "os.write(2, b'failure-error'); sys.exit(7)",
         encoding="utf-8",
     )
+
+    if provider_id == "perf":
+        # #56: perf can open its output before it discovers that sampling failed.
+        collector = tmp_path / "perf"
+        collector.write_text(
+            f"#!{sys.executable}\nimport pathlib,sys,runpy\n"
+            "pathlib.Path(sys.argv[sys.argv.index('--output')+1]).touch()\n"
+            f"runpy.run_path({str(workload)!r})\n"
+        )
+        collector.chmod(0o755)
+        monkeypatch.setenv("PATH", str(tmp_path))
 
     async def exercise() -> dict[str, Any]:
         runtime = AnalysisRuntime(evidence_directory=tmp_path / "evidence")
