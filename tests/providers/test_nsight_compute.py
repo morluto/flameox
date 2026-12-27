@@ -516,3 +516,58 @@ def test_bound_nsight_reader_only_loads_the_admitted_report(extension: str, digi
                     replay.close()
         finally:
             runtime.close()
+
+
+@pytest.mark.process
+def test_unsigned_measurements_match_rule_focus_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #273: traverse both official reader paths and the public JSON projection.
+    values = [0, 2**53 - 1, 2**53 + 1, 2**63 + 1, 2**64 - 1]
+    interface = tmp_path / "2026.1" / "extras" / "python" / "ncu_report.py"
+    interface.parent.mkdir(parents=True)
+    interface.write_text(
+        f"values = {values!r}\n"
+        + """
+class Metric:
+    ValueKind_UINT64 = 1
+    def __init__(self, value): self.value = value
+    def kind(self): return self.ValueKind_UINT64
+    def as_uint64(self): return self.value
+
+class Action:
+    def name(self): return "test"
+    def metric_names(self): return [str(i) for i in range(len(values))]
+    def metric_by_name(self, name): return Metric(values[int(name)])
+    def rule_results_as_dicts(self):
+        return [dict(rule_identifier="counter", section_identifier="test",
+                     focus_metrics=[dict(name=str(i), value=v) for i,v in enumerate(values)])]
+
+class Report:
+    def get_version(self): return "fixture"
+    def num_ranges(self): return 1
+    def range_by_idx(self, index): return self
+    def num_actions(self): return 1
+    def action_by_idx(self, index): return Action()
+
+def load_report(path): return Report()
+"""
+    )
+    monkeypatch.setattr("flameox.providers.nsight_compute._INSTALL_ROOTS", (tmp_path,))
+    monkeypatch.setenv("PATH", "")
+    artifact = tmp_path / "report.ncu-rep"
+    artifact.write_bytes(b"fixture")
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        result = runtime.analyze(
+            "inspect_gpu_kernel_metrics",
+            [PathSource(path=str(artifact), format="nsight-compute")],
+            {},
+        )
+    finally:
+        runtime.close()
+    rows = result["blocks"][1]["rows"]
+    expected = [v if v < 2**53 else str(v) for v in values]
+    assert [row["value"] for row in rows if row["evidence_kind"] == "measurement"] == expected
+    rule = next(row["value"] for row in rows if row.get("kind") == "nsight_compute.rule")
+    assert [metric["value"] for metric in rule["focus_metrics"]] == expected

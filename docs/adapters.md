@@ -397,6 +397,9 @@ unreadable, they report `IO_FAILURE`. A missing or changed reader reports `MISSI
 Both capture and direct analysis give the reader a verified private copy of the admitted report.
 The worker path carries the vendor extension inferred from the report bytes, including when a
 preserved artifact's storage path has no extension.
+Integer counters in Nsight Compute rule focus metrics use the same lossless projection as
+direct measurements. Compute Sanitizer classifies `InitcheckApiError` as uninitialized
+memory even when no diagnostic text accompanies the access fields.
 
 Provider ownership is explicit during capture. py-spy executes from a verified session binding
 prepared independently with `uvx --from py-spy==0.4.2`, or from beside the server interpreter.

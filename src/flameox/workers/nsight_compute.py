@@ -439,7 +439,7 @@ def _rule_focus_metrics(
         if (
             isinstance(numeric, bool)
             or not isinstance(numeric, int | float)
-            or not math.isfinite(numeric)
+            or (isinstance(numeric, float) and not math.isfinite(numeric))
         ):
             numeric_value = None
             if numeric is not None:
@@ -447,7 +447,7 @@ def _rule_focus_metrics(
                     "ncu_report rule_results_as_dicts focus metric has a non-finite value."
                 )
         else:
-            numeric_value = float(numeric)
+            numeric_value = numeric
         severity = value.get("severity")
         information = value.get("info")
         facts.append(
