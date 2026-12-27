@@ -78,7 +78,10 @@ input value before converting the mean to floating point. It then fits
 `measurement = coefficient * input ** exponent` in log space. The result reports the observed
 input range, point count, exponent, and goodness of fit. A series with fewer than two distinct
 positive input values is explicitly inconclusive rather than falling back to a generic benchmark
-summary. The fit describes the measured range; it does not establish asymptotic complexity or a
+summary. Each inconclusive row includes a reason and a recovery suggestion. After confirming
+that the inputs are sufficiently separated, identical positive means give a constant fit
+with exponent zero, the common mean as coefficient and a finite R² score of one by convention.
+The fit describes the measured range; it does not establish asymptotic complexity or a
 causal performance change.
 
 For pyperf, the selected axis comes from each run’s native metadata. Runs with different
