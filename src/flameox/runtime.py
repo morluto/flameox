@@ -116,6 +116,7 @@ from flameox.runtime_contracts import (
     SEMANTIC_ORACLE_STDERR_ENV,
     SEMANTIC_ORACLE_STDOUT_ENV,
     AnalysisResult,
+    BenchmarkSummaryArguments,
     CaptureTarget,
     CpuHotspotArguments,
     EvidenceSource,
@@ -640,7 +641,7 @@ class AnalysisRuntime:
             )
         if isinstance(validated, StaticArguments) and validated.source_root is None:
             validated = validated.model_copy(update={"source_root": str(resolved[0].path.parent)})
-        if isinstance(validated, CpuHotspotArguments):
+        if isinstance(validated, (BenchmarkSummaryArguments, CpuHotspotArguments)):
             validated.validate_formats(item.format for item in resolved)
         native_decoder = self._bind_native_decoder(operation, resolved)
         perfetto_reader = self._bind_perfetto_reader(operation, resolved)
