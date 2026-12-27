@@ -5,58 +5,44 @@ import gzip
 import json
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from tempfile import TemporaryDirectory
 
 import pyperf
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import PathSource, RuntimeFailure
-
-
-def assert_worker_rejects_revision(
-    runtime: AnalysisRuntime, operation: str, source: PathSource, revised: bytes
-) -> None:
-    path = Path(source.path)
-    original = path.read_bytes()
-    assert len(original) == len(revised) and original != revised
-    dispatch = runtime.workers.run_typed_sync_session
-
-    def revise_source(*args: Any, **kwargs: Any) -> Any:
-        path.write_bytes(revised)
-        return dispatch(*args, **kwargs)
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(runtime.workers, "run_typed_sync_session", revise_source)
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(operation, [source], {})
-    assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
-    assert failure.value.message == "The worker input changed after admission."
-    path.write_bytes(original)
+from tests.support.revisions import assert_worker_rejects_revision
 
 
 @pytest.mark.process
 @pytest.mark.parametrize("format_name", ["pstats", "compute-sanitizer"])
+@settings(max_examples=3, deadline=None)
+@given(padding=st.integers(1, 128))
 def test_native_worker_rejects_a_same_length_revision_before_publishing(
-    tmp_path: Path, format_name: str
+    format_name: str, padding: int
 ) -> None:
-    path = tmp_path / "native"
-    if format_name == "pstats":
-        profiler = cProfile.Profile()
-        profiler.runcall(sum, range(10))
-        profiler.dump_stats(str(path))
-        operation = "rank_cpu_hotspots"
-    else:
-        path.write_bytes(
-            b"<ComputeSanitizerOutput><record><kind>Race</kind></record></ComputeSanitizerOutput>"
-        )
-        operation = "inspect_sanitizer_failures"
-    original = path.read_bytes() + b" "
-    path.write_bytes(original)
-    source = PathSource(path=str(path), format=format_name)
-    with closing(AnalysisRuntime(evidence_directory=tmp_path / "store")) as runtime:
-        assert_worker_rejects_revision(runtime, operation, source, original[:-1] + b"\t")
-        assert runtime.analyze(operation, [source], {})["blocks"][1]["rows"]
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        path = tmp_path / "native"
+        if format_name == "pstats":
+            profiler = cProfile.Profile()
+            profiler.runcall(sum, range(10))
+            profiler.dump_stats(str(path))
+            operation = "rank_cpu_hotspots"
+        else:
+            path.write_bytes(
+                b"<ComputeSanitizerOutput><record><kind>Race</kind></record></ComputeSanitizerOutput>"
+            )
+            operation = "inspect_sanitizer_failures"
+        original = path.read_bytes() + b" " * padding
+        path.write_bytes(original)
+        source = PathSource(path=str(path), format=format_name)
+        with closing(AnalysisRuntime(evidence_directory=tmp_path / "store")) as runtime:
+            assert_worker_rejects_revision(runtime, operation, source, original[:-1] + b"\t")
+            assert runtime.analyze(operation, [source], {})["blocks"][1]["rows"]
 
 
 @pytest.mark.process
@@ -102,6 +88,7 @@ def test_benchmark_worker_checks_the_admitted_bytes_before_reporting(
         original = written + b" "
         revised = written + b"\t"
 
+    assert len(original) == len(revised)
     path.write_bytes(original)
     source = PathSource(path=str(path), format=source_format)
     with closing(AnalysisRuntime(evidence_directory=tmp_path / "store")) as runtime:
