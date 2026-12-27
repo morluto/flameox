@@ -609,6 +609,7 @@ def test_sarif_projects_only_decodable_paths_and_ordered_regions(
         ordered = (line, start or 1) <= (last_line or line, end or float("inf"))
     valid = not invalid_utf8 and ordered
     assert result["blocks"][0]["values"]["invalid_count"] == int(not valid)
+    assert result["coverage"]["complete"] is valid
     rows = result["blocks"][1]["rows"]
     assert result["blocks"][0]["values"]["result_count"] == 2
     assert [row["relative_path"] for row in rows] == (["café.py"] if valid else []) + ["sibling.py"]
@@ -652,6 +653,7 @@ def test_sarif_decimal_coordinates_respect_integer_conversion_bounds(
             assert result["blocks"][0]["values"]["exit_status"] == 1000
         else:
             assert result["blocks"][1]["rows"] == []
+            assert not result["coverage"]["complete"]
             assert result["blocks"][0]["values"]["invalid_count"] == 1
     finally:
         runtime.close()
@@ -878,3 +880,122 @@ def test_sarif_checks_bytes_before_returning_complete_or_partial_rows(
                 assert row["start_line"] == expected
         finally:
             runtime.close()
+
+
+@given(
+    labels=st.lists(
+        st.sampled_from(["candidate", "verified", "type-informed", "unknown", None, 0, 0.25, 1]),
+        min_size=1,
+        max_size=12,
+    ),
+    invalid=st.sampled_from([True, False, -1, 2, "0.5", "", {}, []]),
+    limit=st.integers(1, 12),
+)
+@example(labels=["candidate", "type-informed", "verified", "unknown"], invalid="0.5", limit=4)
+def test_sarif_preserves_native_confidence_and_result_indices(
+    labels: list[object], invalid: object, limit: int
+) -> None:
+    from io import BytesIO
+
+    from flameox.adapters.sarif import parse_sarif
+
+    findings = [
+        {
+            "message": {"text": "loop"},
+            "properties": {"confidence": value},
+            "fingerprints": {"smokinggunFindingId": str(index)},
+            "locations": [{"physicalLocation": {"artifactLocation": {"uri": "src/file.ts"}}}],
+        }
+        for index, value in enumerate([invalid, *labels])
+    ]
+    report = {
+        "version": "2.1.0",
+        "runs": [{"results": findings, "tool": {"driver": {"name": "smokinggun"}}}],
+    }
+    parsed = parse_sarif(
+        BytesIO(json.dumps(report).encode()),
+        source_root=Path.cwd(),
+        include_paths=(),
+        exclude_paths=(),
+        default_exclude_paths=(),
+        maximum_candidates=limit,
+    )
+    assert parsed.coverage.invalid_count == 1
+    assert parsed.coverage.omitted_count == max(0, len(labels) - limit)
+    assert [
+        (row.result_index, row.provider_fingerprint, row.provider_confidence)
+        for row in parsed.candidates
+    ] == [(i, str(i), label) for i, label in enumerate(labels[:limit], 1)]
+
+
+@given(
+    selectors=st.lists(
+        st.sampled_from(
+            [
+                ".",
+                "src",
+                "src/",
+                "./src//lib",
+                "src/*.ts",
+                "build",
+                "*.egg-info",
+                "[ab].py",
+                "?",
+                "src2",
+                "/src",
+                "../src",
+            ]
+        ),
+        max_size=8,
+    ),
+    include=st.booleans(),
+    cut=st.integers(min_value=1, max_value=2000),
+)
+def test_sarif_filters_match_path_components_and_truncation_is_never_complete(
+    selectors: list[str], include: bool, cut: int
+) -> None:
+    from fnmatch import fnmatchcase
+    from io import BytesIO
+    from pathlib import PurePosixPath
+
+    from flameox.adapters.sarif import parse_sarif
+
+    paths = ["src/lib/a.py", "src2/b.py", "src/file.ts", "build/app", "a.egg-info/x", "src"]
+    findings = [
+        {
+            "message": {"text": "test"},
+            "locations": [{"physicalLocation": {"artifactLocation": {"uri": p}}}],
+        }
+        for p in paths
+    ]
+    report = json.dumps(
+        {
+            "version": "2.1.0",
+            "runs": [{"tool": {"driver": {"name": "scanner"}}, "results": findings}],
+        }
+    ).encode()
+
+    def matches(path: str, pattern: str) -> bool:
+        entry = PurePosixPath(path)
+        if any(c in pattern for c in "*?["):
+            return any(fnmatchcase(item, pattern) for item in (path, *entry.parts))
+        return entry.is_relative_to(PurePosixPath(pattern))
+
+    for size in (len(report), cut % len(report)):
+        parsed = parse_sarif(
+            BytesIO(report[:size]),
+            source_root=Path.cwd(),
+            include_paths=tuple(selectors) if include else (),
+            exclude_paths=() if include else tuple(selectors),
+            default_exclude_paths=("build",),
+            maximum_candidates=len(paths),
+        )
+        assert parsed.complete == (size == len(report))
+        if parsed.complete:
+            allowed = (
+                [p for p in paths if any(matches(p, s) for s in selectors)]
+                if include and selectors
+                else [p for p in paths if not any(matches(p, s) for s in [*selectors, "build"])]
+            )
+            assert [row.relative_path for row in parsed.candidates] == allowed
+            assert parsed.coverage.excluded_count == len(paths) - len(allowed)

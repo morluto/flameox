@@ -106,6 +106,6 @@ class SourceEvidenceProvider:
             ],
             rows_observed=coverage.normalized_count + coverage.omitted_count,
             complete=coverage.omitted_count == 0,
-            source_complete=parsed.complete,
+            source_complete=parsed.complete and coverage.invalid_count == 0,
             limitations=list(parsed.limitations),
         )

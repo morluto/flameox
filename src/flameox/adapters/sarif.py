@@ -59,7 +59,7 @@ class SarifCandidate:
     end_line: int | None
     end_column: int | None
     provider_fingerprint: str | None
-    provider_confidence: float | None
+    provider_confidence: float | str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,7 +117,7 @@ class _Result:
     guid: str | None = None
     fingerprint_name: str | None = None
     fingerprint_value: str | None = None
-    confidence: float | None = None
+    confidence: float | str | None = None
     location_count: int = 0
     current_location_index: int | None = None
     field_errors: set[str] = field(default_factory=set)
@@ -159,12 +159,35 @@ class _Document:
     invocation_issues: set[_InvocationIssue] = field(default_factory=set)
 
 
+class _PathPatterns:
+    def __init__(self, patterns: tuple[str, ...]) -> None:
+        literals = set()
+        self.globs = []
+        for pattern in patterns:
+            if any(token in pattern for token in "*?["):
+                self.globs.append(pattern)
+            else:
+                literals.add(PurePosixPath(pattern).as_posix())
+        self.literals = literals
+        self.prefixes = tuple(path + "/" for path in literals)
+
+    def matches(self, path: str) -> bool:
+        if "." in self.literals or path in self.literals or path.startswith(self.prefixes):
+            return True
+        if not self.globs:
+            return False
+        parts = PurePosixPath(path).parts
+        return any(
+            fnmatchcase(path, pattern) or any(fnmatchcase(part, pattern) for part in parts)
+            for pattern in self.globs
+        )
+
+
 @dataclass(slots=True)
 class _Normalization:
     source_root: Path
-    include_paths: tuple[str, ...]
-    exclude_paths: tuple[str, ...]
-    default_exclude_paths: tuple[str, ...]
+    include_paths: _PathPatterns | None
+    exclude_paths: _PathPatterns
     maximum_candidates: int
     results: _Results = field(default_factory=_Results)
 
@@ -174,7 +197,6 @@ class _Normalization:
             source_root=self.source_root,
             include_paths=self.include_paths,
             exclude_paths=self.exclude_paths,
-            default_exclude_paths=self.default_exclude_paths,
         )
         if candidate is _Excluded.BY_PATH:
             run.results.excluded_count += 1
@@ -203,9 +225,10 @@ def parse_sarif(
     """
     normalization = _Normalization(
         source_root=source_root,
-        include_paths=include_paths,
-        exclude_paths=exclude_paths,
-        default_exclude_paths=default_exclude_paths,
+        include_paths=_PathPatterns(include_paths) if include_paths else None,
+        exclude_paths=_PathPatterns(
+            exclude_paths if include_paths else exclude_paths + default_exclude_paths
+        ),
         maximum_candidates=maximum_candidates,
     )
     document, parse_error = _stream_document(stream, normalization)
@@ -494,11 +517,13 @@ def _consume_result_event(result: _Result, prefix: JsonLocation, event: str, val
                 result.fingerprint_name = name
                 result.fingerprint_value = fingerprint
     elif prefix == (*_RESULT_PREFIX, "properties", "confidence"):
-        confidence = _confidence(value) if event == "number" else None
+        confidence = _confidence(value) if event in {"number", "string"} else None
         if confidence is not None:
             result.confidence = confidence
         elif event != "null":
-            result.field_errors.add("provider confidence is not a 0-to-1 number")
+            result.field_errors.add(
+                "provider confidence is not a 0-to-1 number or recognized label"
+            )
     elif result.current_location_index == 0:
         _consume_first_location_event(result, prefix, event, value)
 
@@ -562,7 +587,10 @@ def _integer(value: object) -> int | None:
     return None
 
 
-def _confidence(value: object) -> float | None:
+def _confidence(value: object) -> float | str | None:
+    # SmokingGun labels describe evidence quality, not probabilities.
+    if isinstance(value, str) and value in {"candidate", "type-informed", "verified", "unknown"}:
+        return value
     if isinstance(value, bool) or not isinstance(value, int | float | Decimal):
         return None
     return float(value) if 0 <= value <= 1 else None
@@ -572,9 +600,8 @@ def _normalize_result(
     raw: _Result,
     *,
     source_root: Path,
-    include_paths: tuple[str, ...],
-    exclude_paths: tuple[str, ...],
-    default_exclude_paths: tuple[str, ...],
+    include_paths: _PathPatterns | None,
+    exclude_paths: _PathPatterns,
 ) -> SarifCandidate | str | _Excluded:
     if raw.field_errors:
         return "; ".join(sorted(raw.field_errors))
@@ -584,7 +611,9 @@ def _normalize_result(
     relative_path, path_error = _relative_source_path(raw.uri, raw.uri_base_id, source_root)
     if relative_path is None:
         return path_error
-    if _is_excluded(relative_path, include_paths, exclude_paths, default_exclude_paths):
+    if exclude_paths.matches(relative_path) or (
+        include_paths is not None and not include_paths.matches(relative_path)
+    ):
         return _Excluded.BY_PATH
     if raw.start_line is None:
         if any(value is not None for value in (raw.end_line, raw.start_column, raw.end_column)):
@@ -653,28 +682,3 @@ def _relative_source_path(
     except (OSError, RuntimeError):
         return None, "the result URI cannot be resolved"
     return relative.as_posix(), ""
-
-
-def _is_excluded(
-    path: str,
-    include_paths: tuple[str, ...],
-    exclude_paths: tuple[str, ...],
-    default_exclude_paths: tuple[str, ...],
-) -> bool:
-    if _matches_any(path, exclude_paths):
-        return True
-    if include_paths and not _matches_any(path, include_paths):
-        return True
-    return not include_paths and _matches_any(path, default_exclude_paths)
-
-
-def _matches_any(path: str, patterns: tuple[str, ...]) -> bool:
-    parts = PurePosixPath(path).parts
-    for pattern in patterns:
-        candidate = PurePosixPath(pattern)
-        if any(token in pattern for token in "*?["):
-            if fnmatchcase(path, pattern) or any(fnmatchcase(part, pattern) for part in parts):
-                return True
-        elif path == candidate.as_posix() or candidate in PurePosixPath(path).parents:
-            return True
-    return False
