@@ -67,6 +67,12 @@ native filesystem. Traversal through a missing entry or non-directory prevents d
 that store. Session-only analysis remains available.
 Flameox never creates or edits project Git files.
 
+Repository and artifact metadata are limited to 64 KiB each. Evidence manifests allow
+64 MiB for source layouts and execution receipts. Readers enforce these limits on the
+open file before decoding UTF-8 JSON, including whitespace. Larger documents return
+`LIMIT_EXCEEDED`, including in existing stores. Publication checks the encoded manifest
+before installing any artifact.
+
 Stored capture working directories retain the recording host’s POSIX or Windows spelling.
 Reading and replaying preserved inputs does not require that directory to exist on the reader.
 

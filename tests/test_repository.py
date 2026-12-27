@@ -830,6 +830,62 @@ def test_exact_evidence_reads_distinguish_absence_from_corruption(
         runtime.close()
 
 
+@settings(max_examples=5, deadline=None)
+@given(limit=st.integers(1, 128))
+def test_manifest_size_failure_precedes_publication_and_allows_retry(limit: int) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / "source.txt"
+        source.write_text("sample")
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            result = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(repository_module, "MAX_MANIFEST_BYTES", limit)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.preserve_evidence(result["analysis_id"])
+                assert failure.value.code == "LIMIT_EXCEEDED"
+                assert not store.exists()
+            evidence_id = runtime.preserve_evidence(result["analysis_id"])["evidence_id"]
+            assert runtime.read_evidence(evidence_id)["evidence_id"] == evidence_id
+        finally:
+            runtime.close()
+
+
+@pytest.mark.parametrize("filename", ["repository.json", "artifact.json", "manifest.json"])
+@settings(max_examples=6, deadline=None)
+@given(slack=st.integers(0, 256), extra=st.integers(1, 64))
+@example(slack=0, extra=1)
+def test_metadata_byte_budget_precedes_json_decoding(filename: str, slack: int, extra: int) -> None:
+    # #212: valid JSON whitespace counts toward the same limit as malformed bytes.
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        native = root / "source.txt"
+        native.write_text("sample")
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            result = runtime.analyze("preview_artifact", [PathSource(path=str(native))], {})
+            evidence_id = runtime.preserve_evidence(result["analysis_id"])["evidence_id"]
+            metadata = next(store.rglob(filename))
+            original = metadata.read_bytes()
+            limit = max(1024, len(original)) + slack
+            name = "MAX_MANIFEST_BYTES" if filename == "manifest.json" else "MAX_METADATA_BYTES"
+            patch.setattr(repository_module, name, limit)
+            metadata.write_bytes(original.ljust(limit))
+            assert runtime.read_evidence(evidence_id)["evidence_id"] == evidence_id
+            for suffix in (b" " * extra, b"\xff" * extra):
+                metadata.write_bytes(original.ljust(limit) + suffix)
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.read_evidence(evidence_id)
+                assert failure.value.code == "LIMIT_EXCEEDED"
+            metadata.write_bytes(original)
+            assert runtime.read_evidence(evidence_id)["evidence_id"] == evidence_id
+        finally:
+            runtime.close()
+
+
 @pytest.mark.parametrize("filename", ["repository.json", "manifest.json", "artifact.json"])
 @pytest.mark.parametrize("encoding", ["excessive_depth", "duplicate_member"])
 def test_repository_rejects_invalid_json_metadata(
@@ -1396,28 +1452,52 @@ def test_inventory_rejects_rehashed_manifests_with_inconsistent_fields(
             runtime.close()
 
 
+@settings(max_examples=12, deadline=None)
+@given(native=st.binary(min_size=1, max_size=128), offset=st.integers(0, 127))
+@example(native=b"[]", offset=0)
 def test_repeated_preservation_revalidates_bundle_and_returns_defensive_reference(
-    tmp_path: Path,
+    native: bytes, offset: int
 ) -> None:
-    artifact = tmp_path / "samples.json"
-    artifact.write_text("[]")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-        first = runtime.preserve_evidence(result["analysis_id"])
-        evidence_id = first["evidence_id"]
-        first["evidence_id"] = "0" * 64
+    # #205: verify the bytes on both cached preservation and a new publication.
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / "source.txt"
+        source.write_bytes(native.hex().encode())
+        store = root / "store"
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
 
-        assert runtime.preserve_evidence(result["analysis_id"])["evidence_id"] == evidence_id
+            def analyze() -> str:
+                return str(
+                    runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})[
+                        "analysis_id"
+                    ]
+                )
 
-        bundle = tmp_path / ".flameox" / "evidence" / "sha256" / evidence_id[:2] / evidence_id
-        (bundle / "data" / "analysis.json").write_text("corrupt")
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.preserve_evidence(result["analysis_id"])
-
-        assert failure.value.code == "REPOSITORY_CORRUPTION"
-    finally:
-        runtime.close()
+            analysis_id = analyze()
+            first = runtime.preserve_evidence(analysis_id)
+            evidence_id = first["evidence_id"]
+            first["evidence_id"] = "0" * 64
+            assert runtime.preserve_evidence(analysis_id)["evidence_id"] == evidence_id
+            fresh = analyze()
+            payload = next(store.rglob("payload"))
+            changed = bytearray(payload.read_bytes())
+            changed[offset % len(changed)] ^= 1
+            payload.write_bytes(changed)
+            for request in (fresh, analysis_id):
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.preserve_evidence(request)
+                assert failure.value.code == "REPOSITORY_CORRUPTION"
+            assert payload.read_bytes() == changed
+            payload.write_bytes(source.read_bytes())
+            runtime.preserve_evidence(fresh)
+            bundle = store / "evidence" / "sha256" / evidence_id[:2] / evidence_id
+            (bundle / "data" / "analysis.json").write_text("corrupt")
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.preserve_evidence(analysis_id)
+            assert failure.value.code == "REPOSITORY_CORRUPTION"
+        finally:
+            runtime.close()
 
 
 @settings(max_examples=30, deadline=None)
