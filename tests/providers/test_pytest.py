@@ -21,6 +21,7 @@ from flameox import pytest_runner
 from flameox.mcp.request_contracts import capture_example
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
+    MAX_ROWS,
     OPERATION_BY_NAME,
     CaptureTarget,
     PathSource,
@@ -986,6 +987,34 @@ def test_pytest_retries_preserve_attempts_and_classify_the_terminal_attempt(
         for phase in ("setup", "call", "teardown")
         if any(phase in attempt for attempt in histories)
     }
+
+
+@pytest.mark.parametrize("field", ["fixture", "scope", "worker_id", "invocation_id", "nodeid"])
+@settings(max_examples=3, deadline=None)
+@given(surrogate=st.integers(0xD800, 0xDFFF))
+@example(surrogate=0xD800)
+def test_fixture_identity_is_validated_outside_the_ranked_rows(field: str, surrogate: int) -> None:
+    event = {
+        "event": "fixture_phase",
+        "phase": "setup",
+        "outcome": "passed",
+        "fixture": "db",
+        "scope": "function",
+        "worker_id": "gw0",
+        "invocation_id": "last",
+        "nodeid": "case",
+        "duration_ns": 0,
+    }
+    # Higher-ranked aggregates fill the worker projection before this invocation.
+    prefix = [
+        dict(event, fixture=f"fixture{i}", invocation_id=str(i), duration_ns=1)
+        for i in range(MAX_ROWS + 1)
+    ]
+    with pytest.raises(RuntimeFailure) as failure:
+        _analyze_pytest_events(
+            "inspect_pytest_fixtures", [*prefix, {**event, field: chr(surrogate)}]
+        )
+    assert failure.value.code == "DECODE_FAILURE"
 
 
 @pytest.mark.parametrize(
