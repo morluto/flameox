@@ -301,6 +301,7 @@ def test_memray_worker_emits_only_frames_referenced_by_bounded_measurements(
     assert rejected.value.code is ErrorCode.LIMIT_EXCEEDED
 
 
+@pytest.mark.anyio
 @pytest.mark.process
 @pytest.mark.requires_memray
 @settings(max_examples=4, deadline=None)
@@ -311,7 +312,7 @@ def test_memray_worker_emits_only_frames_referenced_by_bounded_measurements(
 )
 @example(retained_pages=4, extra_pages=8, aggregated=False)
 @example(retained_pages=8, extra_pages=4, aggregated=True)
-def test_memray_retained_projection_uses_its_own_bounds_and_preserves_totals(
+async def test_memray_retained_projection_uses_its_own_bounds_and_preserves_totals(
     retained_pages: int, extra_pages: int, aggregated: bool
 ) -> None:
     import json
@@ -352,15 +353,23 @@ def test_memray_retained_projection_uses_its_own_bounds_and_preserves_totals(
             )
             reported = json.loads(stats.read_bytes())
             expected_totals = reported["total_bytes_allocated"], reported["total_num_allocations"]
-        runtime = AnalysisRuntime(evidence_directory=root / "store")
-        try:
-            sources = [PathSource(path=str(capture), format="memray")]
-            limits = RequestLimits(max_rows=1)
-            peak = runtime.analyze("rank_allocation_hotspots", sources, {}, limits=limits)
-            end = runtime.analyze("rank_retained_memory", sources, {}, limits=limits)
-        finally:
-            runtime.close()
+        # Two readers of one capture must get their own metrics on the same MCP session (#305).
+        from mcp import Client
 
+        from flameox.mcp.server import FlameoxServer
+
+        server = FlameoxServer(evidence_directory=root / "store", limits=RequestLimits(max_rows=1))
+        args = {"sources": [{"path": str(capture), "format": "memray"}], "page_size": 1}
+        async with Client(server, raise_exceptions=True) as client:
+            first, second = await asyncio.gather(
+                client.call_tool("rank_allocation_hotspots", args),
+                client.call_tool("rank_retained_memory", args),
+            )
+            assert not first.is_error and not second.is_error
+            peak, end = first.structured_content, second.structured_content
+            assert peak is not None and end is not None
+
+    assert peak["blocks"][1]["rows"][0]["function"] == "transient_leaf"
     assert end["blocks"][1]["rows"][0]["function"] == "retained_leaf"
     for result in (peak, end):
         metrics = result["blocks"][0]["values"]
