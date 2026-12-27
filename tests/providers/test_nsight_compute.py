@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 import anyio
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.canonical import canonical_bytes
@@ -449,6 +449,13 @@ def test_report_completeness_tracks_omitted_observations(
         runtime.close()
     assert result["coverage"]["rows_returned"] == min(500, ranges + extra_action)
     assert result["coverage"]["complete"] is (ranges + extra_action <= 500)
+    # Reaching the cap alone does not omit an observation. An unvisited range
+    # has its own diagnostic, distinct from a dropped action in a visited range.
+    notes = result["limitations"]
+    assert any("Observations were bounded" in note for note in notes) is (
+        ranges == 500 and extra_action
+    )
+    assert any("Ranges were truncated" in note for note in notes) is (ranges > 500)
     assert any("rule_results_as_dicts" in item for item in result["limitations"]) is extra_action
 
 
@@ -519,12 +526,23 @@ def test_bound_nsight_reader_only_loads_the_admitted_report(extension: str, digi
 
 
 @pytest.mark.process
-@pytest.mark.parametrize("count", [763, 999])
-def test_unsigned_measurements_match_rule_focus_metrics_across_pages(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int
-) -> None:
+@settings(max_examples=3, deadline=None)
+@given(
+    values=st.lists(st.integers(0, 2**64 - 1), min_size=1, max_size=8), count=st.integers(501, 999)
+)
+@example(values=[0, 2**53 - 1, 2**53, 2**53 + 1, 2**63 + 1, 2**64 - 1], count=763)
+@example(values=[0, 2**53 - 1, 2**53 + 1, 2**63 + 1, 2**64 - 1], count=999)
+@example(values=[2**64 - 1], count=997)
+@example(values=[2**53], count=998)
+def test_unsigned_measurements_match_rule_focus_metrics(values: list[int], count: int) -> None:
     # #273: traverse both official reader paths and the public JSON projection.
-    values = [0, 2**53 - 1, 2**53 + 1, 2**63 + 1, 2**64 - 1]
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        _verify_unsigned(Path(directory), patch, values, count)
+
+
+def _verify_unsigned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, values: list[int], count: int
+) -> None:
     interface = tmp_path / "2026.1" / "extras" / "python" / "ncu_report.py"
     interface.parent.mkdir(parents=True)
     interface.write_text(
@@ -583,8 +601,8 @@ def load_report(path): return Report()
             if not (token := result["continuation"]):
                 break
     assert token is None
-    assert result["coverage"]["complete"] is (count == 763)
-    if count == 999:
+    assert result["coverage"]["complete"] is (count <= 997)
+    if count > 997:
         assert result["truncation"]["reason"] == "provider_limit"
     expected = [v if v < 2**53 else str(v) for v in values]
     assert [row["value"] for row in rows if row["evidence_kind"] == "measurement"] == [
