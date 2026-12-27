@@ -199,7 +199,7 @@ def test_benchmark_repeated_trials_and_blocks_pool_within_semantic_identity(tmp_
     assert row["variant_id"] == "variant-a"
 
 
-def _write_scaling_samples(path: Path) -> None:
+def _write_scaling_samples(path: Path, scale: int = 1) -> None:
     path.write_text(
         json.dumps(
             {
@@ -213,7 +213,7 @@ def _write_scaling_samples(path: Path) -> None:
                         "measurement_clock": "host_monotonic",
                         "synchronization": "not_required",
                         "dimensions": {"elements": str(elements)},
-                        "samples": [duration] * 1_001 + [duration * 1_001],
+                        "samples": [scale * duration] * 1_001 + [scale * duration * 1_001],
                     }
                     for elements, duration in ((10, 100), (20, 400), (40, 1_600))
                 ],
@@ -653,20 +653,40 @@ def test_scaling_pools_positive_samples_before_converting_the_axis_mean(
 
 
 @pytest.mark.process
-def test_benchmark_scaling_estimates_power_law_from_declared_numeric_dimension(
-    tmp_path: Path,
+@pytest.mark.anyio
+@settings(max_examples=3, deadline=None)
+@given(scale=st.integers(1, 100))
+@example(scale=1)
+async def test_benchmark_scaling_estimates_power_law_from_declared_numeric_dimension(
+    scale: int,
 ) -> None:
-    artifact = tmp_path / "scaling.samples.json"
-    _write_scaling_samples(artifact)
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "analyze_benchmark_scaling",
-            [PathSource(path=str(artifact), format="samples")],
-            {"input_dimension": "elements", "metric": "operation"},
+    from flameox.mcp.request_contracts import capture_example
+    from flameox.runtime_contracts import OPERATION_BY_NAME
+
+    operation = "analyze_benchmark_scaling"
+    example = capture_example(OPERATION_BY_NAME[operation])
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "scaling.samples.json"
+        _write_scaling_samples(artifact, scale)
+        (root / "workload.py").write_text(
+            "import os, shutil\n"
+            "shutil.copyfile('scaling.samples.json', os.environ['FLAMEOX_BENCHMARK_OUTPUT'])"
         )
-    finally:
-        runtime.close()
+        target = example.pop("target")
+        target["argv"][0] = sys.executable
+        target["cwd"] = directory
+        provider = example.pop("provider")
+        capture = CaptureTarget(
+            **target,
+            provider_id=provider["kind"],
+            analysis_arguments={**example, "metric": "operation"},
+        )
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = await runtime.capture_and_analyze(capture, operation)
+        finally:
+            runtime.close()
 
     metrics = result["blocks"][0]["values"]
     assert metrics["scaling_status"] == "estimated"
@@ -675,7 +695,7 @@ def test_benchmark_scaling_estimates_power_law_from_declared_numeric_dimension(
     assert row["benchmark"] == "operation"
     assert row["point_count"] == 3
     assert row["exponent"] == pytest.approx(2.0)
-    assert row["coefficient"] == pytest.approx(2_002 / 1_002)
+    assert row["coefficient"] == pytest.approx(scale * 2_002 / 1_002)
     assert row["r_squared"] == pytest.approx(1.0)
     assert result["coverage"]["complete"] is True
 

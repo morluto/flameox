@@ -84,6 +84,11 @@ with exponent zero, the common mean as coefficient and a finite R² score of one
 The fit describes the measured range; it does not establish asymptotic complexity or a
 causal performance change.
 
+The scaling capture example uses `benchmark-samples`. Its workload writes a benchmark
+samples document to `FLAMEOX_BENCHMARK_OUTPUT` with the same metric at two or more
+positive `dimensions.elements` values. Timing a command with pyperf alone supplies no
+`elements` coordinates.
+
 For pyperf, the selected axis comes from each run’s native metadata. Runs with different
 coordinates remain separate when they use the same benchmark name and loop count.
 
