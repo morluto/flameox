@@ -910,7 +910,8 @@ CAPTURE_PROVIDER_CONTRACTS = {
             "nvbench",
             EmptyArguments,
             (("benchmark", "nvbench"),),
-            "native NVBench JSON-bin directory",
+            "native NVBench JSON-bin directory from a direct linked benchmark executable "
+            "checked with --version before capture. Omit --jsonbin from argv",
         ),
         _capture_provider(
             "compute-sanitizer",

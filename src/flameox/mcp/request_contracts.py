@@ -169,7 +169,10 @@ def capture_arguments(spec: Operation) -> type[CaptureArguments]:
         provider_model = create_model(
             _model_name(contract.id, "Collector"),
             __base__=contract.argument_model,
-            kind=(literal_type((contract.id,)), Field(description="Selected capture collector.")),
+            kind=(
+                literal_type((contract.id,)),
+                Field(description=f"Captures {contract.artifact_description}."),
+            ),
         )
         providers = provider_model if providers is None else providers | provider_model
     fields: dict[str, Any] = {

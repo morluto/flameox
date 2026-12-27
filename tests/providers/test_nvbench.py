@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import shutil
 import struct
 from itertools import permutations
 from pathlib import Path
+from sys import executable
 from tempfile import TemporaryDirectory
 from typing import Any
 
+import anyio
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -15,7 +19,10 @@ from hypothesis import strategies as st
 from flameox.pagination import analysis_continuation
 from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import (
+    CaptureTarget,
     EvidenceSource,
+    ExperimentCase,
+    ExperimentDesign,
     PathSource,
     RequestLimits,
     RuntimeFailure,
@@ -875,3 +882,97 @@ def test_nvbench_resume_across_inputs_preserves_native_positions(tmp_path: Path)
         assert error.value.code == "DECODE_FAILURE"
     finally:
         runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("mode", ["python", "shell", "conflict"])
+def test_nvbench_never_injects_output_into_an_unqualified_command(
+    tmp_path: Path, mode: str
+) -> None:
+    command = [executable, "-c", "from pathlib import Path; Path('ran').touch()"]
+    if mode == "shell":
+        if not (shell := shutil.which("sh")):
+            pytest.skip("Requires sh")
+        command = [shell, "-c", "touch ran"]
+    if mode == "conflict":
+        command.extend(["--jsonbin", "other.json"])
+    target = CaptureTarget(argv=command, cwd=str(tmp_path), provider_id="nvbench")
+    with (
+        contextlib.closing(AnalysisRuntime(evidence_directory=tmp_path / "store")) as runtime,
+        pytest.raises(RuntimeFailure, match="NVBench") as error,
+    ):
+        anyio.run(runtime.capture_and_analyze, target, "summarize_benchmarks")
+    assert error.value.code == ("INVALID_INPUT" if mode == "conflict" else "UNAVAILABLE_CAPABILITY")
+    assert not (tmp_path / "ran").exists()
+
+
+@pytest.mark.process
+@pytest.mark.skipif(os.name != "posix", reason="Uses an executable NVBench CLI fixture")
+@pytest.mark.parametrize("mode", ["valid", "unrelated", "failure", "changed", "oversized", "case"])
+@settings(max_examples=3, deadline=None)
+@given(minor=st.integers(0, 1_000))
+def test_nvbench_binds_the_version_check_to_the_measured_command(mode: str, minor: int) -> None:
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        _bundle(root / "fixture", [0.004])
+        benchmark = root / "benchmark"
+        benchmark.write_text(
+            f"#!{executable}\n"
+            "import os, shutil, sys\nfrom pathlib import Path\n"
+            "if sys.argv[1:] == ['--version']:\n"
+            "    mode = os.environ['TEST_MODE']\n"
+            "    Path('checked').touch()\n"
+            "    if mode == 'changed': Path(__file__).write_text('#!/bin/sh\\ntouch ran\\n')\n"
+            f"    banner = 'NVBench v1.{minor}.0 (main:abc)'\n"
+            "    if mode == 'unrelated': banner = 'Other ' + banner\n"
+            "    if mode == 'oversized': banner += ' ' * 2000\n"
+            "    print(banner)\n"
+            "    sys.exit(int(mode == 'failure'))\n"
+            "Path('ran').touch()\n"
+            "assert sys.argv[1:-1] == ['--benchmark', 'cub.scan', '--jsonbin']\n"
+            "shutil.copytree('fixture', Path(sys.argv[-1]).parent, dirs_exist_ok=True)\n"
+        )
+        benchmark.chmod(0o700)
+        target = CaptureTarget(
+            argv=[str(benchmark), "--benchmark", "cub.scan"],
+            cwd=folder,
+            environment={"TEST_MODE": "valid" if mode == "case" else mode},
+            provider_id="nvbench",
+        )
+        with contextlib.closing(
+            AnalysisRuntime(
+                evidence_directory=root / "store", limits=RequestLimits(max_output_bytes=1024)
+            )
+        ) as runtime:
+            if mode == "valid":
+                result = anyio.run(runtime.capture_and_analyze, target, "summarize_benchmarks")
+                assert result["blocks"][1]["rows"][0]["value_float"] == pytest.approx(0.004)
+            else:
+
+                async def capture() -> None:
+                    experiment = None
+                    if mode == "case":
+                        experiment = ExperimentDesign(
+                            cases=[
+                                ExperimentCase(name="baseline"),
+                                ExperimentCase(
+                                    name="candidate", environment={"TEST_MODE": "failure"}
+                                ),
+                            ],
+                            blocks=1,
+                            seed=0,
+                            metric="wall_time_ns",
+                            estimand="median_difference",
+                            practical_threshold=0,
+                        )
+                    await runtime.capture_and_analyze(
+                        target, "summarize_benchmarks", experiment=experiment
+                    )
+
+                with pytest.raises(RuntimeFailure) as error:
+                    anyio.run(capture)
+                assert error.value.code == (
+                    "MISSING_OR_CHANGED_INPUT" if mode == "changed" else "UNAVAILABLE_CAPABILITY"
+                )
+        assert (root / "checked").exists()
+        assert (root / "ran").exists() == (mode == "valid")
