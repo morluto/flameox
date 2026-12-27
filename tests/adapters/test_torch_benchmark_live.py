@@ -176,6 +176,8 @@ def _supply_event_clock(
             ready.extend(pending)
             pending.clear()
 
+    # The fake CUDA availability would otherwise trigger a real host-timer device barrier.
+    patch.setattr(torch.accelerator, "is_available", lambda: False)
     patch.setattr(torch.version, "hip", "6.0" if backend == "hip" else None)
     patch.setattr(torch.cuda, "is_available", lambda: True)
     patch.setattr(torch.cuda, "current_device", lambda: 3)
@@ -214,7 +216,6 @@ def test_native_benchmark_readings_must_convert_to_finite_nanoseconds(
         patch.setenv("FLAMEOX_BENCHMARK_OUTPUT", str(output))
         patch.setenv("FLAMEOX_TORCH_BENCHMARK_CONFIG", '{"max_samples": 1}')
         patch.setattr(Timer, "blocked_autorange", timer_result)
-        patch.setattr(torch.accelerator, "is_available", lambda: False)
         torch_benchmark("baseline", lambda: None)
         baseline = output.read_bytes()
         prior_threads = torch.get_num_threads()
