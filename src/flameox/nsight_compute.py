@@ -40,7 +40,7 @@ class NsightComputeSpeedupEstimation(ContractModel):
 
 class NsightComputeFocusMetric(ContractModel):
     name: str = Field(min_length=1, max_length=500)
-    value: float | None = None
+    value: int | float | None = None
     severity: str | None = Field(default=None, max_length=100)
     info: str | None = Field(default=None, max_length=2_000)
 

@@ -89,7 +89,7 @@ def _classification(kind: str | None, message: str | None, error: str | None) ->
         return "sanitizer_error"
     if normalized_kind in {"race", "hazard"}:
         return "race"
-    if normalized_kind in {"initcheck", "uninitialized"}:
+    if normalized_kind in {"initcheck", "initcheckapierror", "uninitialized"}:
         return "uninitialized_memory"
     if normalized_kind in {"synccheck", "synchronization"}:
         return "synchronization"

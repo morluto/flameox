@@ -206,3 +206,47 @@ def test_unknown_xml_encoding_returns_a_native_input_failure(encoding: str) -> N
             assert failure.value.code == "DECODE_FAILURE"
         finally:
             runtime.close()
+
+
+@pytest.mark.process
+@settings(max_examples=5, deadline=None)
+@given(address=st.integers(0, 2**64 - 1), size=st.sampled_from([1, 2, 4, 8, 16]))
+@example(address=2**64 - 1, size=4)
+@example(address=0, size=8)
+def test_initcheck_preserves_native_access_fields(address: int, size: int) -> None:
+    # #335: both record-level and nested fields appear in sanitizer reports.
+    other = 2**64 - 1 - address
+    fields = (
+        f"<accessAddress>{address:#x}</accessAddress><accessSize>{size}</accessSize>"
+        f"<errorAddress>{other}</errorAddress>"
+    )
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        artifact = root / "report.xml"
+        artifact.write_text(
+            "<ComputeSanitizerOutput>"
+            + "".join(
+                f"<record><kind>InitcheckApiError</kind>{body}</record>"
+                for body in (fields, f"<what>{fields}</what>")
+            )
+            + "</ComputeSanitizerOutput>"
+        )
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = runtime.analyze(
+                "inspect_sanitizer_failures",
+                [PathSource(path=str(artifact), format="compute-sanitizer")],
+                {},
+            )
+        finally:
+            runtime.close()
+    assert result["blocks"][0]["values"] == {"uninitialized_memory": 2}
+    assert not any(
+        "Unknown Compute Sanitizer record element" in msg for msg in result["limitations"]
+    )
+    rows = result["blocks"][1]["rows"]
+    assert len(rows) == 2
+    for row in rows:
+        assert row["access_address"] == (str(address) if address >= 2**53 else address)
+        assert row["error_address"] == (str(other) if other >= 2**53 else other)
+        assert row["access_size"] == size
