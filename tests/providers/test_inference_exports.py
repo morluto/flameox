@@ -550,65 +550,59 @@ def test_sglang_comparison_separates_measured_concurrency_from_the_configured_ca
             runtime.close()
 
 
-def test_sglang_rejects_detailed_output_and_projects_scalars(tmp_path: Path) -> None:
-    aggregate = tmp_path / "aggregate.jsonl"
-    aggregate.write_text(
-        json.dumps(
-            {
-                "duration": 1.0,
-                "completed": 2,
-                "total_input_tokens": 2**53 + 1,
-                "total_output_tokens": 4,
-                "request_throughput": 2.0,
-                "p95_ttft_ms": 9.0,
-                "unknown_metric": 999,
-                "accept_length": None,
-                "request_rate": math.inf,
-                "server_info": {"args": {"endpoint": "private server"}},
-            }
+@pytest.mark.parametrize("accept_length", [None, 0, 2.5])
+def test_sglang_rejects_detailed_output_and_projects_scalars(
+    tmp_path: Path, accept_length: float | None
+) -> None:
+    # #203: check the entire supported aggregate vocabulary, including lookalike fields.
+    units = {
+        ("s", "aggregate"): ["duration"],
+        ("requests", "count"): ["completed", "num_prompts"],
+        ("tokens", "sum"): ["total_input_tokens", "total_output_tokens"],
+        ("requests/sec", "rate"): ["request_throughput"],
+        ("tokens/sec", "rate"): ["input_throughput", "output_throughput", "total_throughput"],
+        ("dimensionless", "mean"): ["concurrency"],
+    }
+    if accept_length is not None:
+        units["tokens", "mean"] = ["accept_length"]
+    for statistic in ("mean", "median", "std", "p90", "p95", "p99"):
+        aggregation = "percentile" if statistic.startswith("p") else statistic
+        units.setdefault(("ms", aggregation), []).extend(
+            f"{statistic}_{family}_ms" for family in ("e2e_latency", "ttft", "tpot", "itl")
         )
-        + "\n"
+    expected = {f"sglang.{name}": pair for pair, names in units.items() for name in names}
+    payload: dict[str, Any] = {name: 2 for names in units.values() for name in names}
+    payload.update(
+        total_input_tokens=2**53 + 1,
+        accept_length=accept_length,
+        request_rate=math.inf,
+        unknown_throughput=99,
+        p99_unknown_ms=55,
     )
-    detailed = tmp_path / "detailed.jsonl"
-    detailed.write_text(
-        json.dumps(
-            {
-                "duration": 1.0,
-                "completed": 1,
-                "total_input_tokens": 4,
-                "total_output_tokens": 2,
-                "generated_texts": ["secret"],
-            }
-        )
-        + "\n"
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+    if accept_length != 0:
+        for section in ("server_info", "steady_state", "cache_report"):
+            payload[section] = {"args": ["private-marker"]}
+    path = tmp_path / "export.jsonl"
+    path.write_text(json.dumps(payload) + "\n")
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    source = PathSource(path=str(path), format="sglang-benchmark")
     try:
-        result = runtime.analyze(
-            "summarize_inference",
-            [PathSource(path=str(aggregate), format="sglang-benchmark")],
-            {},
-        )
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(
-                "summarize_inference",
-                [PathSource(path=str(detailed), format="sglang-benchmark")],
-                {},
-            )
+        result = runtime.analyze("summarize_inference", [source], {})
+        rows = result["blocks"][1]["rows"]
+        assert len(rows) == len(expected)
+        assert {row["name"]: (row["unit"], row["aggregation"]) for row in rows} == expected
+        assert "private-marker" not in json.dumps(result)
+        assert "workload.request_rate" in result["blocks"][0]["values"]["comparison_identity"]
+        for row in rows:
+            value = payload[row["name"].removeprefix("sglang.")]
+            assert row["value"] == (str(value) if value > 2**53 - 1 else value)
+        for field in ("generated_texts", "unknown_detail"):
+            path.write_text(json.dumps({**payload, field: ["secret"]}))
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze("summarize_inference", [source], {})
+            assert failure.value.code == "DECODE_FAILURE"
     finally:
         runtime.close()
-
-    names = {row["name"] for row in result["blocks"][1]["rows"]}
-    assert "sglang.p95_ttft_ms" in names
-    assert "sglang.unknown_metric" not in names
-    assert "sglang.accept_length" not in names and "private server" not in json.dumps(result)
-    assert "workload.request_rate" in result["blocks"][0]["values"]["comparison_identity"]
-    assert next(
-        row["value"]
-        for row in result["blocks"][1]["rows"]
-        if row["name"] == "sglang.total_input_tokens"
-    ) == str(2**53 + 1)
-    assert failure.value.code == "DECODE_FAILURE"
 
 
 def test_mooncake_trace_is_streamed_without_sensitive_payloads(tmp_path: Path) -> None:

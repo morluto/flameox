@@ -170,12 +170,13 @@ assess the reported completions and cannot verify the planned population.
 
 Mooncake comparisons select a
 request measurement (timestamp, input length, output length, or prefix hash count).
-SGLang aggregate exports can contain a null `accept_length` when speculative decoding
-is unavailable. This produces no measurement. The reader discards opaque `server_info`
-metadata, rejects detailed request records and treats an unbounded request rate
-(`Infinity`) as the `inf` workload setting. SGLang reports mean observed concurrency as
-the `sglang.concurrency` metric. Its configured `max_concurrency` is a workload identity
-field when present in the export.
+SGLang aggregate-v2 projects only known scalar metrics. Request throughput uses requests/s,
+token throughput uses tokens/s, and latency uses milliseconds. A null speculative acceptance
+length is omitted. The reader discards the optional server, steady-state and cache metadata
+objects. Detailed request arrays remain unsupported. An unbounded request rate
+(`Infinity`) is recorded as the `inf` workload setting.
+SGLang reports mean observed concurrency as the `sglang.concurrency` metric. Its configured
+`max_concurrency` is a workload identity field when present in the export.
 Mooncake summaries count every timestamp regression across the trace and report the zero-based
 line index of the first one, including when it falls beyond the requested page.
 Missing identity axes produce `partial`, not a
