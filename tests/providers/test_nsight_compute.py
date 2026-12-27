@@ -6,7 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 import pytest
@@ -571,3 +571,53 @@ def load_report(path): return Report()
     assert [row["value"] for row in rows if row["evidence_kind"] == "measurement"] == expected
     rule = next(row["value"] for row in rows if row.get("kind") == "nsight_compute.rule")
     assert [metric["value"] for metric in rule["focus_metrics"]] == expected
+
+
+@pytest.mark.process
+@_local_collector
+@pytest.mark.parametrize(
+    ("token", "mode"),
+    [
+        ("ERR_NVGPUCTRPERM", "diagnostics"),
+        ("ERR_NVGPUCTRPERM", "full"),
+        ("ERR_NVGPUCTRPERM_OTHER", "full"),
+    ],
+)
+def test_counter_permission_evidence_is_specific_and_redacted(
+    tmp_path: Path, token: str, mode: Literal["diagnostics", "full"]
+) -> None:
+    ncu = tmp_path / "bin" / "ncu"
+    ncu.parent.mkdir()
+    ncu.write_text(
+        f"#!{sys.executable}\nprint('==ERROR== {token} - private detail')\nraise SystemExit(1)\n"
+    )
+    ncu.chmod(0o755)
+    reader = tmp_path / "extras" / "python" / "ncu_report.py"
+    reader.parent.mkdir(parents=True)
+    reader.touch()
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+
+    async def capture() -> None:
+        target = CaptureTarget(
+            argv=[sys.executable, "-V"],
+            cwd=str(tmp_path),
+            console_output=mode,
+            provider_id="nsight-compute",
+            environment={"PATH": str(ncu.parent)},
+        )
+        result = await runtime.capture_and_analyze(
+            target, "inspect_gpu_kernel_metrics", preserve=True
+        )
+        projection = runtime.read_evidence_agent_projection(result["preserved"]["evidence_id"])
+        assert "private detail" not in str(projection)
+        expected = token if token == "ERR_NVGPUCTRPERM" else None
+        assert result["analysis_failure"]["details"].get("collector_diagnostic") == expected
+        assert (
+            projection["body"]["analysis_request"]["failure"].get("collector_diagnostic")
+            == expected
+        )
+
+    try:
+        anyio.run(capture)
+    finally:
+        runtime.close()

@@ -141,6 +141,32 @@ class EmptyArguments(StrictModel):
     pass
 
 
+class BenchmarkSummaryArguments(StrictModel):
+    nvbench_series: Literal["sample_times", "sample_freqs"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="NVBench only. Select times or frequencies before applying nvbench_offset.",
+    )
+    nvbench_offset: _OptionalJsonInteger = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        ge=0,
+        le=MAX_SAFE_JSON_INTEGER,
+        description=(
+            "NVBench only. Start a new bounded summary at this zero-based sample across "
+            "inputs in native order. Follow ordinary pages before using next_nvbench_offset."
+        ),
+    )
+
+    def validate_formats(self, formats: Iterable[str]) -> None:
+        if (self.nvbench_offset is not None or self.nvbench_series is not None) and any(
+            fmt != "nvbench" for fmt in formats
+        ):
+            raise RuntimeFailure(
+                "INVALID_INPUT", "NVBench series and offset require NVBench inputs only."
+            )
+
+
 class PreviewArguments(StrictModel):
     text_fragment_chars: _OptionalJsonInteger = Field(
         default=None,
@@ -369,6 +395,7 @@ class InferenceCompareArguments(CompareArguments):
 
 ArgumentModel = type[
     EmptyArguments
+    | BenchmarkSummaryArguments
     | PreviewArguments
     | CpuHotspotArguments
     | CpuCallGraphArguments
@@ -1220,7 +1247,7 @@ OPERATIONS = (
         "summarize_benchmarks",
         "Summarize bounded benchmark latency measurements.",
         ("pyperf", "samples", "nvbench"),
-        EmptyArguments,
+        BenchmarkSummaryArguments,
         maximum_sources=MAX_INPUTS,
         supports_experiments=True,
     ),

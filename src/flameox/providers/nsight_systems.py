@@ -67,6 +67,58 @@ _LIFECYCLE_TABLES = {
 }
 
 
+_KERNEL_TABLES = {
+    "CUPTI_ACTIVITY_KIND_KERNEL",
+    "CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL",
+    "CUDA_KERNEL_RAW",
+}
+_KERNEL_NAMES = ("shortName", "demangledName", "mangledName")
+
+
+def _kernel_details(rows: list[dict[str, Any]], lookups: list[Path]) -> list[str]:
+    """Resolve only referenced IDs. Scan the table to detect conflicting mappings."""
+    kernels = [row for row in rows if row["table"].upper() in _KERNEL_TABLES]
+    wanted: set[int] = set()
+    for row in kernels:
+        if "duration_ns" in row or "resolved_names" in row:
+            # Preserve colliding native fields under the same wrapper as a native table key.
+            raw = row.copy()
+            row.clear()
+            row.update(table=raw.pop("table"), value=raw)
+            continue
+        start, end = row.get("start"), row.get("end")
+        if type(start) is int and type(end) is int and 0 <= start <= end:
+            row["duration_ns"] = end - start
+        wanted.update(row[key] for key in _KERNEL_NAMES if type(row.get(key)) is int)
+    if not wanted:
+        return []
+    resolved: dict[int, str | None] = {}
+    if len(lookups) == 1:
+        with open_parquet(lookups[0], batch_size=256) as strings:
+            for item in strings.rows:
+                index, name = item.get("id"), item.get("value")
+                if type(index) is not int or index not in wanted:
+                    continue
+                if (
+                    not isinstance(name, str)
+                    or not name
+                    or len(name) > 4096
+                    or resolved.setdefault(index, name) != name
+                ):
+                    resolved[index] = None
+    for row in kernels:
+        names = {
+            key: resolved[row[key]]
+            for key in _KERNEL_NAMES
+            if type(row.get(key)) is int and resolved.get(row[key]) is not None
+        }
+        if names:
+            row["resolved_names"] = names
+    if any(resolved.get(index) is None for index in wanted):
+        return ["unresolved_kernel_names"]
+    return []
+
+
 class NsightSystemsParquetProvider:
     """Bounded reads over an explicit Nsight Systems ``parquetdir`` export."""
 
@@ -90,6 +142,7 @@ class NsightSystemsParquetProvider:
             raise ProviderFailure(
                 "UNSUPPORTED_FORMAT", "Nsight Systems Parquet directory contains no tables"
             )
+        lookups = [file for file in files if file.stem.casefold() == "stringids"]
         if operation == "inspect_gpu_launches":
             files = [
                 file
@@ -114,6 +167,7 @@ class NsightSystemsParquetProvider:
         rows: list[dict[str, Any]] = []
         observed = 0
         tables: list[str] = []
+        lookup_notes: list[str] = []
         try:
             for file in files:
                 remaining = max_rows - len(rows)
@@ -124,12 +178,15 @@ class NsightSystemsParquetProvider:
                         normalized = json.loads(json.dumps(value, default=str))
                         normalized = {"value": normalized} if "table" in normalized else normalized
                         rows.append({"table": file.stem, **normalized})
+            if operation == "inspect_gpu_launches":
+                lookup_notes = _kernel_details(rows, lookups)
         except (OSError, pa.ArrowException) as error:
             raise ProviderFailure(
                 "DECODE_FAILURE", "Nsight Systems Parquet table is invalid"
             ) from error
         no_accelerator_activity = operation == "inspect_gpu_launches" and observed == 0
         limitations = [
+            *lookup_notes,
             "Table schemas vary by Nsight Systems version.",
             "Cross-table temporal relationships require provider-qualified columns.",
         ]

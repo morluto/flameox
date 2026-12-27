@@ -836,3 +836,59 @@ def test_nvbench_decodes_only_admitted_bundle_members(member_name: str, sample: 
                 assert member.read_bytes() == payload
         finally:
             runtime.close()
+
+
+@settings(max_examples=5, deadline=None)
+@given(times=st.integers(1, 1001), tail_size=st.integers(1, 8))
+@example(times=1, tail_size=2)
+@example(times=1001, tail_size=1)
+def test_nvbench_resume_across_inputs_preserves_native_positions(
+    times: int, tail_size: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        _resume_samples(Path(directory), times, tail_size)
+
+
+def _resume_samples(tmp_path: Path, times: int, tail_size: int) -> None:
+    # A bounded native projection holds 1001 rows. Move the source boundary
+    # through the projection, including an exact split between inputs.
+    split = 1001 - times
+    freqs = split + tail_size
+    first = _bundle(tmp_path / "times", [0.125] * times)
+    second = _bundle(tmp_path / "freqs", [float(i) for i in range(freqs)])
+    report = second / "results.json"
+    report.write_text(report.read_text().replace("file/sample_times", "file/sample_freqs"))
+    sources = [PathSource(path=str(path), format="nvbench") for path in (first, second)]
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        first_page = runtime.analyze("summarize_benchmarks", sources, {})
+        metrics = first_page["blocks"][0]["values"]
+        assert metrics["sample_counts"] == {"sample_times": times, "sample_freqs": freqs}
+        assert metrics["next_nvbench_offset"] == 1001
+        args = {"nvbench_offset": metrics["next_nvbench_offset"]}
+        tail = runtime.analyze("summarize_benchmarks", sources, args)
+        assert tail["coverage"] == {
+            "complete": True,
+            "rows_returned": tail_size,
+            "rows_observed": tail_size,
+        }
+        assert [
+            (r["input_index"], r["value_index"], r["value_float"])
+            for r in tail["blocks"][1]["rows"]
+        ] == [(1, i, float(i)) for i in range(split, freqs)]
+        assert metrics["projected_sample_counts"] == (
+            {"sample_times": times, "sample_freqs": split} if split else {"sample_times": times}
+        )
+        args = {"nvbench_series": "sample_freqs", "nvbench_offset": freqs - 1}
+        selected = runtime.analyze("summarize_benchmarks", sources, args)
+        assert selected["blocks"][1]["rows"] == tail["blocks"][1]["rows"][-1:]
+        for end in ({"nvbench_offset": times + freqs}, {**args, "nvbench_offset": freqs}):
+            with pytest.raises(RuntimeFailure) as boundary:
+                runtime.analyze("summarize_benchmarks", sources, end)
+            assert boundary.value.code == "INVALID_INPUT"
+        next(first.rglob("*.bin")).write_bytes(struct.pack("<f", float("nan")) * times)
+        with pytest.raises(RuntimeFailure) as error:
+            runtime.analyze("summarize_benchmarks", sources, args)
+        assert error.value.code == "DECODE_FAILURE"
+    finally:
+        runtime.close()

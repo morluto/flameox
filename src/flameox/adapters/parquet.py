@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -138,6 +139,9 @@ def _parquet_rows(
                 for row in group.to_struct_array()
             )
         for batch in reader.iter_batches(batch_size=batch_size):
+            # Synchronous CLI reads have no AnyIO cancellation scope.
+            with suppress(RuntimeError):
+                anyio.from_thread.check_cancelled()
             # Python time conversion wraps out-of-range clock ticks into the day.
             batch.validate(full=True)
             if columns:

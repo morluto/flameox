@@ -290,6 +290,11 @@ contribute to operation counts. An empty event table contributes zero observed e
 kernels, memory transfers, and memory decompression; CUDA API calls and profiler overhead
 cannot establish that a GPU launch occurred. The native `CUPTI_ACTIVITY_KIND_*` table family
 contains both host and device evidence and must not be selected as one accelerator population.
+For CUPTI kernel and CUDA_KERNEL_RAW tables, launch rows keep integer name IDs and add
+`resolved_names` from the same export's StringIds table. Only requested IDs are retained.
+Missing or conflicting mappings and names longer than 4,096 characters produce
+`unresolved_kernel_names` instead of a guessed name. An ordered pair of nonnegative
+integer timestamps yields `duration_ns`. Native columns take precedence on collision.
 Lifecycle rows include session start, thread scheduling, and GPU context switches. Device inventory,
 target environment, process and thread names, and process streams are available in the general trace
 summary. See the [Nsight Systems export schema](https://docs.nvidia.com/nsight-systems/AnalysisGuide/).
@@ -394,6 +399,12 @@ version-pinned uvx environment returned in its launcher. The invocation's
 provider list is complete; Flameox retains no provider inventory or setup receipt.
 System and vendor packages remain externally installed. Setup creates no
 project state and is not a prerequisite for explicit-path analysis.
+When Nsight Compute fails without a report and emits its `ERR_NVGPUCTRPERM` error line,
+Flameox includes that token as `collector_diagnostic` in the analysis failure details
+and in the redacted inspection's analysis failure. The token reports the collector output.
+It cannot independently establish host permissions. The console text stays out of redacted
+inspection. Check counter access before retrying capture.
+
 Nsight Compute capture requires both the `ncu` executable and NVIDIA's vendor-shipped
 `extras/python/ncu_report.py` reader. Flameox resolves both before workload execution and returns
 external setup guidance if the installation is incomplete. Capture uses the admitted reader for
