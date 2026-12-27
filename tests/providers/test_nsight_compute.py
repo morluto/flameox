@@ -303,7 +303,7 @@ class Location:
 class Range:
     def __init__(self, name): self.label = name
     def name(self): return self.label
-    def num_actions(self): return 1
+    def num_actions(self): return 2
     def action_by_idx(self, index): return self
     def metric_names(self): return ()
     def source_files(self): return {"kernel.cu": "synthetic body", "header.cuh": ""}
@@ -326,7 +326,7 @@ def load_report(path): return Report()
         "flameox.providers.nsight_compute.find_report_interface", lambda _: interface
     )
     operation = "inspect_gpu_kernel_metrics"
-    limits = RequestLimits(max_rows=5)
+    limits = RequestLimits(max_rows=9)
     with closing(AnalysisRuntime(evidence_directory=tmp_path / "store")) as runtime:
         first = runtime.analyze(operation, [PathSource(path=str(report))], {}, limits=limits)
         token = first["continuation"]
@@ -337,11 +337,12 @@ def load_report(path): return Report()
         rows = same_session["blocks"][-1]["rows"]
         assert rows[0]["name"] == "last"
         assert "synthetic body" not in str(same_session)
-        files, marker, detail = rows[-3:]
-        assert [item["path"] for item in files["value"]["files"]] == ["kernel.cu", "header.cuh"]
-        assert marker["value"]["source_address"] == 42
-        assert detail["value"]["source"] == {"file_name": "kernel.cu", "line": 13}
-        assert all((r["range_index"], r["action_index"]) == (1, 0) for r in rows[-3:])
+        for index, (files, marker, detail) in enumerate((rows[2:5], rows[6:9])):
+            assert [item["path"] for item in files["value"]["files"]] == ["kernel.cu", "header.cuh"]
+            assert marker["value"]["source_address"] == 42
+            assert detail["value"]["source"] == {"file_name": "kernel.cu", "line": 13}
+            for row in (files, marker, detail):
+                assert (row["range_index"], row["action_index"]) == (1, index)
 
     report.unlink()
     if revision == "metadata":
