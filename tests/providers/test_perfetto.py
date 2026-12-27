@@ -459,6 +459,7 @@ def test_projection_counts_and_window_membership_precede_pagination(
     assert torch["blocks"][0]["values"] == {
         "source_slice_count": positive,
         "pytorch_event_count": matches,
+        "gpu_kernel_count": 0,
     }
     assert torch["coverage"] == {
         "rows_observed": matches,
@@ -989,3 +990,42 @@ def test_trace_processor_query_returns_after_a_wrapper_without_exec() -> None:
             assert result["blocks"][1]["rows"] == []
         finally:
             runtime.close()
+
+
+@pytest.mark.optional
+@pytest.mark.process
+def test_pytorch_kernel_links_require_unique_native_flow(tmp_path: Path) -> None:
+    pytest.importorskip("perfetto")
+    if _trace_processor() is None:
+        pytest.skip("Trace Processor executable not found")
+    trace = tmp_path / "kineto.json"
+    host = dict(pid=1, tid=1, ph="X")
+    gpu = dict(
+        pid=2, tid=7, ph="X", cat="kernel", dur=3, args={"device": 0, "stream": 7, "External id": 3}
+    )
+    events = [
+        dict(host, name="aten::mm", cat="cpu_op", ts=1, dur=10, args={"External id": 3}),
+        dict(host, name="cudaLaunchKernel", cat="cuda_runtime", ts=2, dur=2),
+        dict(host, name="ac2g", cat="ac2g", ph="s", id=9, ts=3),
+        dict(gpu, name="gemm", ts=12),
+        dict(pid=2, tid=7, name="ac2g", cat="ac2g", ph="f", bp="e", id=9, ts=13),
+        dict(gpu, name="unlinked", ts=16),
+        dict(host, name="cudaLaunchKernel", cat="cuda_runtime", ts=5, dur=3),
+        dict(gpu, name="ambiguous", ts=20),
+        *[dict(host, name="ac2g", cat="ac2g", ph="s", id=t, ts=t) for t in [3, 6]],
+        *[dict(pid=2, tid=7, name="ac2g", cat="ac2g", ph="f", bp="e", id=t, ts=21) for t in [3, 6]],
+    ]
+    trace.write_text(json.dumps({"traceEvents": events}))
+    runtime = AnalysisRuntime()
+    try:
+        result = runtime.analyze(
+            "summarize_pytorch_trace", [PathSource(path=str(trace), format="pytorch")], {}
+        )
+    finally:
+        runtime.close()
+    assert result["blocks"][0]["values"]["gpu_kernel_count"] == 3
+    op, linked, unlinked, ambiguous = result["blocks"][1]["rows"]
+    assert linked["event_kind"] == "gpu_kernel"
+    assert linked["operator_slice_id"] == op["id"]
+    assert linked["operator_name"] == "aten::mm"
+    assert unlinked["operator_slice_id"] is ambiguous["operator_slice_id"] is None

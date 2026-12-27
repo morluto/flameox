@@ -14,6 +14,7 @@ from flameox.workers.perfetto_contract import (
     PerfettoCallGraphRow,
     PerfettoExtractRequest,
     PerfettoPytorchResult,
+    PerfettoPytorchRow,
     PerfettoSliceRow,
     PerfettoSlicesResult,
     PerfettoWindowRequest,
@@ -127,7 +128,7 @@ _CALL_GRAPH_QUERY = f"""
 """
 
 _SLICE_PAGE = f"""
-    SELECT *, count(*) OVER () AS total,
+    SELECT *, count(*) OVER () AS total, {{metrics}}
         CASE WHEN min_bytes = max_bytes THEN min_bytes END AS allocation_bytes,
         CASE WHEN input_shapes IS NOT NULL THEN 'text'
              WHEN has_indexed_shapes THEN 'indexed_only'
@@ -138,8 +139,11 @@ _SLICE_PAGE = f"""
     LIMIT {{limit:d}}
 """
 
-_PYTORCH_SELECTION = """
-    WHERE lower(coalesce(category, '')) LIKE '%torch%'
+_HAS_DEVICE = "(device IS NOT NULL OR stream IS NOT NULL)"
+_GPU_SLICE = f"category IN ('kernel', 'gpu_memcpy', 'gpu_memset') AND {_HAS_DEVICE}"
+_PYTORCH_SELECTION = f"""
+    WHERE ({_GPU_SLICE})
+       OR lower(coalesce(category, '')) LIKE '%torch%'
        OR name GLOB 'aten::*'
        OR name GLOB 'autograd::*'
        OR name GLOB 'torch::*'
@@ -147,6 +151,23 @@ _PYTORCH_SELECTION = """
        OR input_shapes IS NOT NULL
        OR has_indexed_shapes
        OR min_bytes IS NOT NULL
+"""
+
+
+# Bound the result before joining. A native flow to one runtime slice can identify its
+# enclosing CPU operator. Numeric correlation and external IDs can repeat across ranks.
+_PYTORCH_PAGE = """
+    WITH page AS ({page})
+    SELECT page.*,
+        CASE WHEN count(DISTINCT f.slice_out) = 1 THEN max(op.id) END AS operator_slice_id,
+        CASE WHEN count(DISTINCT f.slice_out) = 1 THEN max(op.name) END AS operator_name
+    FROM page
+    LEFT JOIN flow f ON f.slice_in = page.id AND page.category = 'kernel'
+        AND (page.device IS NOT NULL OR page.stream IS NOT NULL)
+    LEFT JOIN slice api ON api.id = f.slice_out AND api.category IN ('cuda_runtime','cuda_driver')
+    LEFT JOIN slice op ON op.id = api.parent_id AND op.category = 'cpu_op'
+    GROUP BY page.id
+    ORDER BY page.ts, page.depth, page.id
 """
 
 
@@ -252,22 +273,41 @@ def _query(request: PerfettoWorkerRequest) -> PerfettoWorkerResult:
                 )
             pytorch = request.projection == "pytorch"
             query = _SLICE_PAGE.format(
-                selection=_PYTORCH_SELECTION if pytorch else "", limit=max_rows
+                selection=_PYTORCH_SELECTION if pytorch else "",
+                metrics=(
+                    f"count(CASE WHEN category = 'kernel' AND {_HAS_DEVICE} THEN 1 END) "
+                    "OVER () AS kernels,"
+                    if pytorch
+                    else ""
+                ),
+                limit=max_rows,
             )
+            if pytorch:
+                query = _PYTORCH_PAGE.format(page=query)
             rows = list(processor.query(query))
             total = int(rows[0].total) if rows else 0
-            slices = tuple(
-                PerfettoSliceRow.model_validate(_row(row, tuple(PerfettoSliceRow.model_fields)))
-                for row in rows
-            )
             if pytorch:
                 source_count = next(
                     iter(processor.query("SELECT count(*) AS total FROM slice WHERE dur > 0"))
                 )
                 return PerfettoPytorchResult(
-                    rows=slices, total=total, source_slice_count=source_count.total
+                    rows=tuple(
+                        PerfettoPytorchRow.model_validate(
+                            _row(row, tuple(PerfettoPytorchRow.model_fields))
+                        )
+                        for row in rows
+                    ),
+                    total=total,
+                    source_slice_count=source_count.total,
+                    gpu_kernel_count=int(rows[0].kernels) if rows else 0,
                 )
-            return PerfettoSlicesResult(rows=slices, total=total)
+            return PerfettoSlicesResult(
+                rows=tuple(
+                    PerfettoSliceRow.model_validate(_row(row, tuple(PerfettoSliceRow.model_fields)))
+                    for row in rows
+                ),
+                total=total,
+            )
         if isinstance(request, PerfettoWindowRequest):
             start_ns = request.start_ns
             end_ns = request.end_ns

@@ -15,6 +15,7 @@ from flameox.workers.perfetto_contract import (
     PerfettoExtractRequest,
     PerfettoPytorchResult,
     PerfettoReader,
+    PerfettoSliceRow,
     PerfettoSlicesResult,
     PerfettoWindowRequest,
     PerfettoWindowResult,
@@ -145,13 +146,22 @@ class PerfettoProvider:
             metrics = {"edge_count": response.total}
         elif operation == "summarize_pytorch_trace" and isinstance(response, PerfettoPytorchResult):
             rows = [
-                {"event_kind": self._pytorch_kind(row.name), **row.model_dump(mode="json")}
+                {
+                    "event_kind": self._pytorch_kind(row),
+                    **row.model_dump(mode="json"),
+                }
                 for row in response.rows
             ]
             metrics = {
                 "source_slice_count": response.source_slice_count,
                 "pytorch_event_count": response.total,
+                "gpu_kernel_count": response.gpu_kernel_count,
             }
+            if response.gpu_kernel_count:
+                limitations.append(
+                    "Kernel links use a unique incoming flow from a CUDA API slice nested in "
+                    "a CPU operator. Missing or ambiguous links are left unresolved."
+                )
             if response.total == 0:
                 limitations.append("no_pytorch_activity_observed")
         elif operation == "summarize_trace" and isinstance(response, PerfettoSlicesResult):
@@ -179,7 +189,13 @@ class PerfettoProvider:
         )
 
     @staticmethod
-    def _pytorch_kind(name: str) -> str:
+    def _pytorch_kind(row: PerfettoSliceRow) -> str:
+        if row.device is not None or row.stream is not None:
+            if row.category == "kernel":
+                return "gpu_kernel"
+            if row.category in {"gpu_memcpy", "gpu_memset"}:
+                return row.category
+        name = row.name
         if name.startswith(("aten::", "autograd::", "torch::")):
             return "operator"
         if name.startswith("ProfilerStep#"):
