@@ -13,7 +13,7 @@ from typing import Any
 
 import anyio
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox import pytest_runner
@@ -31,10 +31,17 @@ from tests.support.revisions import assert_rejects_revision
 
 @pytest.mark.process
 @pytest.mark.parametrize("has_unusable_release", [False, True], ids=["missing", "unusable-version"])
+@pytest.mark.parametrize(
+    ("provider", "operation", "requirement"),
+    [
+        ("pytest", "summarize_failures", "pytest >=8.3"),
+        ("coverage", "summarize_coverage", "coverage >=7.14"),
+    ],
+)
 def test_pytest_capture_checks_the_exact_workload_interpreter_dependency(
-    tmp_path: Path, has_unusable_release: bool
+    tmp_path: Path, has_unusable_release: bool, provider: str, operation: str, requirement: str
 ) -> None:
-    environment = tmp_path / "without-pytest"
+    environment = tmp_path / f"without-{provider}"
     venv.EnvBuilder(with_pip=False).create(environment)
     python = environment / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     if has_unusable_release:
@@ -45,12 +52,12 @@ def test_pytest_capture_checks_the_exact_workload_interpreter_dependency(
                 timeout=10,
             ).strip()
         )
-        (site / "pytest.py").write_text("# importable workload fixture\n")
-        metadata = site / "pytest-0.dist-info"
+        (site / f"{provider}.py").write_text("# importable workload fixture\n")
+        metadata = site / f"{provider}-0.dist-info"
         metadata.mkdir()
         version = "9" * (sys.int_info.str_digits_check_threshold + 1)
         (metadata / "METADATA").write_text(
-            f"Metadata-Version: 2.3\nName: pytest\nVersion: {version}\n"
+            f"Metadata-Version: 2.3\nName: {provider}\nVersion: {version}\n"
         )
     marker = tmp_path / "collected"
     test_file = tmp_path / "test_marker.py"
@@ -66,14 +73,18 @@ def test_pytest_capture_checks_the_exact_workload_interpreter_dependency(
             with pytest.raises(RuntimeFailure) as failure:
                 await runtime.capture_and_analyze(
                     CaptureTarget(
-                        argv=[str(python), "-m", "pytest", str(test_file)],
+                        argv=[
+                            str(python),
+                            *(["-m", "pytest"] if provider == "pytest" else []),
+                            str(test_file),
+                        ],
                         cwd=str(tmp_path),
-                        provider_id="pytest",
+                        provider_id=provider,
                     ),
-                    "summarize_failures",
+                    operation,
                 )
             assert failure.value.code == "UNAVAILABLE_CAPABILITY"
-            assert "pytest >=8.3" in failure.value.message
+            assert requirement in failure.value.message
             assert str(python) in failure.value.message
             assert not marker.exists()
             assert not (tmp_path / "store").exists()
@@ -445,12 +456,15 @@ def shadow_workload_flameox(tmp_path: Path) -> None:
 @pytest.mark.process
 @pytest.mark.usefixtures("shadow_workload_flameox")
 def test_pytest_capture_uses_its_plugin_without_importing_workload_flameox(tmp_path: Path) -> None:
-    test_file = tmp_path / "test_workload.py"
+    (tmp_path / "workload_dependency.py").write_text("VALUE = 7\n")
+    suite = tmp_path / "suite"
+    suite.mkdir()
+    test_file = suite / "test_workload.py"
     test_file.write_text(
-        "import pytest\n"
+        "import pytest\nfrom workload_dependency import VALUE\n"
         "@pytest.fixture(scope='session')\n"
         "def resource():\n"
-        "    return 7\n"
+        "    return VALUE\n"
         "@pytest.mark.parametrize('case', range(4))\n"
         "def test_case(resource, case):\n"
         "    assert resource == 7\n"
@@ -683,45 +697,37 @@ def test_pytest_capture_does_not_instrument_nested_pytest_processes(tmp_path: Pa
 
 @pytest.mark.golden
 @pytest.mark.parametrize("operation", ["summarize_failures", "inspect_pytest_fixtures"])
-@pytest.mark.parametrize(
-    ("reports", "completion", "exit_status"),
-    [
-        ([], "incomplete", None),
-        ([{"event": "run_finished"}], "complete", None),
-        ([{"event": "run_finished", "exitstatus": 5}], "failed", 5),
-        (
-            [{"event": "interrupted"}, {"event": "run_finished", "exitstatus": 2}],
-            "interrupted",
-            2,
-        ),
-        (
-            [{"event": "run_finished", "exitstatus": 5}, {"event": "internal_error"}],
-            "interrupted",
-            5,
-        ),
-        (
-            [
-                {"event": "interrupted"},
-                {"event": "run_finished", "exitstatus": 5},
-                {"event": "run_finished", "exitstatus": 0},
-            ],
-            "interrupted",
-            None,
-        ),
-        (
-            [
-                {"event": "run_finished", "exitstatus": 5},
-                {"event": "run_finished", "exitstatus": 1},
-                {"event": "run_finished"},
-            ],
-            "failed",
-            1,
-        ),
-    ],
+@settings(max_examples=12, deadline=None)
+@given(
+    statuses=st.lists(st.one_of(st.none(), st.integers(0, 255)), max_size=6),
+    interruption=st.sampled_from([None, "interrupted", "internal_error"]),
 )
+@example(statuses=[], interruption=None)
+@example(statuses=[None], interruption=None)
+@example(statuses=[5], interruption=None)
+@example(statuses=[5, 1, None], interruption=None)
+@example(statuses=[5, 0], interruption="interrupted")
+@example(statuses=[2], interruption="interrupted")
+@example(statuses=[5], interruption="internal_error")
 def test_pytest_projections_preserve_session_completion(
-    operation: str, reports: list[dict[str, Any]], completion: str, exit_status: int | None
+    operation: str, statuses: list[int | None], interruption: str | None
 ) -> None:
+    reports: list[dict[str, Any]] = [
+        {"event": "run_finished", **({"exitstatus": status} if status is not None else {})}
+        for status in statuses
+    ]
+    exit_status = (
+        next((status for status in reversed(statuses) if status is not None), None) or None
+    )
+    if interruption:
+        reports.insert(
+            0 if interruption == "interrupted" else len(reports), {"event": interruption}
+        )
+        completion = "interrupted"
+    elif not statuses:
+        completion = "incomplete"
+    else:
+        completion = "failed" if exit_status else "complete"
     events = [{"event": "run_started", "run_started_at_ns": 1}, *reports]
     result = _analyze_pytest_events(operation, events)
     metrics = result["blocks"][0]["values"]

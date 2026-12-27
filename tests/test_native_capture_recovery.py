@@ -143,12 +143,15 @@ def test_coverage_hits_equal_included_files_minus_omissions(
 
 @pytest.mark.process
 @pytest.mark.parametrize("preserve", [False, True])
+@settings(max_examples=2, deadline=None)
+@given(byte_limit=st.integers(1024, 4096))
+@example(byte_limit=1024)
 def test_native_capture_survives_tight_analysis_limit_and_can_be_reanalyzed(
-    tmp_path: Path, preserve: bool
+    preserve: bool, byte_limit: int
 ) -> None:
-    async def exercise() -> None:
+    async def exercise(tmp_path: Path) -> None:
         runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-        limits = RequestLimits(max_input_bytes=1024, max_input_files=1, timeout_seconds=20)
+        limits = RequestLimits(max_input_bytes=byte_limit, max_input_files=1, timeout_seconds=20)
         try:
             result = await runtime.capture_and_analyze(
                 _coverage_target(tmp_path), "summarize_coverage", limits=limits, preserve=preserve
@@ -170,7 +173,7 @@ def test_native_capture_survives_tight_analysis_limit_and_can_be_reanalyzed(
             assert native[0]["format"] == "coverage"
             selection = runtime.repository.select_source(preserved["evidence_id"], selector=None)
             payload = selection.members[0][1].path.read_bytes()
-            assert len(payload) == native[0]["size_bytes"]
+            assert len(payload) == native[0]["size_bytes"] > byte_limit
             assert hashlib.sha256(payload).hexdigest() == native[0]["sha256"]
 
             retried = runtime.analyze(
@@ -178,13 +181,15 @@ def test_native_capture_survives_tight_analysis_limit_and_can_be_reanalyzed(
                 [EvidenceSource.model_validate(sources[0])],
                 {},
             )
+            assert (tmp_path / "workload-runs.txt").read_text().splitlines() == ["run"]
             assert retried["analysis_failure"] is None
             assert retried["provider"]["id"] == "coverage.py"
             assert retried["blocks"][0]["values"]["line_count"] >= 1
         finally:
             runtime.close()
 
-    anyio.run(exercise)
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory))
 
 
 @pytest.mark.process

@@ -218,3 +218,39 @@ def test_jsonl_preview_rejects_records_without_valid_framing(tmp_path: Path, dat
         assert failure.value.code == "DECODE_FAILURE"
     finally:
         runtime.close()
+
+
+@settings(max_examples=24, deadline=None)
+@given(
+    whitespace=st.text(alphabet=" \t\n\r", max_size=64),
+    offset=st.integers(0, 6),
+    page=st.integers(1, 5),
+)
+@example(whitespace=" \n" * 32768, offset=1, page=2)
+def test_json_array_pages_reconstruct_logical_suffix(
+    whitespace: str, offset: int, page: int
+) -> None:
+    from flameox.runtime_contracts import RequestLimits
+
+    rows = [{"index": i, "text": "雪" * i} for i in range(7)]
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "data.json"
+        path.write_text(whitespace + json.dumps(rows, ensure_ascii=False))
+        runtime = AnalysisRuntime(evidence_directory=path.parent / "store")
+        try:
+            token = None
+            for start in range(offset, len(rows), page):
+                result = runtime.analyze(
+                    "preview_artifact",
+                    [PathSource(path=str(path))],
+                    {"offset": offset},
+                    limits=RequestLimits(max_rows=page),
+                    continuation=token,
+                )
+                assert [row["index"] for row in result["blocks"][1]["rows"]] == list(
+                    range(start, min(start + page, len(rows)))
+                )
+                token = result["continuation"]
+                assert bool(token) == (start + page < len(rows))
+        finally:
+            runtime.close()

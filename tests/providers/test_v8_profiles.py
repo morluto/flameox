@@ -450,36 +450,48 @@ def test_v8_anonymous_display_label_preserves_native_attribution(kind: str, weig
 
 
 @pytest.mark.process
-def test_v8_heap_profile_reports_unresolved_samples_without_guessing_frames(tmp_path: Path) -> None:
-    profile = tmp_path / "memory.heapprofile"
-    profile.write_text(
-        json.dumps(
-            {
-                "head": {
-                    "callFrame": {"functionName": "allocate", "url": "app.js"},
-                    "selfSize": 64,
-                    "id": 1,
-                    "children": [],
-                },
-                "samples": [{"size": 64, "nodeId": 2}],
-            }
-        )
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze("rank_allocation_hotspots", [PathSource(path=str(profile))], {})
-    finally:
-        runtime.close()
+@settings(max_examples=7, deadline=None)
+@given(
+    samples=st.lists(st.tuples(st.integers(1, 4), st.integers(1, 2**24)), min_size=1, max_size=20)
+)
+@example(samples=[(2, 64)])
+@example(samples=[(1, 3), (1, 4), (2, 5), (2, 6), (3, 7)])
+def test_v8_heap_profile_reports_unresolved_samples_without_guessing_frames(
+    samples: list[tuple[int, int]],
+) -> None:
+    missing = [size for node, size in samples if node != 1]
+    payload = {
+        "head": {
+            "callFrame": {"functionName": "allocate", "url": "app.js"},
+            "selfSize": 64,
+            "id": 1,
+            "children": [],
+        },
+        "samples": [{"size": size, "nodeId": node} for node, size in samples],
+    }
+    with TemporaryDirectory() as directory:
+        profile = Path(directory) / "memory.heapprofile"
+        profile.write_text(json.dumps(payload))
+        runtime = AnalysisRuntime(evidence_directory=profile.parent / ".flameox")
+        try:
+            result = runtime.analyze(
+                "rank_allocation_hotspots", [PathSource(path=str(profile))], {}
+            )
+        finally:
+            runtime.close()
 
     metrics = result["blocks"][0]["values"]
-    assert metrics["unresolved_sample_count"] == 1
-    assert metrics["unresolved_sampled_bytes"] == 64
-    assert metrics["sample_count"] == 1
-    assert result["blocks"][1]["rows"][0]["sample_count"] == 0
-    assert result["coverage"]["complete"] is False
+    assert metrics.get("unresolved_sample_count", 0) == len(missing)
+    assert metrics.get("unresolved_sampled_bytes", 0) == sum(missing)
+    assert metrics["sample_count"] == len(samples)
+    assert metrics["total_sampled_bytes"] == sum(size for _, size in samples)
+    assert result["blocks"][1]["rows"][0]["sample_count"] == len(samples) - len(missing)
+    assert result["coverage"]["complete"] == (not missing)
     assert result["truncation"] is None
     assert result["continuation"] is None
-    assert any("frame attribution is unavailable" in item for item in result["limitations"])
+    assert any(
+        "frame attribution is unavailable" in item for item in result["limitations"]
+    ) == bool(missing)
 
 
 @pytest.mark.process

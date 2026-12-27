@@ -648,16 +648,27 @@ def test_mutating_page_handoffs_cannot_change_replay_or_preserved_provenance(
 
 @pytest.mark.process
 @pytest.mark.parametrize("inline", [False, True])
+@settings(max_examples=5, deadline=None)
+@given(
+    lines=st.lists(st.text(alphabet=" abλ09", max_size=16), min_size=5, max_size=14),
+    page_size=st.integers(1, 4),
+)
+@example(lines=["one", "two", "three", "four", "five"], page_size=2)
 def test_preserved_capture_continuation_uses_discovered_sources(
-    tmp_path: Path, inline: bool
+    inline: bool, lines: list[str], page_size: int
 ) -> None:
-    async def exercise() -> None:
+    async def exercise(tmp_path: Path) -> None:
         runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
         try:
-            limits = RequestLimits(max_rows=2)
+            limits = RequestLimits(max_rows=page_size)
             first = await runtime.capture_and_analyze(
                 CaptureTarget(
-                    argv=[sys.executable, "-c", "print('one\\ntwo\\nthree\\nfour\\nfive')"],
+                    argv=[
+                        sys.executable,
+                        "-c",
+                        "import sys;print(*sys.argv[1:],sep='\\n')",
+                        *lines,
+                    ],
                     cwd=str(tmp_path),
                     provider_id="direct",
                 ),
@@ -675,13 +686,15 @@ def test_preserved_capture_continuation_uses_discovered_sources(
             ]
             rows = list(first["blocks"][1]["rows"])
             token = first["continuation"]
-            while token:
+            for _ in range((len(lines) - 1) // page_size):
+                assert token
                 page = runtime.analyze(
                     "preview_artifact", sources, {}, limits=limits, continuation=token
                 )
                 rows.extend(page["blocks"][1]["rows"])
                 token = page["continuation"]
-            assert [row["text"] for row in rows] == ["one", "two", "three", "four", "five"]
+            assert token is None
+            assert [row["text"] for row in rows] == lines
             assert not list(runtime.scratch.glob("capture-*"))
             artifacts = projection["body"]["artifacts"]
             for artifact in artifacts:
@@ -700,7 +713,8 @@ def test_preserved_capture_continuation_uses_discovered_sources(
         finally:
             runtime.close()
 
-    anyio.run(exercise)
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory))
 
 
 @pytest.mark.integration
