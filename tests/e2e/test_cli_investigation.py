@@ -8,12 +8,15 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import anyio
 import json5
 import pytest
 from click import unstyle
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from mcp import StdioServerParameters
 from mcp.client.session import ClientSession
 from mcp.client.stdio import stdio_client
@@ -41,15 +44,23 @@ def run_cli(
 
 
 @pytest.mark.parametrize("rescue", [False, True], ids=["original-path", "rescued-evidence"])
+@settings(max_examples=2, deadline=None)
+@given(size=st.integers(1, 100), tail=st.integers(1, 100))
+@example(size=100, tail=4)
 def test_analyze_resumes_in_a_fresh_cli_from_the_emitted_handoff(
-    tmp_path: Path, rescue: bool
+    rescue: bool, size: int, tail: int
 ) -> None:
+    with TemporaryDirectory() as directory:
+        _resume_preview(Path(directory).resolve(), rescue, size, min(tail, size))
+
+
+def _resume_preview(tmp_path: Path, rescue: bool, size: int, tail: int) -> None:
     store = tmp_path / "configured"
     store.mkdir()
     marker = store / "unrelated"
     marker.write_text("keep")
-    artifact = tmp_path / "rows.json"
-    artifact.write_text(json.dumps([{"value": value} for value in range(104)]))
+    artifact = tmp_path / "rows λ.json"
+    artifact.write_text(json.dumps([{"value": value} for value in range(size + tail)]))
     destination = tmp_path / "rescue"
     first = run_cli(
         store,
@@ -57,12 +68,12 @@ def test_analyze_resumes_in_a_fresh_cli_from_the_emitted_handoff(
         "preview_artifact",
         str(artifact),
         "--limits",
-        '{"max_rows":100.0}',
+        json.dumps({"max_rows": float(size)}),
         *(["--rescue-to", str(destination)] if rescue else []),
     )
 
     assert "analysis_id" not in first
-    assert [row["value"] for row in first["blocks"][1]["rows"]] == list(range(100))
+    assert [row["value"] for row in first["blocks"][1]["rows"]] == list(range(size))
     handoff = first["next_page"]
     assert handoff["command"] == "flameox"
     if rescue:
@@ -77,7 +88,7 @@ def test_analyze_resumes_in_a_fresh_cli_from_the_emitted_handoff(
         assert manifest["body"]["operation"] == "preview_artifact"
 
     second = run_cli(store, *handoff["argv"], environment=handoff.get("environment"))
-    assert [row["value"] for row in second["blocks"][1]["rows"]] == list(range(100, 104))
+    assert [row["value"] for row in second["blocks"][1]["rows"]] == list(range(size, size + tail))
     assert second["continuation"] is None
     assert marker.read_text() == "keep"
 

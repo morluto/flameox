@@ -194,16 +194,19 @@ def test_native_capture_survives_tight_analysis_limit_and_can_be_reanalyzed(
 
 @pytest.mark.process
 @pytest.mark.parametrize("preserve", [False, True])
+@settings(max_examples=2, deadline=None)
+@given(byte_limit=st.integers(1024, 8192))
+@example(byte_limit=1024)
 def test_mcp_native_analysis_failure_is_a_preservable_partial_result(
-    tmp_path: Path,
+    byte_limit: int,
     preserve: bool,
 ) -> None:
-    async def exercise() -> None:
+    async def exercise(tmp_path: Path) -> None:
         target = _coverage_target(tmp_path)
         async with Client(
             FlameoxServer(
                 evidence_directory=tmp_path / "store",
-                limits=RequestLimits(max_input_bytes=1024, max_input_files=1),
+                limits=RequestLimits(max_input_bytes=byte_limit, max_input_files=1),
             )
         ) as client:
             response = await client.call_tool(
@@ -220,6 +223,8 @@ def test_mcp_native_analysis_failure_is_a_preservable_partial_result(
             assert partial["status"] == "partial"
             assert partial["analysis_failure"]["code"] == "LIMIT_EXCEEDED"
             assert partial["analysis_id"]
+            assert partial["capture"]["outcome"]["status"] == "succeeded"
+            assert partial["analysis_failure"]["details"]["analysis_source_count"] == 1
             action = partial["next_action"]
             if preserve:
                 preserved = partial["preserved"]
@@ -256,7 +261,8 @@ def test_mcp_native_analysis_failure_is_a_preservable_partial_result(
             assert retried.structured_content["blocks"][0]["values"]["line_count"] >= 1
             assert (tmp_path / "workload-runs.txt").read_text().splitlines() == ["run"]
 
-    anyio.run(exercise)
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory).resolve())
 
 
 @pytest.mark.process
