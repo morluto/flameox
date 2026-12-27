@@ -1163,7 +1163,7 @@ OPERATIONS = (
     ),
     Operation(
         "summarize_pytorch_trace",
-        "Summarize bounded PyTorch operator and event evidence.",
+        "Summarize PyTorch operators, GPU kernels, memory activity and native flow links.",
         ("perfetto", "chrome-trace", "pytorch"),
         EmptyArguments,
     ),

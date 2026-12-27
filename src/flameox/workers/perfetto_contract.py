@@ -25,7 +25,7 @@ class PerfettoReader(ContractModel):
                 "canonical_target": os.fsencode(self.executable.canonical_target).hex(),
                 "search_path": self.search_path_hex,
             },
-            projection="flameox.perfetto.reader/v6",
+            projection="flameox.perfetto.reader/v7",
         )
 
 
@@ -106,13 +106,19 @@ class PerfettoSlicesResult(PerfettoPage[PerfettoSliceRow]):
     operation: Literal["slices"] = "slices"
 
 
-class PerfettoPytorchResult(PerfettoPage[PerfettoSliceRow]):
+class PerfettoPytorchRow(PerfettoSliceRow):
+    operator_slice_id: int | None
+    operator_name: str | None
+
+
+class PerfettoPytorchResult(PerfettoPage[PerfettoPytorchRow]):
+    gpu_kernel_count: int = Field(ge=0)
     operation: Literal["pytorch"] = "pytorch"
     source_slice_count: int = Field(ge=0)
 
     @model_validator(mode="after")
     def matches_within_source(self) -> Self:
-        if self.total > self.source_slice_count:
+        if not self.gpu_kernel_count <= self.total <= self.source_slice_count:
             raise ValueError("PyTorch events exceed the source slice count")
         return self
 
@@ -137,5 +143,5 @@ PERFETTO_WORKER: WorkerDefinition[PerfettoWorkerRequest, PerfettoWorkerResult] =
     request=TypeAdapter(PerfettoWorkerRequest),
     response=TypeAdapter(PerfettoWorkerResult),
     name="Perfetto",
-    implementation="flameox.workers.perfetto/v6",
+    implementation="flameox.workers.perfetto/v7",
 )

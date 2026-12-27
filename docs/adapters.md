@@ -258,6 +258,13 @@ On POSIX, an operating system failure to start the admitted decoder reports `EXE
 Perfetto, AIPerf, and collapsed perf stacks finish checking the admitted bytes when a decoder rejects a prefix.
 A size or digest mismatch reports changed input. A decoder error on verified bytes
 reports a decode failure.
+The PyTorch summary includes Kineto `kernel`, `gpu_memcpy` and `gpu_memset` slices that carry a
+device or stream ID. `gpu_kernel_count` counts matching kernels before paging. A `gpu_kernel` row
+reports `operator_slice_id` and `operator_name` only when a unique incoming Perfetto flow leads
+back to a CUDA runtime or driver slice directly inside a CPU operator. These fields describe
+the native trace association. Repeated external or correlation IDs alone cannot establish
+a link. A missing link leaves the kernel visible. Kernel durations can overlap.
+
 For PyTorch, `source_slice_count` counts all positive-duration slices and `pytorch_event_count`
 counts the subset matching the PyTorch selection. `Bytes` and `Allocation Bytes` are alternative
 spellings of a slice allocation. Matching values contribute one signed byte count. Conflicting
