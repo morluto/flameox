@@ -424,23 +424,29 @@ def test_provider_profiler_envelope_round_trips_through_the_existing_sdk_format(
 
 @pytest.mark.optional
 @pytest.mark.requires_torch
-def test_legacy_profiler_envelope_records_each_requested_cycle(tmp_path: Path) -> None:
+@pytest.mark.parametrize("steps", range(3))
+def test_legacy_profiler_envelope_records_each_requested_cycle(tmp_path: Path, steps: int) -> None:
     torch = pytest.importorskip("torch")
-    with (
-        patch.dict(
-            os.environ,
-            FLAMEOX_TORCH_PROFILER_CONFIG=_LEGACY_PROFILER_CONFIG,
-            FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT=str(tmp_path),
-        ),
-        torch_profiler() as session,
-    ):
-        for _ in range(2):
-            torch.ones(3).sum()
-            session.step()
+    # A native trace may be flushed on close even when the final step was missing.
+    with ExitStack() as workload:
+        if steps < 2:
+            workload.enter_context(pytest.raises(RuntimeError, match=f"completed {steps} of 2"))
+        with (
+            patch.dict(
+                os.environ,
+                FLAMEOX_TORCH_PROFILER_CONFIG=_LEGACY_PROFILER_CONFIG,
+                FLAMEOX_TORCH_PROFILER_OUTPUT_ROOT=str(tmp_path),
+            ),
+            torch_profiler() as session,
+        ):
+            for step in range(2):
+                torch.ones(3).sum()
+                if step == steps:
+                    break
+                session.step()
     traces = sorted(tmp_path.iterdir())
     assert [p.name for p in traces] == [
-        "torch-trace-cycle-0000.json",
-        "torch-trace-cycle-0001.json",
+        f"torch-trace-cycle-{cycle:04d}.json" for cycle in range(min(steps + 1, 2))
     ]
     assert all(json.loads(p.read_bytes())["traceEvents"] for p in traces)
 
