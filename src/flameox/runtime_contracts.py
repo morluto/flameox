@@ -759,7 +759,10 @@ class TorchBenchmarkRuntimeArguments(StrictModel):
     )
     cuda_event_timing: bool = Field(
         default=False,
-        description="Also record a synchronized device-event series using CUDA or ROCm/HIP.",
+        description=(
+            "Record CUDA or HIP events on the current stream. Join other streams before "
+            "the callable returns to include their work in the interval."
+        ),
     )
 
 

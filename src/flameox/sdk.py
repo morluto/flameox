@@ -109,7 +109,8 @@ def torch_benchmark(
     """Measure one prepared callable with PyTorch's Timer and publish bounded samples.
 
     Setup, lazy initialization, and correctness checks belong to the workload before this call.
-    The optional CUDA-event series is deliberately a separately named device metric.
+    Device events time the current stream. Join work submitted to other streams back to it
+    before returning from the callable if that work belongs in the interval.
     Processes sharing a capture append their completed series to one benchmark document.
     """
 
@@ -255,13 +256,13 @@ def _cuda_event_samples(
         stream=str(stream_id) if stream_id is not None else None,
     )
     samples: list[int] = []
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
     for _ in range(sample_count):
-        start = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
-        start.record()
+        start.record(stream)
         operation()
-        end.record()
-        torch.cuda.synchronize()
+        end.record(stream)
+        torch.cuda.synchronize(index)
         elapsed_ms = start.elapsed_time(end)
         samples.append(_sample_nanoseconds(elapsed_ms, scale=1_000_000, source="CUDA event timing"))
     return device, tuple(samples)
