@@ -49,79 +49,80 @@ from flameox.workers.protocol import (
         (errno.ENOENT, "MISSING_OR_CHANGED_INPUT"),
     ],
 )
-@settings(max_examples=4, deadline=None)
-@given(version=st.integers(min_value=1, max_value=100))
 def test_admitted_nsight_reader_distinguishes_io_from_change(
-    stage: str, fault: int, expected: str, version: int
+    stage: str, fault: int, expected: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
-        root = Path(directory).resolve()
-        interface = root / "ncu_report.py"
-        interface.write_text(
-            "class Report:\n"
-            f"    def get_version(self): return {str(version)!r}\n"
-            "    def num_ranges(self): return 0\n"
-            "def load_report(path): return Report()\n"
-        )
-        patch.setattr("flameox.providers.nsight_compute.find_report_interface", lambda _: interface)
-        reader = NsightComputeProvider.bind_reader()
-        request = root / "request.json"
-        response = root / "response.json"
-        (root / f"{WORKER_NATIVE_INPUT}.ncu-rep").write_bytes(b"report")
-        request.write_text(
-            WorkerRequestEnvelope(
-                request_id="1" * 32,
-                operation=NSIGHT_COMPUTE_WORKER.operation,
-                implementation=NSIGHT_COMPUTE_WORKER.implementation,
-                payload={
-                    "interface_path": str(reader.interface_path),
-                    "interface_sha256": reader.interface_sha256,
-                    "interface_size": reader.interface_size,
-                    "max_ranges": 1,
-                    "max_actions": 1,
-                    "max_rows": 1,
-                    "max_observations": 1,
-                },
-            ).model_dump_json()
-        )
-        patch.setattr(
-            sys, "argv", ["worker", "--request", str(request), "--response", str(response)]
-        )
-        patch.setattr(sys, "path", list(sys.path))
-        patch.setitem(sys.modules, "ncu_report", ModuleType("fixture"))
-        native_open = BoundedFileSystem._open_beneath
+    root = tmp_path.resolve()
+    interface = root / "ncu_report.py"
+    interface.write_text(
+        "class Report:\n"
+        "    def get_version(self): return 'verified'\n"
+        "    def num_ranges(self): return 0\n"
+        "def load_report(path): return Report()\n"
+    )
+    monkeypatch.setattr(
+        "flameox.providers.nsight_compute.find_report_interface", lambda _: interface
+    )
+    reader = NsightComputeProvider.bind_reader()
+    request = root / "request.json"
+    response = root / "response.json"
+    (root / f"{WORKER_NATIVE_INPUT}.ncu-rep").write_bytes(b"report")
+    request.write_text(
+        WorkerRequestEnvelope(
+            request_id="1" * 32,
+            operation=NSIGHT_COMPUTE_WORKER.operation,
+            implementation=NSIGHT_COMPUTE_WORKER.implementation,
+            payload={
+                "interface_path": str(reader.interface_path),
+                "interface_sha256": reader.interface_sha256,
+                "interface_size": reader.interface_size,
+                "max_ranges": 1,
+                "max_actions": 1,
+                "max_rows": 1,
+                "max_observations": 1,
+            },
+        ).model_dump_json()
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["worker", "--request", str(request), "--response", str(response)]
+    )
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setitem(sys.modules, "ncu_report", ModuleType("fixture"))
+    native_open = BoundedFileSystem._open_beneath
 
-        def fail_reader(parent: Path, relative: Path) -> int:
-            if parent / relative == interface:
-                raise OSError(fault, "fixture reader error", str(interface))
-            return native_open(parent, relative)
+    def fail_reader(parent: Path, relative: Path) -> int:
+        if parent / relative == interface:
+            raise OSError(fault, "fixture reader error", str(interface))
+        return native_open(parent, relative)
 
-        first_reply = None
-        with pytest.MonkeyPatch.context() as failed_read:
-            failed_read.setattr(BoundedFileSystem, "_open_beneath", staticmethod(fail_reader))
-            if stage == "revalidate":
-                with pytest.raises(ProviderFailure) as failure:
-                    NsightComputeProvider.revalidate_reader(reader)
-                assert failure.value.code == expected
-                assert str(root) not in failure.value.message
-            else:
-                assert worker.main() == 1
-                first_reply = response.read_bytes()
-                envelope = TYPED_WORKER_RESPONSE.validate_json(first_reply)
-                assert isinstance(envelope, WorkerFailed)
-                assert worker_failure_error_code(envelope.failure.kind).value == expected
-                assert str(root) not in envelope.failure.message
-        assert NsightComputeProvider.revalidate_reader(reader) == reader
-        retry = root / "retry-response"
-        patch.setattr(sys, "argv", ["worker", "--request", str(request), "--response", str(retry)])
-        assert worker.main() == 0
-        if first_reply is not None:
-            assert response.read_bytes() == first_reply
-        result = TYPED_WORKER_RESPONSE.validate_json(retry.read_bytes())
-        assert isinstance(result, WorkerSucceeded)
-        assert NSIGHT_COMPUTE_WORKER.response.validate_python(result.payload).report_version == str(
-            version
-        )
+    first_reply = None
+    with pytest.MonkeyPatch.context() as failed_read:
+        failed_read.setattr(BoundedFileSystem, "_open_beneath", staticmethod(fail_reader))
+        if stage == "revalidate":
+            with pytest.raises(ProviderFailure) as failure:
+                NsightComputeProvider.revalidate_reader(reader)
+            assert failure.value.code == expected
+            assert str(root) not in failure.value.message
+        else:
+            assert worker.main() == 1
+            first_reply = response.read_bytes()
+            envelope = TYPED_WORKER_RESPONSE.validate_json(first_reply)
+            assert isinstance(envelope, WorkerFailed)
+            assert worker_failure_error_code(envelope.failure.kind).value == expected
+            assert str(root) not in envelope.failure.message
+    assert NsightComputeProvider.revalidate_reader(reader) == reader
+    retry = root / "retry-response"
+    monkeypatch.setattr(
+        sys, "argv", ["worker", "--request", str(request), "--response", str(retry)]
+    )
+    assert worker.main() == 0
+    if first_reply is not None:
+        assert response.read_bytes() == first_reply
+    result = TYPED_WORKER_RESPONSE.validate_json(retry.read_bytes())
+    assert isinstance(result, WorkerSucceeded)
+    assert (
+        NSIGHT_COMPUTE_WORKER.response.validate_python(result.payload).report_version == "verified"
+    )
 
 
 def test_capture_rejects_missing_vendor_interface_before_execution(
@@ -289,85 +290,102 @@ def test_capture_and_continuation_use_the_admitted_vendor_reader(
 
 @pytest.mark.process
 @pytest.mark.parametrize("revision", ["equivalent", "metadata", "later-row", "legacy"])
-@settings(max_examples=3, deadline=None)
-@given(tag=st.integers(1, 1_000))
 def test_saved_nsight_continuation_requires_the_original_projection(
-    revision: str, tag: int
+    revision: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as discovery:
-        root = Path(directory).resolve()
-        interface = root / "ncu_report.py"
-        interface.write_text(
-            "from vendor_sibling import VERSION, NAMES\n"
-            "class Range:\n"
-            "    def __init__(self, index): self.index = index\n"
-            "    def name(self): return NAMES[self.index]\n"
-            "    def num_actions(self): return 0\n"
-            "class Report:\n"
-            "    def get_version(self): return VERSION\n"
-            "    def num_ranges(self): return len(NAMES)\n"
-            "    def range_by_idx(self, index): return Range(index)\n"
-            "def load_report(path): return Report()\n"
-        )
-        sibling = root / "vendor_sibling.py"
-        version = f"v{tag}"
-        names = [f"first-{tag}", f"last-{tag}"]
-        initial = f"VERSION = {version!r}\nNAMES = {names!r}\n"
-        sibling.write_text(initial)
-        report = root / "report.ncu-rep"
-        report.write_bytes(f"report-{tag}".encode())
-        discovery.setattr(
-            "flameox.providers.nsight_compute.find_report_interface", lambda _: interface
-        )
-        operation = "inspect_gpu_kernel_metrics"
-        limits = RequestLimits(max_rows=1)
-        runtime = AnalysisRuntime(evidence_directory=root / "store")
-        try:
-            first = runtime.analyze(operation, [PathSource(path=str(report))], {}, limits=limits)
-            assert first["continuation"]
-            assert first["blocks"][-1]["rows"][0]["name"] == names[0]
-            saved = runtime.preserve_evidence(first["analysis_id"])
-            sources = [EvidenceSource(kind="evidence", evidence_id=saved["evidence_id"])]
-            same_session = runtime.analyze(
-                operation, sources, {}, limits=limits, continuation=first["continuation"]
-            )
-            assert same_session["blocks"][-1]["rows"][0]["name"] == names[1]
-        finally:
-            runtime.close()
+    interface = tmp_path / "ncu_report.py"
+    interface.write_text("""
+from vendor_sibling import VERSION, LAST
 
+class Location:
+    def file_name(self): return "kernel.cu"
+    def line(self): return 13
+
+class Range:
+    def __init__(self, name): self.label = name
+    def name(self): return self.label
+    def num_actions(self): return 2
+    def action_by_idx(self, index): return Action(index)
+
+class FileMap:
+    # The 2025.1 reader exposes a SWIG map outside collections.abc.Mapping.
+    def keys(self): return ["kernel.cu", "header.cuh"]
+
+class Action:
+    def __init__(self, index): self.index = index
+    def name(self): return "repeat"
+    def metric_names(self): return ()
+    def source_files(self):
+        return FileMap() if self.index else {"kernel.cu": "synthetic body", "header.cuh": ""}
+    def source_markers(self): return [{"source_address": 42}]
+    def source_info(self, address): return Location()
+
+class Report:
+    def get_version(self): return VERSION
+    def num_ranges(self): return 2
+    def range_by_idx(self, index): return Range(("first", LAST)[index])
+
+def load_report(path): return Report()
+""")
+    sibling = tmp_path / "vendor_sibling.py"
+    initial = "VERSION = 'v1'\nLAST = 'last'\n"
+    sibling.write_text(initial)
+    report = tmp_path / "report.ncu-rep"
+    report.write_bytes(b"fixture")
+    monkeypatch.setattr(
+        "flameox.providers.nsight_compute.find_report_interface", lambda _: interface
+    )
+    operation = "inspect_gpu_kernel_metrics"
+    limits = RequestLimits(max_rows=9)
+    with closing(AnalysisRuntime(evidence_directory=tmp_path / "store")) as runtime:
+        first = runtime.analyze(operation, [PathSource(path=str(report))], {}, limits=limits)
         token = first["continuation"]
-        report.unlink()
-        if revision == "metadata":
-            sibling.write_text(initial.replace(repr(version), repr(version + "-revision")))
-        elif revision == "later-row":
-            sibling.write_text(initial.replace(repr(names[1]), repr(names[1] + "-revision")))
-        elif revision == "equivalent":
-            sibling.write_text(initial + "# The projection is unchanged.\n")
-        else:
-            payload = decode_page_token(token)["payload"]
-            payload.pop("projection_digest", None)
-            token = encode_page_token(
-                {"payload": payload, "checksum": sha256(canonical_bytes(payload)).hexdigest()}
-            )
+        first_rows = first["blocks"][-1]["rows"]
+        assert token and first_rows[0]["name"] == "first"
+        assert [r["action_index"] for r in first_rows if r["kind"] == "profile.source_files"] == [
+            0,
+            1,
+        ]
+        saved = runtime.preserve_evidence(first["analysis_id"])
+        sources = [EvidenceSource(kind="evidence", evidence_id=saved["evidence_id"])]
+        same_session = runtime.analyze(operation, sources, {}, limits=limits, continuation=token)
+        rows = same_session["blocks"][-1]["rows"]
+        assert rows[0]["name"] == "last"
+        assert "synthetic body" not in str(same_session)
+        for index, (files, marker, detail) in enumerate((rows[2:5], rows[6:9])):
+            assert [item["path"] for item in files["value"]["files"]] == ["kernel.cu", "header.cuh"]
+            assert marker["value"]["source_address"] == 42
+            assert detail["value"]["source"] == {"file_name": "kernel.cu", "line": 13}
+            for row in (files, marker, detail):
+                assert (row["range_index"], row["action_index"]) == (1, index)
 
-        restarted = AnalysisRuntime(evidence_directory=root / "store")
-        try:
-            if revision == "equivalent":
-                replay = restarted.analyze(
-                    operation, sources, {}, limits=limits, continuation=token
-                )
-                assert replay["blocks"] == same_session["blocks"]
-                assert replay["provider"] == same_session["provider"]
-                assert replay["continuation"] is None
-            else:
-                with pytest.raises(RuntimeFailure) as failure:
-                    restarted.analyze(operation, sources, {}, limits=limits, continuation=token)
-                assert failure.value.code == (
-                    "INVALID_INPUT" if revision == "legacy" else "MISSING_OR_CHANGED_INPUT"
-                )
-                assert "Start a new analysis at the first page." in failure.value.remediation
-        finally:
-            restarted.close()
+    report.unlink()
+    if revision == "metadata":
+        sibling.write_text(initial.replace("v1", "v1-revision"))
+    elif revision == "later-row":
+        sibling.write_text(initial.replace("last", "last-revision"))
+    elif revision == "equivalent":
+        sibling.write_text(initial + "# The projection is unchanged.\n")
+    else:
+        payload = decode_page_token(token)["payload"]
+        payload.pop("projection_digest", None)
+        token = encode_page_token(
+            {"payload": payload, "checksum": sha256(canonical_bytes(payload)).hexdigest()}
+        )
+
+    with closing(AnalysisRuntime(evidence_directory=tmp_path / "store")) as restarted:
+        if revision == "equivalent":
+            replay = restarted.analyze(operation, sources, {}, limits=limits, continuation=token)
+            assert replay["blocks"] == same_session["blocks"]
+            assert replay["provider"] == same_session["provider"]
+            assert replay["continuation"] is None
+        else:
+            with pytest.raises(RuntimeFailure) as failure:
+                restarted.analyze(operation, sources, {}, limits=limits, continuation=token)
+            assert failure.value.code == (
+                "INVALID_INPUT" if revision == "legacy" else "MISSING_OR_CHANGED_INPUT"
+            )
+            assert "Start a new analysis at the first page." in failure.value.remediation
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Symlink creation requires platform privileges")
@@ -461,29 +479,30 @@ def test_report_completeness_tracks_omitted_observations(
 
 @pytest.mark.process
 @pytest.mark.parametrize("extension", [".ncu-rep", ".ncu-repz"])
-@settings(max_examples=5, deadline=None)
-@given(digit=st.integers(1, 8))
-def test_bound_nsight_reader_only_loads_the_admitted_report(extension: str, digit: int) -> None:
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        artifact = root / f"native{extension}"
-        header = bytes.fromhex("28b52ffd") if extension == ".ncu-repz" else b"NVR\0"
-        original, revised = (
-            header + f"version-{version}".encode() for version in (digit, digit + 1)
-        )
-        artifact.write_bytes(original)
-        interface = root / "ncu_report.py"
-        interface.write_text(
-            "from pathlib import Path\n"
-            "class Report:\n"
-            "    def __init__(self, version): self.version = version\n"
-            "    def get_version(self): return self.version\n"
-            "    def num_ranges(self): return 0\n"
-            "def load_report(path):\n"
-            f"    assert Path(path).suffix == {extension!r}\n"
-            "    return Report(Path(path).read_bytes()[4:].decode())\n"
-        )
-        runtime = AnalysisRuntime(evidence_directory=root / "store")
+def test_bound_nsight_reader_only_loads_the_admitted_report(
+    extension: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    artifact = tmp_path / f"native{extension}"
+    header = bytes.fromhex("28b52ffd") if extension == ".ncu-repz" else b"NVR\0"
+    original, revised = header + b"version-1", header + b"version-2"
+    artifact.write_bytes(original)
+    interface = tmp_path / "ncu_report.py"
+    interface.write_text(
+        "from pathlib import Path\n"
+        "class Report:\n"
+        "    def __init__(self, version): self.version = version\n"
+        "    def get_version(self): return self.version\n"
+        "    def num_ranges(self): return 0\n"
+        "def load_report(path):\n"
+        f"    assert Path(path).suffix == {extension!r}\n"
+        "    return Report(Path(path).read_bytes()[4:].decode())\n"
+    )
+    monkeypatch.setattr(
+        "flameox.providers.nsight_compute.find_report_interface", lambda _: interface
+    )
+    operation = "inspect_gpu_kernel_metrics"
+    sources = [PathSource(path=str(artifact), format="nsight-compute")]
+    with closing(AnalysisRuntime(evidence_directory=tmp_path / "store")) as runtime:
         analyze = runtime.nsight_compute.analyze
 
         def substitute(*args: Any, **kwargs: Any) -> Any:
@@ -493,36 +512,23 @@ def test_bound_nsight_reader_only_loads_the_admitted_report(extension: str, digi
             finally:
                 artifact.write_bytes(original)
 
-        operation = "inspect_gpu_kernel_metrics"
-        sources = [PathSource(path=str(artifact), format="nsight-compute")]
-        try:
-            with pytest.MonkeyPatch.context() as discovery:
-                discovery.setattr(
-                    "flameox.providers.nsight_compute.find_report_interface",
-                    lambda _: interface,
-                )
-                with pytest.MonkeyPatch.context() as revision:
-                    revision.setattr(runtime.nsight_compute, "analyze", substitute)
-                    with pytest.raises(RuntimeFailure) as failure:
-                        runtime.analyze(operation, sources, {})
-                    assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
-                for payload in (original, revised):
-                    artifact.write_bytes(payload)
-                    result = runtime.analyze(operation, sources, {})
-                    assert result["provider"]["version"] == payload[4:].decode()
-                    assert artifact.read_bytes() == payload
-                evidence = runtime.preserve_evidence(result["analysis_id"])["evidence_id"]
-                artifact.unlink()
-                replay = AnalysisRuntime(evidence_directory=root / "store")
-                try:
-                    result = replay.analyze(
-                        operation, [EvidenceSource(kind="evidence", evidence_id=evidence)], {}
-                    )
-                    assert result["provider"]["version"] == revised[4:].decode()
-                finally:
-                    replay.close()
-        finally:
-            runtime.close()
+        with monkeypatch.context() as revision:
+            revision.setattr(runtime.nsight_compute, "analyze", substitute)
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze(operation, sources, {})
+            assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
+        for payload in (original, revised):
+            artifact.write_bytes(payload)
+            result = runtime.analyze(operation, sources, {})
+            assert result["provider"]["version"] == payload[4:].decode()
+            assert artifact.read_bytes() == payload
+        evidence = runtime.preserve_evidence(result["analysis_id"])["evidence_id"]
+    artifact.unlink()
+    with closing(AnalysisRuntime(evidence_directory=tmp_path / "store")) as replay:
+        result = replay.analyze(
+            operation, [EvidenceSource(kind="evidence", evidence_id=evidence)], {}
+        )
+        assert result["provider"]["version"] == "version-2"
 
 
 @pytest.mark.process
