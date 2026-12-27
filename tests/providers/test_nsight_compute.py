@@ -10,7 +10,7 @@ from typing import Any
 
 import anyio
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.canonical import canonical_bytes
@@ -519,11 +519,16 @@ def test_bound_nsight_reader_only_loads_the_admitted_report(extension: str, digi
 
 
 @pytest.mark.process
-def test_unsigned_measurements_match_rule_focus_metrics(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@settings(max_examples=5, deadline=None)
+@given(values=st.lists(st.integers(0, 2**64 - 1), min_size=1, max_size=8))
+@example(values=[0, 2**53 - 1, 2**53, 2**53 + 1, 2**63 + 1, 2**64 - 1])
+def test_unsigned_measurements_match_rule_focus_metrics(values: list[int]) -> None:
     # #273: traverse both official reader paths and the public JSON projection.
-    values = [0, 2**53 - 1, 2**53 + 1, 2**63 + 1, 2**64 - 1]
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        _verify_unsigned(Path(directory), patch, values)
+
+
+def _verify_unsigned(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, values: list[int]) -> None:
     interface = tmp_path / "2026.1" / "extras" / "python" / "ncu_report.py"
     interface.parent.mkdir(parents=True)
     interface.write_text(

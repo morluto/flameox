@@ -636,21 +636,14 @@ def test_kernel_validation_marks_producer_contradictions_inconclusive(
     assert compared_metrics["consistency_failures"][0]["input_index"] == 1
 
 
-@pytest.mark.parametrize("block", [256, 2**63 + 42])
-def test_triton_autotune_stream_reports_provider_selection(tmp_path: Path, block: int) -> None:
-    artifact = tmp_path / "triton.jsonl"
+@settings(max_examples=10, deadline=None)
+@given(block=st.integers(1, 2**64 - 1))
+@example(block=256)
+@example(block=2**63 + 42)
+def test_triton_autotune_stream_reports_provider_selection(block: int) -> None:
     event = _triton_event()
     event["winner"]["kwargs"]["BLOCK"] = block  # type: ignore[index]
-    artifact.write_text(json.dumps(event) + "\n")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "inspect_triton_autotune",
-            [PathSource(path=str(artifact), format="triton")],
-            {},
-        )
-    finally:
-        runtime.close()
+    result = _inspect_listener(json.dumps(event))
 
     assert result["provider"]["id"] == "triton-autotune"
     assert result["blocks"][0]["values"] == {"selection_count": 1, "cache_hit_count": 0}
@@ -659,7 +652,7 @@ def test_triton_autotune_stream_reports_provider_selection(tmp_path: Path, block
     winner = next(
         item for item in row["candidates"] if item["config_id"] == row["winner_config_id"]
     )
-    event["winner"]["kwargs"]["BLOCK"] = block if block == 256 else str(block)  # type: ignore[index]
+    event["winner"]["kwargs"]["BLOCK"] = block if block < 2**53 else str(block)  # type: ignore[index]
     assert winner["config"] == event["winner"]
 
 
@@ -943,15 +936,25 @@ def test_native_triton_cache_preserves_integer_selection_order(
     assert result["blocks"][0]["values"]["derived_best_config_id"] == rows[1]["config_id"]
 
 
-@pytest.mark.parametrize("max_rows", [1, 10])
-@pytest.mark.parametrize("best_index", [0, 1])
+@settings(max_examples=10, deadline=None)
+@given(max_rows=st.integers(1, 12), winners=st.lists(st.integers(0, 1), min_size=2, max_size=5))
+@example(max_rows=1, winners=[0, 0])
+@example(max_rows=1, winners=[1, 1])
+@example(max_rows=10, winners=[0, 0])
+@example(max_rows=10, winners=[1, 1])
+@example(max_rows=3, winners=[0, 1])
 def test_triton_cache_bundle_keeps_distinct_native_paths_and_global_counts(
-    tmp_path: Path, max_rows: int, best_index: int
+    max_rows: int, winners: list[int]
 ) -> None:
+    with TemporaryDirectory() as directory:
+        _verify_bundle(Path(directory), max_rows, winners)
+
+
+def _verify_bundle(tmp_path: Path, max_rows: int, winners: list[int]) -> None:
     bundle = tmp_path / "cache"
     bundle.mkdir()
-    for name in ("first", "second"):
-        member = bundle / name
+    for name, best_index in reversed(list(enumerate(winners))):
+        member = bundle / str(name)
         member.mkdir()
         (member / "scatter.autotune.json").write_text(
             json.dumps(
@@ -975,15 +978,18 @@ def test_triton_cache_bundle_keeps_distinct_native_paths_and_global_counts(
         )
     finally:
         runtime.close()
-    assert result["blocks"][0]["values"] == {"cache_count": 2, "candidate_count": 4}
-    assert result["coverage"]["rows_observed"] == 4
-    assert result["coverage"]["complete"] == (max_rows >= 4)
+    assert result["blocks"][0]["values"] == {
+        "cache_count": len(winners),
+        "candidate_count": 2 * len(winners),
+    }
+    assert result["coverage"]["rows_observed"] == 2 * len(winners)
+    assert result["coverage"]["complete"] == (max_rows >= 2 * len(winners))
     assert [
         (row["cache_path"], row["candidate_index"], row["derived_best"])
         for row in result["blocks"][1]["rows"]
     ] == [
         (f"{name}/scatter.autotune.json", index, index == best_index)
-        for name in ("first", "second")
+        for name, best_index in enumerate(winners)
         for index in (0, 1)
     ][:max_rows]
 
