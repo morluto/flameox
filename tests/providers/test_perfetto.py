@@ -502,6 +502,47 @@ def test_slice_native_identifiers_are_independent_across_pages(tmp_path: Path) -
     assert observed == [identity for _, identity in observations]
 
 
+def _memory_track(trace: Any, uuid: int, name: str) -> None:
+    track = trace.packet.add(trusted_packet_sequence_id=1).track_descriptor
+    track.uuid, track.name = uuid, name
+    track.counter.unit, track.counter.unit_multiplier = track.counter.UNIT_SIZE_BYTES, 1024
+    for i, sample in enumerate((0, 32, 0)):
+        point = trace.packet.add(timestamp=20 + i, trusted_packet_sequence_id=1).track_event
+        point.type, point.track_uuid, point.counter_value = point.TYPE_COUNTER, uuid, sample
+
+
+def _rocprof_summary(trace: Any, tmp_path: Path) -> dict[str, Any]:
+    source = tmp_path / "trace.pftrace"
+    source.write_bytes(trace.SerializeToString())
+    with closing(AnalysisRuntime(evidence_directory=tmp_path / "store")) as runtime:
+        return runtime.analyze(
+            "summarize_trace", [PathSource(path=str(source), format="rocprof-pftrace")], {}
+        )
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@pytest.mark.parametrize(
+    ("count", "width", "limited"), [(32, 200, False), (33, 200, True), (1, 201, True)]
+)
+def test_rocprof_counter_only_limits(tmp_path: Path, count: int, width: int, limited: bool) -> None:
+    proto = pytest.importorskip("perfetto.protos.perfetto.trace.perfetto_trace_pb2")
+    if _trace_processor() is None:
+        pytest.skip("A native Trace Processor executable is required")
+    trace = proto.Trace()
+    names = [f"SCRATCH MEMORY on Agent [{i}]".ljust(width, "x") for i in range(count)]
+    for i, name in enumerate(names, 1):
+        _memory_track(trace, i, name)
+    result = _rocprof_summary(trace, tmp_path)
+    metrics = result["blocks"][0]["values"]
+    assert metrics["slice_count"] == 0 and not result["blocks"][1]["rows"]
+    counters = metrics["rocprof_memory_counters"]
+    assert [c["name"] for c in counters] == [name[:200] for name in names[:32]]
+    assert result["coverage"]["complete"] is not limited
+    assert result["continuation"] is None
+    assert (result["truncation"] or {}).get("reason") == ("provider_limit" if limited else None)
+
+
 @pytest.mark.optional
 @pytest.mark.process
 def test_rocprof_slice_ids_copy_endpoints_and_memory_counters(
@@ -528,20 +569,11 @@ def test_rocprof_slice_ids_copy_endpoints_and_memory_counters(
         end = trace.packet.add(timestamp=11 + 2 * i, trusted_packet_sequence_id=1).track_event
         end.type = end.TYPE_SLICE_END
 
-    track = trace.packet.add(trusted_packet_sequence_id=1).track_descriptor
-    track.uuid, track.name = 42, "ALLOCATE BYTES on Agent [2] (GPU)"
-    track.counter.unit, track.counter.unit_multiplier = track.counter.UNIT_SIZE_BYTES, 1024
-    for i, sample in enumerate((0, 32, 0)):
-        point = trace.packet.add(timestamp=20 + i, trusted_packet_sequence_id=1).track_event
-        point.type, point.track_uuid, point.counter_value = point.TYPE_COUNTER, track.uuid, sample
-    source = tmp_path / "trace.pftrace"
-    source.write_bytes(trace.SerializeToString())
-    with closing(AnalysisRuntime(evidence_directory=tmp_path / "store")) as runtime:
-        summary = runtime.analyze(
-            "summarize_trace", [PathSource(path=str(source), format="rocprof-pftrace")], {}
-        )
+    name = "ALLOCATE BYTES on Agent [2] (GPU)"
+    _memory_track(trace, 42, name)
+    summary = _rocprof_summary(trace, tmp_path)
     (counter,) = summary["blocks"][0]["values"]["rocprof_memory_counters"]
-    assert counter["name"] == track.name
+    assert counter["name"] == name
     assert (counter["sample_count"], counter["peak_sample_bytes"]) == (3, 32768)
     rows = summary["blocks"][1]["rows"]
     copy = rows[2]
