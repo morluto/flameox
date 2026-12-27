@@ -386,6 +386,10 @@ descriptor-bound reads. Workers receive only declared inputs and budgets.
 Conversions are cached for the server session by input digest and provider
 version.
 
+A zero-byte `perf.data` cannot supply a CPU profile. A valid sample-free profile still has
+a header. A failed collector's empty file remains available as evidence alongside the
+capture receipt and console diagnostics. A successful exit with an empty file counts as a
+missing profile.
 Perf conversion accepts output only after `perf script` exits successfully. Native reports use
 the perf executable digest as the provider version. Flameox requests instruction pointers, symbols, and offsets.
 Each standalone instruction pointer or first callchain frame contributes one sample. Keeping library names out of the decoder output preserves exact

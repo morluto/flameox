@@ -1284,6 +1284,15 @@ class AnalysisRuntime:
                         case CapturedNativeOutput(sources):
                             for native in sources:
                                 captured_native = replace(native, role=role_prefix + native.role)
+                                if native.format == "perf-data" and native.size_bytes == 0:
+                                    # Even a sample-free profile has a header. Keep the
+                                    # failed collector's placeholder out of the decoder.
+                                    if attempt.returncode:
+                                        captured.append(captured_native)
+                                    else:
+                                        artifact_failure = CaptureFailureReason.MISSING
+                                        missing_artifact_roles.append(native.role)
+                                    continue
                                 captured.append(captured_native)
                                 analysis_sources.append(captured_native)
                         case MissingNativeOutput(role):

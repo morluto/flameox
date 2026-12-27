@@ -466,7 +466,10 @@ def shadow_workload_flameox(tmp_path: Path) -> None:
 
 @pytest.mark.process
 @pytest.mark.usefixtures("shadow_workload_flameox")
-def test_pytest_capture_uses_its_plugin_without_importing_workload_flameox(tmp_path: Path) -> None:
+@pytest.mark.parametrize("import_mode", ["prepend", "append", "importlib"])
+def test_pytest_capture_uses_its_plugin_without_importing_workload_flameox(
+    tmp_path: Path, import_mode: str
+) -> None:
     (tmp_path / "workload_dependency.py").write_text("VALUE = 7\n")
     suite = tmp_path / "suite"
     suite.mkdir()
@@ -486,7 +489,14 @@ def test_pytest_capture_uses_its_plugin_without_importing_workload_flameox(tmp_p
         try:
             return await runtime.capture_and_analyze(
                 CaptureTarget(
-                    argv=[sys.executable, "-m", "pytest", "-q", str(test_file)],
+                    argv=[
+                        sys.executable,
+                        "-m",
+                        "pytest",
+                        "-q",
+                        f"--import-mode={import_mode}",
+                        str(test_file),
+                    ],
                     cwd=str(tmp_path),
                     provider_id="pytest",
                 ),
