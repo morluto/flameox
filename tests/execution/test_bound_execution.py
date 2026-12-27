@@ -133,7 +133,15 @@ def test_executable_binding_releases_descriptor_when_stream_creation_fails(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("cwd_name", ["nested", f"left{os.pathsep}right"])
+@settings(max_examples=4, deadline=None)
+@given(
+    cwd_name=st.text(alphabet="abc雪 -", min_size=1, max_size=10).map(
+        lambda x: "root-" + x + "-cwd"
+    ),
+    missing=st.integers(0, 5),
+)
+@example(cwd_name="nested", missing=1)
+@example(cwd_name=f"left{os.pathsep}right", missing=1)
 @pytest.mark.parametrize(
     "token",
     [
@@ -145,45 +153,48 @@ def test_executable_binding_releases_descriptor_when_stream_creation_fails(
     ],
 )
 async def test_broker_executes_the_bound_executable_without_repeating_path_search(
-    tmp_path: Path,
+    missing: int,
     token: str,
     cwd_name: str,
 ) -> None:
-    cwd = tmp_path / cwd_name
-    cwd.mkdir()
-    executable = cwd / "bin" / (f"{token}.exe" if os.name == "nt" else token)
-    executable.parent.mkdir()
-    try:
-        executable.symlink_to(sys.executable)
-    except OSError:
-        pytest.skip("creating an executable symlink is unavailable on this host")
-    if os.name == "posix":
-        shadow = cwd / token
-        shadow.write_text("#!/bin/sh\necho cwd executable\n")
-        shadow.chmod(0o755)
-    binding = ExecutableResolver().resolve(
-        ExecutableResolutionRequest(
-            token=token,
-            cwd=cwd,
-            environment={"PATH": os.pathsep.join(("missing", "bin"))},
-            policy=ExecutableTrustPolicy.TRUSTED_HOST_TOOL,
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory).resolve()
+        entries = [f"missing-{i}" for i in range(missing)]
+        cwd = tmp_path / cwd_name
+        cwd.mkdir()
+        executable = cwd / "bin" / (f"{token}.exe" if os.name == "nt" else token)
+        executable.parent.mkdir()
+        try:
+            executable.symlink_to(sys.executable)
+        except OSError:
+            pytest.skip("creating an executable symlink is unavailable on this host")
+        if os.name == "posix":
+            shadow = cwd / token
+            shadow.write_text("#!/bin/sh\necho cwd executable\n")
+            shadow.chmod(0o755)
+        binding = ExecutableResolver().resolve(
+            ExecutableResolutionRequest(
+                token=token,
+                cwd=cwd,
+                environment={"PATH": os.pathsep.join([*entries, "bin"])},
+                policy=ExecutableTrustPolicy.TRUSTED_HOST_TOOL,
+            )
         )
-    )
 
-    outcome = await SubprocessBroker().run(
-        ExecutionRequest(
-            argv=(token, "-c", "print('bound executable')"),
-            executable_binding=binding,
-            cwd=cwd,
-            environment_allowlist=(),
-            environment_overrides={"PATH": ""},
-            allowed_working_roots=(cwd,),
+        outcome = await SubprocessBroker().run(
+            ExecutionRequest(
+                argv=(token, "-c", "print('bound executable')"),
+                executable_binding=binding,
+                cwd=cwd,
+                environment_allowlist=(),
+                environment_overrides={"PATH": ""},
+                allowed_working_roots=(cwd,),
+            )
         )
-    )
 
-    assert outcome.stdout == b"bound executable\n"
-    assert outcome.executable_binding == binding
-    assert binding.matched_path_entry == (cwd / "bin").resolve()
+        assert outcome.stdout == b"bound executable\n"
+        assert outcome.executable_binding == binding
+        assert binding.matched_path_entry == (cwd / "bin").resolve()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX executable and filesystem timestamps")
