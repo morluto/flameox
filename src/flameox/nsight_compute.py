@@ -8,6 +8,21 @@ from pydantic import Field
 
 from flameox.models import ContractModel
 
+COUNTER_PERMISSION = "ERR_NVGPUCTRPERM"
+COUNTER_GUIDANCE = (
+    "Nsight Compute reported ERR_NVGPUCTRPERM. Check access to GPU performance counters "
+    "on the target device before capturing again."
+)
+
+
+def reports_counter_denial(returncode: int | None, stdout: str, stderr: str) -> bool:
+    """Only recognize the collector's error line, never free-form mentions."""
+    return bool(returncode) and any(
+        line.startswith(f"==ERROR== {COUNTER_PERMISSION} - ")
+        for stream in (stdout, stderr)
+        for line in stream.splitlines()
+    )
+
 
 class NsightComputeReportLocation(ContractModel):
     """One provider-report location, relative to its immutable report artifact."""

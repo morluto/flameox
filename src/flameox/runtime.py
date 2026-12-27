@@ -28,7 +28,7 @@ import ijson
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
-from flameox import __version__
+from flameox import __version__, nsight_compute
 from flameox.adapters.artifact_preview import iter_preview_rows
 from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
@@ -1420,6 +1420,21 @@ class AnalysisRuntime:
                 self._active_capture_scratch[request_scratch] = _CaptureSettled()
                 try:
                     if not analysis_sources:
+                        if target.provider_id == "nsight-compute" and any(
+                            nsight_compute.reports_counter_denial(
+                                item["returncode"], console["stdout"], console["stderr"]
+                            )
+                            for item in executions
+                            if (console := item.get("console_diagnostics"))
+                        ):
+                            raise RuntimeFailure(
+                                "EXECUTION_FAILURE",
+                                nsight_compute.COUNTER_GUIDANCE,
+                                details={
+                                    "provider_id": target.provider_id,
+                                    "collector_diagnostic": nsight_compute.COUNTER_PERMISSION,
+                                },
+                            )
                         raise RuntimeFailure(
                             "EXECUTION_FAILURE",
                             "Capture produced no native artifacts for the requested analysis.",

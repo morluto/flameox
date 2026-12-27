@@ -25,6 +25,7 @@ from uuid import uuid4
 import psutil
 from pydantic import BaseModel
 
+from flameox import nsight_compute
 from flameox.atomic import atomic_write_bytes, fsync_directory
 from flameox.canonical import canonical_bytes, unique_json_object
 from flameox.evidence_models import (
@@ -647,6 +648,23 @@ class EvidenceRepository:
                 ],
             }
         analysis = body.analysis_request
+        failure = {"code": analysis.failure.code} if analysis.failure is not None else None
+        # Reconstruct the allowlisted signal even for captures saved by older versions.
+        if (
+            failure is not None
+            and failure["code"] == "EXECUTION_FAILURE"
+            and capture is not None
+            and capture.target.provider_id == "nsight-compute"
+            and not body.source_layout.analysis_sources
+            and any(
+                nsight_compute.reports_counter_denial(
+                    item.returncode, console.stdout, console.stderr
+                )
+                for item in capture.executions
+                if (console := item.console_diagnostics) is not None
+            )
+        ):
+            failure["collector_diagnostic"] = nsight_compute.COUNTER_PERMISSION
         safe_analysis = {
             "request_sha256": hashlib.sha256(
                 canonical_bytes(analysis.model_dump(mode="json", exclude_unset=True))
@@ -654,7 +672,7 @@ class EvidenceRepository:
             "operation": analysis.operation,
             "inputs": [{"sha256": item.sha256, "format": item.format} for item in analysis.inputs],
             "offset": analysis.offset,
-            "failure": {"code": analysis.failure.code} if analysis.failure is not None else None,
+            "failure": failure,
         }
         return {
             "format_version": manifest.format_version,

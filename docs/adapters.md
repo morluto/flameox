@@ -387,6 +387,12 @@ version-pinned uvx environment returned in its launcher. The invocation's
 provider list is complete; Flameox retains no provider inventory or setup receipt.
 System and vendor packages remain externally installed. Setup creates no
 project state and is not a prerequisite for explicit-path analysis.
+When Nsight Compute fails without a report and emits its `ERR_NVGPUCTRPERM` error line,
+Flameox includes that token as `collector_diagnostic` in the analysis failure details
+and in the redacted inspection's analysis failure. The token reports the collector output.
+It cannot independently establish host permissions. The console text stays out of redacted
+inspection. Check counter access before retrying capture.
+
 Nsight Compute capture requires both the `ncu` executable and NVIDIA's vendor-shipped
 `extras/python/ncu_report.py` reader. Flameox resolves both before workload execution and returns
 external setup guidance if the installation is incomplete. Capture uses the admitted reader for
