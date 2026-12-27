@@ -524,6 +524,33 @@ def test_setup_and_update_preserve_unrelated_json_tokens(
         assert updated.version == "9.9.9"
 
 
+@pytest.mark.parametrize("client", [SetupClient.CURSOR, SetupClient.OPENCODE])
+@settings(max_examples=8, deadline=None)
+@given(key=st.text(alphabet="abc雪", min_size=1, max_size=8))
+def test_ambiguous_client_fields_block_setup_and_update(client: SetupClient, key: str) -> None:
+    with TemporaryDirectory() as directory:
+        home = Path(directory)
+        (initial,) = plan_client_setup([client], [], home=home)
+        name = json.dumps(key, ensure_ascii=False)
+        initial.path.parent.mkdir(parents=True, exist_ok=True)
+        for suffix in ("", "x"):
+            second = f'"\\u{ord(key[0]):04x}{key[1:]}{suffix}"'
+            fields = f'"settings":[{{{name}:1,{second}:2}}]'
+            source = initial.content.replace("{", "{" + fields + ",", 1)
+            initial.path.write_text(source)
+            if suffix:
+                (plan,) = plan_client_setup([client], [], home=home)
+                assert plan.action == "already_current"
+                (installed,) = read_client_installations([client], home=home)
+                assert fields in installed.plan_update("9.9.9").setup.content
+            else:
+                with pytest.raises(SetupFailure):
+                    plan_client_setup([client], [], home=home)
+                with pytest.raises(SetupFailure):
+                    read_client_installations([client], home=home)
+            assert initial.path.read_text() == source
+
+
 @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
 @pytest.mark.parametrize("client", [client for client in SetupClient if not client.is_toml])
 def test_nonfinite_literals_follow_the_client_configuration_grammar(
@@ -627,6 +654,45 @@ def test_unlaunchable_or_duplicate_environment_is_rejected_during_planning(
     with pytest.raises(SetupFailure):
         read_client_installations([client], home=tmp_path)
     assert plan.path.read_text() == source
+
+
+@pytest.mark.parametrize("client", [SetupClient.CODEX, SetupClient.CURSOR])
+@settings(max_examples=6, deadline=None)
+@given(project=st.text(alphabet="abc雪 123", min_size=1, max_size=12))
+def test_project_bound_launchers_migrate_to_the_current_registration(
+    client: SetupClient, project: str
+) -> None:
+    with TemporaryDirectory() as directory:
+        home = Path(directory)
+        (fresh,) = plan_client_setup([client], [], home=home)
+        read = tomlkit.parse if client.is_toml else json.loads
+        document = read(fresh.content)
+        section = client.server_section
+        original = document[section]["flameox"]
+        original["command"] = "/opt/uv/bin/uvx"
+        original["args"] = [
+            "--python",
+            "3.12",
+            "--from",
+            "flameox==0.2.2",
+            "flameox",
+            "mcp",
+            "serve",
+            "--project-root",
+            f"/work/{project}",
+        ]
+        original["env"] = {"PROJECT_LABEL": project}
+        fresh.path.parent.mkdir(parents=True, exist_ok=True)
+        fresh.path.write_text(tomlkit.dumps(document) if client.is_toml else json.dumps(document))
+        (update,) = plan_client_setup([client], [], home=home)
+        assert update.action == "update"
+        apply_client_setup([update])
+        migrated = read(fresh.path.read_text())[section]["flameox"]
+        assert migrated["command"] == "uvx"
+        assert migrated["args"] == read(fresh.content)[section]["flameox"]["args"]
+        assert migrated["env"] == {"PROJECT_LABEL": project}
+        (again,) = plan_client_setup([client], [], home=home)
+        assert again.action == "already_current"
 
 
 @settings(deadline=None)
