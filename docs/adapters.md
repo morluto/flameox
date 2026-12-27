@@ -284,6 +284,18 @@ For ROCprof PFTrace, `corr_id` and `stream_ID` or `stream_id` supply the correla
 fields on relevant native slices. A kernel dispatch keeps its `agent` label in `device`.
 Queue IDs and copy endpoints do not establish a stream or a single device.
 An absent ID or disagreement between spellings of the same ID yields null for that field.
+On a `memory_copy` slice, the native `src_agent`, `dst_agent` and unsigned `copy_bytes`
+annotations are retained when available. Each is independent of `allocation_bytes`.
+
+For `perfetto` and `rocprof-pftrace` inputs, `summarize_trace` also reports
+`rocprof_memory_counters` when byte-unit tracks have ROCprof allocation, copy or scratch
+names. Each entry gives the track ID, name, sample count and highest recorded value in
+bytes. Perfetto already applies the track's unit multiplier. A peak sample describes one
+track and does not determine cumulative traffic or the number of allocations. The table
+and its pagination count slices only. A counter-only capture can have zero slices.
+At most 32 tracks in track ID order and 200 characters per name are retained. If either
+bound cuts off evidence, the result reports the provider limit. Consult the native trace
+for individual samples and unsupported tracks.
 
 Nsight Systems CUDA runtime, driver, and synchronization tables feed `summarize_trace_operations`.
 MPI rank and communicator mappings, OS runtime callchains and arguments, NVTX schema and scope
@@ -418,6 +430,14 @@ unreadable, they report `IO_FAILURE`. A missing or changed reader reports `MISSI
 Both capture and direct analysis give the reader a verified private copy of the admitted report.
 The worker path carries the vendor extension inferred from the report bytes, including when a
 preserved artifact's storage path has no extension.
+The report projection inspects up to 1,001 metric names across actions. It keeps up to 500
+observations, including rule results, and uses the remaining space in the 1,001-row
+projection for measurements. Page size controls how callers retrieve those rows.
+The metric ID inventory includes scanned names even when the reader reports no scalar
+value. The table omits those values. String metrics longer than 2,000 characters are
+shortened with a limitation. Consult the native report for full text and instance data.
+When the installed reader lacks `rule_results_as_dicts`, the limitations identify the
+missing interface. The absence of rule rows then says nothing about native warnings.
 Integer counters in Nsight Compute rule focus metrics use the same lossless projection as
 direct measurements. Compute Sanitizer classifies `InitcheckApiError` as uninitialized
 memory even when no diagnostic text accompanies the access fields.

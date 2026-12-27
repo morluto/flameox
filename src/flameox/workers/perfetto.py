@@ -9,10 +9,12 @@ from flameox.command_binding import ExecutableResolver
 from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.workers.input_file import open_verified_worker_input
 from flameox.workers.perfetto_contract import (
+    MAX_MEMORY_TRACKS,
     PERFETTO_WORKER,
     PerfettoCallGraphResult,
     PerfettoCallGraphRow,
     PerfettoExtractRequest,
+    PerfettoMemoryCounter,
     PerfettoPytorchResult,
     PerfettoPytorchRow,
     PerfettoSliceRow,
@@ -74,21 +76,8 @@ _SLICE_QUERY = f"""
         s.ts,
         s.dur,
         s.track_id,
+        s.arg_set_id,
         s.category,
-        coalesce(
-            nullif(t.name, ''),
-            nullif(tt.name, ''),
-            CASE WHEN t.tid IS NOT NULL THEN printf('tid:%d', t.tid) END
-        ) AS thread_name,
-        coalesce(
-            nullif(p.name, ''),
-            nullif(pp.name, ''),
-            nullif(pt.name, ''),
-            CASE
-                WHEN coalesce(p.pid, pp.pid) IS NOT NULL
-                THEN printf('pid:%d', coalesce(p.pid, pp.pid))
-            END
-        ) AS process_name,
         max(CASE WHEN a.key = 'args.filename' THEN a.string_value END) AS filename,
         max(CASE WHEN a.key = 'args.line' THEN a.int_value END) AS line,
         max(CASE WHEN a.key IN ('args.Input Dims', 'args.Input Shapes')
@@ -107,14 +96,8 @@ _SLICE_QUERY = f"""
         {_slice_identifier("stream", "streamId", "Stream", rocprof=_ROCPROF_STREAM)} AS stream
     FROM slice AS s
     LEFT JOIN args AS a ON a.arg_set_id = s.arg_set_id
-    LEFT JOIN thread_track AS tt ON tt.id = s.track_id
-    LEFT JOIN thread AS t ON t.utid = tt.utid
-    LEFT JOIN process AS p ON p.upid = t.upid
-    LEFT JOIN process_track AS pt ON pt.id = s.track_id
-    LEFT JOIN process AS pp ON pp.upid = pt.upid
     WHERE s.dur > 0
-    GROUP BY s.id, s.parent_id, s.name, s.ts, s.dur, s.track_id, s.category,
-        t.name, tt.name, t.tid, p.name, p.pid, pp.name, pp.pid, pt.name
+    GROUP BY s.id
 """
 
 _DURATION_CHUNK_BITS = 21
@@ -151,16 +134,71 @@ _CALL_GRAPH_QUERY = f"""
     LIMIT {{limit:d}}
 """
 
+
+def _copy_annotation(key: str, column: str, kind: str) -> str:
+    # Read only the selected copies. A uint64 byte count can overflow int_value.
+    return f"""
+        CASE WHEN s.category = 'memory_copy' THEN (
+            SELECT CASE WHEN min({column}) = max({column}) THEN min({column}) END
+            FROM args WHERE arg_set_id = s.arg_set_id AND key = 'debug.{key}'
+                AND value_type = '{kind}'
+        ) END
+    """
+
+
+# Only arguments can multiply a slice. Look up track metadata once per
+# returned slice, after selection, population counts and the page bound.
 _SLICE_PAGE = f"""
-    SELECT *, count(*) OVER () AS total, {{metrics}}
-        CASE WHEN min_bytes = max_bytes THEN min_bytes END AS allocation_bytes,
-        CASE WHEN input_shapes IS NOT NULL THEN 'text'
-             WHEN has_indexed_shapes THEN 'indexed_only'
-             ELSE 'unavailable' END AS input_shapes_status
-    FROM ({_SLICE_QUERY})
-    {{selection}}
-    ORDER BY ts, depth, id
-    LIMIT {{limit:d}}
+    WITH selected AS (
+        SELECT *, count(*) OVER () AS total, {{metrics}}
+            CASE WHEN min_bytes = max_bytes THEN min_bytes END AS allocation_bytes,
+            CASE WHEN input_shapes IS NOT NULL THEN 'text'
+                 WHEN has_indexed_shapes THEN 'indexed_only'
+                 ELSE 'unavailable' END AS input_shapes_status
+        FROM ({_SLICE_QUERY})
+        {{selection}}
+        ORDER BY ts, depth, id
+        LIMIT {{limit:d}}
+    )
+    SELECT s.*,
+        {_copy_annotation("copy_bytes", "display_value", "uint")} AS copy_bytes,
+        {_copy_annotation("src_agent", "string_value", "string")} AS src_agent,
+        {_copy_annotation("dst_agent", "string_value", "string")} AS dst_agent,
+        coalesce(
+            nullif(t.name, ''),
+            nullif(tt.name, ''),
+            CASE WHEN t.tid IS NOT NULL THEN printf('tid:%d', t.tid) END
+        ) AS thread_name,
+        coalesce(
+            nullif(p.name, ''),
+            nullif(pp.name, ''),
+            nullif(pt.name, ''),
+            CASE
+                WHEN coalesce(p.pid, pp.pid) IS NOT NULL
+                THEN printf('pid:%d', coalesce(p.pid, pp.pid))
+            END
+        ) AS process_name
+    FROM selected AS s
+    LEFT JOIN thread_track AS tt ON tt.id = s.track_id
+    LEFT JOIN thread AS t ON t.utid = tt.utid
+    LEFT JOIN process AS p ON p.upid = t.upid
+    LEFT JOIN process_track AS pt ON pt.id = s.track_id
+    LEFT JOIN process AS pp ON pp.upid = pt.upid
+    ORDER BY s.ts, s.depth, s.id
+"""
+
+
+# ROCprof writes independent counter tracks, including in traces without slices.
+# Perfetto already applies the track's unit multiplier to counter.value.
+_MEMORY_COUNTERS = f"""
+    SELECT t.id AS track_id, substr(t.name, 1, 201) AS name,
+           count(*) AS sample_count, max(c.value) AS peak_sample_bytes
+    FROM counter_track t JOIN counter c ON c.track_id = t.id
+    WHERE t.unit = 'bytes' AND (
+        t.name GLOB 'ALLOCATE BYTES on *' OR t.name GLOB 'COPY BYTES to *'
+        OR t.name GLOB 'SCRATCH MEMORY on *' OR t.name = 'FREE BYTES'
+    )
+    GROUP BY t.id ORDER BY t.id LIMIT {MAX_MEMORY_TRACKS + 1}
 """
 
 _HAS_DEVICE = "(device IS NOT NULL OR stream IS NOT NULL)"
@@ -325,7 +363,21 @@ def _query(request: PerfettoWorkerRequest) -> PerfettoWorkerResult:
                     source_slice_count=source_count.total,
                     gpu_kernel_count=int(rows[0].kernels) if rows else 0,
                 )
+            counters = (
+                list(processor.query(_MEMORY_COUNTERS)) if request.read_memory_counters else []
+            )
             return PerfettoSlicesResult(
+                memory_counters=tuple(
+                    PerfettoMemoryCounter(
+                        track_id=c.track_id,
+                        name=c.name[:200],
+                        sample_count=c.sample_count,
+                        peak_sample_bytes=c.peak_sample_bytes,
+                    )
+                    for c in counters[:MAX_MEMORY_TRACKS]
+                ),
+                counters_truncated=len(counters) > MAX_MEMORY_TRACKS
+                or any(len(c.name) > 200 for c in counters),
                 rows=tuple(
                     PerfettoSliceRow.model_validate(_row(row, tuple(PerfettoSliceRow.model_fields)))
                     for row in rows

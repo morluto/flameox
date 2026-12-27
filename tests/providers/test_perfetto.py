@@ -138,51 +138,23 @@ def test_chrome_trace_projects_native_perfetto_evidence(tmp_path: Path) -> None:
         pytest.skip("Trace Processor executable not found on PATH or FLAMEOX_TRACE_PROCESSOR")
 
     trace = tmp_path / "trace.json"
-    trace.write_text(
-        json.dumps(
-            {
-                "traceEvents": [
-                    {
-                        "name": "request",
-                        "cat": "python",
-                        "ph": "X",
-                        "ts": 100,
-                        "dur": 600,
-                        "pid": 1,
-                        "tid": 7,
-                    },
-                    {
-                        "name": "load_model",
-                        "cat": "python",
-                        "ph": "X",
-                        "ts": 150,
-                        "dur": 300,
-                        "pid": 1,
-                        "tid": 7,
-                    },
-                    {
-                        "name": "aten::matmul",
-                        "cat": "cpu_op",
-                        "ph": "X",
-                        "ts": 200,
-                        "dur": 100,
-                        "pid": 1,
-                        "tid": 7,
-                        "args": {"Input Shapes": "[2, 3]", "filename": "model.py", "line": 42},
-                    },
-                    {
-                        "name": "event_loop",
-                        "cat": "python",
-                        "ph": "X",
-                        "ts": 800,
-                        "dur": 50,
-                        "pid": 1,
-                        "tid": 7,
-                    },
-                ]
-            }
-        )
-    )
+    host = dict(pid=1, tid=7, ph="X", cat="python")
+    events = [
+        dict(host, name="process_name", ph="M", args={"name": "server"}),
+        dict(host, name="thread_name", ph="M", args={"name": "worker"}),
+        dict(host, name="request", ts=100, dur=600),
+        dict(host, name="load_model", ts=150, dur=300),
+        dict(
+            host,
+            name="aten::matmul",
+            cat="cpu_op",
+            ts=200,
+            dur=100,
+            args={"Input Shapes": "[2, 3]", "filename": "model.py", "line": 42},
+        ),
+        dict(host, name="event_loop", pid=2, tid=9, ts=800, dur=50),
+    ]
+    trace.write_text(json.dumps({"traceEvents": events}))
 
     runtime = AnalysisRuntime(
         evidence_directory=tmp_path / ".flameox", limits=RequestLimits(max_rows=1_000)
@@ -231,6 +203,12 @@ def test_chrome_trace_projects_native_perfetto_evidence(tmp_path: Path) -> None:
         "load_model",
         "aten::matmul",
         "event_loop",
+    ]
+    assert [(row["process_name"], row["thread_name"]) for row in summary_rows] == [
+        ("server", "worker"),
+        ("server", "worker"),
+        ("server", "worker"),
+        ("pid:2", "tid:9"),
     ]
     assert summary_rows[2]["input_shapes"] == "[2, 3]"
     assert summary_rows[2]["input_shapes_status"] == "text"
@@ -341,55 +319,37 @@ def test_call_graph_ranks_and_pages_by_exact_inclusive_duration(
 
 @pytest.mark.process
 @pytest.mark.optional
-@given(amount=st.integers(-(2**62), 2**62))
-@example(amount=2**62)
-@example(amount=-8)
-@settings(max_examples=6, deadline=None)
-def test_allocation_bytes_agree_across_native_field_spellings(amount: int) -> None:
+def test_allocation_bytes_agree_across_native_field_spellings(tmp_path: Path) -> None:
     pytest.importorskip("perfetto")
     if _trace_processor() is None:
         pytest.skip("A native Trace Processor executable is required")
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / "trace.json"
-        variants = [
+    events: list[dict[str, Any]] = []
+    expected: list[int | str | None] = []
+    for amount, value in (
+        (-(2**62), str(-(2**62))),
+        (-8, -8),
+        (0, 0),
+        (2**53 - 1, 2**53 - 1),
+        (2**53, str(2**53)),
+        (2**62, str(2**62)),
+    ):
+        for args in (
             {"Bytes": amount},
             {"Allocation Bytes": amount},
             {"Bytes": amount, "Allocation Bytes": amount},
             {"Bytes": amount, "Allocation Bytes": amount + 1},
-        ]
-        path.write_text(
-            json.dumps(
-                {
-                    "traceEvents": [
-                        {
-                            "name": str(i),
-                            "ph": "X",
-                            "pid": 1,
-                            "tid": 1,
-                            "ts": i * 2 + 1,
-                            "dur": 1,
-                            "args": args,
-                        }
-                        for i, args in enumerate(variants)
-                    ]
-                }
+        ):
+            i = len(events)
+            events.append(dict(name=str(i), ph="X", pid=1, tid=1, ts=i * 2 + 1, dur=1, args=args))
+        expected.extend((value, value, value, None))
+    path = tmp_path / "trace.json"
+    path.write_text(json.dumps({"traceEvents": events}))
+    with closing(AnalysisRuntime(evidence_directory=tmp_path / "store")) as runtime:
+        for operation in ("summarize_trace", "summarize_pytorch_trace"):
+            result = runtime.analyze(
+                operation, [PathSource(path=str(path), format="chrome-trace")], {}
             )
-        )
-        runtime = AnalysisRuntime(evidence_directory=Path(directory) / "store")
-        try:
-            for operation in ("summarize_trace", "summarize_pytorch_trace"):
-                result = runtime.analyze(
-                    operation, [PathSource(path=str(path), format="chrome-trace")], {}
-                )
-                observed = [row.get("allocation_bytes") for row in result["blocks"][1]["rows"]]
-                assert [None if value is None else int(value) for value in observed] == [
-                    amount,
-                    amount,
-                    amount,
-                    None,
-                ]
-        finally:
-            runtime.close()
+            assert [row["allocation_bytes"] for row in result["blocks"][1]["rows"]] == expected
 
 
 @pytest.mark.process
@@ -542,6 +502,47 @@ def test_slice_native_identifiers_are_independent_across_pages(tmp_path: Path) -
     assert observed == [identity for _, identity in observations]
 
 
+def _memory_track(trace: Any, uuid: int, name: str) -> None:
+    track = trace.packet.add(trusted_packet_sequence_id=1).track_descriptor
+    track.uuid, track.name = uuid, name
+    track.counter.unit, track.counter.unit_multiplier = track.counter.UNIT_SIZE_BYTES, 1024
+    for i, sample in enumerate((0, 32, 0)):
+        point = trace.packet.add(timestamp=20 + i, trusted_packet_sequence_id=1).track_event
+        point.type, point.track_uuid, point.counter_value = point.TYPE_COUNTER, uuid, sample
+
+
+def _rocprof_summary(trace: Any, tmp_path: Path) -> dict[str, Any]:
+    source = tmp_path / "trace.pftrace"
+    source.write_bytes(trace.SerializeToString())
+    with closing(AnalysisRuntime(evidence_directory=tmp_path / "store")) as runtime:
+        return runtime.analyze(
+            "summarize_trace", [PathSource(path=str(source), format="rocprof-pftrace")], {}
+        )
+
+
+@pytest.mark.optional
+@pytest.mark.process
+@pytest.mark.parametrize(
+    ("count", "width", "limited"), [(32, 200, False), (33, 200, True), (1, 201, True)]
+)
+def test_rocprof_counter_only_limits(tmp_path: Path, count: int, width: int, limited: bool) -> None:
+    proto = pytest.importorskip("perfetto.protos.perfetto.trace.perfetto_trace_pb2")
+    if _trace_processor() is None:
+        pytest.skip("A native Trace Processor executable is required")
+    trace = proto.Trace()
+    names = [f"SCRATCH MEMORY on Agent [{i}]".ljust(width, "x") for i in range(count)]
+    for i, name in enumerate(names, 1):
+        _memory_track(trace, i, name)
+    result = _rocprof_summary(trace, tmp_path)
+    metrics = result["blocks"][0]["values"]
+    assert metrics["slice_count"] == 0 and not result["blocks"][1]["rows"]
+    counters = metrics["rocprof_memory_counters"]
+    assert [c["name"] for c in counters] == [name[:200] for name in names[:32]]
+    assert result["coverage"]["complete"] is not limited
+    assert result["continuation"] is None
+    assert (result["truncation"] or {}).get("reason") == ("provider_limit" if limited else None)
+
+
 @pytest.mark.optional
 @pytest.mark.process
 @settings(max_examples=3, deadline=None)
@@ -552,7 +553,7 @@ def test_slice_native_identifiers_are_independent_across_pages(tmp_path: Path) -
 )
 @example(correlation=2**64 - 2, stream=0, alias="stream_ID")
 @example(correlation=0, stream=2**64 - 1, alias="stream_id")
-def test_rocprof_track_annotations_retain_identifiers_only_on_native_slices(
+def test_rocprof_slice_ids_copy_endpoints_and_memory_counters(
     correlation: int, stream: int, alias: str
 ) -> None:
     proto = pytest.importorskip("perfetto.protos.perfetto.trace.perfetto_trace_pb2")
@@ -568,6 +569,9 @@ def test_rocprof_track_annotations_retain_identifiers_only_on_native_slices(
         annotate(name="corr_id", uint_value=correlation)
         annotate(name=alias, uint_value=stream)
         annotate(name="agent", string_value="Agent-2")
+        annotate(name="src_agent", string_value="Agent-0")
+        annotate(name="dst_agent", string_value="Agent-2")
+        annotate(name="copy_bytes", uint_value=2**64 - 1)
         other = "stream_id" if alias == "stream_ID" else "stream_ID"
         if category == "kernel_dispatch":
             annotate(name=other, uint_value=stream)
@@ -576,19 +580,20 @@ def test_rocprof_track_annotations_retain_identifiers_only_on_native_slices(
         end = trace.packet.add(timestamp=11 + 2 * i, trusted_packet_sequence_id=1).track_event
         end.type = end.TYPE_SLICE_END
 
+    name = "ALLOCATE BYTES on Agent [2] (GPU)"
+    _memory_track(trace, 42, name)
     with TemporaryDirectory() as directory:
-        tmp_path = Path(directory)
-        source = tmp_path / "trace.pftrace"
-        source.write_bytes(trace.SerializeToString())
-        with closing(AnalysisRuntime(evidence_directory=tmp_path / "store")) as runtime:
-            summary = runtime.analyze(
-                "summarize_trace", [PathSource(path=str(source), format="rocprof-pftrace")], {}
-            )
+        summary = _rocprof_summary(trace, Path(directory))
+    (counter,) = summary["blocks"][0]["values"]["rocprof_memory_counters"]
+    assert counter["name"] == name
+    assert (counter["sample_count"], counter["peak_sample_bytes"]) == (3, 32768)
+    rows = summary["blocks"][1]["rows"]
+    copy = rows[2]
+    assert (copy["src_agent"], copy["dst_agent"]) == ("Agent-0", "Agent-2")
+    assert (copy["copy_bytes"], copy["allocation_bytes"]) == (str(2**64 - 1), None)
+    assert {"src_agent", "dst_agent", "copy_bytes"}.isdisjoint(rows[3])
     corr = str(correlation)
-    assert [
-        (row["correlation_id"], row["device"], row["stream"])
-        for row in summary["blocks"][1]["rows"]
-    ] == [
+    assert [(row["correlation_id"], row["device"], row["stream"]) for row in rows] == [
         (corr, None, str(stream)),
         (corr, "Agent-2", str(stream)),
         (corr, None, None),
