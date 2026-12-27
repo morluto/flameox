@@ -304,9 +304,18 @@ class Range:
     def __init__(self, name): self.label = name
     def name(self): return self.label
     def num_actions(self): return 2
-    def action_by_idx(self, index): return self
+    def action_by_idx(self, index): return Action(index)
+
+class FileMap:
+    # The 2025.1 reader exposes a SWIG map outside collections.abc.Mapping.
+    def keys(self): return ["kernel.cu", "header.cuh"]
+
+class Action:
+    def __init__(self, index): self.index = index
+    def name(self): return "repeat"
     def metric_names(self): return ()
-    def source_files(self): return {"kernel.cu": "synthetic body", "header.cuh": ""}
+    def source_files(self):
+        return FileMap() if self.index else {"kernel.cu": "synthetic body", "header.cuh": ""}
     def source_markers(self): return [{"source_address": 42}]
     def source_info(self, address): return Location()
 
@@ -330,7 +339,12 @@ def load_report(path): return Report()
     with closing(AnalysisRuntime(evidence_directory=tmp_path / "store")) as runtime:
         first = runtime.analyze(operation, [PathSource(path=str(report))], {}, limits=limits)
         token = first["continuation"]
-        assert token and first["blocks"][-1]["rows"][0]["name"] == "first"
+        first_rows = first["blocks"][-1]["rows"]
+        assert token and first_rows[0]["name"] == "first"
+        assert [r["action_index"] for r in first_rows if r["kind"] == "profile.source_files"] == [
+            0,
+            1,
+        ]
         saved = runtime.preserve_evidence(first["analysis_id"])
         sources = [EvidenceSource(kind="evidence", evidence_id=saved["evidence_id"])]
         same_session = runtime.analyze(operation, sources, {}, limits=limits, continuation=token)

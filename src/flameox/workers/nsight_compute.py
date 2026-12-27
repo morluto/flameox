@@ -206,10 +206,11 @@ def _safe_json(
 
 
 def _source_file_pairs(value: object, *, limitations: list[str]) -> list[dict[str, str]]:
-    if isinstance(value, Mapping):
-        # IAction.source_files maps file names to imported source bodies.
-        # Keep the native key as the identifier and path. Never read the bodies.
-        raw_pairs: Iterable[tuple[object, object]] = ((name, name) for name in value)
+    # Some readers return a SWIG map_string_string outside the Mapping ABC.
+    # Prefer a lazy key iterator. The values are imported source bodies.
+    keys = getattr(value, "iterkeys", None) or getattr(value, "keys", None)
+    if callable(keys):
+        raw_pairs: Iterable[tuple[object, object]] = ((name, name) for name in keys())
     elif isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
         raw_pairs = enumerate(value)
     else:
