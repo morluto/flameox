@@ -841,3 +841,33 @@ def test_nvbench_decodes_only_admitted_bundle_members(member_name: str, sample: 
                 assert member.read_bytes() == payload
         finally:
             runtime.close()
+
+
+def test_nvbench_resume_across_inputs_preserves_native_positions(tmp_path: Path) -> None:
+    first = _bundle(tmp_path / "times", [0.125])
+    second = _bundle(tmp_path / "freqs", [float(i) for i in range(1002)])
+    report = second / "results.json"
+    report.write_text(report.read_text().replace("file/sample_times", "file/sample_freqs"))
+    sources = [PathSource(path=str(path), format="nvbench") for path in (first, second)]
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        first_page = runtime.analyze("summarize_benchmarks", sources, {})
+        metrics = first_page["blocks"][0]["values"]
+        assert metrics["sample_counts"] == {"sample_times": 1, "sample_freqs": 1002}
+        args = {"nvbench_offset": metrics["next_nvbench_offset"]}
+        tail = runtime.analyze("summarize_benchmarks", sources, args)
+        assert tail["coverage"] == {"complete": True, "rows_returned": 2, "rows_observed": 2}
+        assert [
+            (r["input_index"], r["value_index"], r["value_float"])
+            for r in tail["blocks"][1]["rows"]
+        ] == [(1, 1000, 1000.0), (1, 1001, 1001.0)]
+        assert metrics["projected_sample_counts"] == {"sample_times": 1, "sample_freqs": 1000}
+        args = {"nvbench_series": "sample_freqs", "nvbench_offset": 1001}
+        selected = runtime.analyze("summarize_benchmarks", sources, args)
+        assert selected["blocks"][1]["rows"] == tail["blocks"][1]["rows"][-1:]
+        next(first.rglob("*.bin")).write_bytes(struct.pack("<f", float("nan")))
+        with pytest.raises(RuntimeFailure) as error:
+            runtime.analyze("summarize_benchmarks", sources, args)
+        assert error.value.code == "DECODE_FAILURE"
+    finally:
+        runtime.close()

@@ -286,6 +286,17 @@ it never promises access beyond a provider's declared projection bound. Callers 
 semantic query or reduce a recapture in that terminal case; preservation cannot recover rows the
 provider never returned.
 
+For NVBench, `summarize_benchmarks` accepts `nvbench_series` (`sample_times` or
+`sample_freqs`) and a zero-based `nvbench_offset` within that selection across inputs.
+Follow ordinary continuations within the current window. At `provider_limit`, start
+another summary with the same inputs and selection, setting `nvbench_offset` to
+`next_nvbench_offset` from the metrics. For example, a 1,438-sample capture with
+a first window of 1,001 rows resumes with `{"nvbench_offset":1001}`. Use preserved
+evidence or pin each input digest across these separate requests.
+`measurement_count` and `sample_counts` describe all native samples. Coverage counts
+the remaining selection, and `projected_sample_counts` covers the bounded window
+across all its pages. The reader validates every sidecar even for excluded samples.
+
 CLI capture takes the target as a positional argv after `--`; unknown Flameox options before
 that separator are rejected. Paths are resolved and validated by the runtime, so missing or
 cyclic paths and malformed preview artifacts produce typed failures. `--format` applies only to

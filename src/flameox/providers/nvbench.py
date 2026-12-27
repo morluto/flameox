@@ -39,6 +39,7 @@ class _NvbenchBundle:
     rows: list[dict[str, Any]]
     measurement_count: int
     benchmark_names: set[str]
+    counts: Counter[str]
     series: AggregateSeries
     sample_counts: Counter[bytes]
 
@@ -58,9 +59,22 @@ class NvbenchProvider:
             return None
         if not sources or any(source.format != "nvbench" for source in sources):
             return None
-        parsed = [
-            self._read_bundle(source, operation=operation, max_rows=max_rows) for source in sources
-        ]
+        selected = arguments.get("nvbench_series")
+        offset = arguments.get("nvbench_offset") or 0
+        skip = offset
+        remaining = max_rows
+        parsed = []
+        for source in sources:
+            bundle = self._read_bundle(
+                source, operation=operation, max_rows=remaining, offset=skip, selected=selected
+            )
+            parsed.append(bundle)
+            skip = max(
+                0, skip - (bundle.counts[selected] if selected else bundle.measurement_count)
+            )
+            remaining -= len(bundle.rows)
+        if skip:
+            raise ProviderFailure("INVALID_INPUT", "nvbench_offset exceeds the sample count.")
         if operation == "compare_benchmarks":
             return compare_series(
                 [bundle.series for bundle in parsed],
@@ -88,12 +102,12 @@ class NvbenchProvider:
                 max_rows=max_rows,
             )
         rows: list[dict[str, Any]] = []
-        observed = 0
+        counts: Counter[str] = Counter()
         for input_index, bundle in enumerate(parsed):
-            observed += bundle.measurement_count
-            for row in bundle.rows:
-                if len(rows) < max_rows:
-                    rows.append({"input_index": input_index, **row})
+            counts.update(bundle.counts)
+            rows.extend({"input_index": input_index, **row} for row in bundle.rows)
+        observed = (counts[selected] if selected else counts.total()) - offset
+        next_offset = offset + len(rows) if len(rows) < observed else None
         return ProviderAnalysis(
             provider_id="nvbench",
             provider_version=parsed[0].version,
@@ -102,7 +116,14 @@ class NvbenchProvider:
                     "type": "metrics",
                     "values": {
                         "input_count": len(parsed),
-                        "measurement_count": observed,
+                        "measurement_count": counts.total(),
+                        "sample_counts": dict(counts),
+                        "projected_sample_counts": dict(
+                            Counter(row["benchmark"].rsplit(".", 1)[1] for row in rows)
+                        ),
+                        "nvbench_series": selected,
+                        "nvbench_offset": offset,
+                        "next_nvbench_offset": next_offset,
                         "benchmark_names": sorted(
                             {name for item in parsed for name in item.benchmark_names}
                         ),
@@ -120,7 +141,12 @@ class NvbenchProvider:
 
     @staticmethod
     def _read_bundle(  # noqa: C901 - bounded traversal mirrors the NVBench document hierarchy
-        source: NativeSource, *, operation: str, max_rows: int | None
+        source: NativeSource,
+        *,
+        operation: str,
+        max_rows: int | None,
+        offset: int = 0,
+        selected: str | None = None,
     ) -> _NvbenchBundle:
         if source.directory_members is None:
             raise ProviderFailure(
@@ -175,6 +201,9 @@ class NvbenchProvider:
         series: AggregateSeries = {}
         sample_counts: Counter[bytes] = Counter()
         benchmark_names: set[str] = set()
+        counts: Counter[str] = Counter()
+        summary_only = operation == "summarize_benchmarks"
+        scaling = operation == "analyze_benchmark_scaling"
         measurement_count = 0
         state_count = 0
         for benchmark_value in benchmarks:
@@ -221,15 +250,23 @@ class NvbenchProvider:
                         raise ProviderFailure(
                             "DECODE_FAILURE", "NVBench state identity is invalid"
                         ) from error
-                    _previous_identity, total, seen = series.setdefault(key, (identity, 0, 0))
-                    sample_counts[key] += count
-                    subtotal = BenchmarkSampleSum()
-                    for index, value in enumerate(_sidecar_values(source.path, sidecar, count)):
-                        measurement_count += 1
-                        if operation != "analyze_benchmark_scaling" or value > 0:
-                            subtotal.add(value)
-                            seen += 1
-                        if max_rows is None or len(rows) < max_rows:
+                    measurement_count += count
+                    if measurement_count > _MAX_SAMPLES:
+                        raise ProviderFailure(
+                            "LIMIT_EXCEEDED", "NVBench sample count exceeds the limit"
+                        )
+                    values = _sidecar_values(source.path, sidecar, count)
+                    if summary_only:
+                        start = counts[series_name] if selected else measurement_count - count
+                        counts[series_name] += count
+                        # Even skipped and over-limit values must pass sidecar validation.
+                        for index, value in enumerate(values):
+                            if (
+                                (selected and selected != series_name)
+                                or start + index < offset
+                                or (max_rows is not None and len(rows) >= max_rows)
+                            ):
+                                continue
                             rows.append(
                                 {
                                     **identity,
@@ -239,16 +276,21 @@ class NvbenchProvider:
                                     "value_index": index,
                                 }
                             )
+                        continue
+                    _, total, seen = series.setdefault(key, (identity, 0, 0))
+                    sample_counts[key] += count
+                    subtotal = BenchmarkSampleSum()
+                    for value in values:
+                        if not scaling or value > 0:
+                            subtotal.add(value)
+                            seen += 1
                     series[key] = identity, total + subtotal.total(), seen
-                    if measurement_count > _MAX_SAMPLES:
-                        raise ProviderFailure(
-                            "LIMIT_EXCEEDED", "NVBench sample count exceeds the limit"
-                        )
         return _NvbenchBundle(
             provider_version,
             rows,
             measurement_count,
             benchmark_names,
+            counts,
             series,
             sample_counts,
         )
