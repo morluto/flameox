@@ -872,16 +872,20 @@ assert os.waitstatus_to_exitcode(status) == 0
 
 @pytest.mark.optional
 @pytest.mark.requires_torch
-@pytest.mark.parametrize("interrupt", [False, True])
+@pytest.mark.parametrize("interrupt", [None, ArithmeticError, SystemExit])
 @settings(max_examples=6, deadline=None)
 @given(names=st.lists(st.text(alphabet="abc012", min_size=1, max_size=8), min_size=1, max_size=4))
 @example(names=["first", "second"])
-def test_profiler_handle_expires_across_later_sessions(names: list[str], interrupt: bool) -> None:
+def test_profiler_handle_expires_across_later_sessions(
+    names: list[str], interrupt: type[BaseException] | None
+) -> None:
     torch = pytest.importorskip("torch")
     with TemporaryDirectory() as directory:
         root = Path(directory)
         observations = root / "observations.jsonl"
-        config = TorchProfilerCaptureArguments(activities=["cpu"], warmup=0, active=len(names))
+        # Leave the last recording active on SystemExit so export must happen during cleanup.
+        active = len(names) + int(interrupt is SystemExit)
+        config = TorchProfilerCaptureArguments(activities=["cpu"], warmup=0, active=active)
         with patch.dict(
             os.environ,
             FLAMEOX_OBSERVATIONS_PATH=str(observations),
@@ -890,7 +894,7 @@ def test_profiler_handle_expires_across_later_sessions(names: list[str], interru
         ):
             with ExitStack() as workload:
                 if interrupt:
-                    workload.enter_context(pytest.raises(ArithmeticError))
+                    workload.enter_context(pytest.raises(interrupt))
                 with torch_profiler() as session:
                     deferred = []
                     for name in names:
@@ -899,7 +903,15 @@ def test_profiler_handle_expires_across_later_sessions(names: list[str], interru
                             torch.ones(1)
                         session.step()
                     if interrupt:
-                        raise ArithmeticError("first workload interrupted")
+                        raise interrupt(0)
+
+            # A successful SystemExit must finalize the same native trace as normal return (#311).
+            trace = json.loads((root / "first" / "torch-trace-cycle-0000.json").read_bytes())
+            assert [
+                event["name"]
+                for event in trace["traceEvents"]
+                if event.get("name", "").startswith("flameox.phase:")
+            ] == [f"flameox.phase:{name}" for name in names]
 
             before = observations.read_bytes()
             events = [json.loads(line) for line in before.splitlines()]
