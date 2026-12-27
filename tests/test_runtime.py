@@ -1132,8 +1132,17 @@ def test_analysis_admission_distinguishes_missing_and_unreadable_scratch_files(
 
 @pytest.mark.parametrize("provider", ["perfetto", "nsight-compute"])
 @pytest.mark.parametrize("symlink", [False, True])
+@settings(max_examples=3, deadline=None)
+@given(replacement=st.text(alphabet="ABC123", min_size=5, max_size=5))
 def test_projection_cache_and_continuations_bind_external_reader_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, symlink: bool
+    provider: str, symlink: bool, replacement: str
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        _verify_reader(Path(directory), patch, provider, symlink, replacement)
+
+
+def _verify_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, symlink: bool, replacement: str
 ) -> None:
     from flameox.providers.contracts import ProviderAnalysis
     from flameox.providers.nsight_compute import NsightComputeProvider
@@ -1205,7 +1214,9 @@ def test_projection_cache_and_continuations_bind_external_reader_identity(
             assert page["blocks"][0]["rows"][0]["index"] == index
         assert page["continuation"] is None
         assert calls == 1
-        reader.write_text("#!/bin/sh\n# replacement reader\nexit 0\n")
+        before = reader.stat()
+        reader.write_text(f"#!/bin/sh\n# {replacement} reader\nexit 0\n")
+        os.utime(reader, ns=(before.st_atime_ns, before.st_mtime_ns))
         with pytest.raises(RuntimeFailure) as continuation_failure:
             runtime.analyze(
                 operation,

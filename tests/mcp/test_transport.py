@@ -10,6 +10,8 @@ from typing import Any, NoReturn
 
 import anyio
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from jsonschema import Draft202012Validator
 from mcp import Client, StdioServerParameters
 from mcp.client.session import ClientSession
@@ -30,13 +32,25 @@ from flameox.runtime_errors import DomainError, ErrorCode
 
 
 @pytest.mark.process
-def test_pyperf_name_schema_agrees_with_ecmascript() -> None:
+@settings(max_examples=6, deadline=None)
+@given(number=st.integers(0, 10**15), digit=st.characters(categories=["Nd"], min_codepoint=128))
+def test_pyperf_name_schema_agrees_with_ecmascript(number: int, digit: str) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is needed to check ECMAScript schema patterns")
     schema = PyperfCaptureArguments.model_json_schema()["properties"]["name"]
     names = ["-12", "-.25", "-0.5", "١٢", "-١٢", "-.٢٥", "-1.\uff12", "--quiet"]
     expected = [True] * 4 + [False] * 4
+    names.extend(
+        [f"-{number}", f"-.{number}", f"{digit}{number}", f"-{digit}{number}", f"-{number}.{digit}"]
+    )
+    expected.extend([True, True, True, False, False])
+    for name, valid in zip(names, expected, strict=True):
+        if valid:
+            assert PyperfCaptureArguments(name=name).name == name
+        else:
+            with pytest.raises(ValueError):
+                PyperfCaptureArguments(name=name)
     validator = Draft202012Validator(schema)
     assert [validator.is_valid(name) for name in names] == expected
     script = """

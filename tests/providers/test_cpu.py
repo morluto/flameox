@@ -492,33 +492,38 @@ def test_speedscope_only_defaults_weights_for_sample_counts(
         assert any(row["function"] == "caller" and row["line"] is None for row in rows)
 
 
-def test_speedscope_rejects_a_weight_that_cannot_be_represented(tmp_path: Path) -> None:
-    profile = tmp_path / "overflow.speedscope.json"
-    profile.write_text(
-        json.dumps(
-            {
-                "shared": {"frames": [{"name": "work"}]},
-                "profiles": [
-                    {
-                        "type": "sampled",
-                        "unit": "seconds",
-                        "samples": [[0]],
-                        "weights": [10**400],
-                    }
-                ],
-            }
-        )
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(
-                "rank_cpu_hotspots",
-                [PathSource(path=str(profile), format="py-spy", producer="py-spy")],
-                {},
+@settings(max_examples=8, deadline=None)
+@given(weight=st.integers(10**309, 10**500))
+@example(weight=10**400)
+def test_speedscope_rejects_a_weight_that_cannot_be_represented(weight: int) -> None:
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        profile = tmp_path / "overflow.speedscope.json"
+        profile.write_text(
+            json.dumps(
+                {
+                    "shared": {"frames": [{"name": "work"}]},
+                    "profiles": [
+                        {
+                            "type": "sampled",
+                            "unit": "seconds",
+                            "samples": [[0]],
+                            "weights": [weight],
+                        }
+                    ],
+                }
             )
-    finally:
-        runtime.close()
+        )
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+        try:
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze(
+                    "rank_cpu_hotspots",
+                    [PathSource(path=str(profile), format="py-spy", producer="py-spy")],
+                    {},
+                )
+        finally:
+            runtime.close()
 
     assert failure.value.code == "DECODE_FAILURE"
 
