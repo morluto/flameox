@@ -3,13 +3,14 @@ from __future__ import annotations
 import json
 import shutil
 import struct
+from fractions import Fraction
 from itertools import permutations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.pagination import analysis_continuation
@@ -773,21 +774,38 @@ def test_nvbench_duplicate_json_members_fail_closed(tmp_path: Path, member: str)
     _assert_decode_failure(bundle)
 
 
-def test_nvbench_pooled_mean_is_independent_of_sidecar_sample_order(tmp_path: Path) -> None:
-    samples = [float(2**54), 1.0, 1.0, 1.0, 1.0]
-    paths = [_bundle(tmp_path / "baseline", samples), _bundle(tmp_path / "permuted", samples[::-1])]
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        result = runtime.analyze(
-            "compare_benchmarks",
-            [PathSource(path=str(path), format="nvbench") for path in paths],
-            {},
-        )
-    finally:
-        runtime.close()
-    row = result["blocks"][-1]["rows"][0]
-    assert row["baseline_mean"] == row["candidate_mean"] == (2**54 + 4) / 5
-    assert row["ratio"] == 1.0
+@settings(max_examples=12, deadline=None)
+@given(exponent=st.integers(53, 65), order=st.permutations([0, 1, 2, 3, 4]))
+@example(exponent=54, order=[4, 3, 2, 1, 0])
+@example(exponent=60, order=[1, 2, 3, 4, 0])
+def test_nvbench_pooled_mean_is_independent_of_sidecar_sample_order(
+    exponent: int, order: list[int]
+) -> None:
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        samples = [float(2**exponent), 1.0, 1.0, 1.0, 1.0]
+        paths = [
+            _bundle(tmp_path / "baseline", samples),
+            _bundle(tmp_path / "permuted", [samples[i] for i in order]),
+        ]
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+        try:
+            result = runtime.analyze(
+                "compare_benchmarks",
+                [PathSource(path=str(path), format="nvbench") for path in paths],
+                {},
+            )
+        finally:
+            runtime.close()
+        row = result["blocks"][-1]["rows"][0]
+        assert row["baseline_mean"] == row["candidate_mean"]
+        exact = Fraction(2**exponent + 4, 5)
+        observed = row["baseline_mean"]
+        if exact.denominator == 1:
+            assert Fraction(observed) == exact
+        else:
+            assert observed == float(exact)
+        assert row["ratio"] == 1.0
 
 
 @pytest.mark.parametrize("member_name", ["results.json", "results.json-bin/0.bin"])

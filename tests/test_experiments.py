@@ -264,3 +264,56 @@ def test_wide_integer_threshold_round_trips_through_canonical_capture_metadata(
     )
     payload = canonical_bytes(design.model_dump(mode="json"))
     assert ExperimentDesign.model_validate_json(payload).practical_threshold == threshold
+
+
+@settings(max_examples=14, deadline=None)
+@given(
+    seed=st.integers(-1000, 1000),
+    delta=st.integers(10**9, 10**12),
+    failed_case=st.sampled_from(("before", "after")),
+    failures=st.integers(0, 3),
+    estimand=st.sampled_from(("mean_difference", "median_difference")),
+)
+@example(seed=0, delta=10**12, failed_case="after", failures=2, estimand="mean_difference")
+def test_paired_nearby_effects_are_distinct_and_exclusions_are_visible(
+    seed: int,
+    delta: int,
+    failed_case: str,
+    failures: int,
+    estimand: Literal["mean_difference", "median_difference"],
+) -> None:
+    # #209, #230, #253, #254. The stateless estimator uses differences, so zero is valid.
+    design = ExperimentDesign(
+        cases=[ExperimentCase(name=n) for n in ("before", "after")],
+        blocks=4 + failures,
+        seed=seed,
+        metric="wall_time_ns",
+        estimand=estimand,
+        practical_threshold=0,
+    )
+    executions = [
+        dict(
+            case=name,
+            block=block,
+            wall_time_ns=duration,
+            status="failed" if block > 4 and name == failed_case else "succeeded",
+        )
+        for block in range(1, design.blocks + 1)
+        for name, duration in (
+            ("before", 0),
+            ("after", delta + block % 2 if block <= 4 else 10 * delta),
+        )
+    ]
+    report, limitations = experiment_blocks(design, executions)
+    (row,) = report[1]["rows"]
+    assert (row["paired_blocks"], row["declared_blocks"]) == (4, 4 + failures)
+    assert row["estimate"] == delta + 0.5
+    assert (row["confidence_low"], row["confidence_high"]) == (delta, delta + 1)
+    assert any(f"excluded {failures} " in line for line in limitations) == bool(failures)
+    for execution in executions:
+        if execution["case"] == failed_case:
+            execution["status"] = "failed"
+    empty = experiment_blocks(design, executions)[0][1]["rows"][0]
+    assert empty["paired_blocks"] == 0
+    assert empty["estimate"] is empty["confidence_low"] is empty["confidence_high"] is None
+    assert empty["point_estimate_classification"] == "inconclusive"

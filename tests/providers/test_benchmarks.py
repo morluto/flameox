@@ -774,28 +774,34 @@ def test_benchmark_aggregates_report_inconclusive_or_limit_for_exact_large_integ
 
 
 @pytest.mark.process
-def test_benchmark_compare_aggregates_beyond_the_sample_row_ceiling(tmp_path: Path) -> None:
-    baseline = tmp_path / "baseline.samples.json"
-    candidate = tmp_path / "candidate.samples.json"
-    _write_benchmark_samples(baseline, [10] * 1_002)
-    _write_benchmark_samples(candidate, [5] * 1_002)
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "compare_benchmarks",
-            [
-                PathSource(path=str(baseline), format="samples"),
-                PathSource(path=str(candidate), format="samples"),
-            ],
-            {"metric": "operation"},
-        )
-    finally:
-        runtime.close()
+@settings(max_examples=5, deadline=None)
+@given(count=st.integers(1002, 1200), tail=st.integers(1, 200))
+@example(count=1002, tail=5)
+def test_benchmark_compare_aggregates_beyond_the_sample_row_ceiling(count: int, tail: int) -> None:
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        baseline = tmp_path / "baseline.samples.json"
+        candidate = tmp_path / "candidate.samples.json"
+        _write_benchmark_samples(baseline, [10] * count)
+        _write_benchmark_samples(candidate, [5] * (count - 1) + [tail])
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+        try:
+            result = runtime.analyze(
+                "compare_benchmarks",
+                [
+                    PathSource(path=str(baseline), format="samples"),
+                    PathSource(path=str(candidate), format="samples"),
+                ],
+                {"metric": "operation"},
+            )
+        finally:
+            runtime.close()
 
-    row = result["blocks"][1]["rows"][0]
-    assert row["baseline_mean"] == 10
-    assert row["candidate_mean"] == 5
-    assert row["ratio"] == 0.5
+        row = result["blocks"][1]["rows"][0]
+        assert row["baseline_mean"] == 10
+        total = 5 * (count - 1) + tail
+        assert row["candidate_mean"] == total / count
+        assert row["ratio"] == pytest.approx(total / (10 * count))
 
 
 @pytest.mark.process
