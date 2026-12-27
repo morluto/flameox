@@ -178,16 +178,22 @@ def test_kernel_collection_shape_and_cardinality_have_distinct_errors(
 
 
 @settings(max_examples=30, deadline=None)
-@given(st.integers(-(2**100), 2**100), st.sampled_from([-1, 0, 1]), st.sampled_from(["<=", ">="]))
-@example(2**53, 1, "<=")
-@example(-(2**53), -1, ">=")
+@given(
+    st.integers(-(2**100), 2**100),
+    st.sampled_from([-1, 0, 1]),
+    st.sampled_from(["<=", ">="]),
+    st.sampled_from(["pass", "fail"]),
+)
+@example(2**53, 1, "<=", "pass")
+@example(-(2**53), -1, ">=", "pass")
+@example(2**53, 0, ">=", "fail")
 def test_kernel_integer_verdict_and_delta_follow_native_values(
-    threshold: int, offset: int, comparator: str
+    threshold: int, offset: int, comparator: str, status: str
 ) -> None:
     with TemporaryDirectory() as directory:
         sources = []
         for index, value in enumerate((threshold, threshold + offset)):
-            document: Any = _kernel_document(value)
+            document: Any = _kernel_document(value, status=status if index else "pass")
             metric = document["cases"][0]["outputs"][0]["metrics"][0]
             metric.update(threshold=threshold, comparator=comparator)
             path = Path(directory) / f"{index}.json"
@@ -201,8 +207,10 @@ def test_kernel_integer_verdict_and_delta_follow_native_values(
             runtime.close()
     passes = offset <= 0 if comparator == "<=" else offset >= 0
     metrics = summary["blocks"][0]["values"]
-    assert metrics["status"] == ("pass" if passes else "inconclusive")
-    assert metrics["consistency_failure_count"] == int(not passes)
+    consistent = passes == (status == "pass")
+    assert metrics["status"] == (status if consistent else "inconclusive")
+    assert metrics["consistency_failure_count"] == int(not consistent)
+    assert comparison["blocks"][0]["values"]["consistency_failure_count"] == int(not consistent)
     row = comparison["blocks"][1]["rows"][0]
     assert int(row["baseline_value"]) == threshold
     assert int(row["candidate_value"]) == threshold + offset

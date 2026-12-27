@@ -45,23 +45,31 @@ def test_parquet_map_entries_keep_order_types_and_duplicate_keys(
 
 
 @pytest.mark.parametrize("format_name", ["json", "jsonl", "parquet"])
+@settings(max_examples=8, deadline=None)
+@given(
+    native=st.one_of(st.none(), st.text(max_size=64), st.integers(-100, 100)), nested=st.booleans()
+)
+@example(native="native field", nested=False)
+@example(native="0" * 64, nested=True)
 def test_preview_preserves_native_fields_that_collide_with_provenance(
-    tmp_path: Path, format_name: str
+    format_name: str, native: str | int | None, nested: bool
 ) -> None:
-    row = {"input_sha256": "native field", "value": "native value"}
-    artifact = tmp_path / f"native.{format_name}"
-    if format_name == "parquet":
-        pq.write_table(pa.Table.from_pylist([row]), artifact)
-    else:
-        artifact.write_text(json.dumps([row] if format_name == "json" else row))
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-        observed = result["blocks"][1]["rows"][0]
-        assert observed["input_sha256"] == hashlib.sha256(artifact.read_bytes()).hexdigest()
-        assert observed["value"] == row
-    finally:
-        runtime.close()
+    row = {"input_sha256": native, "value": {"input_sha256": native} if nested else "native value"}
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        artifact = tmp_path / f"native.{format_name}"
+        if format_name == "parquet":
+            pq.write_table(pa.Table.from_pylist([row]), artifact)
+        else:
+            artifact.write_text(json.dumps([row] if format_name == "json" else row))
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+        try:
+            result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
+            observed = result["blocks"][1]["rows"][0]
+            assert observed["input_sha256"] == hashlib.sha256(artifact.read_bytes()).hexdigest()
+            assert observed["value"] == row
+        finally:
+            runtime.close()
 
 
 @pytest.mark.parametrize("kind", ["json", "jsonl", "csv", "text", "fragments", "parquet"])
