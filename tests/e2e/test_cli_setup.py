@@ -107,7 +107,9 @@ def test_interactive_setup_reviews_changes_and_cancellation_never_prepares(
                     break
                 output += chunk
                 if b"Apply these changes?" in output and not answered:
-                    assert b"setup plan" in output
+                    assert output.index(f"Flameox {__version__} setup".encode()) < output.index(
+                        b"setup plan"
+                    )
                     assert str(tmp_path / ".cursor" / "mcp.json").encode() in output
                     assert b"uvx" in output
                     assert not marker.exists()
