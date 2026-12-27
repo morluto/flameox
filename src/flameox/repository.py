@@ -652,9 +652,14 @@ class EvidenceRepository:
         # Reconstruct the allowlisted signal even for captures saved by older versions.
         if (
             failure is not None
-            and failure["code"] == "EXECUTION_FAILURE"
             and capture is not None
-            and not body.source_layout.analysis_sources
+            and (
+                capture.target.provider_id == "perf"
+                or (
+                    failure["code"] == "EXECUTION_FAILURE"
+                    and not body.source_layout.analysis_sources
+                )
+            )
             and (
                 code := capture_diagnostics.collector_denial(
                     capture.target.provider_id,

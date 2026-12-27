@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -366,21 +367,27 @@ def test_missing_native_artifact_keeps_capture_diagnostics_for_recovery(
 @pytest.mark.process
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux perf executable fixture")
 @pytest.mark.parametrize("mode", ["diagnostics", "full"])
-@pytest.mark.parametrize("failure", ["probe", "capture", "unrelated"])
+@pytest.mark.parametrize("failure", ["probe", "capture", "empty", "truncated", "unrelated"])
 @settings(max_examples=3, deadline=None)
 @given(frequency=st.integers(1, 1000), graph=st.sampled_from(["fp", "dwarf"]))
 def test_perf_record_permission_is_specific_to_the_requested_mode(
     mode: Literal["diagnostics", "full"], failure: str, frequency: int, graph: str
 ) -> None:
     async def exercise(root: Path) -> None:
+        profile = b"bad" if failure == "truncated" else b""
         collector = root / "perf"
         collector.write_text(
             f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+            "if sys.argv[1] == 'script':\n"
+            "    Path(__file__).with_name('decoded').touch()\n"
+            "    sys.exit(2)\n"
             f"assert sys.argv[1:6] == ['record','--freq','{frequency}','--call-graph','{graph}']\n"
             "args = sys.argv[sys.argv.index('--')+1:]\n"
             "probe = args[1:] == ['-I','-S','-c','pass']\n"
             "Path('checked' if probe else 'measured').touch()\n"
             f"if probe and {failure != 'probe'}: sys.exit(0)\n"
+            f"if {failure in ('empty', 'truncated')}:\n"
+            f"    Path(sys.argv[sys.argv.index('--output')+1]).write_bytes({profile!r})\n"
             "print('private detail', file=sys.stderr)\n"
             f"if {failure == 'unrelated'}: print('permission denied on file',file=sys.stderr)\n"
             "else: print('No permission to enable cycles:u event.',file=sys.stderr)\n"
@@ -406,16 +413,26 @@ def test_perf_record_permission_is_specific_to_the_requested_mode(
                 result = await runtime.capture_and_analyze(
                     target, "rank_cpu_hotspots", preserve=True
                 )
-                expected = "PERF_EVENT_ACCESS_DENIED" if failure == "capture" else None
+                expected = None if failure == "unrelated" else "PERF_EVENT_ACCESS_DENIED"
                 assert result["analysis_failure"]["details"].get("collector_diagnostic") == expected
                 saved = runtime.read_evidence_agent_projection(result["preserved"]["evidence_id"])
                 assert "private detail" not in str(saved)
                 recorded = saved["body"]["analysis_request"]["failure"]
                 assert recorded.get("collector_diagnostic") == expected
+                if failure in ("empty", "truncated"):
+                    assert (root / "decoded").exists() == (failure == "truncated")
+                    profiles = [
+                        item for item in saved["body"]["artifacts"] if item["format"] == "perf-data"
+                    ]
+                    assert [item["size_bytes"] for item in profiles] == [len(profile)]
+                    assert recorded["code"] == (
+                        "DECODE_FAILURE" if failure == "truncated" else "EXECUTION_FAILURE"
+                    )
             assert (root / "checked").exists()
             assert (root / "measured").exists() == (failure != "probe")
         finally:
             runtime.close()
 
-    with TemporaryDirectory() as directory:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PATH", directory + os.pathsep + os.environ["PATH"])
         anyio.run(exercise, Path(directory))

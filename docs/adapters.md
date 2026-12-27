@@ -108,8 +108,10 @@ mode with the bound `perf record` and an isolated, empty Python command. It chec
 collector and environment once per request, discards the probe data and never changes
 host policy. An explicit event-access denial stops capture before the workload starts.
 Other collector diagnostics do not establish permission status. If a later failed capture
-has no profile, Flameox recognizes perf's event-access messages in retained stderr and
+has no usable profile, Flameox recognizes event-access messages in retained stderr and
 exposes `PERF_EVENT_ACCESS_DENIED` in the live failure and saved evidence inspection.
+Empty files from a failed collector remain available without decoding. If a nonempty file
+fails to decode, the failure retains both the decoder error and the collector diagnostic.
 The message reports a collector diagnostic. It cannot establish the host's exact policy.
 
 CPU hotspot metric selection applies only to pstats. Node, py-spy, and perf

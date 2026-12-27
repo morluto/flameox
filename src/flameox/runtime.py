@@ -1295,6 +1295,15 @@ class AnalysisRuntime:
                         case CapturedNativeOutput(sources):
                             for native in sources:
                                 captured_native = replace(native, role=role_prefix + native.role)
+                                if native.format == "perf-data" and native.size_bytes == 0:
+                                    # Even a sample-free profile has a header. Keep the
+                                    # failed collector's placeholder out of the decoder.
+                                    if attempt.returncode:
+                                        captured.append(captured_native)
+                                    else:
+                                        artifact_failure = CaptureFailureReason.MISSING
+                                        missing_artifact_roles.append(native.role)
+                                    continue
                                 captured.append(captured_native)
                                 analysis_sources.append(captured_native)
                         case MissingNativeOutput(role):
@@ -1432,23 +1441,6 @@ class AnalysisRuntime:
                 self._active_capture_scratch[request_scratch] = _CaptureSettled()
                 try:
                     if not analysis_sources:
-                        if diagnostic := capture_diagnostics.collector_denial(
-                            target.provider_id,
-                            (
-                                (item["returncode"], item.get("console_diagnostics"))
-                                for item in executions
-                            ),
-                            {source.role: source.path for source in captured},
-                            request_scratch,
-                        ):
-                            raise RuntimeFailure(
-                                "EXECUTION_FAILURE",
-                                capture_diagnostics.GUIDANCE[diagnostic],
-                                details={
-                                    "provider_id": target.provider_id,
-                                    "collector_diagnostic": diagnostic,
-                                },
-                            )
                         raise RuntimeFailure(
                             "EXECUTION_FAILURE",
                             "Capture produced no native artifacts for the requested analysis.",
@@ -1476,6 +1468,25 @@ class AnalysisRuntime:
                             ),
                         )
                 except RuntimeFailure as error:
+                    if (not analysis_sources or target.provider_id == "perf") and (
+                        diagnostic := capture_diagnostics.collector_denial(
+                            target.provider_id,
+                            (
+                                (item["returncode"], item.get("console_diagnostics"))
+                                for item in executions
+                            ),
+                            {source.role: source.path for source in captured},
+                            request_scratch,
+                        )
+                    ):
+                        guidance = capture_diagnostics.GUIDANCE[diagnostic]
+                        error = RuntimeFailure(
+                            error.code,
+                            f"{error.message} {guidance}" if analysis_sources else guidance,
+                            details={**error.details, "collector_diagnostic": diagnostic},
+                            retryable=error.retryable,
+                            remediation=error.remediation,
+                        )
                     cached = self._failed_capture_analysis(
                         target=target,
                         operation=operation,
