@@ -159,20 +159,32 @@ def test_v8_profiles_reject_malformed_required_fields(
 @pytest.mark.process
 @pytest.mark.parametrize("profile_kind", ["cpu", "heap"])
 def test_v8_profiles_accept_empty_sample_arrays(tmp_path: Path, profile_kind: str) -> None:
-    node = {"id": 1, "callFrame": {"functionName": "work"}, "children": [], "selfSize": 0}
-    payload = (
-        {"nodes": [node], "samples": []} if profile_kind == "cpu" else {"head": node, "samples": []}
-    )
-    format_name = "cpuprofile" if profile_kind == "cpu" else "heapprofile"
+    cpu = profile_kind == "cpu"
+    node = {
+        "id": 1,
+        "callFrame": {"functionName": "work"},
+        "children": [],
+        "selfSize": 0,
+        "hitCount": 7,
+    }
+    payload: dict[str, object] = {"nodes": [node]} if cpu else {"head": node}
+    payload["metadata"] = {"samples": []}
+    format_name = "cpuprofile" if cpu else "heapprofile"
+    operation = "rank_cpu_hotspots" if cpu else "rank_allocation_hotspots"
     profile = tmp_path / f"profile.{format_name}"
-    profile.write_text(json.dumps(payload))
+    source = PathSource(path=str(profile), format=format_name)
     runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
     try:
-        result = runtime.analyze(
-            "rank_cpu_hotspots" if profile_kind == "cpu" else "rank_allocation_hotspots",
-            [PathSource(path=str(profile), format=format_name)],
-            {},
-        )
+        profile.write_text(json.dumps(payload))
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze(operation, [source], {})
+        assert failure.value.code == "DECODE_FAILURE"
+        assert "samples" in str(failure.value)
+        assert ("nodes" if cpu else "head") not in str(failure.value)
+
+        payload["samples"] = []
+        profile.write_text(json.dumps(payload))
+        result = runtime.analyze(operation, [source], {})
         assert result["coverage"]["complete"] is True
         assert result["blocks"][0]["values"]["sample_count"] == 0
     finally:

@@ -330,7 +330,9 @@ def _validate_profile_root(source: WorkerInputFile, required: dict[str, str]) ->
         except DuplicateJsonKeyError:
             _malformed("V8 profile contains duplicate object fields.")
     if missing:
-        _malformed(f"V8 profile must contain {', '.join(required)}.")
+        _malformed(
+            f"V8 profile lacks data required for hotspot ranking: {', '.join(sorted(missing))}."
+        )
 
 
 def _call_frame(value: Any) -> dict[str, Any]:
