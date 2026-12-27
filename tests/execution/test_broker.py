@@ -321,7 +321,8 @@ async def test_cancellation_preserves_raw_output_without_waiting_for_inherited_p
 
 
 @settings(max_examples=20, deadline=None)
-@given(st.lists(st.text(alphabet="abc 09-_'\"\\\t\n雪🌵", max_size=12), max_size=8))
+@given(st.lists(st.text(alphabet="abc{} 09-_'\"\\\t\n雪🌵", max_size=12), max_size=8))
+@example(["{}", "{input}", "{{}}", "", "λ\n{}"])
 def test_broker_preserves_literal_argument_vectors(arguments: list[str]) -> None:
     with TemporaryDirectory() as temporary:
         root = Path(temporary)

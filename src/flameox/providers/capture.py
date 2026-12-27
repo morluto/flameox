@@ -123,7 +123,8 @@ def _pyperf(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvoca
     arguments = cast(PyperfCaptureArguments, _arguments(request, PyperfCaptureArguments))
     output = request.directory / "benchmark.json"
     target = tuple(request.target_argv)
-    if any("\n" in item or "\r" in item for item in target):
+    # Both pyperf's manager and worker consume a separator immediately after program.
+    if target[1:2] == ("--",) or any("\n" in item or "\r" in item for item in target):
         encoded = base64.urlsafe_b64encode(
             json.dumps(request.target_argv, ensure_ascii=False).encode()
         ).decode("ascii")

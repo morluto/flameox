@@ -545,7 +545,12 @@ class CaptureTarget(DirectTarget):
 _PYPERF_WHITESPACE = (
     r"\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000"
 )
-_PYPERF_INVALID_NAME = rf"[\u0000\r\n]|^[{_PYPERF_WHITESPACE}]|[{_PYPERF_WHITESPACE}]$"
+# pyperf re-emits --name and its value as separate worker arguments. An
+# option-like token is consumed as a flag, even if the manager used --name=...
+_PYPERF_INVALID_NAME = (
+    rf"[\u0000\r\n]|^[{_PYPERF_WHITESPACE}]|[{_PYPERF_WHITESPACE}]$"
+    r"|^-(?!\d+$|\d*\.\d+$)[^ ]+$"
+)
 
 
 class PyperfCaptureArguments(StrictModel):
@@ -569,7 +574,7 @@ class PyperfCaptureArguments(StrictModel):
     )
     name: str = Field(
         default="command",
-        description="Single-line benchmark name, without leading or trailing whitespace.",
+        description="Single-line benchmark label without outer whitespace or option-like tokens.",
         min_length=1,
         max_length=120,
         json_schema_extra={"not": {"pattern": _PYPERF_INVALID_NAME}},
@@ -579,7 +584,9 @@ class PyperfCaptureArguments(StrictModel):
     @classmethod
     def native_benchmark_name(cls, value: str) -> str:
         if re.search(_PYPERF_INVALID_NAME, value):
-            raise ValueError("pyperf benchmark names must be single-line and trim-stable")
+            raise ValueError(
+                "Use a single-line, trim-stable pyperf label that does not look like an option"
+            )
         return value
 
 

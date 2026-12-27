@@ -1,4 +1,4 @@
-"""Metadata-safe launcher for pyperf command targets with multiline argv."""
+"""Preserve typed argv across pyperf command parsing and metadata validation."""
 
 from __future__ import annotations
 

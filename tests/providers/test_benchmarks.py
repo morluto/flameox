@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sys
@@ -949,34 +950,50 @@ def test_pyperf_capture_binds_native_output_before_analysis(tmp_path: Path) -> N
     anyio.run(exercise)
 
 
-def test_composed_evidence_namespaces_colliding_source_roles(tmp_path: Path) -> None:
-    first_path = tmp_path / "first.json"
-    second_path = tmp_path / "second.json"
-    _write_pyperf_suite(first_path, [0.01])
-    _write_pyperf_suite(second_path, [0.02])
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        evidence_ids = []
-        for path in (first_path, second_path):
-            analysis = runtime.analyze(
-                "summarize_benchmarks", [PathSource(path=str(path), format="pyperf")], {}
+@pytest.mark.process
+@settings(max_examples=4, deadline=None)
+@given(order=st.lists(st.integers(0, 1), min_size=2, max_size=4))
+@example(order=[0, 1])
+@example(order=[1, 0, 1])
+def test_composed_evidence_namespaces_colliding_source_roles(order: list[int]) -> None:
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        first_path = tmp_path / "first.json"
+        second_path = tmp_path / "second.json"
+        _write_pyperf_suite(first_path, [0.01])
+        _write_pyperf_suite(second_path, [0.02])
+        digests = [hashlib.sha256(p.read_bytes()).hexdigest() for p in (first_path, second_path)]
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+        try:
+            evidence_ids = []
+            for path in (first_path, second_path):
+                analysis = runtime.analyze(
+                    "summarize_benchmarks", [PathSource(path=str(path), format="pyperf")], {}
+                )
+                evidence_ids.append(
+                    runtime.preserve_evidence(analysis["analysis_id"])["evidence_id"]
+                )
+            composed = runtime.analyze(
+                "analyze_benchmark_scaling",
+                [
+                    EvidenceSource(kind="evidence", evidence_id=evidence_ids[index])
+                    for index in order
+                ],
+                {"input_dimension": "elements"},
             )
-            evidence_ids.append(runtime.preserve_evidence(analysis["analysis_id"])["evidence_id"])
-        composed = runtime.analyze(
-            "analyze_benchmark_scaling",
-            [EvidenceSource(kind="evidence", evidence_id=value) for value in evidence_ids],
-            {"input_dimension": "elements"},
-        )
-        preserved = runtime.preserve_evidence(composed["analysis_id"])
-        manifest = runtime.read_evidence(preserved["evidence_id"])
-    finally:
-        runtime.close()
+            preserved = runtime.preserve_evidence(composed["analysis_id"])
+            manifest = runtime.read_evidence(preserved["evidence_id"])
+        finally:
+            runtime.close()
 
-    assert {item["role"] for item in manifest["body"]["artifacts"]} == {
-        "source-0001/input",
-        "source-0002/input",
-    }
-    assert [item["role"] for item in manifest["body"]["inputs"]] == ["input", "input"]
+    artifacts = manifest["body"]["artifacts"]
+    assert sorted(item["role"] for item in artifacts) == [
+        f"source-{i:04d}/input" for i in range(1, len(order) + 1)
+    ]
+    assert [item["role"] for item in manifest["body"]["inputs"]] == ["input"] * len(order)
+    assert [item["sha256"] for item in manifest["body"]["inputs"]] == [
+        digests[index] for index in order
+    ]
 
 
 @pytest.mark.process
@@ -1024,10 +1041,16 @@ def test_failed_provider_capture_returns_preservable_diagnostics(tmp_path: Path)
 
 
 @pytest.mark.process
-def test_unpreserved_capture_analysis_failure_can_be_preserved_later(tmp_path: Path) -> None:
-    code = "import os,pathlib; pathlib.Path(os.environ['FLAMEOX_BENCHMARK_OUTPUT']).write_text('{')"
+@settings(max_examples=3, deadline=None)
+@given(native=st.sampled_from(["[", "{", '{"benchmarks":[', '{"name":"incomplete']))
+@example(native="{")
+def test_unpreserved_capture_analysis_failure_can_be_preserved_later(native: str) -> None:
+    code = (
+        "import os,pathlib; pathlib.Path(os.environ['FLAMEOX_BENCHMARK_OUTPUT'])"
+        f".write_text({native!r})"
+    )
 
-    async def exercise() -> None:
+    async def exercise(tmp_path: Path) -> None:
         runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
         try:
             result = await runtime.capture_and_analyze(
@@ -1047,10 +1070,15 @@ def test_unpreserved_capture_analysis_failure_can_be_preserved_later(tmp_path: P
             manifest = runtime.read_evidence(preserved["evidence_id"])
             assert manifest["body"]["analysis_request"]["failure"]["code"] == "DECODE_FAILURE"
             assert list(runtime.scratch.glob("capture-*")) == []
+            assert any(
+                item["sha256"] == hashlib.sha256(native.encode()).hexdigest()
+                for item in manifest["body"]["artifacts"]
+            )
         finally:
             runtime.close()
 
-    anyio.run(exercise)
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory))
 
 
 @given(
@@ -1165,3 +1193,39 @@ def test_benchmark_comparison_is_invariant_to_sample_grouping(
     assert len(rows) == 2
     assert all(row["baseline_mean"] == row["candidate_mean"] == expected_mean for row in rows)
     assert all(row["ratio"] == 1.0 for row in rows)
+
+
+@pytest.mark.process
+@pytest.mark.skipif(sys.platform == "win32", reason="requires an executable script with a shebang")
+@settings(max_examples=3, deadline=None)
+@given(
+    separators=st.integers(1, 4),
+    tail=st.lists(st.sampled_from(["", "λ", "-o", "--", "two words", "line\nbreak"]), max_size=4),
+)
+@example(separators=1, tail=["abc"])
+@example(separators=2, tail=["abc"])
+def test_pyperf_workload_receives_literal_argument_separators(
+    separators: int, tail: list[str]
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        script = root / "work"
+        script.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            "Path('received').write_text(json.dumps(sys.argv[1:]))"
+        )
+        script.chmod(0o755)
+        args = ["--"] * separators + tail
+        target = CaptureTarget(
+            argv=[str(script), *args],
+            cwd=directory,
+            provider_id="pyperf",
+            capture_arguments={"values": 1, "warmups": 0, "loops": 1},
+        )
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            result = anyio.run(runtime.capture_and_analyze, target, "summarize_benchmarks")
+            assert result["capture"]["executions"][0]["status"] == "succeeded"
+            assert json.loads((root / "received").read_text()) == args
+        finally:
+            runtime.close()
