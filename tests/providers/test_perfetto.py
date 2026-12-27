@@ -537,8 +537,16 @@ def test_rocprof_counter_only_limits(tmp_path: Path, count: int, width: int, lim
 
 @pytest.mark.optional
 @pytest.mark.process
+@settings(max_examples=3, deadline=None)
+@given(
+    correlation=st.integers(0, 2**64 - 1),
+    stream=st.integers(0, 2**64 - 1),
+    alias=st.sampled_from(["stream_ID", "stream_id"]),
+)
+@example(correlation=2**64 - 2, stream=0, alias="stream_ID")
+@example(correlation=0, stream=2**64 - 1, alias="stream_id")
 def test_rocprof_slice_ids_copy_endpoints_and_memory_counters(
-    tmp_path: Path,
+    correlation: int, stream: int, alias: str
 ) -> None:
     proto = pytest.importorskip("perfetto.protos.perfetto.trace.perfetto_trace_pb2")
     if _trace_processor() is None:
@@ -550,20 +558,24 @@ def test_rocprof_slice_ids_copy_endpoints_and_memory_counters(
         begin.categories.append(category)
         begin.name = category
         annotate = begin.debug_annotations.add
-        annotate(name="corr_id", uint_value=2**64 - 2)
-        annotate(name="stream_ID", uint_value=0)
+        annotate(name="corr_id", uint_value=correlation)
+        annotate(name=alias, uint_value=stream)
         annotate(name="agent", string_value="Agent-2")
         annotate(name="src_agent", string_value="Agent-0")
         annotate(name="dst_agent", string_value="Agent-2")
         annotate(name="copy_bytes", uint_value=2**64 - 1)
+        other = "stream_id" if alias == "stream_ID" else "stream_ID"
+        if category == "kernel_dispatch":
+            annotate(name=other, uint_value=stream)
         if category == "memory_copy":
-            annotate(name="stream_id", uint_value=1)
+            annotate(name=other, uint_value=stream ^ 1)
         end = trace.packet.add(timestamp=11 + 2 * i, trusted_packet_sequence_id=1).track_event
         end.type = end.TYPE_SLICE_END
 
     name = "ALLOCATE BYTES on Agent [2] (GPU)"
     _memory_track(trace, 42, name)
-    summary = _rocprof_summary(trace, tmp_path)
+    with TemporaryDirectory() as directory:
+        summary = _rocprof_summary(trace, Path(directory))
     (counter,) = summary["blocks"][0]["values"]["rocprof_memory_counters"]
     assert counter["name"] == name
     assert (counter["sample_count"], counter["peak_sample_bytes"]) == (3, 32768)
@@ -572,10 +584,10 @@ def test_rocprof_slice_ids_copy_endpoints_and_memory_counters(
     assert (copy["src_agent"], copy["dst_agent"]) == ("Agent-0", "Agent-2")
     assert (copy["copy_bytes"], copy["allocation_bytes"]) == (str(2**64 - 1), None)
     assert {"src_agent", "dst_agent", "copy_bytes"}.isdisjoint(rows[3])
-    corr = str(2**64 - 2)
+    corr = str(correlation)
     assert [(row["correlation_id"], row["device"], row["stream"]) for row in rows] == [
-        (corr, None, "0"),
-        (corr, "Agent-2", "0"),
+        (corr, None, str(stream)),
+        (corr, "Agent-2", str(stream)),
         (corr, None, None),
         (None, None, None),
     ]

@@ -154,15 +154,23 @@ def test_sarif_uri_controls_require_percent_encoding(tmp_path: Path, control: st
     assert [row["relative_path"] for row in result["blocks"][1]["rows"]] == [filename]
 
 
-@given(first=st.sampled_from([None, False, 7, "bad", []]))
+@given(first=st.sampled_from([None, False, 7, "bad", [], {}, {"physicalLocation": {}}]))
 @example(first=[])
+@example(first={})
 def test_sarif_never_promotes_a_later_location_over_a_malformed_first(first: object) -> None:
     location = {"physicalLocation": {"artifactLocation": {"uri": "work.py"}}}
     run = {
         "tool": {"driver": {"name": "scanner"}},
         "results": [
             {"message": {"text": "invalid first"}, "locations": [first, location]},
-            {"message": {"text": "valid first"}, "locations": [location, first]},
+            {
+                "message": {"text": "valid first"},
+                "locations": [
+                    location,
+                    first,
+                    {"physicalLocation": {"artifactLocation": {"uri": "secondary.py"}}},
+                ],
+            },
         ],
     }
     with TemporaryDirectory() as directory:
@@ -178,7 +186,8 @@ def test_sarif_never_promotes_a_later_location_over_a_malformed_first(first: obj
             runtime.close()
     values = result["blocks"][0]["values"]
     assert (values["normalized_count"], values["invalid_count"]) == (1, 1)
-    assert [row["result_index"] for row in result["blocks"][1]["rows"]] == [1]
+    (candidate,) = result["blocks"][1]["rows"]
+    assert (candidate["result_index"], candidate["relative_path"]) == (1, "work.py")
 
 
 @pytest.mark.parametrize("native_value", ["native_excerpt_marker", "1e9999999999999999999"])
