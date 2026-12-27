@@ -479,3 +479,34 @@ def test_nsight_lifecycle_counts_only_event_tables(
             assert {row["table"] for row in full["blocks"][1]["rows"]} == metadata | events
         finally:
             runtime.close()
+
+
+@given(
+    domains=st.lists(
+        st.sampled_from(["cuda", "nvtx", "osrt", "cublas", "cudnn"]),
+        min_size=1,
+        max_size=5,
+        unique=True,
+    ),
+    tail=st.lists(st.sampled_from(["--resolve-symbols=true", "--", "", "two words"]), max_size=5),
+)
+@example(domains=["cuda"], tail=["--resolve-symbols=true"])
+def test_nsight_capture_disables_symbol_downloads_only_for_the_profiler(
+    domains: list[str], tail: list[str]
+) -> None:
+    from flameox.providers.capture import build_capture_invocation
+    from flameox.runtime_contracts import NsightSystemsCaptureArguments
+
+    target = ["./workload", *tail]
+    argv = build_capture_invocation(
+        "nsight-systems",
+        target,
+        {},
+        NsightSystemsCaptureArguments.model_validate({"trace": domains}),
+        Path.cwd(),
+        lambda _, name: name,
+    ).argv
+    assert argv[-len(target) :] == tuple(target)
+    options = argv[: -len(target)]
+    assert [s for s in options if s.startswith("--resolve-symbols")] == ["--resolve-symbols=false"]
+    assert f"--trace={','.join(domains)}" in options
