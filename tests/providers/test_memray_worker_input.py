@@ -9,7 +9,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import PathSource, RuntimeFailure
+from flameox.runtime_contracts import PathSource, RequestLimits, RuntimeFailure
 
 
 @pytest.mark.process
@@ -65,24 +65,30 @@ def test_memray_workers_require_the_admitted_capture_bytes(pages: int) -> None:
 
 @pytest.mark.process
 @pytest.mark.requires_memray
-@pytest.mark.parametrize("ceiling", ["bytes", "files"])
-def test_memray_preflights_input_and_worker_scratch_together(tmp_path: Path, ceiling: str) -> None:
+@settings(max_examples=4, deadline=None)
+@given(output_bytes=st.integers(1 << 20, 8 << 20))
+def test_memray_preflights_input_and_worker_scratch_together(output_bytes: int) -> None:
     memray = pytest.importorskip("memray")
-    path = tmp_path / "profile.bin"
-    with memray.Tracker(path):
-        allocation = bytearray(8192)
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    sources = [PathSource(path=str(path), format="memray")]
-    limit = f"flameox.runtime.MAX_SESSION_SCRATCH_{ceiling.upper()}"
-    required = path.stat().st_size if ceiling == "bytes" else 1
-    try:
-        for headroom in range(4):
-            with pytest.MonkeyPatch.context() as patch:
-                patch.setattr(limit, required + headroom)
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        path = root / "profile.bin"
+        with memray.Tracker(path):
+            allocation = bytearray(8192)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        sources = [PathSource(path=str(path), format="memray")]
+        limits = RequestLimits(max_output_bytes=output_bytes)
+        # One staged capture in addition to the worker's declared workspace.
+        worker_bytes, worker_files = runtime.memray.worker_scratch_budget(output_bytes)
+        required = {"BYTES": path.stat().st_size + worker_bytes, "FILES": 1 + worker_files}
+        try:
+            for dimension, total in required.items():
+                ceiling = f"flameox.runtime.MAX_SESSION_SCRATCH_{dimension}"
+                patch.setattr(ceiling, total - 1)
                 with pytest.raises(RuntimeFailure) as failure:
-                    runtime.analyze("rank_retained_memory", sources, {})
+                    runtime.analyze("rank_retained_memory", sources, {}, limits=limits)
                 assert failure.value.code == "LIMIT_EXCEEDED"
-        result = runtime.analyze("rank_retained_memory", sources, {})
-        assert result["blocks"][0]["values"]["retained_end_bytes"] >= len(allocation)
-    finally:
-        runtime.close()
+                patch.setattr(ceiling, total)
+            result = runtime.analyze("rank_retained_memory", sources, {}, limits=limits)
+            assert result["blocks"][0]["values"]["retained_end_bytes"] >= len(allocation)
+        finally:
+            runtime.close()
