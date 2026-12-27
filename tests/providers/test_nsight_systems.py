@@ -332,6 +332,11 @@ def test_nsight_pages_and_warm_reads_use_the_whole_table_inventory(
                 assert page["provider"]["id"] == "nsight-systems-parquetdir"
                 assert page["coverage"]["rows_observed"] == len(tables)
                 names.extend(row["table"] for row in page["blocks"][1]["rows"])
+                assert page["blocks"][0]["values"]["row_count"] == len(tables)
+                assert "caller mutation" not in page["limitations"]
+                page["blocks"][0]["values"].clear()
+                page["blocks"][1]["rows"][0].clear()
+                page["limitations"].append("caller mutation")
                 token = page["continuation"]
                 if token is None:
                     break

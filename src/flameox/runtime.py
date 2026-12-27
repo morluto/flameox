@@ -165,10 +165,19 @@ class _RescueState(Enum):
     VERIFIED = auto()
 
 
-def _projection_bytes(analysis: ProviderAnalysis) -> bytes:
-    return canonical_bytes(
-        {field.name: getattr(analysis, field.name) for field in fields(analysis)}
-    )
+@dataclass(frozen=True, slots=True)
+class _Projection:
+    # Session-owned canonical data. Only validated, detached pages leave the runtime.
+    analysis: ProviderAnalysis
+    size: int
+    digest: str
+
+    @classmethod
+    def from_analysis(cls, analysis: ProviderAnalysis) -> _Projection:
+        data = canonical_bytes(
+            {field.name: getattr(analysis, field.name) for field in fields(analysis)}
+        )
+        return cls(analysis, len(data), hashlib.sha256(data).hexdigest())
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,7 +318,7 @@ class AnalysisRuntime:
             else "platform_default"
         )
         self.analyses: OrderedDict[str, CachedAnalysis] = OrderedDict()
-        self.projections: OrderedDict[str, tuple[ProviderAnalysis, int]] = OrderedDict()
+        self._projections: OrderedDict[str, _Projection] = OrderedDict()
         self.rescues: OrderedDict[tuple[str, str], _RescuePublication] = OrderedDict()
         self.scratch_artifacts: OrderedDict[_ScratchKey, _ScratchArtifact] = OrderedDict()
         self._protected_sources: set[Path] = set()
@@ -357,7 +366,7 @@ class AnalysisRuntime:
             raise RuntimeFailure("SESSION_BUSY", "Finish or cancel active requests before closing")
         self._session_state = _SessionState.CLOSING
         self.analyses.clear()
-        self.projections.clear()
+        self._projections.clear()
         self.rescues.clear()
         self.scratch_artifacts.clear()
         self._protected_sources.clear()
@@ -380,25 +389,14 @@ class AnalysisRuntime:
         while len(self.analyses) > MAX_SESSION_ANALYSES:
             self._evict_oldest_analysis()
 
-    def _cached_projection(self, key: str) -> ProviderAnalysis | None:
-        projections = self.projections
-        cached = projections.get(key)
-        if cached is None:
-            return None
-        projections.move_to_end(key)
-        return deepcopy(cached[0])
-
-    def _cache_projection(self, key: str, analysis: ProviderAnalysis) -> None:
-        projections = self.projections
-        copied = deepcopy(analysis)
-        size = len(_projection_bytes(copied))
-        if size > MAX_SESSION_PROJECTION_BYTES:
+    def _cache_projection(self, key: str, projection: _Projection) -> None:
+        if projection.size > MAX_SESSION_PROJECTION_BYTES:
             return
-        projections[key] = (copied, size)
-        projections.move_to_end(key)
+        projections = self._projections
+        projections[key] = projection
         while (
             len(projections) > MAX_SESSION_PROJECTIONS
-            or sum(item[1] for item in projections.values()) > MAX_SESSION_PROJECTION_BYTES
+            or sum(item.size for item in projections.values()) > MAX_SESSION_PROJECTION_BYTES
         ):
             projections.popitem(last=False)
 
@@ -696,7 +694,7 @@ class AnalysisRuntime:
             None if live_source_paths else hashlib.sha256(canonical_bytes(identity)).hexdigest()
         )
 
-        def project() -> ProviderAnalysis | None:
+        def project() -> _Projection | None:
             if nsight_reader is not None:
                 return self._provider_projection(
                     projection_key,
@@ -717,15 +715,13 @@ class AnalysisRuntime:
                 ),
             )
 
-        provider_analysis = project() if live_source_paths else None
-        projection_digest = None
-        if provider_analysis is not None:
-            projection_digest = hashlib.sha256(_projection_bytes(provider_analysis)).hexdigest()
+        projection = project() if live_source_paths else None
+        if projection is not None:
             identity = {
                 **identity,
                 "projection_implementation": {
                     **implementation,
-                    "candidate_population": projection_digest,
+                    "candidate_population": projection.digest,
                 },
             }
         default_offset = validated.offset if isinstance(validated, PreviewArguments) else 0
@@ -757,14 +753,14 @@ class AnalysisRuntime:
         if cached := self.analyses.get(analysis_id):
             self.analyses.move_to_end(analysis_id)
             return self._copy_result(cached.result)
-        if provider_analysis is None:
-            provider_analysis = project()
-        if provider_analysis is None and bind_projection:
+        if projection is None:
+            projection = project()
+        if projection is None and bind_projection:
             raise RuntimeFailure(
                 "UNSUPPORTED_FORMAT",
                 f"No typed {operation} provider accepts the supplied inputs",
             )
-        if provider_analysis is None:
+        if projection is None:
             try:
                 rows, observed, complete = self._read_rows(
                     resolved,
@@ -809,6 +805,7 @@ class AnalysisRuntime:
                     "Native artifacts retain the original bytes."
                 )
         else:
+            provider_analysis = projection.analysis
             provider_rows = provider_analysis.blocks[-1]["rows"]
             if not isinstance(provider_rows, list):
                 raise RuntimeFailure("DECODE_FAILURE", "Provider table block is invalid")
@@ -817,11 +814,7 @@ class AnalysisRuntime:
             next_offset = offset + len(rows)
             continuation_available = next_offset < len(provider_rows)
             if bind_projection and (continuation_available or continuation is not None):
-                if projection_digest is None:
-                    projection_digest = hashlib.sha256(
-                        _projection_bytes(provider_analysis)
-                    ).hexdigest()
-                position.verify_projection(projection_digest)
+                position.verify_projection(projection.digest)
             if continuation is not None and offset >= len(provider_rows):
                 raise RuntimeFailure(
                     "INVALID_INPUT", "Continuation offset is beyond the available evidence"
@@ -838,7 +831,7 @@ class AnalysisRuntime:
                 "id": provider_analysis.provider_id,
                 "version": provider_analysis.provider_version,
             }
-            limitations = provider_analysis.limitations
+            limitations = list(provider_analysis.limitations)
         for source in resolved:
             verify_source_identity(source)
         result: dict[str, Any] = {
@@ -858,7 +851,11 @@ class AnalysisRuntime:
         }
         if continuation_available:
             result["continuation"] = analysis_continuation(
-                identity, offset + len(rows), projection_digest=projection_digest
+                identity,
+                offset + len(rows),
+                projection_digest=projection.digest
+                if projection is not None and bind_projection
+                else None,
             )
         if truncation_reason is not None:
             result["truncation"] = {
@@ -888,11 +885,11 @@ class AnalysisRuntime:
             mode="json", exclude_none=False
         )
         if (
-            provider_analysis is not None
+            projection is not None
             and projection_key is not None
-            and projection_key not in self.projections
+            and projection_key not in self._projections
         ):
-            self._cache_projection(projection_key, provider_analysis)
+            self._cache_projection(projection_key, projection)
         self._cache_analysis(
             analysis_id,
             CachedAnalysis(
@@ -933,12 +930,13 @@ class AnalysisRuntime:
         self,
         projection_key: str | None,
         decode: Callable[[], ProviderAnalysis | None],
-    ) -> ProviderAnalysis | None:
-        cached = self._cached_projection(projection_key) if projection_key is not None else None
-        if cached is not None:
+    ) -> _Projection | None:
+        if projection_key is not None and (cached := self._projections.get(projection_key)):
+            self._projections.move_to_end(projection_key)
             return cached
         try:
-            return canonical_provider_projection(decode())
+            analysis = canonical_provider_projection(decode())
+            return _Projection.from_analysis(analysis) if analysis is not None else None
         except ProviderFailure as error:
             raise RuntimeFailure(
                 error.code,

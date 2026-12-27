@@ -298,32 +298,48 @@ def test_capture_admits_terminal_provenance_before_running_workloads(
         anyio.run(exercise, Path(directory))
 
 
-def test_session_analysis_cache_expires_least_recently_used_handles(tmp_path: Path) -> None:
-    artifact = tmp_path / "samples.json"
-    artifact.write_text(json.dumps([{"value": value} for value in range(65)]))
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        first = runtime.analyze(
-            "preview_artifact",
-            [PathSource(path=str(artifact))],
-            {},
-            limits=RequestLimits(max_rows=1),
-        )
-        latest = first
-        for _ in range(64):
-            latest = runtime.analyze(
-                "preview_artifact",
-                [PathSource(path=str(artifact))],
-                {},
-                limits=RequestLimits(max_rows=1),
-                continuation=latest["continuation"],
-            )
+@settings(max_examples=10, deadline=None)
+@given(capacity=st.integers(2, 8), refresh=st.sampled_from(["read", "preserve", "neither"]))
+@example(capacity=64, refresh="neither")
+@example(capacity=3, refresh="read")
+@example(capacity=3, refresh="preserve")
+def test_session_analysis_cache_expires_least_recently_used_handles(
+    capacity: int, refresh: str
+) -> None:
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        if capacity != 64:
+            patch.setattr("flameox.runtime.MAX_SESSION_ANALYSES", capacity)
+        root = Path(directory)
+        artifact = root / "samples.json"
+        artifact.write_text(json.dumps([{"value": value} for value in range(capacity + 1)]))
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
 
-        assert runtime.preserve_evidence(latest["analysis_id"])["evidence_id"]
-        with pytest.raises(RuntimeFailure, match="expired"):
-            runtime.preserve_evidence(first["analysis_id"])
-    finally:
-        runtime.close()
+            def page(token: str | None) -> dict[str, Any]:
+                return runtime.analyze(
+                    "preview_artifact",
+                    [PathSource(path=str(artifact))],
+                    {},
+                    limits=RequestLimits(max_rows=1),
+                    continuation=token,
+                )
+
+            first = page(None)
+            second = latest = page(first["continuation"])
+            for _ in range(capacity - 2):
+                latest = page(latest["continuation"])
+            if refresh == "read":
+                assert page(None) == first
+            elif refresh == "preserve":
+                runtime.preserve_evidence(first["analysis_id"])
+            newest = page(latest["continuation"])
+            expired, survivor = (first, second) if refresh == "neither" else (second, first)
+            with pytest.raises(RuntimeFailure, match="expired"):
+                runtime.preserve_evidence(expired["analysis_id"])
+            for handle in (newest, survivor):
+                assert runtime.preserve_evidence(handle["analysis_id"])["evidence_id"]
+        finally:
+            runtime.close()
 
 
 def test_explicit_inputs_fail_at_byte_and_file_bounds(tmp_path: Path) -> None:
