@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -175,8 +174,7 @@ class NsightSystemsParquetProvider:
                     tables.append(file.stem)
                     observed += parquet.row_count
                     for value in islice(parquet.rows, remaining):
-                        normalized = json.loads(json.dumps(value, default=str))
-                        normalized = {"value": normalized} if "table" in normalized else normalized
+                        normalized = {"value": value} if "table" in value else value
                         rows.append({"table": file.stem, **normalized})
             if operation == "inspect_gpu_launches":
                 lookup_notes = _kernel_details(rows, lookups)

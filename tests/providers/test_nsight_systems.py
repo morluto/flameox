@@ -71,6 +71,16 @@ def test_nsight_systems_projects_native_uint64_identifiers_losslessly(
             ),
             parquetdir / "CUDA_GPU_KERN_SUM.parquet",
         )
+        # Instant NVTX events have no end. Keep them distinct from a range ending at zero.
+        pq.write_table(
+            pa.table(
+                {
+                    "end": pa.array([None, 0, native_id], type=pa.uint64()),
+                    "payload": [b"abc", None, b""],
+                }
+            ),
+            parquetdir / "NVTX_EVENTS.parquet",
+        )
         runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
         try:
             result = runtime.analyze(
@@ -78,6 +88,16 @@ def test_nsight_systems_projects_native_uint64_identifiers_losslessly(
                 [PathSource(path=str(parquetdir), format="nsys-parquet")],
                 {},
             )
+            events = runtime.analyze(
+                "summarize_trace_operations",
+                [PathSource(path=str(parquetdir), format="nsys-parquet")],
+                {},
+            )
+            assert events["blocks"][1]["rows"] == [
+                {"table": "NVTX_EVENTS", "end": None, "payload": "b'abc'"},
+                {"table": "NVTX_EVENTS", "end": 0, "payload": None},
+                {"table": "NVTX_EVENTS", "end": str(native_id), "payload": "b''"},
+            ]
             preserved = runtime.preserve_evidence(result["analysis_id"])
         finally:
             runtime.close()
