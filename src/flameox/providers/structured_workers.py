@@ -237,6 +237,7 @@ class StructuredWorkerProviders:
                 rows_observed=population,
                 complete=population == len(sanitizer_result.records)
                 and not sanitizer_result.frames_truncated,
+                source_complete=not sanitizer_result.classifications.get("unknown"),
                 limitations=[
                     *sanitizer_result.limitations,
                     "Counts cover saved XML records only. Producer print limits may omit "

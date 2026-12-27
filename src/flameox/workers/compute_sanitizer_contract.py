@@ -38,5 +38,5 @@ COMPUTE_SANITIZER_WORKER = WorkerDefinition(
     request=TypeAdapter(ComputeSanitizerWorkerRequest),
     response=TypeAdapter(ComputeSanitizerWorkerResult),
     name="Compute Sanitizer",
-    implementation="flameox.workers.compute_sanitizer/v3",
+    implementation="flameox.workers.compute_sanitizer/v4",
 )
