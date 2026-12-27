@@ -549,7 +549,7 @@ _PYPERF_WHITESPACE = (
 # option-like token is consumed as a flag, even if the manager used --name=...
 _PYPERF_INVALID_NAME = (
     rf"[\u0000\r\n]|^[{_PYPERF_WHITESPACE}]|[{_PYPERF_WHITESPACE}]$"
-    r"|^-(?!\d+$|\d*\.\d+$)[^ ]+$"
+    r"|^-(?![0-9]+$|[0-9]*\.[0-9]+$)[^ ]+$"
 )
 
 

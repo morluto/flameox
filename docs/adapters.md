@@ -435,6 +435,8 @@ Pyperf command capture uses a launcher for multiline arguments and for a literal
 immediately after the executable. Pyperf rejects newlines in display metadata and otherwise
 consumes that separator before the workload starts. Option-like benchmark names such as
 `--quiet` are rejected before launch because pyperf parses them as worker flags.
+The exception for negative numeric labels accepts ASCII digits only so Python and
+JavaScript schema validators agree.
 The launcher executes the original argv
 without shell parsing, but its startup is included in each command measurement; exact Flameox
 capture provenance remains authoritative for the requested argv. Pyperf workers inherit the

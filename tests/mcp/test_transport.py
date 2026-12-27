@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, NoReturn
@@ -18,8 +20,31 @@ from flameox import __version__
 from flameox.mcp.server import FlameoxServer
 from flameox.providers.cpu import CpuProfileProvider
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import OPERATION_BY_CAPTURE_TOOL, OPERATION_BY_NAME
+from flameox.runtime_contracts import (
+    OPERATION_BY_CAPTURE_TOOL,
+    OPERATION_BY_NAME,
+    PyperfCaptureArguments,
+)
 from flameox.runtime_errors import DomainError, ErrorCode
+
+
+@pytest.mark.process
+def test_pyperf_name_schema_agrees_with_ecmascript() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is needed to check ECMAScript schema patterns")
+    schema = PyperfCaptureArguments.model_json_schema()["properties"]["name"]
+    names = ["-12", "-.25", "-0.5", "١٢", "-١٢", "-.٢٥", "-1.\uff12", "--quiet"]
+    expected = [True] * 4 + [False] * 4
+    validator = Draft202012Validator(schema)
+    assert [validator.is_valid(name) for name in names] == expected
+    script = """
+    const [pattern, names] = JSON.parse(process.argv[1]);
+    const invalid = new RegExp(pattern, "u");
+    console.log(JSON.stringify(names.map(name => !invalid.test(name))));
+    """
+    args = json.dumps([schema["not"]["pattern"], names])
+    assert json.loads(subprocess.check_output([node, "-e", script, args], timeout=10)) == expected
 
 
 @pytest.mark.integration
@@ -405,6 +430,7 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
                         "bad\x00name",
                         "--quiet",
                         "-o",
+                        "-١٢",
                         "two\nlines",
                         "end\r",
                         " leading",
