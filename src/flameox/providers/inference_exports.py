@@ -370,6 +370,8 @@ class InferenceExportProvider:
                     "values": {
                         "successful_requests": document.successful_requests,
                         "failed_requests": document.failed_requests,
+                        "total_requests": document.total_requests,
+                        "planned_requests": payload.get("num_prompts"),
                         "measurement_count": len(rows),
                         "comparison_identity": comparison_identity,
                         "comparison_identity_unavailable": unavailable,

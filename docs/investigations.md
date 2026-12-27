@@ -155,7 +155,8 @@ For vLLM and SGLang, summaries retain diagnostic metrics but mark coverage incom
 when no requests completed, vLLM reports failures, or the completed count differs from
 the declared prompt count. These exports cannot be compared, even with
 `allow_heterogeneous=true`. A flat vLLM export's native `failed` count takes precedence
-over inferring failures from `num_prompts`. Without either count the reader can only
+over inferring failures from `num_prompts`. The summary distinguishes `total_requests`
+from `planned_requests` (the declared `num_prompts`, or null). Without either count the reader can only
 assess the reported completions and cannot verify the planned population.
 
 Mooncake comparisons select a

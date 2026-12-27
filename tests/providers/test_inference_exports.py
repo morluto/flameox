@@ -66,13 +66,15 @@ def _vllm_payload(*, throughput: float = 5.0, input_tokens: int = 20) -> dict[st
     completed=st.integers(0, 10),
     failed=st.integers(0, 100),
     exploratory=st.booleans(),
+    extra_planned=st.integers(0, 100),
 )
-@example(layout="flat", completed=1, failed=99, exploratory=False)
-@example(layout="sglang", completed=1, failed=99, exploratory=True)
-@example(layout="nested", completed=1, failed=99, exploratory=False)
-@example(layout="flat", completed=2, failed=0, exploratory=False)
+@example(layout="flat", completed=1, failed=99, exploratory=False, extra_planned=0)
+@example(layout="sglang", completed=1, failed=99, exploratory=True, extra_planned=0)
+@example(layout="nested", completed=1, failed=99, exploratory=False, extra_planned=0)
+@example(layout="flat", completed=2, failed=0, exploratory=False, extra_planned=0)
+@example(layout="flat", completed=2, failed=0, exploratory=False, extra_planned=98)
 def test_inference_ratios_require_a_nonempty_successful_population(
-    layout: str, completed: int, failed: int, exploratory: bool
+    layout: str, completed: int, failed: int, exploratory: bool, extra_planned: int
 ) -> None:
     # #252: failed requests must not disappear from a throughput comparison.
     with TemporaryDirectory() as directory:
@@ -100,6 +102,8 @@ def test_inference_ratios_require_a_nonempty_successful_population(
                     total_output_tokens=8,
                     request_throughput=throughput,
                 )
+            if extra_planned:
+                payload["num_prompts"] = completed + failed + extra_planned
             path = root / f"{i}.json"
             path.write_text(json.dumps(payload))
             fmt = "sglang-benchmark" if layout == "sglang" else "vllm-benchmark"
@@ -107,7 +111,7 @@ def test_inference_ratios_require_a_nonempty_successful_population(
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
             options = {"allow_heterogeneous": exploratory}
-            if failed or not completed:
+            if failed or not completed or extra_planned:
                 with pytest.raises(RuntimeFailure) as failure:
                     runtime.analyze("compare_inference", sources, options)
                 assert failure.value.code == "INVALID_INPUT"
@@ -115,9 +119,16 @@ def test_inference_ratios_require_a_nonempty_successful_population(
                 result = runtime.analyze("compare_inference", sources, options)
                 assert result["blocks"][1]["rows"][0]["ratio"] == 10
             summary = runtime.analyze("summarize_inference", sources[:1], {})
-            assert summary["coverage"]["complete"] == (completed > 0 and failed == 0)
+            assert summary["coverage"]["complete"] == (
+                completed > 0 and failed == extra_planned == 0
+            )
             if layout != "sglang":
-                assert summary["blocks"][0]["values"]["failed_requests"] == failed
+                counts = summary["blocks"][0]["values"]
+                assert counts["failed_requests"] == failed
+                assert counts["total_requests"] == completed + failed
+                assert counts["planned_requests"] == (
+                    completed + failed + extra_planned if extra_planned else None
+                )
         finally:
             runtime.close()
 
