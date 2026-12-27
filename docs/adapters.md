@@ -50,6 +50,11 @@ traversal, remote URIs and unsupported URI bases remain rejected. If omitted, th
 artifact's analysis directory remains the default; use an explicit root for replay. Relative
 paths and file URIs accept percent escapes for literal percent signs, question marks, and number
 signs in filenames. Malformed escapes and query or fragment delimiters invalidate that candidate.
+The candidate table preserves numeric `provider_confidence` in [0, 1] and the native
+SmokingGun labels `candidate`, `type-informed`, `verified` and `unknown`. Absent or null
+confidence stays null. Other values invalidate the finding. Labels carry no numeric score.
+Invalid findings make coverage incomplete even when sibling rows are usable. Intentional
+path exclusions alone do not make coverage incomplete.
 Source files may be absent. Symlink cycles and other path-resolution failures invalidate the
 candidate or the declared root.
 Each page resolves candidate paths against the current workspace. A continuation is rejected if a
