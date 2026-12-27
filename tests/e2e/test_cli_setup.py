@@ -312,8 +312,9 @@ def test_setup_verifies_release_before_publishing_and_settles_installer_children
 
 
 @pytest.mark.parametrize("command", ["setup", "update"])
+@pytest.mark.parametrize("columns", ["60", "100"])
 def test_conflicting_client_writes_are_rejected_before_preparation(
-    tmp_path: Path, command: str
+    tmp_path: Path, command: str, columns: str
 ) -> None:
     shared = tmp_path / ".claude.json"
     launcher = [
@@ -346,6 +347,7 @@ def test_conflicting_client_writes_are_rejected_before_preparation(
         "HOME": str(tmp_path),
         "CLAUDE_CONFIG_DIR": str(tmp_path),
         "OPENCODE_CONFIG": str(alternate / ".." / shared.name),
+        "COLUMNS": columns,
         "PATH": str(tmp_path),
     }
     env.pop("OPENCODE_CONFIG_DIR", None)
@@ -359,6 +361,8 @@ def test_conflicting_client_writes_are_rejected_before_preparation(
         timeout=15,
     )
     assert result.returncode == 2
-    assert "distinct configuration files" in unstyle(result.stderr)
+    # Rich wraps the remediation according to both terminal width and path length.
+    message = " ".join(unstyle(result.stderr).replace("│", " ").split())
+    assert "distinct configuration files" in message
     assert not marker.exists()
     assert shared.read_bytes() == original
