@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, ClassVar, NamedTuple
 
 from flameox.providers.contracts import ProviderFailure
+from flameox.providers.pytest_session import identity_text
 
 
 class FixtureIdentity(NamedTuple):
@@ -48,20 +49,14 @@ class FixtureInvocation:
 def observe_fixture_phase(
     index: int, event: dict[str, Any], invocations: dict[str, FixtureInvocation]
 ) -> None:
-    fixture = event.get("fixture")
-    scope = event.get("scope")
-    worker = event.get("worker_id")
+    key = identity_text(event.get("invocation_id"))
     nodeid = event.get("nodeid")
-    key = event.get("invocation_id")
-    if not (
-        isinstance(fixture, str)
-        and isinstance(scope, str)
-        and isinstance(worker, str)
-        and (nodeid is None or isinstance(nodeid, str))
-        and isinstance(key, str)
-    ):
-        raise ProviderFailure("DECODE_FAILURE", "Fixture invocation identity is invalid")
-    identity = FixtureIdentity(fixture, scope, worker, nodeid or "")
+    identity = FixtureIdentity(
+        identity_text(event.get("fixture")),
+        identity_text(event.get("scope")),
+        identity_text(event.get("worker_id")),
+        "" if nodeid is None else identity_text(nodeid),
+    )
     prior = invocations.get(key)
     if prior and prior.identity != identity:
         raise ProviderFailure("DECODE_FAILURE", "Fixture invocation identity changed")
