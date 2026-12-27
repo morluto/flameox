@@ -321,6 +321,15 @@ Projection identity includes every non-axis dimension that can distinguish a ser
 device, dtype, variant, scope, and worker identity where applicable. Providers must not blend those
 series. When a composite native label is successfully decomposed into named dimensions, the raw
 label must not remain as a redundant identity that changes with the selected axis.
+For NVBench capture, pass a trusted NVBench-linked executable directly as `argv[0]`.
+Flameox first runs that executable with only `--version` in the target working directory and case environment.
+The check requires a successful NVBench version banner and rechecks the executable identity.
+It runs once per binding and environment per request, with a ten-second and 4 KiB output
+ceiling, subject to lower workload time and process output limits and the workload RSS budget.
+The check runs user code and cannot establish GPU availability. A launcher that ignores
+`--version` may start work during this check. Omit `--jsonbin` from target and case arguments
+so Flameox can supply its own results directory. Importing an existing bundle runs no probe.
+
 When an NVBench export supplies its device inventory, each sampled state binds its local device
 ordinal to the reported model name and SM version when present. Comparisons and scaling retain
 that identity.

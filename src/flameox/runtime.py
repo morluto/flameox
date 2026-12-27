@@ -6,6 +6,7 @@ import csv
 import errno
 import hashlib
 import os
+import re
 import secrets
 import shutil
 import sys
@@ -1106,7 +1107,7 @@ class AnalysisRuntime:
 
             def admit() -> AdmittedCapture:
                 bound_captures: list[BoundCapture] = []
-                probed_workloads: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
+                probed_workloads: set[tuple[ResolvedExecutable, frozenset[tuple[str, str]]]] = set()
                 for sequence_number, block, case in sequence:
                     argv = case.argv or target.argv
                     environment = plan.case_environments[case.name]
@@ -1114,6 +1115,12 @@ class AnalysisRuntime:
                     workload_binding = self._require_host_tool(
                         argv[0], cwd=cwd, environment={**os.environ, **environment}
                     )
+                    workload_key = (workload_binding, frozenset(environment.items()))
+                    if target.provider_id == "nvbench" and workload_key not in probed_workloads:
+                        self._require_nvbench(
+                            workload_binding, environment, cwd, target.budget, selected_limits
+                        )
+                        probed_workloads.add(workload_key)
                     pinned_argv = [str(workload_binding.invocation_path), *argv[1:]]
                     invocation = build_capture_invocation(
                         target.provider_id,
@@ -1123,17 +1130,20 @@ class AnalysisRuntime:
                         directory,
                         self._require_managed_executable,
                     )
-                    workload_key = (argv[0], tuple(sorted(environment.items())))
                     if workload_key not in probed_workloads:
                         self._require_workload_python_provider(
                             target.provider_id, argv, environment, cwd=cwd
                         )
                         probed_workloads.add(workload_key)
-                    collector_binding = self._require_host_tool(
-                        invocation.argv[0],
-                        cwd=cwd,
-                        environment={**os.environ, **invocation.environment},
-                        provider_id=target.provider_id,
+                    collector_binding = (
+                        workload_binding
+                        if target.provider_id == "nvbench"
+                        else self._require_host_tool(
+                            invocation.argv[0],
+                            cwd=cwd,
+                            environment={**os.environ, **invocation.environment},
+                            provider_id=target.provider_id,
+                        )
                     )
                     ncu_reader = (
                         self._bind_nsight_reader(collector_binding.invocation_path)
@@ -1829,6 +1839,50 @@ class AnalysisRuntime:
                 ),
             )
         return executable
+
+    def _require_nvbench(
+        self,
+        binding: ResolvedExecutable,
+        environment: dict[str, str],
+        cwd: Path,
+        budget: WorkloadBudget,
+        limits: RequestLimits,
+    ) -> None:
+        """Qualify the direct executable without forwarding benchmark arguments."""
+        try:
+            probe = self.broker.run_sync(
+                ExecutionRequest(
+                    argv=(str(binding.invocation_path), "--version"),
+                    executable_binding=binding,
+                    cwd=cwd,
+                    environment_overrides=environment,
+                    allowed_working_roots=(cwd,),
+                    timeout_seconds=min(10, budget.timeout_seconds or 10),
+                    max_output_bytes=min(4096, limits.max_output_bytes),
+                    resource_policy=ResourcePolicy(
+                        filesystem_path=self.scratch,
+                        minimum_free_bytes=MINIMUM_FREE_STORAGE_BYTES,
+                        maximum_rss_bytes=budget.max_memory_bytes,
+                    ),
+                )
+            )
+        except (DomainError, OSError):
+            pass
+        else:
+            self._revalidate_executable(binding)
+            if process_exit_code(probe.process.termination) == 0 and re.fullmatch(
+                rb"NVBench(?: version)? v?\d+\.\d+\.\d+(?: \([^\r\n]+\))?",
+                probe.stdout.strip(),
+            ):
+                return
+        raise RuntimeFailure(
+            "UNAVAILABLE_CAPABILITY",
+            "NVBench requires a linked benchmark executable whose --version reports NVBench.",
+            details={"provider_id": "nvbench"},
+            remediation=(
+                "Pass the NVBench binary directly as argv[0] and check its --version output.",
+            ),
+        )
 
     def _require_workload_python_provider(
         self,

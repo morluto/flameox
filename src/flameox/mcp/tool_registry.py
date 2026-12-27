@@ -160,6 +160,7 @@ def operation_detail(spec: Operation) -> dict[str, Any]:
         "capture_providers": [
             {
                 "id": provider.id,
+                "artifact_description": provider.artifact_description,
                 "artifact_formats": [artifact.format for artifact in provider.artifacts],
                 "option_schema": provider.argument_model.model_json_schema(),
             }

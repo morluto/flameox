@@ -105,6 +105,14 @@ def plan_capture(
     if isinstance(analysis_arguments, (BenchmarkSummaryArguments, CpuHotspotArguments)):
         analysis_arguments.validate_formats(output_formats)
     sequence = capture_sequence(experiment)
+    if target.provider_id == "nvbench" and any(
+        arg.partition("=")[0] == "--jsonbin"
+        for _, _, case in sequence
+        for arg in (case.argv or target.argv)[1:]
+    ):
+        raise RuntimeFailure(
+            "INVALID_INPUT", "Remove --jsonbin from argv. Flameox supplies the NVBench output path."
+        )
     source_count = len(sequence) * len(contract.artifacts)
     if source_count > MAX_INPUTS:
         raise RuntimeFailure(
