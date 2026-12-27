@@ -524,6 +524,33 @@ def test_setup_and_update_preserve_unrelated_json_tokens(
         assert updated.version == "9.9.9"
 
 
+@pytest.mark.parametrize("client", [SetupClient.CURSOR, SetupClient.OPENCODE])
+@settings(max_examples=8, deadline=None)
+@given(key=st.text(alphabet="abc雪", min_size=1, max_size=8))
+def test_ambiguous_client_fields_block_setup_and_update(client: SetupClient, key: str) -> None:
+    with TemporaryDirectory() as directory:
+        home = Path(directory)
+        (initial,) = plan_client_setup([client], [], home=home)
+        name = json.dumps(key, ensure_ascii=False)
+        initial.path.parent.mkdir(parents=True, exist_ok=True)
+        for suffix in ("", "x"):
+            second = f'"\\u{ord(key[0]):04x}{key[1:]}{suffix}"'
+            fields = f'"settings":[{{{name}:1,{second}:2}}]'
+            source = initial.content.replace("{", "{" + fields + ",", 1)
+            initial.path.write_text(source)
+            if suffix:
+                (plan,) = plan_client_setup([client], [], home=home)
+                assert plan.action == "already_current"
+                (installed,) = read_client_installations([client], home=home)
+                assert fields in installed.plan_update("9.9.9").setup.content
+            else:
+                with pytest.raises(SetupFailure):
+                    plan_client_setup([client], [], home=home)
+                with pytest.raises(SetupFailure):
+                    read_client_installations([client], home=home)
+            assert initial.path.read_text() == source
+
+
 @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
 @pytest.mark.parametrize("client", [client for client in SetupClient if not client.is_toml])
 def test_nonfinite_literals_follow_the_client_configuration_grammar(

@@ -1515,6 +1515,10 @@ def test_query_pages_survive_restart_and_expire_on_publication(
         assert cursor is not None
         runtime = AnalysisRuntime(evidence_directory=store)
         try:
+            # Adding a filter that still matches every record must invalidate the cursor.
+            with pytest.raises(RuntimeFailure) as changed:
+                runtime.query_evidence(operation="preview_artifact", cursor=cursor)
+            assert changed.value.code == "INVALID_INPUT"
             seen = [first["evidence"][0]["evidence_id"]]
             for index in range(count):
                 size = sizes[index % len(sizes)]
