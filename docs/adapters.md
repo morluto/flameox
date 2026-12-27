@@ -426,6 +426,12 @@ value. The table omits those values. String metrics longer than 2,000 characters
 shortened with a limitation. Consult the native report for full text and instance data.
 When the installed reader lacks `rule_results_as_dicts`, the limitations identify the
 missing interface. The absence of rule rows then says nothing about native warnings.
+Source file observations use the filename keys of NVIDIA's `source_files()` mapping.
+Imported file bodies stay in the native report. File lists, source markers and
+source/SASS references carry the range and action indexes so that repeated launches
+remain distinguishable. The source location for an instruction is a filename and
+line number when available, otherwise null. A saved page whose source projection
+changed across versions must be restarted from the first page of the preserved report.
 Integer counters in Nsight Compute rule focus metrics use the same lossless projection as
 direct measurements. Compute Sanitizer classifies `InitcheckApiError` as uninitialized
 memory even when no diagnostic text accompanies the access fields.

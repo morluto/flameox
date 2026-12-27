@@ -207,7 +207,9 @@ def _safe_json(
 
 def _source_file_pairs(value: object, *, limitations: list[str]) -> list[dict[str, str]]:
     if isinstance(value, Mapping):
-        raw_pairs: Iterable[tuple[object, object]] = value.items()
+        # IAction.source_files maps file names to imported source bodies.
+        # Keep the native key as the identifier and path. Never read the bodies.
+        raw_pairs: Iterable[tuple[object, object]] = ((name, name) for name in value)
     elif isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
         raw_pairs = enumerate(value)
     else:
@@ -263,6 +265,26 @@ def _call(
                 f"Official ncu_report access {name} failed with {type(exc).__name__}."
             )
         return default
+
+
+def _source_location(info: object, *, limitations: list[str]) -> dict[str, object] | None:
+    # ISourceInfo is a binding object. Its repr can vary from one worker to the next.
+    if info is None:
+        return None
+    name = _call(info, "file_name", limitations=limitations)
+    line = _call(info, "line", limitations=limitations)
+    if not isinstance(name, str) or type(line) is not int:
+        limitations.append("Official ncu_report returned incomplete source location information.")
+        return None
+    return {
+        "file_name": _normalized_text(
+            name,
+            limit=_SOURCE_FILE_PATH_CHARS,
+            limitation=f"Source file paths were bounded to {_SOURCE_FILE_PATH_CHARS} characters.",
+            limitations=limitations,
+        ),
+        "line": line,
+    }
 
 
 def _metric_value(
@@ -790,6 +812,11 @@ def _extract(  # noqa: C901 - bounded traversal mirrors the official report hier
                 observation_omitted = True
                 limitations.append("Rule results were truncated by the observation budget.")
 
+            source_identity = {
+                "range_index": range_index,
+                "action_index": action_index,
+                "name": action_name,
+            }
             source_files = _call(action, "source_files", {}, limitations=limitations) or {}
             source_file_pairs = _source_file_pairs(source_files, limitations=limitations)
             if source_file_pairs:
@@ -797,7 +824,7 @@ def _extract(  # noqa: C901 - bounded traversal mirrors the official report hier
                     observations.append(
                         {
                             "kind": "profile.source_files",
-                            "name": action_name,
+                            **source_identity,
                             # Preserve identities only. Source bodies remain in the native report
                             # and are not imported into normalized evidence.
                             "value": {"files": source_file_pairs},
@@ -826,7 +853,7 @@ def _extract(  # noqa: C901 - bounded traversal mirrors the official report hier
                 observations.append(
                     {
                         "kind": "profile.source_reference",
-                        "name": action_name,
+                        **source_identity,
                         "value": normalized_marker,
                     }
                 )
@@ -840,7 +867,7 @@ def _extract(  # noqa: C901 - bounded traversal mirrors the official report hier
                     break
                 reference = {
                     "address": address,
-                    "source": _safe_json(
+                    "source": _source_location(
                         _call_with_arg(action, "source_info", address, limitations=limitations),
                         limitations=limitations,
                     ),
@@ -856,7 +883,7 @@ def _extract(  # noqa: C901 - bounded traversal mirrors the official report hier
                 observations.append(
                     {
                         "kind": "profile.source_sass_reference",
-                        "name": action_name,
+                        **source_identity,
                         "value": reference,
                     }
                 )

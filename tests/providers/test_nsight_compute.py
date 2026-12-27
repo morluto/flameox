@@ -289,85 +289,87 @@ def test_capture_and_continuation_use_the_admitted_vendor_reader(
 
 @pytest.mark.process
 @pytest.mark.parametrize("revision", ["equivalent", "metadata", "later-row", "legacy"])
-@settings(max_examples=3, deadline=None)
-@given(tag=st.integers(1, 1_000))
 def test_saved_nsight_continuation_requires_the_original_projection(
-    revision: str, tag: int
+    revision: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as discovery:
-        root = Path(directory).resolve()
-        interface = root / "ncu_report.py"
-        interface.write_text(
-            "from vendor_sibling import VERSION, NAMES\n"
-            "class Range:\n"
-            "    def __init__(self, index): self.index = index\n"
-            "    def name(self): return NAMES[self.index]\n"
-            "    def num_actions(self): return 0\n"
-            "class Report:\n"
-            "    def get_version(self): return VERSION\n"
-            "    def num_ranges(self): return len(NAMES)\n"
-            "    def range_by_idx(self, index): return Range(index)\n"
-            "def load_report(path): return Report()\n"
-        )
-        sibling = root / "vendor_sibling.py"
-        version = f"v{tag}"
-        names = [f"first-{tag}", f"last-{tag}"]
-        initial = f"VERSION = {version!r}\nNAMES = {names!r}\n"
-        sibling.write_text(initial)
-        report = root / "report.ncu-rep"
-        report.write_bytes(f"report-{tag}".encode())
-        discovery.setattr(
-            "flameox.providers.nsight_compute.find_report_interface", lambda _: interface
-        )
-        operation = "inspect_gpu_kernel_metrics"
-        limits = RequestLimits(max_rows=1)
-        runtime = AnalysisRuntime(evidence_directory=root / "store")
-        try:
-            first = runtime.analyze(operation, [PathSource(path=str(report))], {}, limits=limits)
-            assert first["continuation"]
-            assert first["blocks"][-1]["rows"][0]["name"] == names[0]
-            saved = runtime.preserve_evidence(first["analysis_id"])
-            sources = [EvidenceSource(kind="evidence", evidence_id=saved["evidence_id"])]
-            same_session = runtime.analyze(
-                operation, sources, {}, limits=limits, continuation=first["continuation"]
-            )
-            assert same_session["blocks"][-1]["rows"][0]["name"] == names[1]
-        finally:
-            runtime.close()
+    interface = tmp_path / "ncu_report.py"
+    interface.write_text("""
+from vendor_sibling import VERSION, LAST
 
+class Location:
+    def file_name(self): return "kernel.cu"
+    def line(self): return 13
+
+class Range:
+    def __init__(self, name): self.label = name
+    def name(self): return self.label
+    def num_actions(self): return 1
+    def action_by_idx(self, index): return self
+    def metric_names(self): return ()
+    def source_files(self): return {"kernel.cu": "synthetic body", "header.cuh": ""}
+    def source_markers(self): return [{"source_address": 42}]
+    def source_info(self, address): return Location()
+
+class Report:
+    def get_version(self): return VERSION
+    def num_ranges(self): return 2
+    def range_by_idx(self, index): return Range(("first", LAST)[index])
+
+def load_report(path): return Report()
+""")
+    sibling = tmp_path / "vendor_sibling.py"
+    initial = "VERSION = 'v1'\nLAST = 'last'\n"
+    sibling.write_text(initial)
+    report = tmp_path / "report.ncu-rep"
+    report.write_bytes(b"fixture")
+    monkeypatch.setattr(
+        "flameox.providers.nsight_compute.find_report_interface", lambda _: interface
+    )
+    operation = "inspect_gpu_kernel_metrics"
+    limits = RequestLimits(max_rows=5)
+    with closing(AnalysisRuntime(evidence_directory=tmp_path / "store")) as runtime:
+        first = runtime.analyze(operation, [PathSource(path=str(report))], {}, limits=limits)
         token = first["continuation"]
-        report.unlink()
-        if revision == "metadata":
-            sibling.write_text(initial.replace(repr(version), repr(version + "-revision")))
-        elif revision == "later-row":
-            sibling.write_text(initial.replace(repr(names[1]), repr(names[1] + "-revision")))
-        elif revision == "equivalent":
-            sibling.write_text(initial + "# The projection is unchanged.\n")
-        else:
-            payload = decode_page_token(token)["payload"]
-            payload.pop("projection_digest", None)
-            token = encode_page_token(
-                {"payload": payload, "checksum": sha256(canonical_bytes(payload)).hexdigest()}
-            )
+        assert token and first["blocks"][-1]["rows"][0]["name"] == "first"
+        saved = runtime.preserve_evidence(first["analysis_id"])
+        sources = [EvidenceSource(kind="evidence", evidence_id=saved["evidence_id"])]
+        same_session = runtime.analyze(operation, sources, {}, limits=limits, continuation=token)
+        rows = same_session["blocks"][-1]["rows"]
+        assert rows[0]["name"] == "last"
+        assert "synthetic body" not in str(same_session)
+        files, marker, detail = rows[-3:]
+        assert [item["path"] for item in files["value"]["files"]] == ["kernel.cu", "header.cuh"]
+        assert marker["value"]["source_address"] == 42
+        assert detail["value"]["source"] == {"file_name": "kernel.cu", "line": 13}
+        assert all((r["range_index"], r["action_index"]) == (1, 0) for r in rows[-3:])
 
-        restarted = AnalysisRuntime(evidence_directory=root / "store")
-        try:
-            if revision == "equivalent":
-                replay = restarted.analyze(
-                    operation, sources, {}, limits=limits, continuation=token
-                )
-                assert replay["blocks"] == same_session["blocks"]
-                assert replay["provider"] == same_session["provider"]
-                assert replay["continuation"] is None
-            else:
-                with pytest.raises(RuntimeFailure) as failure:
-                    restarted.analyze(operation, sources, {}, limits=limits, continuation=token)
-                assert failure.value.code == (
-                    "INVALID_INPUT" if revision == "legacy" else "MISSING_OR_CHANGED_INPUT"
-                )
-                assert "Start a new analysis at the first page." in failure.value.remediation
-        finally:
-            restarted.close()
+    report.unlink()
+    if revision == "metadata":
+        sibling.write_text(initial.replace("v1", "v1-revision"))
+    elif revision == "later-row":
+        sibling.write_text(initial.replace("last", "last-revision"))
+    elif revision == "equivalent":
+        sibling.write_text(initial + "# The projection is unchanged.\n")
+    else:
+        payload = decode_page_token(token)["payload"]
+        payload.pop("projection_digest", None)
+        token = encode_page_token(
+            {"payload": payload, "checksum": sha256(canonical_bytes(payload)).hexdigest()}
+        )
+
+    with closing(AnalysisRuntime(evidence_directory=tmp_path / "store")) as restarted:
+        if revision == "equivalent":
+            replay = restarted.analyze(operation, sources, {}, limits=limits, continuation=token)
+            assert replay["blocks"] == same_session["blocks"]
+            assert replay["provider"] == same_session["provider"]
+            assert replay["continuation"] is None
+        else:
+            with pytest.raises(RuntimeFailure) as failure:
+                restarted.analyze(operation, sources, {}, limits=limits, continuation=token)
+            assert failure.value.code == (
+                "INVALID_INPUT" if revision == "legacy" else "MISSING_OR_CHANGED_INPUT"
+            )
+            assert "Start a new analysis at the first page." in failure.value.remediation
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Symlink creation requires platform privileges")
