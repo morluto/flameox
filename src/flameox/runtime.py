@@ -28,7 +28,7 @@ import ijson
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
-from flameox import __version__, nsight_compute
+from flameox import __version__, capture_diagnostics
 from flameox.adapters.artifact_preview import iter_preview_rows
 from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
@@ -76,6 +76,7 @@ from flameox.providers.capture import (
     RejectedNativeOutput,
     build_capture_invocation,
     collect_capture_artifact,
+    perf_record_command,
 )
 from flameox.providers.contracts import (
     ProviderAnalysis,
@@ -123,6 +124,7 @@ from flameox.runtime_contracts import (
     ExperimentCase,
     ExperimentDesign,
     PathSource,
+    PerfCaptureArguments,
     PreviewArguments,
     PySpyCaptureArguments,
     RequestLimits,
@@ -1207,6 +1209,15 @@ class AnalysisRuntime:
                 for item in bound_captures:
                     item.directory.mkdir()
                     item.invocation.prepare_support()
+                if isinstance(capture_arguments, PerfCaptureArguments) and sys.platform == "linux":
+                    checked: set[tuple[ResolvedExecutable, frozenset[tuple[str, str]]]] = set()
+                    for item in bound_captures:
+                        key = (item.collector_binding, frozenset(item.environment.items()))
+                        if key not in checked:
+                            self._check_perf_access(
+                                item, capture_arguments, cwd, target.budget, selected_limits
+                            )
+                            checked.add(key)
                 return AdmittedCapture(tuple(bound_captures), diagnostic_bytes)
 
             admitted = await self.run_in_request(admit)
@@ -1421,23 +1432,21 @@ class AnalysisRuntime:
                 self._active_capture_scratch[request_scratch] = _CaptureSettled()
                 try:
                     if not analysis_sources:
-                        if (
-                            target.provider_id == "nsight-compute"
-                            and nsight_compute.reports_counter_denial(
-                                (
-                                    (item["returncode"], item.get("console_diagnostics"))
-                                    for item in executions
-                                ),
-                                {source.role: source.path for source in captured},
-                                request_scratch,
-                            )
+                        if diagnostic := capture_diagnostics.collector_denial(
+                            target.provider_id,
+                            (
+                                (item["returncode"], item.get("console_diagnostics"))
+                                for item in executions
+                            ),
+                            {source.role: source.path for source in captured},
+                            request_scratch,
                         ):
                             raise RuntimeFailure(
                                 "EXECUTION_FAILURE",
-                                nsight_compute.COUNTER_GUIDANCE,
+                                capture_diagnostics.GUIDANCE[diagnostic],
                                 details={
                                     "provider_id": target.provider_id,
-                                    "collector_diagnostic": nsight_compute.COUNTER_PERMISSION,
+                                    "collector_diagnostic": diagnostic,
                                 },
                             )
                         raise RuntimeFailure(
@@ -3261,6 +3270,60 @@ class AnalysisRuntime:
             # The cache now owns the verified output directory.
             cleanup.pop_all()
             return result
+
+    def _check_perf_access(
+        self,
+        item: BoundCapture,
+        arguments: PerfCaptureArguments,
+        cwd: Path,
+        budget: WorkloadBudget,
+        limits: RequestLimits,
+    ) -> None:
+        """Exercise the selected sampling mode without forwarding the user's workload."""
+        try:
+            with tempfile.TemporaryDirectory(dir=item.directory) as probe_dir:
+                output = Path(probe_dir) / "probe.data"
+                probe = self.broker.run_sync(
+                    ExecutionRequest(
+                        argv=(
+                            *perf_record_command(arguments, output),
+                            "--no-buildid-cache",
+                            "--",
+                            sys.executable,
+                            "-I",
+                            "-S",
+                            "-c",
+                            "pass",
+                        ),
+                        executable_binding=item.collector_binding,
+                        cwd=cwd,
+                        environment_overrides=item.environment,
+                        allowed_working_roots=(cwd,),
+                        timeout_seconds=min(5, budget.timeout_seconds or 5),
+                        max_output_bytes=min(16_384, limits.max_output_bytes),
+                        resource_policy=self._capture_resource_policy(
+                            limits, budget=budget, writable_root=item.directory
+                        ),
+                    )
+                )
+        except DomainError as error:
+            raise RuntimeFailure(
+                error.code.value, "The perf sampling check could not complete."
+            ) from error
+        except OSError as error:
+            raise RuntimeFailure(
+                "IO_FAILURE", "Could not stage the perf sampling check."
+            ) from error
+        # Unrelated collector failures retain their normal capture receipts.
+        if process_exit_code(probe.process.termination) and any(
+            capture_diagnostics.perf_event_denied(line) for line in probe.stderr.splitlines()
+        ):
+            code = capture_diagnostics.PERF_DENIAL
+            raise RuntimeFailure(
+                "UNAVAILABLE_CAPABILITY",
+                capture_diagnostics.GUIDANCE[code],
+                details={"provider_id": "perf", "collector_diagnostic": code},
+            )
 
     def _capture_resource_policy(
         self, limits: RequestLimits, *, budget: WorkloadBudget, writable_root: Path

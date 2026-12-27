@@ -361,3 +361,61 @@ def test_missing_native_artifact_keeps_capture_diagnostics_for_recovery(
             reopened.close()
     else:
         assert "preserved" not in result
+
+
+@pytest.mark.process
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux perf executable fixture")
+@pytest.mark.parametrize("mode", ["diagnostics", "full"])
+@pytest.mark.parametrize("failure", ["probe", "capture", "unrelated"])
+@settings(max_examples=3, deadline=None)
+@given(frequency=st.integers(1, 1000), graph=st.sampled_from(["fp", "dwarf"]))
+def test_perf_record_permission_is_specific_to_the_requested_mode(
+    mode: Literal["diagnostics", "full"], failure: str, frequency: int, graph: str
+) -> None:
+    async def exercise(root: Path) -> None:
+        collector = root / "perf"
+        collector.write_text(
+            f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+            f"assert sys.argv[1:6] == ['record','--freq','{frequency}','--call-graph','{graph}']\n"
+            "args = sys.argv[sys.argv.index('--')+1:]\n"
+            "probe = args[1:] == ['-I','-S','-c','pass']\n"
+            "Path('checked' if probe else 'measured').touch()\n"
+            f"if probe and {failure != 'probe'}: sys.exit(0)\n"
+            "print('private detail', file=sys.stderr)\n"
+            f"if {failure == 'unrelated'}: print('permission denied on file',file=sys.stderr)\n"
+            "else: print('No permission to enable cycles:u event.',file=sys.stderr)\n"
+            "sys.exit(1)\n"
+        )
+        collector.chmod(0o755)
+        target = CaptureTarget(
+            argv=[sys.executable, "-V"],
+            cwd=str(root),
+            provider_id="perf",
+            capture_arguments={"frequency": frequency, "call_graph": graph},
+            environment={"PATH": str(root)},
+            console_output=mode,
+        )
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            if failure == "probe":
+                with pytest.raises(RuntimeFailure, match="perf_event_paranoid") as error:
+                    await runtime.capture_and_analyze(target, "rank_cpu_hotspots")
+                assert error.value.code == "UNAVAILABLE_CAPABILITY"
+                assert "private detail" not in str(error.value)
+            else:
+                result = await runtime.capture_and_analyze(
+                    target, "rank_cpu_hotspots", preserve=True
+                )
+                expected = "PERF_EVENT_ACCESS_DENIED" if failure == "capture" else None
+                assert result["analysis_failure"]["details"].get("collector_diagnostic") == expected
+                saved = runtime.read_evidence_agent_projection(result["preserved"]["evidence_id"])
+                assert "private detail" not in str(saved)
+                recorded = saved["body"]["analysis_request"]["failure"]
+                assert recorded.get("collector_diagnostic") == expected
+            assert (root / "checked").exists()
+            assert (root / "measured").exists() == (failure != "probe")
+        finally:
+            runtime.close()
+
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory))

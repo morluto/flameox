@@ -312,10 +312,8 @@ def _compute_sanitizer(request: CaptureBuildRequest, _: ManagedExecutable) -> Ca
     )
 
 
-def _perf(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvocation:
-    arguments = cast(PerfCaptureArguments, _arguments(request, PerfCaptureArguments))
-    output = request.directory / "perf.data"
-    argv = (
+def perf_record_command(arguments: PerfCaptureArguments, output: Path) -> tuple[str, ...]:
+    return (
         "perf",
         "record",
         "--freq",
@@ -324,9 +322,13 @@ def _perf(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvocati
         arguments.call_graph,
         "--output",
         str(output),
-        "--",
-        *request.target_argv,
     )
+
+
+def _perf(request: CaptureBuildRequest, _: ManagedExecutable) -> CaptureInvocation:
+    arguments = cast(PerfCaptureArguments, _arguments(request, PerfCaptureArguments))
+    output = request.directory / "perf.data"
+    argv = (*perf_record_command(arguments, output), "--", *request.target_argv)
     return CaptureInvocation(
         argv, request.environment, CaptureArtifact(output, "perf-data", "cpu-profile")
     )
