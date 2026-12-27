@@ -156,7 +156,7 @@ def _supply_event_clock(
         def __init__(self, *, enable_timing: bool) -> None:
             pass
 
-        def record(self) -> None:
+        def record(self, stream: object) -> None:
             pass
 
         def elapsed_time(self, _end: Event) -> object:
@@ -166,7 +166,7 @@ def _supply_event_clock(
     patch.setattr(torch.cuda, "is_available", lambda: True)
     patch.setattr(torch.cuda, "current_device", lambda: 0)
     patch.setattr(torch.cuda, "current_stream", lambda: None)
-    patch.setattr(torch.cuda, "synchronize", lambda: None)
+    patch.setattr(torch.cuda, "synchronize", lambda device: None)
     patch.setattr(torch.cuda, "Event", Event)
 
 
@@ -240,17 +240,17 @@ def test_event_series_uses_the_active_backend_and_requested_threads(
                 "cuda_event_timing": True,
                 "min_run_time_seconds": 0.001,
                 "num_threads": threads,
-                "max_samples": 1,
+                "max_samples": 2,
             }
         ),
     )
 
-    interrupted = False
+    readings = iter((0.125, 0.25))
 
     def read_event() -> float:
-        if interrupted:
+        if (value := next(readings, None)) is None:
             raise RuntimeError("event timing failed")
-        return 0.125
+        return value
 
     _supply_event_clock(monkeypatch, torch, backend, read_event)
     seen: set[int] = set()
@@ -264,7 +264,7 @@ def test_event_series_uses_the_active_backend_and_requested_threads(
     assert device["device"]["type"] == backend
 
     saved = output.read_bytes()
-    interrupted = True
+    assert device["samples"] == [125_000, 250_000]
     with pytest.raises(RuntimeError, match="event timing failed"):
         torch_benchmark("interrupted", lambda: None)
     assert torch.get_num_threads() == prior

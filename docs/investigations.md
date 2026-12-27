@@ -101,7 +101,12 @@ measured callable. Duplicate configuration keys are invalid even when both value
 The host timer synchronizes the current PyTorch accelerator before each clock reading when one
 is available. The series records this as `device_synchronize`, including on MPS.
 Integral JSON numbers such as `2.0` are valid sample and thread counts. Enabling CUDA-event
-timing adds a device series alongside the host series. ROCm builds of PyTorch use the
+timing adds a separate series measured on the recording stream. Both events use the stream
+selected at the start of the series. The barrier after the end event waits for completion
+without changing the interval. When a callable launches work on a second stream, use
+`torch.cuda.current_stream().wait_stream(other)` on the recording stream before returning
+to include that work. A small event interval alone cannot establish a faster workload.
+ROCm builds of PyTorch use the
 `.hip_event` suffix, `hip_event` clock and `hip` device type. Both run with the requested intra-op
 thread count. Readings must be nonnegative floating-point values that convert to finite
 nanoseconds. An invalid reading aborts publication of that measurement. Each series records
