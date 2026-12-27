@@ -11,6 +11,7 @@ from flameox.runtime_contracts import (
     MAX_CAPTURE_ENVIRONMENT_ENTRIES,
     MAX_INPUTS,
     OPERATION_BY_NAME,
+    BenchmarkSummaryArguments,
     CaptureArguments,
     CaptureTarget,
     CpuHotspotArguments,
@@ -101,7 +102,7 @@ def plan_capture(
                 "compatible_capture_providers": compatible_provider_ids,
             },
         )
-    if isinstance(analysis_arguments, CpuHotspotArguments):
+    if isinstance(analysis_arguments, (BenchmarkSummaryArguments, CpuHotspotArguments)):
         analysis_arguments.validate_formats(output_formats)
     sequence = capture_sequence(experiment)
     source_count = len(sequence) * len(contract.artifacts)

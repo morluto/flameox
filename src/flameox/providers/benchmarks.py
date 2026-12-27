@@ -167,38 +167,39 @@ class BenchmarkProvider:
             )
             for source in sources
         ]
-        if compare_arguments is not None:
+        limitations = list(dict.fromkeys(note for item in parsed for note in item.limitations))
+        if projection_arguments is not None:
             if any(item.truncated for item in parsed):
-                raise ProviderFailure(
-                    "LIMIT_EXCEEDED",
-                    "compare_benchmarks exceeds the bounded semantic-series limit",
+                operation = (
+                    "compare_benchmarks"
+                    if compare_arguments is not None
+                    else "analyze_benchmark_scaling"
                 )
-            return self._compare_row_sets(
-                [item.rows for item in parsed],
-                compare_arguments,
-                max_rows=max_rows,
-                provider_id="benchmark-samples",
-                provider_version="flameox.benchmark-samples.v1",
-            )
-        if scaling_arguments is not None:
-            if any(item.truncated for item in parsed):
                 raise ProviderFailure(
-                    "LIMIT_EXCEEDED",
-                    "analyze_benchmark_scaling exceeds the bounded semantic-series limit",
+                    "LIMIT_EXCEEDED", f"{operation} exceeds the bounded semantic-series limit"
                 )
-            return scaling_projection(
-                [dict(row) for result in parsed for row in result.rows],
-                scaling_arguments,
-                provider_id="benchmark-samples",
-                provider_version="flameox.benchmark-samples.v1",
-                max_rows=max_rows,
-            )
+            if compare_arguments is not None:
+                analysis = self._compare_row_sets(
+                    [item.rows for item in parsed],
+                    compare_arguments,
+                    max_rows=max_rows,
+                    provider_id="benchmark-samples",
+                    provider_version="flameox.benchmark-samples.v1",
+                )
+            else:
+                analysis = scaling_projection(
+                    [dict(row) for item in parsed for row in item.rows],
+                    projection_arguments,
+                    provider_id="benchmark-samples",
+                    provider_version="flameox.benchmark-samples.v1",
+                    max_rows=max_rows,
+                )
+            analysis.limitations.extend(limitations)
+            return analysis
         rows: list[dict[str, Any]] = []
-        limitations: list[str] = []
         observed = 0
         for input_index, result in enumerate(parsed):
             observed += result.measurement_count + result.warmup_count
-            limitations.extend(result.limitations)
             for row in result.rows:
                 if len(rows) < max_rows:
                     rows.append({"input_index": input_index, **dict(row)})
@@ -225,7 +226,7 @@ class BenchmarkProvider:
             ],
             rows_observed=observed,
             complete=observed <= len(rows),
-            limitations=list(dict.fromkeys(limitations)),
+            limitations=limitations,
         )
 
     @staticmethod

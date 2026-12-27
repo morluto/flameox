@@ -536,23 +536,14 @@ def test_benchmark_compare_retains_series_dimensions_and_timing_protocol(tmp_pat
     write(candidate, 2, 50)
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
-        comparison = runtime.analyze(
-            "compare_benchmarks",
-            [
-                PathSource(path=str(baseline), format="samples"),
-                PathSource(path=str(candidate), format="samples"),
-            ],
-            {"metric": "operation"},
-        )
+        sources = [PathSource(path=str(path), format="samples") for path in (baseline, candidate)]
+        comparison = runtime.analyze("compare_benchmarks", sources, {"metric": "operation"})
         write(candidate, 2, 50, clock="cuda_event")
-        incompatible = runtime.analyze(
-            "compare_benchmarks",
-            [
-                PathSource(path=str(baseline), format="samples"),
-                PathSource(path=str(candidate), format="samples"),
-            ],
-            {"metric": "operation"},
-        )
+        incompatible = runtime.analyze("compare_benchmarks", sources, {"metric": "operation"})
+        events = runtime.analyze("summarize_benchmarks", sources[1:], {})
+        for result in (events, incompatible):
+            assert any("recording stream" in note for note in result["limitations"])
+        assert not any("recording stream" in note for note in comparison["limitations"])
     finally:
         runtime.close()
 

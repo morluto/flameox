@@ -80,13 +80,21 @@ def _handle(
     if payload.producer_version is None:
         limitations.append("The benchmark producer version was not declared.")
     for series_index, series in enumerate(payload.benchmarks):
-        if series.measurement_clock in {"cuda_event", "hip_event", "device_event"} and (
-            series.synchronization in {"none", "unknown"}
-        ):
+        if request.metric in {None, series.name} and series.measurement_clock in {
+            "cuda_event",
+            "hip_event",
+            "device_event",
+        }:
             limitations.append(
-                f"{series.name} uses asynchronous device timing with "
-                f"synchronization={series.synchronization}."
+                "Device events time the recording stream. Work on other streams can fall "
+                "outside the interval unless joined before the end event, even with "
+                "device synchronization."
             )
+            if series.synchronization in {"none", "unknown"}:
+                limitations.append(
+                    f"{series.name} uses asynchronous device timing with "
+                    f"synchronization={series.synchronization}."
+                )
         fields = _series_fields(series, series_index)
         if request.projection != "samples":
             measurement_count += len(series.samples)

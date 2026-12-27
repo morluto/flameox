@@ -28,7 +28,7 @@ import ijson
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
-from flameox import __version__
+from flameox import __version__, nsight_compute
 from flameox.adapters.artifact_preview import iter_preview_rows
 from flameox.atomic import fsync_directory
 from flameox.canonical import canonical_bytes
@@ -116,6 +116,7 @@ from flameox.runtime_contracts import (
     SEMANTIC_ORACLE_STDERR_ENV,
     SEMANTIC_ORACLE_STDOUT_ENV,
     AnalysisResult,
+    BenchmarkSummaryArguments,
     CaptureTarget,
     CpuHotspotArguments,
     EvidenceSource,
@@ -640,7 +641,7 @@ class AnalysisRuntime:
             )
         if isinstance(validated, StaticArguments) and validated.source_root is None:
             validated = validated.model_copy(update={"source_root": str(resolved[0].path.parent)})
-        if isinstance(validated, CpuHotspotArguments):
+        if isinstance(validated, (BenchmarkSummaryArguments, CpuHotspotArguments)):
             validated.validate_formats(item.format for item in resolved)
         native_decoder = self._bind_native_decoder(operation, resolved)
         perfetto_reader = self._bind_perfetto_reader(operation, resolved)
@@ -1420,6 +1421,25 @@ class AnalysisRuntime:
                 self._active_capture_scratch[request_scratch] = _CaptureSettled()
                 try:
                     if not analysis_sources:
+                        if (
+                            target.provider_id == "nsight-compute"
+                            and nsight_compute.reports_counter_denial(
+                                (
+                                    (item["returncode"], item.get("console_diagnostics"))
+                                    for item in executions
+                                ),
+                                {source.role: source.path for source in captured},
+                                request_scratch,
+                            )
+                        ):
+                            raise RuntimeFailure(
+                                "EXECUTION_FAILURE",
+                                nsight_compute.COUNTER_GUIDANCE,
+                                details={
+                                    "provider_id": target.provider_id,
+                                    "collector_diagnostic": nsight_compute.COUNTER_PERMISSION,
+                                },
+                            )
                         raise RuntimeFailure(
                             "EXECUTION_FAILURE",
                             "Capture produced no native artifacts for the requested analysis.",

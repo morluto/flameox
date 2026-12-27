@@ -33,5 +33,5 @@ BENCHMARK_SAMPLES_WORKER = WorkerDefinition(
     request=TypeAdapter(BenchmarkSamplesWorkerRequest),
     response=TypeAdapter(BenchmarkSamplesWorkerResult),
     name="benchmark samples",
-    implementation="flameox.workers.benchmark_samples/v4",
+    implementation="flameox.workers.benchmark_samples/v5",
 )
