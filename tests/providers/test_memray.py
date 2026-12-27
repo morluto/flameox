@@ -487,3 +487,46 @@ def test_memray_tied_callers_cannot_displace_the_allocating_leaf(depth: int, lim
                 assert first["self_bytes"] == first["inclusive_bytes"] >= len(retained)
         finally:
             runtime.close()
+
+
+@settings(max_examples=6, deadline=None)
+@given(count=st.sampled_from([2, 511, 512, 513]), size=st.integers(2**31, 2**32))
+@example(count=513, size=2**31)
+def test_recursive_memray_batches_preserve_wide_totals(count: int, size: int) -> None:
+    from types import SimpleNamespace
+
+    from flameox.workers.memray import _aggregate, _AggregationState
+
+    # Each record credits two distinct frames. Cross the 1024-contribution flush
+    # with a repeated leaf and a sample count that exceeds signed 64-bit range.
+    leaf = ("allocate", "work.py", 2)
+    caller = ("caller", "work.py", 1)
+    records = (
+        SimpleNamespace(
+            size=size,
+            n_allocations=2**63 if i == 0 else 1,
+            stack_trace=lambda: [leaf, caller, leaf],
+        )
+        for i in range(count)
+    )
+    limits = MemrayExtractionLimits(
+        max_input_bytes=1 << 20,
+        max_provider_records=count,
+        max_frames=2,
+        max_stack_depth=3,
+        max_aggregate_rows=2,
+        max_output_bytes=1 << 20,
+    )
+    state = _AggregationState(limits=limits)
+    try:
+        total, coverage = _aggregate(records, metric="memory.retained_end", state=state)
+        projection = state.finalize()
+    finally:
+        state.close()
+    assert total == count * size
+    assert coverage.within_limits
+    samples = 2**63 + count - 1
+    assert sorted(row[2:] for row in projection.aggregates) == [
+        (0, total, samples),
+        (total, total, samples),
+    ]
