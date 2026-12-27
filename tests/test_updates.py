@@ -136,15 +136,30 @@ def test_equivalent_update_preserves_the_registered_pin(
 
 
 @pytest.mark.parametrize("option", ["--check", "--dry-run"])
+@pytest.mark.parametrize(
+    ("older", "target", "newer"),
+    [
+        ("1.2.9", "1.2.10", "1.2.11"),
+        ("1.2.3rc1", "1.2.3", "1.2.3.post1"),
+        ("9.9.9", "1!1.0", "2!0.1"),
+        ("1.8", "1.9", "1.10.dev1"),
+    ],
+)
 def test_update_preview_preserves_newer_releases_and_does_not_prepare(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    option: str,
+    older: str,
+    target: str,
+    newer: str,
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     plans = plan_client_setup([SetupClient.CURSOR, SetupClient.CODEX], [], home=tmp_path)
     apply_client_setup(plans)
-    apply_client_setup([plan_client_update([SetupClient.CODEX], "9.8.7", home=tmp_path)[0].setup])
+    for client, pin in ((SetupClient.CURSOR, older), (SetupClient.CODEX, newer)):
+        apply_client_setup([plan_client_update([client], pin, home=tmp_path)[0].setup])
     originals = {plan.path: plan.path.read_text() for plan in plans}
-    monkeypatch.setattr("flameox.cli.latest_release_version", lambda: "1.2.3")
+    monkeypatch.setattr("flameox.cli.latest_release_version", lambda: target)
     monkeypatch.setattr(
         "flameox.cli.prepare_updated_releases",
         lambda *_args: pytest.fail("preview prepared release"),
@@ -156,9 +171,12 @@ def test_update_preview_preserves_newer_releases_and_does_not_prepare(
     payload = json.loads(result.stdout)
     assert payload["update_available"] is True
     assert payload["restart_required"] is False
-    assert {client["id"]: client["status"] for client in payload["clients"]} == {
-        "cursor": "update_available",
-        "codex": "already_current",
+    assert {
+        row["id"]: (row["previous_version"], row["status"], row["requirement"])
+        for row in payload["clients"]
+    } == {
+        "cursor": (older, "update_available", f"flameox=={target}"),
+        "codex": (newer, "already_current", f"flameox=={newer}"),
     }
     assert {path: path.read_text() for path in originals} == originals
 
