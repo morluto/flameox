@@ -448,3 +448,42 @@ def test_memray_accounts_for_selected_records_without_python_stacks(
                 assert metrics["selected_records_without_python_stack"] == len(missing)
         finally:
             runtime.close()
+
+
+@pytest.mark.process
+@pytest.mark.requires_memray
+@settings(max_examples=4, deadline=None)
+@given(depth=st.integers(12, 64), limit=st.integers(1, 3))
+@example(depth=40, limit=1)
+def test_memray_tied_callers_cannot_displace_the_allocating_leaf(depth: int, limit: int) -> None:
+    memray = pytest.importorskip("memray")
+    # Give every caller the same inclusive weight and a distinct relative source location.
+    code = ["def leaf(): return bytearray(999999)"]
+    for i in range(depth):
+        caller = "leaf" if i == 0 else f"f{i - 1}"
+        code.append(f"def f{i}(): return {caller}()")
+    scope: dict[str, Callable[[], bytearray]] = {}
+    exec(compile("\n".join(code), "sample.py", "exec"), scope)
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        capture = root / "memory.bin"
+        with memray.Tracker(str(capture)):
+            retained = scope[f"f{depth - 1}"]()
+        source = NativeSource(capture, *sha256_file(capture), "memray", None, "memory")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            for operation in ("rank_retained_memory", "rank_allocation_hotspots"):
+                result = runtime.memray.analyze(
+                    operation,
+                    source,
+                    max_rows=limit,
+                    max_input_bytes=1 << 20,
+                    max_output_bytes=1 << 20,
+                    timeout_seconds=30,
+                    maximum_rss_bytes=1 << 30,
+                )
+                first = result.blocks[1]["rows"][0]
+                assert (first["function"], first["file"]) == ("leaf", "sample.py")
+                assert first["self_bytes"] == first["inclusive_bytes"] >= len(retained)
+        finally:
+            runtime.close()

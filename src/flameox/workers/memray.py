@@ -3,6 +3,8 @@ from __future__ import annotations
 import heapq
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -181,8 +183,8 @@ class _AggregationState:
             """
             INSERT INTO selected_frames
             SELECT frame_id FROM aggregates
-            GROUP BY frame_id
-            ORDER BY max(inclusive_value) DESC, sum(inclusive_value) DESC, frame_id
+            -- Each request aggregates one metric. Both cutoffs must preserve provider rank.
+            ORDER BY inclusive_value DESC, self_value DESC, frame_id
             LIMIT ?
             """,
             (self.limits.max_frames,),
@@ -193,8 +195,7 @@ class _AggregationState:
             SELECT a.metric, a.frame_id
             FROM aggregates AS a
             JOIN selected_frames AS f USING (frame_id)
-            ORDER BY a.inclusive_value DESC, a.self_value DESC, a.samples DESC,
-                     a.metric, a.frame_id
+            ORDER BY a.inclusive_value DESC, a.self_value DESC, a.frame_id
             LIMIT ?
             """,
             (self.limits.max_aggregate_rows,),
@@ -284,7 +285,11 @@ def _aggregate(
         elif candidate[:2] > retained[0][:2]:
             heapq.heapreplace(retained, candidate)
 
-    for size, _ordinal, record in sorted(retained, reverse=True, key=lambda item: item[:2]):
+    # Memray caches the decoded stack on each record. Release records as we consume them.
+    normalize = lru_cache(maxsize=min(1024, state.limits.max_frames))(_normalize_filename)
+    depth = state.limits.max_stack_depth
+    while retained:
+        size, _ordinal, record = retained.pop()
         allocations = int(record.n_allocations)
         records_selected += 1
         stack = record.stack_trace()
@@ -292,11 +297,9 @@ def _aggregate(
             stackless_records += 1
             stackless_bytes += size
         credited: set[tuple[str, str, int]] = set()
-        for index, (function, filename, line) in enumerate(stack):
-            if index >= state.limits.max_stack_depth:
-                dropped_stack_frames += 1
-                continue
-            frame = (str(function), _normalize_filename(str(filename)), int(line))
+        dropped_stack_frames += max(0, len(stack) - depth)
+        for index, (function, filename, line) in enumerate(islice(stack, depth)):
+            frame = (str(function), normalize(str(filename)), int(line))
             if frame in credited:
                 continue
             credited.add(frame)
