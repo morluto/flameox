@@ -20,6 +20,7 @@ from flameox.runtime import AnalysisRuntime
 from flameox.runtime_contracts import PathSource, RequestLimits, RuntimeFailure
 from flameox.runtime_errors import DomainError
 from flameox.workers.perfetto_process import trace_processor_endpoint
+from tests.support.revisions import assert_worker_rejects_revision
 
 
 def _trace_processor() -> str | None:
@@ -99,22 +100,13 @@ def test_perfetto_uses_the_admitted_bytes_for_each_query(
             revised = written + b"\t"
         path.write_bytes(original)
         runtime = AnalysisRuntime(evidence_directory=root / "store")
-        dispatch = runtime.workers.run_typed_sync_session
-
-        def revise_source(*args: Any, **kwargs: Any) -> Any:
-            path.write_bytes(revised)
-            return dispatch(*args, **kwargs)
-
         args = {"start_ns": 0, "end_ns": 200_000} if operation == "inspect_trace_window" else {}
         source = PathSource(path=str(path), format="chrome-trace")
         try:
-            with pytest.MonkeyPatch.context() as patch:
-                patch.setattr(runtime.workers, "run_typed_sync_session", revise_source)
-                with pytest.raises(RuntimeFailure) as failure:
-                    runtime.analyze(operation, [source], args)
-            assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
-            assert failure.value.message == "The worker input changed after admission."
+            assert len(original) == len(revised)
+            assert_worker_rejects_revision(runtime, operation, source, revised, arguments=args)
             if revision == "invalid_prefix":
+                path.write_bytes(revised)
                 with pytest.raises(RuntimeFailure) as decode:
                     runtime.analyze(operation, [source], args)
                 assert decode.value.code == "DECODE_FAILURE"
