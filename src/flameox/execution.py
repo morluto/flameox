@@ -908,7 +908,7 @@ class SubprocessBroker:
             raise ProcessExecutionError(
                 ErrorCode.EXECUTION_FAILURE,
                 "Process output could not be finalized in the request-owned sink.",
-                process=result.model_copy(
+                process=result.validated_copy(
                     update={"cancellation_cause": ProcessCancellationCause.IO_FAILURE}
                 ),
                 containment=containment,
