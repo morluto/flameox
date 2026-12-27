@@ -51,14 +51,32 @@ def test_mcp_inspect_exposes_flat_named_tool_discovery() -> None:
 
     assert summary.exit_code == 0, summary.output
     catalog = json.loads(summary.output)
-    tool = next(
-        item for item in catalog["tools"] if item["name"] == "capture_and_rank_cpu_hotspots"
-    )
+    full = runner.invoke(app, ["mcp", "inspect", "--full"])
+    assert full.exit_code == 0, full.output
+    schemas = {item["name"]: item["input_schema"] for item in json.loads(full.output)["tools"]}
+    summaries = {item["name"]: item for item in catalog["tools"]}
+    assert catalog["tool_count"] == len(schemas) == len(summaries)
+    for name, schema in schemas.items():
+        assert summaries[name]["required_inputs"] == schema.get("required", [])
+        assert "input_schema" not in summaries[name]
+        assert "request" not in schema["properties"]
+    for op in catalog["operations"]:
+        sources = schemas[op["operation"]]["properties"]["sources"]
+        assert sources["minItems"] == op["minimum_sources"]
+        assert sources["maxItems"] == op["maximum_sources"]
+        assert op["capture_supported"] == (op["capture_tool"] in schemas)
+        if op["capture_supported"]:
+            props = schemas[op["capture_tool"]]["properties"]
+            assert op["experiment_supported"] == ("experiment" in props)
+            assert set(op["capture_providers"]) == set(
+                props["provider"]["discriminator"]["mapping"]
+            )
+    tool = summaries["capture_and_rank_cpu_hotspots"]
     assert tool["required_inputs"] == ["target", "provider"]
-    assert "input_schema" not in tool
 
     assert exact.exit_code == 0, exact.output
     schema = json.loads(exact.output)["tools"][0]["input_schema"]
+    assert schema == schemas[tool["name"]]
     assert "metric" in schema["properties"]
     assert "request" not in schema["properties"]
     assert set(schema["properties"]["provider"]["discriminator"]["mapping"]) == {

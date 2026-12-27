@@ -1441,3 +1441,30 @@ def test_unreadable_windows_package_directory_is_a_setup_failure(
             plan_client_setup([SetupClient.CLAUDE_DESKTOP], [], home=tmp_path)
     finally:
         packages.chmod(0o700)
+
+
+@settings(max_examples=14, deadline=None)
+@given(
+    client=st.sampled_from([SetupClient.CURSOR, SetupClient.CODEX, SetupClient.OPENCODE]),
+    requested=st.lists(
+        st.sampled_from(["memray", "py-spy", "perfetto", "otlp", "perf"]), max_size=7
+    ),
+)
+@example(client=SetupClient.CURSOR, requested=["memray", "py-spy"])
+@example(client=SetupClient.CODEX, requested=["otlp", "perfetto", "perf"])
+@example(client=SetupClient.OPENCODE, requested=[])
+def test_setup_replaces_the_complete_selection_and_update_retains_it(
+    client: SetupClient, requested: list[str]
+) -> None:
+    extras = {"memray": "memory", "py-spy": "cpu", "otlp": "trace", "perfetto": "trace"}
+    expected = {extras[name] for name in requested if name in extras}
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        for providers in (["memray"], requested):
+            apply_client_setup(plan_client_setup([client], providers, home=root))
+        (saved,) = read_client_installations([client], home=root)
+        assert saved.requirement.extras == expected
+        apply_client_setup([saved.plan_update("9.9.9").setup])
+        (updated,) = read_client_installations([client], home=root)
+        assert updated.version == "9.9.9"
+        assert updated.requirement.extras == expected

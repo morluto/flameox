@@ -63,7 +63,8 @@ class ToolContract:
 
     def __post_init__(self) -> None:
         schema = self.input_model.model_json_schema(mode="validation")
-        Draft202012Validator.check_schema(schema)
+        # The stdio catalog test checks every generated schema against the meta-schema.
+        # At runtime only instances need validation.
         object.__setattr__(self, "input_schema", schema)
         object.__setattr__(self, "input_validator", Draft202012Validator(schema))
 

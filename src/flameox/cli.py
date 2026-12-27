@@ -135,7 +135,10 @@ def _cli_failure(error: RuntimeFailure | ValidationError) -> NoReturn:
 def setup(
     provider: Annotated[
         list[str] | None,
-        typer.Option("--provider", help="Include a managed or host profiler provider."),
+        typer.Option(
+            "--provider",
+            help="Repeat for every desired provider. Setup replaces the saved provider set.",
+        ),
     ] = None,
     client: Annotated[
         list[str] | None,
