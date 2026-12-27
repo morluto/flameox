@@ -1420,12 +1420,16 @@ class AnalysisRuntime:
                 self._active_capture_scratch[request_scratch] = _CaptureSettled()
                 try:
                     if not analysis_sources:
-                        if target.provider_id == "nsight-compute" and any(
-                            nsight_compute.reports_counter_denial(
-                                item["returncode"], console["stdout"], console["stderr"]
+                        if (
+                            target.provider_id == "nsight-compute"
+                            and nsight_compute.reports_counter_denial(
+                                (
+                                    (item["returncode"], item.get("console_diagnostics"))
+                                    for item in executions
+                                ),
+                                {source.role: source.path for source in captured},
+                                request_scratch,
                             )
-                            for item in executions
-                            if (console := item.get("console_diagnostics"))
                         ):
                             raise RuntimeFailure(
                                 "EXECUTION_FAILURE",

@@ -656,12 +656,19 @@ class EvidenceRepository:
             and capture is not None
             and capture.target.provider_id == "nsight-compute"
             and not body.source_layout.analysis_sources
-            and any(
-                nsight_compute.reports_counter_denial(
-                    item.returncode, console.stdout, console.stderr
-                )
-                for item in capture.executions
-                if (console := item.console_diagnostics) is not None
+            and nsight_compute.reports_counter_denial(
+                (
+                    (
+                        item.returncode,
+                        console.model_dump() if (console := item.console_diagnostics) else None,
+                    )
+                    for item in capture.executions
+                ),
+                {
+                    source.role: self._artifact_path(source.sha256) / "payload"
+                    for source in body.source_layout.sources
+                },
+                self.root,
             )
         ):
             failure["collector_diagnostic"] = nsight_compute.COUNTER_PERMISSION

@@ -6,7 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 import pytest
@@ -575,8 +575,17 @@ def load_report(path): return Report()
 
 @pytest.mark.process
 @_local_collector
-@pytest.mark.parametrize("token", ["ERR_NVGPUCTRPERM", "ERR_NVGPUCTRPERM_OTHER"])
-def test_counter_permission_evidence_is_specific_and_redacted(tmp_path: Path, token: str) -> None:
+@pytest.mark.parametrize(
+    ("token", "mode"),
+    [
+        ("ERR_NVGPUCTRPERM", "diagnostics"),
+        ("ERR_NVGPUCTRPERM", "full"),
+        ("ERR_NVGPUCTRPERM_OTHER", "full"),
+    ],
+)
+def test_counter_permission_evidence_is_specific_and_redacted(
+    tmp_path: Path, token: str, mode: Literal["diagnostics", "full"]
+) -> None:
     ncu = tmp_path / "bin" / "ncu"
     ncu.parent.mkdir()
     ncu.write_text(
@@ -592,6 +601,7 @@ def test_counter_permission_evidence_is_specific_and_redacted(tmp_path: Path, to
         target = CaptureTarget(
             argv=[sys.executable, "-V"],
             cwd=str(tmp_path),
+            console_output=mode,
             provider_id="nsight-compute",
             environment={"PATH": str(ncu.parent)},
         )
