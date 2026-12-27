@@ -5,7 +5,7 @@ import os
 import shlex
 import shutil
 import sys
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -477,86 +477,108 @@ def test_projection_counts_and_window_membership_precede_pagination(
 
 @pytest.mark.optional
 @pytest.mark.process
-@settings(max_examples=3, deadline=None)
-@given(correlation=st.integers(0, 2**32 - 1), external=st.integers(0, 2**32 - 1))
-@example(correlation=34_417, external=537)
-def test_slice_native_identifiers_are_independent_across_pages(
-    correlation: int, external: int
-) -> None:
+def test_slice_native_identifiers_are_independent_across_pages(tmp_path: Path) -> None:
     pytest.importorskip("perfetto")
     if _trace_processor() is None:
         pytest.skip("A native Trace Processor executable is required")
-    correlation_text, external_text = str(correlation), str(external)
     observations = [
         (
-            {"correlation": correlation, "external id": external, "device": 4, "stream": 23},
-            (correlation_text, external_text, "4", "23"),
+            {"correlation": 34417, "external id": 537, "device": 4, "stream": 23},
+            ("34417", "537", "4", "23"),
+        ),
+        (
+            {"correlationId": "537", "External id": "34417", "deviceId": "10", "streamId": "9"},
+            ("537", "34417", "10", "9"),
         ),
         (
             {
-                "correlationId": external_text,
-                "External id": correlation_text,
-                "deviceId": "10",
-                "streamId": "9",
-            },
-            (external_text, correlation_text, "10", "9"),
-        ),
-        (
-            {
-                "Correlation ID": correlation_text,
-                "correlation": correlation,
+                "Correlation ID": "0",
+                "correlation": 0,
                 "Device": "4",
                 "device": 4,
                 "stream": 11,
                 "streamId": 9,
             },
-            (correlation_text, None, "4", None),
+            ("0", None, "4", None),
         ),
-        ({"External id": external, "Stream": 23}, (None, external_text, None, "23")),
+        ({"External id": 2**32 - 1, "Stream": 23}, (None, "4294967295", None, "23")),
         (
             {
-                "correlation": correlation_text,
-                "Correlation ID": correlation_text + "x",
-                "external id": external_text,
+                "correlation": "17",
+                "Correlation ID": "17x",
+                "external id": "17",
                 "device": 2,
                 "deviceId": "10",
                 "stream": 11,
             },
-            (None, external_text, None, "11"),
+            (None, "17", None, "11"),
         ),
         (
             {
-                "correlationId": correlation_text,
-                "External id": external_text,
-                "external id": external_text + "x",
+                "correlationId": "9",
+                "External id": "9",
+                "external id": "9x",
                 "streamId": "9",
                 "Stream": 9,
             },
-            (correlation_text, None, None, "9"),
+            ("9", None, None, "9"),
         ),
     ]
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / "trace.json"
-        events = [
-            {"name": "launch", "ph": "X", "pid": 1, "tid": 1, "ts": i * 2, "dur": 1, "args": args}
-            for i, (args, _) in enumerate(observations)
-        ]
-        path.write_text(json.dumps({"traceEvents": events}))
-        runtime = AnalysisRuntime(limits=RequestLimits(max_rows=3))
+    path = tmp_path / "trace.json"
+    events = [
+        {"name": "launch", "ph": "X", "pid": 1, "tid": 1, "ts": i * 2, "dur": 1, "args": args}
+        for i, (args, _) in enumerate(observations)
+    ]
+    path.write_text(json.dumps({"traceEvents": events}))
+    with closing(AnalysisRuntime(limits=RequestLimits(max_rows=3))) as runtime:
         sources = [PathSource(path=str(path), format="chrome-trace")]
-        try:
-            first = runtime.analyze("summarize_trace", sources, {})
-            second = runtime.analyze(
-                "summarize_trace", sources, {}, continuation=first["continuation"]
-            )
-        finally:
-            runtime.close()
+        first = runtime.analyze("summarize_trace", sources, {})
+        second = runtime.analyze("summarize_trace", sources, {}, continuation=first["continuation"])
     observed = [
         (row["correlation_id"], row.get("external_id"), row["device"], row["stream"])
         for page in (first, second)
         for row in page["blocks"][1]["rows"]
     ]
     assert observed == [identity for _, identity in observations]
+
+
+@pytest.mark.optional
+@pytest.mark.process
+def test_rocprof_track_annotations_retain_identifiers_only_on_native_slices(tmp_path: Path) -> None:
+    proto = pytest.importorskip("perfetto.protos.perfetto.trace.perfetto_trace_pb2")
+    if _trace_processor() is None:
+        pytest.skip("A native Trace Processor executable is required")
+    trace = proto.Trace()
+    for i, category in enumerate(("hip_api", "kernel_dispatch", "memory_copy", "app")):
+        begin = trace.packet.add(timestamp=10 + 2 * i, trusted_packet_sequence_id=1).track_event
+        begin.type = begin.TYPE_SLICE_BEGIN
+        begin.categories.append(category)
+        begin.name = category
+        annotate = begin.debug_annotations.add
+        annotate(name="corr_id", uint_value=2**64 - 2)
+        annotate(name="stream_ID", uint_value=0)
+        annotate(name="agent", string_value="Agent-2")
+        if category == "memory_copy":
+            annotate(name="stream_id", uint_value=1)
+        end = trace.packet.add(timestamp=11 + 2 * i, trusted_packet_sequence_id=1).track_event
+        end.type = end.TYPE_SLICE_END
+
+    source = tmp_path / "trace.pftrace"
+    source.write_bytes(trace.SerializeToString())
+    with closing(AnalysisRuntime(evidence_directory=tmp_path / "store")) as runtime:
+        summary = runtime.analyze(
+            "summarize_trace", [PathSource(path=str(source), format="rocprof-pftrace")], {}
+        )
+    corr = str(2**64 - 2)
+    assert [
+        (row["correlation_id"], row["device"], row["stream"])
+        for row in summary["blocks"][1]["rows"]
+    ] == [
+        (corr, None, "0"),
+        (corr, "Agent-2", "0"),
+        (corr, None, None),
+        (None, None, None),
+    ]
 
 
 @pytest.mark.optional

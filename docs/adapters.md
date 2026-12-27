@@ -280,6 +280,9 @@ Totals above JSON's safe-integer range use decimal strings.
 
 Perfetto slice rows preserve native `correlation_id` and `external_id` independently as text.
 Kineto can export a CUDA correlation ID and the ID of a linked CPU activity on the same slice.
+For ROCprof PFTrace, `corr_id` and `stream_ID` or `stream_id` supply the correlation and stream
+fields on relevant native slices. A kernel dispatch keeps its `agent` label in `device`.
+Queue IDs and copy endpoints do not establish a stream or a single device.
 An absent ID or disagreement between spellings of the same ID yields null for that field.
 
 Nsight Systems CUDA runtime, driver, and synchronization tables feed `summarize_trace_operations`.

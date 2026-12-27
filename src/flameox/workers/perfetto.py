@@ -30,17 +30,41 @@ from flameox.workers.protocol import (
     run_typed_worker,
 )
 
+# ROCprofv3 and the rocpd converter emit Perfetto TrackEvent annotations.
+# Other producers can use the same debug keys with unrelated meanings.
+_ROCPROF_CORRELATION = """
+    a.key = 'debug.corr_id' AND s.category IN (
+        'hip_api', 'hsa_api', 'marker_api', 'rccl_api', 'rocdecode_api', 'rocjpeg_api',
+        'kernel_dispatch', 'memory_copy', 'memory_allocation', 'scratch_memory'
+    )
+"""
+_ROCPROF_STREAM = """
+    a.key IN ('debug.stream_ID', 'debug.stream_id')
+    AND s.category IN ('hip_api', 'kernel_dispatch', 'memory_copy')
+"""
+_ROCPROF_AGENT = "a.key = 'debug.agent' AND s.category = 'kernel_dispatch'"
 
-def _slice_identifier(*keys: str) -> str:
+
+def _slice_identifier(*keys: str, rocprof: str = "") -> str:
     aliases = ", ".join(f"'args.{key}'" for key in keys)
+    # Perfetto's int_value is signed even for uint64 handles. Its display_value
+    # preserves the unsigned decimal spelling.
+    annotation = (
+        f"WHEN ({rocprof}) AND a.value_type IN ('uint', 'int', 'string') THEN a.display_value "
+        if rocprof
+        else ""
+    )
     value = (
         f"CASE WHEN a.key IN ({aliases}) "
-        "THEN coalesce(a.string_value, cast(a.int_value AS TEXT)) END"
+        f"THEN coalesce(a.string_value, cast(a.int_value AS TEXT)) {annotation}END"
     )
     # Equal extrema mean every supplied spelling identifies the same native value.
     return f"CASE WHEN min({value}) = max({value}) THEN min({value}) END"
 
 
+_CORRELATION_ID = _slice_identifier(
+    "correlation", "correlationId", "Correlation ID", rocprof=_ROCPROF_CORRELATION
+)
 _SLICE_QUERY = f"""
     SELECT
         s.id,
@@ -77,10 +101,10 @@ _SLICE_QUERY = f"""
             THEN a.int_value END) AS max_bytes,
         max(CASE WHEN a.key IN ('args.phase', 'args.Phase')
             THEN a.string_value END) AS phase,
-        {_slice_identifier("correlation", "correlationId", "Correlation ID")} AS correlation_id,
+        {_CORRELATION_ID} AS correlation_id,
         {_slice_identifier("External id", "external id")} AS external_id,
-        {_slice_identifier("device", "deviceId", "Device")} AS device,
-        {_slice_identifier("stream", "streamId", "Stream")} AS stream
+        {_slice_identifier("device", "deviceId", "Device", rocprof=_ROCPROF_AGENT)} AS device,
+        {_slice_identifier("stream", "streamId", "Stream", rocprof=_ROCPROF_STREAM)} AS stream
     FROM slice AS s
     LEFT JOIN args AS a ON a.arg_set_id = s.arg_set_id
     LEFT JOIN thread_track AS tt ON tt.id = s.track_id
