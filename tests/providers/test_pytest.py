@@ -30,21 +30,28 @@ from tests.support.revisions import assert_rejects_revision
 
 
 @pytest.mark.process
-@pytest.mark.parametrize("has_unusable_release", [False, True], ids=["missing", "unusable-version"])
+@pytest.mark.parametrize(
+    "version",
+    [None, "0.1", "9" * (sys.int_info.str_digits_check_threshold + 1)],
+    ids=["missing", "unsupported", "unusable-version"],
+)
 @pytest.mark.parametrize(
     ("provider", "operation", "requirement"),
     [
         ("pytest", "summarize_failures", "pytest >=8.3"),
         ("coverage", "summarize_coverage", "coverage >=7.14"),
+        ("memray", "rank_allocation_hotspots", "memray >=1.17"),
+        ("torch-profiler", "summarize_pytorch_trace", "torch >=2.7"),
+        ("triton", "inspect_triton_autotune", "triton >=3.7"),
     ],
 )
-def test_pytest_capture_checks_the_exact_workload_interpreter_dependency(
-    tmp_path: Path, has_unusable_release: bool, provider: str, operation: str, requirement: str
+def test_python_capture_checks_the_exact_workload_interpreter_dependency(
+    tmp_path: Path, version: str | None, provider: str, operation: str, requirement: str
 ) -> None:
     environment = tmp_path / f"without-{provider}"
     venv.EnvBuilder(with_pip=False).create(environment)
     python = environment / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
-    if has_unusable_release:
+    if version is not None:
         site = Path(
             subprocess.check_output(
                 [str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
@@ -52,12 +59,12 @@ def test_pytest_capture_checks_the_exact_workload_interpreter_dependency(
                 timeout=10,
             ).strip()
         )
-        (site / f"{provider}.py").write_text("# importable workload fixture\n")
-        metadata = site / f"{provider}-0.dist-info"
+        distribution = requirement.split()[0]
+        (site / f"{distribution}.py").write_text("# importable workload fixture\n")
+        metadata = site / f"{distribution}-0.dist-info"
         metadata.mkdir()
-        version = "9" * (sys.int_info.str_digits_check_threshold + 1)
         (metadata / "METADATA").write_text(
-            f"Metadata-Version: 2.3\nName: {provider}\nVersion: {version}\n"
+            f"Metadata-Version: 2.3\nName: {distribution}\nVersion: {version}\n"
         )
     marker = tmp_path / "collected"
     test_file = tmp_path / "test_marker.py"
