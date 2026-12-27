@@ -187,3 +187,109 @@ def test_query_creation_bounds_follow_elapsed_time_across_a_clock_fold(
             )
     finally:
         runtime.close()
+
+
+def test_each_operation_advertises_exact_source_bounds_and_formats() -> None:
+    """Exercise every advertised example at both cardinality boundaries."""
+    for operation in OPERATION_BY_NAME.values():
+        model = analysis_arguments(operation)
+        schema = model.model_json_schema()
+        validator = Draft202012Validator(schema)
+        example = schema["examples"][0]
+        model.model_validate(example)
+        source = example["sources"][0]
+        minimum, maximum = operation.minimum_sources, operation.maximum_sources
+        for count in {minimum - 1, minimum, maximum, maximum + 1}:
+            fmt = operation.multiple_source_format or source["format"]
+            request = {**example, "sources": [{**source, "format": fmt}] * count}
+            expected = minimum <= count <= maximum
+            assert validator.is_valid(request) == expected, (operation.name, count)
+            if expected:
+                model.model_validate(request)
+            else:
+                with pytest.raises(ValidationError):
+                    model.model_validate(request)
+        for fmt in (*operation.formats, "not-a-native-format"):
+            request = {**example, "sources": [{**source, "format": fmt}] * minimum}
+            assert validator.is_valid(request) == (fmt in operation.formats), (operation.name, fmt)
+            if fmt in operation.formats:
+                model.model_validate(request)
+            else:
+                with pytest.raises(ValidationError):
+                    model.model_validate(request)
+        for key in ("options", "request"):
+            extra = {key: example}
+            assert not validator.is_valid(example | extra)
+            with pytest.raises(ValidationError):
+                model.model_validate(example | extra)
+
+
+@given(
+    seed=st.one_of(
+        st.integers(-(2**64), 2**64), st.sampled_from([-(2**53), 1 - 2**53, 0, 2**53 - 1, 2**53])
+    ),
+    tail=st.lists(st.text(alphabet="abc\n λ", max_size=6), max_size=5),
+)
+def test_experiment_seed_and_argv_round_trip_through_provenance(seed: int, tail: list[str]) -> None:
+    from flameox.canonical import canonical_bytes
+    from flameox.runtime_contracts import ExperimentDesign
+
+    argv = ["python", "", *tail]
+    payload = {
+        "cases": [{"name": "a"}, {"name": "b", "argv": argv}],
+        "blocks": 1,
+        "seed": seed,
+        "metric": "wall_time_ns",
+        "estimand": "mean_difference",
+        "practical_threshold": 0,
+        "semantic_oracle": argv,
+    }
+    schema = Draft202012Validator(ExperimentDesign.model_json_schema())
+    valid = abs(seed) < 2**53
+    assert schema.is_valid(payload) == valid
+    if valid:
+        design = ExperimentDesign.model_validate(payload, strict=True)
+        saved = json.loads(canonical_bytes(design.model_dump(mode="json")))
+        assert saved["seed"] == seed
+        assert saved["cases"][1]["argv"] == saved["semantic_oracle"] == argv
+        argv[0] = ""
+        assert not schema.is_valid(payload)
+    with pytest.raises(ValidationError):
+        ExperimentDesign.model_validate(payload, strict=True)
+
+
+def test_capture_examples_accept_exactly_compatible_collectors() -> None:
+    from flameox.mcp.request_contracts import PREPARABLE_PROVIDER_IDS
+    from flameox.mcp.tool_registry import tool_contracts
+    from flameox.runtime_contracts import CAPTURE_PROVIDER_CONTRACTS, OPERATION_BY_CAPTURE_TOOL
+
+    for tool in tool_contracts():
+        if tool.name == "prepare_providers":
+            for provider_id in (*PREPARABLE_PROVIDER_IDS, "unknown"):
+                args = {"provider_ids": [provider_id]}
+                assert tool.input_validator.is_valid(args) == (
+                    provider_id in PREPARABLE_PROVIDER_IDS
+                )
+            continue
+        if tool.name not in OPERATION_BY_CAPTURE_TOOL:
+            continue
+        spec = OPERATION_BY_CAPTURE_TOOL[tool.name]
+        assert tool.annotations.open_world_hint and not tool.annotations.read_only_hint
+        example = tool.input_schema["examples"][0]
+        assert ("experiment" in tool.input_schema["properties"]) == spec.supports_experiments
+        for name in (*CAPTURE_PROVIDER_CONTRACTS, "unknown", None):
+            provider = {"kind": name} if name else {}
+            request = {**example, "provider": provider}
+            expected = (
+                name is not None
+                and name in CAPTURE_PROVIDER_CONTRACTS
+                and any(
+                    a.format in spec.formats for a in CAPTURE_PROVIDER_CONTRACTS[name].artifacts
+                )
+            )
+            assert tool.input_validator.is_valid(request) == expected, (tool.name, name)
+            if expected:
+                tool.input_model.model_validate(request)
+            else:
+                with pytest.raises(ValidationError):
+                    tool.input_model.model_validate(request)
