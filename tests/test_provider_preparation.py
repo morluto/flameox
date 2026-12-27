@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 import anyio
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from mcp import Client, StdioServerParameters
 from mcp.client.session import ClientSession
@@ -17,6 +17,7 @@ from mcp_types import TextContent
 
 from flameox import __version__
 from flameox.mcp.server import FlameoxServer
+from flameox.providers.availability import MANAGED_PROVIDER_EXTRAS, SYSTEM_PROVIDER_GUIDANCE
 from flameox.providers.environment import ProviderActivation, active_provider_status
 from flameox.providers.preparation import PY_SPY_VERSION
 
@@ -236,10 +237,22 @@ def test_preparation_detects_collector_replaced_during_version_check(
 
 
 @pytest.mark.integration
-def test_host_provider_preparation_reports_requirements_without_installing(tmp_path: Path) -> None:
-    async def exercise() -> None:
+@settings(max_examples=6, deadline=None)
+@given(
+    providers=st.lists(
+        st.sampled_from(sorted(SYSTEM_PROVIDER_GUIDANCE.keys() - MANAGED_PROVIDER_EXTRAS.keys())),
+        min_size=1,
+        unique=True,
+    )
+)
+@example(providers=["xctrace"])
+@example(providers=sorted(SYSTEM_PROVIDER_GUIDANCE.keys() - MANAGED_PROVIDER_EXTRAS.keys()))
+def test_host_provider_preparation_reports_requirements_without_installing(
+    providers: list[str],
+) -> None:
+    async def exercise(tmp_path: Path) -> None:
         async with Client(FlameoxServer(evidence_directory=tmp_path / "store")) as client:
-            result = await client.call_tool("prepare_providers", {"provider_ids": ["xctrace"]})
+            result = await client.call_tool("prepare_providers", {"provider_ids": providers})
             assert not result.is_error
             value = result.structured_content
             inline = result.content[0]
@@ -247,12 +260,18 @@ def test_host_provider_preparation_reports_requirements_without_installing(tmp_p
             assert json.loads(inline.text) == value
             assert value["preparation"]["status"] == "not_applicable"
             assert value["prepared_managed_providers"] == []
-            assert value["external_requirements"][0]["provider_id"] == "xctrace"
-            assert "Xcode" in value["external_requirements"][0]["guidance"]
+            requirements = value["external_requirements"]
+            assert len(requirements) == len(providers)
+            guidance = {item["provider_id"]: item["guidance"] for item in requirements}
+            assert set(guidance) == set(providers)
+            assert all(line.strip() for line in guidance.values())
+            if "xctrace" in guidance:
+                assert "Xcode" in guidance["xctrace"]
             assert value["next_action"] is None
 
-    anyio.run(exercise)
-    assert not (tmp_path / "store").exists()
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory))
+        assert not (Path(directory) / "store").exists()
 
 
 @pytest.mark.integration

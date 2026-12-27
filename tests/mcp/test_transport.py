@@ -17,6 +17,7 @@ from mcp.client.stdio import stdio_client
 from mcp_types import CallToolResult, TextContent
 
 from flameox import __version__
+from flameox.mcp.descriptions import SERVER_INSTRUCTIONS
 from flameox.mcp.server import FlameoxServer
 from flameox.providers.cpu import CpuProfileProvider
 from flameox.runtime import AnalysisRuntime
@@ -165,7 +166,8 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
             by_name = {tool.name: tool for tool in listed.tools}
 
             assert initialized.server_info.version == __version__
-            assert initialized.instructions and "native artifacts" in initialized.instructions
+            assert initialized.instructions == SERVER_INSTRUCTIONS
+            assert "native artifacts" in initialized.instructions
             expected = (
                 set(OPERATION_BY_NAME)
                 | set(OPERATION_BY_CAPTURE_TOOL)

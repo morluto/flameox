@@ -16,6 +16,7 @@ from typer.testing import CliRunner
 
 from flameox import __version__
 from flameox.cli import app
+from flameox.mcp.descriptions import SERVER_INSTRUCTIONS
 
 pytestmark = pytest.mark.integration
 
@@ -53,11 +54,16 @@ def test_mcp_inspect_exposes_flat_named_tool_discovery() -> None:
     catalog = json.loads(summary.output)
     full = runner.invoke(app, ["mcp", "inspect", "--full"])
     assert full.exit_code == 0, full.output
-    schemas = {item["name"]: item["input_schema"] for item in json.loads(full.output)["tools"]}
+    assert exact.exit_code == 0, exact.output
+    detail, complete = json.loads(exact.output), json.loads(full.output)
+    for projection in (catalog, complete, detail):
+        assert projection["instructions"] == SERVER_INSTRUCTIONS
+    schemas = {item["name"]: item["input_schema"] for item in complete["tools"]}
     summaries = {item["name"]: item for item in catalog["tools"]}
     assert catalog["tool_count"] == len(schemas) == len(summaries)
     for name, schema in schemas.items():
         assert summaries[name]["required_inputs"] == schema.get("required", [])
+        assert summaries[name]["description"].strip()
         assert "input_schema" not in summaries[name]
         assert "request" not in schema["properties"]
     for op in catalog["operations"]:
@@ -74,8 +80,7 @@ def test_mcp_inspect_exposes_flat_named_tool_discovery() -> None:
     tool = summaries["capture_and_rank_cpu_hotspots"]
     assert tool["required_inputs"] == ["target", "provider"]
 
-    assert exact.exit_code == 0, exact.output
-    schema = json.loads(exact.output)["tools"][0]["input_schema"]
+    schema = detail["tools"][0]["input_schema"]
     assert schema == schemas[tool["name"]]
     assert "metric" in schema["properties"]
     assert "request" not in schema["properties"]
