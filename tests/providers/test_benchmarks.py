@@ -1200,19 +1200,21 @@ def test_benchmark_comparison_is_invariant_to_sample_grouping(
 @settings(max_examples=3, deadline=None)
 @given(
     separators=st.integers(1, 4),
+    loops=st.integers(1, 3),
     tail=st.lists(st.sampled_from(["", "λ", "-o", "--", "two words", "line\nbreak"]), max_size=4),
 )
-@example(separators=1, tail=["abc"])
-@example(separators=2, tail=["abc"])
+@example(separators=1, loops=1, tail=["abc"])
+@example(separators=2, loops=2, tail=["abc"])
 def test_pyperf_workload_receives_literal_argument_separators(
-    separators: int, tail: list[str]
+    separators: int, loops: int, tail: list[str]
 ) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory)
         script = root / "work"
         script.write_text(
-            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
-            "Path('received').write_text(json.dumps(sys.argv[1:]))"
+            f"#!{sys.executable}\nimport json, os, sys\n"
+            "with open('received', 'a') as output:\n"
+            "    print(json.dumps([os.getpid(), sys.argv[1:]]), file=output)"
         )
         script.chmod(0o755)
         args = ["--"] * separators + tail
@@ -1220,12 +1222,14 @@ def test_pyperf_workload_receives_literal_argument_separators(
             argv=[str(script), *args],
             cwd=directory,
             provider_id="pyperf",
-            capture_arguments={"values": 1, "warmups": 0, "loops": 1},
+            capture_arguments={"values": 1, "warmups": 0, "loops": loops},
         )
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         try:
             result = anyio.run(runtime.capture_and_analyze, target, "summarize_benchmarks")
             assert result["capture"]["executions"][0]["status"] == "succeeded"
-            assert json.loads((root / "received").read_text()) == args
+            runs = [json.loads(line) for line in (root / "received").read_text().splitlines()]
+            assert len(runs) == len({pid for pid, _ in runs}) == loops
+            assert all(received == args for _, received in runs)
         finally:
             runtime.close()

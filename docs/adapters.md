@@ -436,6 +436,11 @@ preservation removes the original filename. It finishes verifying admitted bytes
 a decoder failure. The reader validates warmup values across the whole suite before applying the
 sample page or series projection.
 
+Pyperf command timing starts a fresh target process for every loop, including warmups.
+Interpreter, framework and device initialization count toward elapsed time. For a warmed
+accelerator operation, use `benchmark-samples` with the in-process SDK and record the
+measurement clock and synchronization method.
+
 Pyperf benchmark names must fit on one line without leading or trailing whitespace.
 Capture validates the name before starting the workload.
 
