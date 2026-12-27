@@ -415,6 +415,14 @@ unreadable, they report `IO_FAILURE`. A missing or changed reader reports `MISSI
 Both capture and direct analysis give the reader a verified private copy of the admitted report.
 The worker path carries the vendor extension inferred from the report bytes, including when a
 preserved artifact's storage path has no extension.
+The report projection inspects up to 1,001 metric names across actions. It keeps up to 500
+observations, including rule results, and uses the remaining space in the 1,001-row
+projection for measurements. Page size controls how callers retrieve those rows.
+The metric ID inventory includes scanned names even when the reader reports no scalar
+value. The table omits those values. String metrics longer than 2,000 characters are
+shortened with a limitation. Consult the native report for full text and instance data.
+When the installed reader lacks `rule_results_as_dicts`, the limitations identify the
+missing interface. The absence of rule rows then says nothing about native warnings.
 Integer counters in Nsight Compute rule focus metrics use the same lossless projection as
 direct measurements. Compute Sanitizer classifies `InitcheckApiError` as uninitialized
 memory even when no diagnostic text accompanies the access fields.

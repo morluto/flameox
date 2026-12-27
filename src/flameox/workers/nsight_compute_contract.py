@@ -17,7 +17,7 @@ class NsightComputeWorkerRequest(ContractModel):
     interface_size: Annotated[int, Field(ge=0)]
     max_ranges: Annotated[int, Field(gt=0, le=1_000)]
     max_actions: Annotated[int, Field(gt=0, le=10_000)]
-    max_metrics: Annotated[int, Field(gt=0, le=100_000_000)]
+    max_rows: Annotated[int, Field(gt=0, le=100_000_000)]
     max_observations: Annotated[int, Field(gt=0, le=100_000_000)]
 
 
@@ -39,5 +39,5 @@ NSIGHT_COMPUTE_WORKER = WorkerDefinition(
     request=TypeAdapter(NsightComputeWorkerRequest),
     response=TypeAdapter(NsightComputeWorkerResult),
     name="Nsight Compute",
-    implementation="flameox.workers.nsight_compute/v4",
+    implementation="flameox.workers.nsight_compute/v5",
 )
