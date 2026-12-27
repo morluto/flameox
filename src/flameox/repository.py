@@ -53,7 +53,7 @@ from flameox.runtime_contracts import (
     EvidenceSource,
     RuntimeFailure,
 )
-from flameox.runtime_errors import DomainError
+from flameox.runtime_errors import DomainError, ErrorCode
 from flameox.source_files import (
     InvalidDirectoryMember,
     NativeSource,
@@ -64,6 +64,9 @@ from flameox.source_files import (
     native_source_mode,
     sha256_file,
 )
+
+MAX_METADATA_BYTES = 64 * 1024
+MAX_MANIFEST_BYTES = 64 * 1024 * 1024
 
 
 class RepositoryError(RuntimeError):
@@ -272,6 +275,9 @@ class EvidenceRepository:
         artifacts, _layout, artifact_refs, analysis_bytes, manifest = self._publication_plan(
             manifest_body, sources, analysis_source_indices, analysis
         )
+        manifest_bytes = canonical_bytes(manifest)
+        if len(manifest_bytes) > MAX_MANIFEST_BYTES:
+            raise RepositoryError("LIMIT_EXCEEDED", "Evidence manifest exceeds the byte limit.")
         self.initialize()
         published_refs = [self._publish_artifact(item) for item in artifacts]
         if published_refs != artifact_refs:
@@ -292,7 +298,7 @@ class EvidenceRepository:
                 )
                 atomic_write_bytes(
                     stage / "manifest.json",
-                    canonical_bytes(manifest),
+                    manifest_bytes,
                     replace_existing=False,
                     create_parent=False,
                 )
@@ -991,15 +997,20 @@ class EvidenceRepository:
     def _read_document[M: BaseModel](self, path: Path, model: type[M]) -> M:
         with _verify_repository_component("Evidence metadata is invalid."):
             self._assert_no_symlink_path(path)
-            with (
-                BoundedFileSystem((self.root,)).open_regular(path) as descriptor,
-                os.fdopen(descriptor, "rb", closefd=False) as stream,
-            ):
-                value = json.load(
-                    stream,
-                    object_pairs_hook=unique_json_object,
-                    parse_int=_manifest_integer if model is EvidenceManifest else int,
-                )
+            limit = MAX_MANIFEST_BYTES if model is EvidenceManifest else MAX_METADATA_BYTES
+            try:
+                payload = BoundedFileSystem((self.root,)).read_bytes(path, max_bytes=limit)
+            except DomainError as error:
+                if error.code == ErrorCode.LIMIT_EXCEEDED:
+                    raise RepositoryError(
+                        "LIMIT_EXCEEDED", f"Evidence metadata exceeds {limit} bytes."
+                    ) from error
+                raise
+            value = json.loads(
+                payload.decode("utf-8"),
+                object_pairs_hook=unique_json_object,
+                parse_int=_manifest_integer if model is EvidenceManifest else int,
+            )
             header = VersionHeader.model_validate(value)
             if header.format_version != REPOSITORY_FORMAT:
                 raise RepositoryError(
