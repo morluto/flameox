@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import importlib.metadata
 import json
 import os
@@ -446,13 +447,27 @@ def _command_environment(
 def _distribution_is_editable() -> bool | None:
     """Treat unreadable or malformed metadata as unknown, never a managed install."""
     try:
-        raw = importlib.metadata.distribution(PACKAGE_NAME).read_text("direct_url.json")
+        dist = importlib.metadata.distribution(PACKAGE_NAME)
+        raw = dist.read_text("direct_url.json")
         if raw is None:
-            return False
+            # read_text also suppresses PermissionError and IsADirectoryError.
+            # Only a confirmed missing entry beside this wheel's METADATA is safe.
+            metadata = [
+                entry.locate()
+                for entry in dist.files or ()
+                if entry.name == "METADATA" and entry.parent.name.endswith(".dist-info")
+            ]
+            if len(metadata) != 1 or not isinstance(metadata[0], Path) or not metadata[0].is_file():
+                return None
+            try:
+                metadata[0].with_name("direct_url.json").lstat()
+            except FileNotFoundError:
+                return False
+            return None
         data = json.loads(raw, object_pairs_hook=unique_json_object)
     except importlib.metadata.PackageNotFoundError:
         return False
-    except (OSError, ValueError, TypeError, RecursionError):
+    except (OSError, ValueError, TypeError, RecursionError, csv.Error):
         return None
     if not isinstance(data, dict):
         return None

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import sys
 from pathlib import Path
@@ -177,6 +178,21 @@ def test_detects_uv_tool_install_and_preserves_extras_python_and_with_requiremen
                 dependency,
                 f"flameox{suffix}==1.2.3",
             )
+
+
+def test_missing_direct_url_is_distinct_from_an_unreadable_entry(tmp_path: Path) -> None:
+    prefix = _uv_prefix(tmp_path)
+    metadata = tmp_path / "flameox-1.0.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text("Name: flameox\nVersion: 1.0\n")
+    (metadata / "RECORD").write_text(f"{metadata.name}/METADATA,,\n")
+    dist = importlib.metadata.Distribution.at(metadata)
+    with patch("flameox.cli_update.importlib.metadata.distribution", return_value=dist):
+        assert detect_cli_installation(prefix=prefix) is not None
+        # Like PermissionError, IsADirectoryError is suppressed by read_text.
+        (metadata / "direct_url.json").mkdir()
+        assert dist.read_text("direct_url.json") is None
+        assert detect_cli_installation(prefix=prefix) is None
 
 
 @settings(max_examples=8, deadline=None)
