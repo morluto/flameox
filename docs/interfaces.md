@@ -514,7 +514,7 @@ version, including prereleases and intentional rollback. Automatic
 selection never downgrades a newer configured release or a newer CLI install. `--check` and
 `--dry-run` report the planned CLI install command, paths, old versions, and planned
 requirements without installing, preparing environments, or writing configuration.
-An interrupted release lookup exits before changing the selected CLI install or configurations
+An interrupted release lookup or HTTP 206 response stops the update before any changes
 and suggests retrying or supplying an explicit `--version`. No startup or MCP request performs
 a background update check. A CLI-only install can be updated when no MCP clients are configured;
 an unmanaged copy still requires `flameox setup` first.

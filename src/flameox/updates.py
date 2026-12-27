@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from http import HTTPStatus
 from http.client import HTTPException, HTTPResponse, IncompleteRead
 from urllib.request import Request, urlopen
 
@@ -35,6 +36,9 @@ def latest_release_version() -> str:
     )
     try:
         with urlopen(request, timeout=10) as response:
+            # Content-Length on a range response describes only the returned fragment.
+            if isinstance(response, HTTPResponse) and response.status == HTTPStatus.PARTIAL_CONTENT:
+                raise ValueError("partial release metadata")
             data = response.read(RELEASE_METADATA_MAX_BYTES + 1)
             if len(data) > RELEASE_METADATA_MAX_BYTES:
                 raise ValueError("release metadata exceeds the size limit")
