@@ -236,13 +236,18 @@ def test_capture_rejects_non_utf8_environment_before_starting(
         assert not marker.exists()
 
 
-def test_setup_requires_an_explicit_client_without_a_tty(tmp_path: Path) -> None:
-    result = CliRunner().invoke(app, ["setup", "--json"])
+@given(flags=st.lists(st.sampled_from(["--yes", "--dry-run", "--json"]), unique=True))
+@example(flags=["--json"])
+def test_setup_requires_an_explicit_client_without_a_tty(flags: list[str]) -> None:
+    result = CliRunner().invoke(app, ["setup", *flags])
 
     assert result.exit_code == 2
-    assert "No MCP client selected" in result.output
-    assert "--client codex --yes" in unstyle(result.output)
-    assert not (tmp_path / "flameox-data").exists()
+    if "--yes" in flags or "--dry-run" in flags:
+        assert "requires --client or --all" in unstyle(result.output)
+    else:
+        assert "No MCP client selected" in result.output
+        assert "--client codex --yes" in unstyle(result.output)
+    assert not Path(os.environ["FLAMEOX_DATA_DIR"]).exists()
 
 
 def test_setup_dry_run_describes_install_without_preparing_or_writing(
