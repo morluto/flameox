@@ -3,9 +3,13 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import pytest
 from click import unstyle
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from typer.testing import CliRunner
 
 from flameox.cli import app
@@ -133,29 +137,75 @@ def _pipx_prefix(tmp_path: Path, *, package_or_url: str = "flameox[cpu,memory]")
     return prefix
 
 
+@settings(max_examples=10, deadline=None)
+@given(
+    selected=st.sets(st.sampled_from(("cpu", "memory", "trace", "inference"))),
+    version=st.integers(0, 99),
+)
+@example(selected={"cpu", "memory"}, version=17)
 def test_detects_uv_tool_install_and_preserves_extras_python_and_with_requirements(
-    tmp_path: Path,
+    selected: set[str], version: int
 ) -> None:
-    prefix = _uv_prefix(
-        tmp_path, extras=["cpu", "memory"], with_requirements=["six==1.17.0"], python="3.12"
-    )
-    installation = detect_cli_installation(prefix=prefix, editable=False)
-    assert installation is not None
-    assert installation.manager == "uv-tool"
-    assert installation.extras == ("cpu", "memory")
-    assert installation.with_requirements == ("six==1.17.0",)
-    assert installation.python == "3.12"
-    assert update_install_command(installation, "1.2.3") == (
-        "uv",
-        "tool",
-        "install",
-        "--force",
-        "--python",
-        "3.12",
-        "--with",
-        "six==1.17.0",
-        "flameox[cpu,memory]==1.2.3",
-    )
+    extras = sorted(selected)
+    dependency = f"six==1.{version}.0"
+    suffix = f"[{','.join(extras)}]" if extras else ""
+    with TemporaryDirectory() as directory:
+        prefix = _uv_prefix(
+            Path(directory), extras=extras, with_requirements=[dependency], python="3.12"
+        )
+        receipt = prefix / "uv-receipt.toml"
+        content = receipt.read_text()
+        legacy = f'["{dependency}", "FlameOx{suffix}==0.2.1"]'
+        header, rest = content.split("requirements = ", 1)
+        _, tail = rest.split("\npython = ", 1)
+        for text in (content, f"{header}requirements = {legacy}\npython = {tail}"):
+            receipt.write_text(text)
+            installation = detect_cli_installation(prefix=prefix, editable=False)
+            assert installation is not None
+            assert installation.manager == "uv-tool"
+            assert installation.extras == tuple(extras)
+            assert installation.with_requirements == (dependency,)
+            assert installation.python == "3.12"
+            assert update_install_command(installation, "1.2.3") == (
+                "uv",
+                "tool",
+                "install",
+                "--force",
+                "--python",
+                "3.12",
+                "--with",
+                dependency,
+                f"flameox{suffix}==1.2.3",
+            )
+
+
+@settings(max_examples=8, deadline=None)
+@example(value=None)
+@given(value=st.one_of(st.none(), st.booleans(), st.integers(), st.lists(st.integers()), st.text()))
+def test_non_object_direct_url_cannot_authorize_an_update(value: object) -> None:
+    with (
+        TemporaryDirectory() as directory,
+        patch("flameox.cli_update.importlib.metadata.distribution") as distribution,
+    ):
+        prefix = _uv_prefix(Path(directory))
+        distribution.return_value.read_text.return_value = json.dumps(value)
+        assert detect_cli_installation(prefix=prefix) is None
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        '"flameox @ https://example.invalid/tool.whl"',
+        "\"flameox; python_version > '3.0'\"",
+        '"flameox", "FlameOx==1"',
+        '{name="flameox",extras=["cpu",1]}',
+        '{name="flameox",path="./src"}',
+    ],
+)
+def test_unsupported_uv_receipts_stay_unmanaged(tmp_path: Path, entry: str) -> None:
+    prefix = _uv_prefix(tmp_path)
+    (prefix / "uv-receipt.toml").write_text(f"[tool]\nrequirements = [{entry}]\n")
+    assert detect_cli_installation(prefix=prefix, editable=False) is None
 
 
 def test_detects_pipx_install_and_preserves_extras(tmp_path: Path) -> None:
