@@ -17,20 +17,22 @@ their implementation; they do not require collector or performance runs.
 ## Commands and selections
 
 Install development tools with `uv sync --extra dev`, adding provider extras as needed.
-The default selection includes process tests and excludes `optional` and `performance`:
+The default selection includes process tests and excludes `optional` and `performance`.
+Use the same extras as the process job in CI. The OTLP and MCP stdio tests use the
+protobuf definitions installed by `trace`. The `inference` extra exercises the AIPerf reader.
 
 ```console
-uv run pytest -q
+uv run --locked --extra dev --extra inference --extra trace pytest -q
 ```
 
 Useful selections:
 
 ```console
 uv run pytest tests/test_runtime.py -q
-uv run pytest -m e2e -q
+uv run --extra dev --extra inference --extra trace pytest -m e2e -q
 uv run pytest -o addopts='' -m golden -q
-uv run pytest -o addopts='' -m requires_memray -q
-uv run pytest -o addopts='' -m requires_torch -q
+uv run --extra dev --extra memory pytest -o addopts='' -m requires_memray -q
+uv run --extra dev --extra torch pytest -o addopts='' -m requires_torch -q
 uv run pytest -o addopts='' -m performance --durations=0
 ```
 
