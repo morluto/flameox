@@ -32,7 +32,7 @@ Use complete type annotations. Ruff owns formatting and lint rules; mypy runs in
 uv run ruff check src tests tools
 uv run ruff format --check src tests tools
 uv run mypy src tests tools
-uv run pytest -q
+uv run --locked --extra dev --extra inference --extra trace pytest -q
 ```
 
 Choose checks appropriate to the change. For changes under `npm/`:
