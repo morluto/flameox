@@ -103,6 +103,17 @@ child references, so the node array can be reordered. For pstats function and cP
 measurements, primitive calls are a subset of total calls. An inconsistent pair invalidates the
 profile before ranking or caller filtering.
 
+Before Linux perf capture, Flameox checks the selected sampling frequency and call-graph
+mode with the bound `perf record` and an isolated, empty Python command. It checks each
+collector and environment once per request, discards the probe data and never changes
+host policy. An explicit event-access denial stops capture before the workload starts.
+Other collector diagnostics do not establish permission status. If a later failed capture
+has no usable profile, Flameox recognizes event-access messages in retained stderr and
+exposes `PERF_EVENT_ACCESS_DENIED` in the live failure and saved evidence inspection.
+Empty files from a failed collector remain available without decoding. If a nonempty file
+fails to decode, the failure retains both the decoder error and the collector diagnostic.
+The message reports a collector diagnostic. It cannot establish the host's exact policy.
+
 CPU hotspot metric selection applies only to pstats. Node, py-spy, and perf
 captures reject an explicit metric before running the workload; omit it to use
 the native fixed weight. Saved artifacts can be reanalyzed with corrected

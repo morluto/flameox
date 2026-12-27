@@ -25,7 +25,7 @@ from uuid import uuid4
 import psutil
 from pydantic import BaseModel
 
-from flameox import nsight_compute
+from flameox import capture_diagnostics
 from flameox.atomic import atomic_write_bytes, fsync_directory
 from flameox.canonical import canonical_bytes, unique_json_object
 from flameox.evidence_models import (
@@ -681,26 +681,33 @@ class EvidenceRepository:
         # Reconstruct the allowlisted signal even for captures saved by older versions.
         if (
             failure is not None
-            and failure["code"] == "EXECUTION_FAILURE"
             and capture is not None
-            and capture.target.provider_id == "nsight-compute"
-            and not body.source_layout.analysis_sources
-            and nsight_compute.reports_counter_denial(
-                (
+            and (
+                capture.target.provider_id == "perf"
+                or (
+                    failure["code"] == "EXECUTION_FAILURE"
+                    and not body.source_layout.analysis_sources
+                )
+            )
+            and (
+                code := capture_diagnostics.collector_denial(
+                    capture.target.provider_id,
                     (
-                        item.returncode,
-                        console.model_dump() if (console := item.console_diagnostics) else None,
-                    )
-                    for item in capture.executions
-                ),
-                {
-                    source.role: self._artifact_path(source.sha256) / "payload"
-                    for source in body.source_layout.sources
-                },
-                self.root,
+                        (
+                            item.returncode,
+                            console.model_dump() if (console := item.console_diagnostics) else None,
+                        )
+                        for item in capture.executions
+                    ),
+                    {
+                        source.role: self._artifact_path(source.sha256) / "payload"
+                        for source in body.source_layout.sources
+                    },
+                    self.root,
+                )
             )
         ):
-            failure["collector_diagnostic"] = nsight_compute.COUNTER_PERMISSION
+            failure["collector_diagnostic"] = code
         safe_analysis = {
             "request_sha256": hashlib.sha256(
                 canonical_bytes(analysis.model_dump(mode="json", exclude_unset=True))
