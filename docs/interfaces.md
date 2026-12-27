@@ -14,6 +14,7 @@ effect annotations. Lifecycle tools prepare providers or manage immutable eviden
 The operation registry supplies analysis task names; capturable operations also expose
 `capture_and_` tools with the same task name. Lifecycle tools are `prepare_providers`,
 `preserve_evidence`, `rescue_evidence`, `query_evidence`, and `inspect_evidence`.
+All inspection modes return the same `instructions` as MCP initialization.
 Use `flameox mcp inspect` for the current catalog and annotations, `--tool TOOL_NAME` for one
 tool's exact input/output schemas, examples, and provider fields, or `--full` for all schemas.
 There are no gateway tools, opaque operation selectors, or aliases.

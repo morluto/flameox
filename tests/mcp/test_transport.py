@@ -17,6 +17,7 @@ from mcp.client.stdio import stdio_client
 from mcp_types import CallToolResult, TextContent
 
 from flameox import __version__
+from flameox.mcp.descriptions import SERVER_INSTRUCTIONS
 from flameox.mcp.server import FlameoxServer
 from flameox.providers.cpu import CpuProfileProvider
 from flameox.runtime import AnalysisRuntime
@@ -165,7 +166,8 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
             by_name = {tool.name: tool for tool in listed.tools}
 
             assert initialized.server_info.version == __version__
-            assert initialized.instructions and "native artifacts" in initialized.instructions
+            assert initialized.instructions == SERVER_INSTRUCTIONS
+            assert "native artifacts" in initialized.instructions
             expected = (
                 set(OPERATION_BY_NAME)
                 | set(OPERATION_BY_CAPTURE_TOOL)
@@ -189,6 +191,10 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
                 input_validator = Draft202012Validator(tool.input_schema)
                 for example in tool.input_schema.get("examples", []):
                     assert input_validator.is_valid(example), (tool.name, example)
+            preparation = Draft202012Validator(by_name["prepare_providers"].input_schema)
+            for managed in ("aiperf", "memray", "otlp", "perfetto", "py-spy", "torch"):
+                assert preparation.is_valid({"provider_ids": [managed]}), managed
+            assert not preparation.is_valid({"provider_ids": ["not-a-provider"]})
             for name in OPERATION_BY_NAME:
                 assert by_name[name].input_schema["additionalProperties"] is False
                 assert "sources" in by_name[name].input_schema["required"]

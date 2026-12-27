@@ -42,7 +42,8 @@ async def test_embedded_server_keeps_its_startup_ceiling_across_connections(tmp_
 
 
 @pytest.mark.process
-def test_mcp_terminal_provider_limit_is_visible_inline(tmp_path: Path) -> None:
+@pytest.mark.parametrize("page_size", [100, MAX_ROWS - 1, MAX_ROWS])
+def test_mcp_terminal_provider_limit_is_visible_inline(tmp_path: Path, page_size: int) -> None:
     source = tmp_path / "module.py"
     source.write_text("\n" * (MAX_ROWS + 204))
     artifact = tmp_path / ".coverage"
@@ -52,15 +53,19 @@ def test_mcp_terminal_provider_limit_is_visible_inline(tmp_path: Path) -> None:
 
     async def exercise() -> None:
         async with Client(
-            FlameoxServer(evidence_directory=tmp_path / ".flameox"), raise_exceptions=True
+            FlameoxServer(
+                evidence_directory=tmp_path / ".flameox", limits=RequestLimits(max_rows=MAX_ROWS)
+            ),
+            raise_exceptions=True,
         ) as client:
             arguments: dict[str, Any] = {
                 "sources": [{"kind": "path", "path": str(artifact), "format": "coverage"}],
-                "page_size": 100,
+                "page_size": page_size,
             }
             terminal = None
-            for _ in range(12):
+            for _ in range(MAX_ROWS // page_size + 2):
                 terminal = await client.call_tool("summarize_coverage", arguments)
+                assert not terminal.is_error, terminal.structured_content
                 next_page = terminal.structured_content.get("next_page")
                 if next_page is None:
                     break

@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 import anyio
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from mcp import Client, StdioServerParameters
 from mcp.client.session import ClientSession
@@ -235,11 +235,30 @@ def test_preparation_detects_collector_replaced_during_version_check(
     anyio.run(exercise)
 
 
+# Keep public host IDs independent of the registry under test.
+_HOST_TOOLS = (
+    "compute-sanitizer",
+    "nsight-compute",
+    "nsight-systems",
+    "nvbench",
+    "perf",
+    "rocprofv3",
+    "triton",
+    "xctrace",
+)
+
+
 @pytest.mark.integration
-def test_host_provider_preparation_reports_requirements_without_installing(tmp_path: Path) -> None:
-    async def exercise() -> None:
+@settings(max_examples=6, deadline=None)
+@given(providers=st.lists(st.sampled_from(_HOST_TOOLS), min_size=1, max_size=16))
+@example(providers=["xctrace"])
+@example(providers=[*_HOST_TOOLS, *reversed(_HOST_TOOLS)])
+def test_host_provider_preparation_reports_requirements_without_installing(
+    providers: list[str],
+) -> None:
+    async def exercise(tmp_path: Path) -> None:
         async with Client(FlameoxServer(evidence_directory=tmp_path / "store")) as client:
-            result = await client.call_tool("prepare_providers", {"provider_ids": ["xctrace"]})
+            result = await client.call_tool("prepare_providers", {"provider_ids": providers})
             assert not result.is_error
             value = result.structured_content
             inline = result.content[0]
@@ -247,12 +266,17 @@ def test_host_provider_preparation_reports_requirements_without_installing(tmp_p
             assert json.loads(inline.text) == value
             assert value["preparation"]["status"] == "not_applicable"
             assert value["prepared_managed_providers"] == []
-            assert value["external_requirements"][0]["provider_id"] == "xctrace"
-            assert "Xcode" in value["external_requirements"][0]["guidance"]
+            requirements = value["external_requirements"]
+            assert [item["provider_id"] for item in requirements] == list(dict.fromkeys(providers))
+            guidance = {item["provider_id"]: item["guidance"] for item in requirements}
+            assert all(line.strip() for line in guidance.values())
+            if "xctrace" in guidance:
+                assert "Xcode" in guidance["xctrace"]
             assert value["next_action"] is None
 
-    anyio.run(exercise)
-    assert not (tmp_path / "store").exists()
+    with TemporaryDirectory() as directory:
+        anyio.run(exercise, Path(directory))
+        assert not (Path(directory) / "store").exists()
 
 
 @pytest.mark.integration

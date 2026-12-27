@@ -766,6 +766,7 @@ def mcp_inspect(
     ] = False,
 ) -> None:
     """Inspect the MCP catalog without starting a transport."""
+    from flameox.mcp.descriptions import SERVER_INSTRUCTIONS
     from flameox.mcp.tool_registry import operation_descriptor, operation_detail, tool_contracts
 
     if tool_name is not None and full:
@@ -811,7 +812,7 @@ def mcp_inspect(
         spec = OPERATION_BY_NAME.get(tool_name) or OPERATION_BY_CAPTURE_TOOL.get(tool_name)
         if spec is not None:
             catalog["operation"] = operation_detail(spec)
-    _write(catalog)
+    _write({**catalog, "instructions": SERVER_INSTRUCTIONS})
 
 
 def _evidence_destination(
