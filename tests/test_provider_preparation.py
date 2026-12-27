@@ -17,7 +17,6 @@ from mcp_types import TextContent
 
 from flameox import __version__
 from flameox.mcp.server import FlameoxServer
-from flameox.providers.availability import MANAGED_PROVIDER_EXTRAS, SYSTEM_PROVIDER_GUIDANCE
 from flameox.providers.environment import ProviderActivation, active_provider_status
 from flameox.providers.preparation import PY_SPY_VERSION
 
@@ -236,17 +235,24 @@ def test_preparation_detects_collector_replaced_during_version_check(
     anyio.run(exercise)
 
 
+# Keep public host IDs independent of the registry under test.
+_HOST_TOOLS = (
+    "compute-sanitizer",
+    "nsight-compute",
+    "nsight-systems",
+    "nvbench",
+    "perf",
+    "rocprofv3",
+    "triton",
+    "xctrace",
+)
+
+
 @pytest.mark.integration
 @settings(max_examples=6, deadline=None)
-@given(
-    providers=st.lists(
-        st.sampled_from(sorted(SYSTEM_PROVIDER_GUIDANCE.keys() - MANAGED_PROVIDER_EXTRAS.keys())),
-        min_size=1,
-        unique=True,
-    )
-)
+@given(providers=st.lists(st.sampled_from(_HOST_TOOLS), min_size=1, max_size=16))
 @example(providers=["xctrace"])
-@example(providers=sorted(SYSTEM_PROVIDER_GUIDANCE.keys() - MANAGED_PROVIDER_EXTRAS.keys()))
+@example(providers=[*_HOST_TOOLS, *reversed(_HOST_TOOLS)])
 def test_host_provider_preparation_reports_requirements_without_installing(
     providers: list[str],
 ) -> None:
@@ -261,9 +267,8 @@ def test_host_provider_preparation_reports_requirements_without_installing(
             assert value["preparation"]["status"] == "not_applicable"
             assert value["prepared_managed_providers"] == []
             requirements = value["external_requirements"]
-            assert len(requirements) == len(providers)
+            assert [item["provider_id"] for item in requirements] == list(dict.fromkeys(providers))
             guidance = {item["provider_id"]: item["guidance"] for item in requirements}
-            assert set(guidance) == set(providers)
             assert all(line.strip() for line in guidance.values())
             if "xctrace" in guidance:
                 assert "Xcode" in guidance["xctrace"]

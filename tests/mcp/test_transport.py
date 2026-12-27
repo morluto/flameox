@@ -191,6 +191,10 @@ def test_stdio_exposes_direct_tools_and_runs_typed_validation_and_capture(tmp_pa
                 input_validator = Draft202012Validator(tool.input_schema)
                 for example in tool.input_schema.get("examples", []):
                     assert input_validator.is_valid(example), (tool.name, example)
+            preparation = Draft202012Validator(by_name["prepare_providers"].input_schema)
+            for managed in ("aiperf", "memray", "otlp", "perfetto", "py-spy", "torch"):
+                assert preparation.is_valid({"provider_ids": [managed]}), managed
+            assert not preparation.is_valid({"provider_ids": ["not-a-provider"]})
             for name in OPERATION_BY_NAME:
                 assert by_name[name].input_schema["additionalProperties"] is False
                 assert "sources" in by_name[name].input_schema["required"]
