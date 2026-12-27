@@ -82,6 +82,20 @@ def test_mcp_oracle_failure_does_not_become_a_workload_failure(tmp_path: Path) -
                 },
             )
 
+            preserved = await client.call_tool(
+                "preserve_evidence", {"analysis_id": result.structured_content["analysis_id"]}
+            )
+        async with Client(FlameoxServer(evidence_directory=tmp_path / "store")) as restarted:
+            inspected = await restarted.call_tool(
+                "inspect_evidence", {"evidence_id": preserved.structured_content["evidence_id"]}
+            )
+            projection = inspected.structured_content["body"]["capture_request"]
+            (comparison,) = projection["paired_comparisons"]
+            assert comparison["paired_blocks"] == 0
+            assert comparison["point_estimate_classification"] == "inconclusive"
+            assert comparison["estimate"] is None
+            assert '"baseline"' not in json.dumps(projection)
+            assert '"candidate"' not in json.dumps(projection)
         assert result.is_error is False
         value = result.structured_content
         assert value["status"] == "partial"

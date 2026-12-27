@@ -36,6 +36,7 @@ TOOL_DESCRIPTIONS = {
     ),
     "inspect_evidence": (
         "Read one preserved evidence ID. Returns validated, redacted manifest metadata and "
+        "recomputed experiment comparisons by case index where applicable, plus "
         "ordered analysis_sources inline when the input set fits in one request. Otherwise "
         "use logical_sources to select a bounded subset. Native payload bytes stay local."
     ),

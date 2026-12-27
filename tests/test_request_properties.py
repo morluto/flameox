@@ -252,6 +252,12 @@ def test_experiment_seed_and_argv_round_trip_through_provenance(seed: int, tail:
         saved = json.loads(canonical_bytes(design.model_dump(mode="json")))
         assert saved["seed"] == seed
         assert saved["cases"][1]["argv"] == saved["semantic_oracle"] == argv
+        # The case argv and oracle must fail independently (#359).
+        for invalid in ([], ["", *tail], {"strength": "execution_check"}):
+            broken = {**payload, "semantic_oracle": invalid}
+            assert not schema.is_valid(broken)
+            with pytest.raises(ValidationError):
+                ExperimentDesign.model_validate(broken, strict=True)
         argv[0] = ""
         assert not schema.is_valid(payload)
     with pytest.raises(ValidationError):
