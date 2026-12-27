@@ -266,21 +266,26 @@ def test_capture_oracle_gets_full_workload_logs_but_keeps_its_own_diagnostics(
 @pytest.mark.parametrize("preserve", [False, True])
 @pytest.mark.parametrize("console_output", ["diagnostics", "full"])
 @pytest.mark.parametrize(
-    ("provider_id", "operation", "analysis_arguments", "missing_role"),
+    ("provider_id", "operation", "analysis_arguments", "missing_role", "exit_code"),
     [
-        ("observations", "summarize_failures", {}, "observations"),
-        pytest.param(
-            "perf",
-            "rank_cpu_hotspots",
-            {},
-            "cpu-profile",
-            marks=pytest.mark.skipif(os.name != "posix", reason="executable collector fixture"),
+        ("observations", "summarize_failures", {}, "observations", 7),
+        *(
+            pytest.param(
+                "perf",
+                "rank_cpu_hotspots",
+                {},
+                "cpu-profile",
+                exit_code,
+                marks=pytest.mark.skipif(os.name != "posix", reason="executable collector fixture"),
+            )
+            for exit_code in (0, 7)
         ),
         (
             "benchmark-samples",
             "analyze_benchmark_scaling",
             {"input_dimension": "size"},
             "benchmark",
+            7,
         ),
     ],
 )
@@ -293,11 +298,12 @@ def test_missing_native_artifact_keeps_capture_diagnostics_for_recovery(
     operation: str,
     analysis_arguments: dict[str, Any],
     missing_role: str,
+    exit_code: int,
 ) -> None:
     workload = tmp_path / "missing_observations.py"
     workload.write_text(
         "import os, sys; os.write(1, b'failure-output'); "
-        "os.write(2, b'failure-error'); sys.exit(7)",
+        f"os.write(2, b'failure-error'); sys.exit({exit_code})",
         encoding="utf-8",
     )
 
@@ -336,21 +342,25 @@ def test_missing_native_artifact_keeps_capture_diagnostics_for_recovery(
     assert execution["status"] == "failed"
     assert result["analysis_failure"]["code"] == "EXECUTION_FAILURE"
     assert result["analysis_failure"]["details"]["analysis_source_count"] == 0
-    assert execution["returncode"] == 7
-    assert execution["failure_code"] is None
-    assert execution["missing_artifact_roles"] == [missing_role]
+    assert execution["returncode"] == exit_code
+    assert execution["failure_code"] == (None if exit_code else "CAPTURE_ARTIFACT_MISSING")
+    retained = provider_id == "perf" and exit_code != 0
+    assert execution["missing_artifact_roles"] == ([] if retained else [missing_role])
+    profiles = [item for item in result["inputs"] if item["format"] == "perf-data"]
+    assert [item["size_bytes"] for item in profiles] == ([0] if retained else [])
+    console = [item for item in result["inputs"] if item["format"] != "perf-data"]
     if console_output == "diagnostics":
         diagnostics = execution["console_diagnostics"]
         assert diagnostics["stdout_observed_bytes"] == len(b"failure-output")
         assert diagnostics["stderr_observed_bytes"] == len(b"failure-error")
         assert diagnostics["stdout"] == "failure-output"
         assert diagnostics["stderr"] == "failure-error"
-        assert result["inputs"] == []
+        assert console == []
     else:
         assert execution["output_streams"]["stdout_bytes"] == len(b"failure-output")
         assert execution["output_streams"]["stderr_bytes"] == len(b"failure-error")
-        assert len(result["inputs"]) == 2
-        assert {item["format"] for item in result["inputs"]} == {"text"}
+        assert len(console) == 2
+        assert {item["format"] for item in console} == {"text"}
     if preserve:
         preserved = result["preserved"]
         assert isinstance(preserved, dict)
@@ -376,7 +386,10 @@ def test_missing_native_artifact_keeps_capture_diagnostics_for_recovery(
                     path.read_bytes()
                     for path in (reopened.repository.root / "artifacts" / "sha256").rglob("payload")
                 ]
-                assert sorted(payloads) == [b"failure-error", b"failure-output"]
+                assert sorted(payloads) == ([b""] if profiles else []) + [
+                    b"failure-error",
+                    b"failure-output",
+                ]
         finally:
             reopened.close()
     else:
