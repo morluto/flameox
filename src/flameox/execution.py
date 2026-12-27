@@ -908,7 +908,7 @@ class SubprocessBroker:
             raise ProcessExecutionError(
                 ErrorCode.EXECUTION_FAILURE,
                 "Process output could not be finalized in the request-owned sink.",
-                process=result.model_copy(
+                process=result.validated_copy(
                     update={"cancellation_cause": ProcessCancellationCause.IO_FAILURE}
                 ),
                 containment=containment,
@@ -975,32 +975,40 @@ class SubprocessBroker:
             deadline if deadline is not None else started + 2.0,
         )
         processes, truncated = self._enumerate_processes(root_pid, observation_deadline)
-        observations = tuple(
-            self._observe_process(
-                process,
-                source,
-                phase,
-                alive_before_cleanup,
-                cleanup_action,
-                cleanup_outcome,
-                deadline=observation_deadline,
+        sampled: list[ProcessObservation] = []
+        for process, source in processes:
+            if time.monotonic() > observation_deadline:
+                truncated = True
+                break
+            sampled.append(
+                self._observe_process(
+                    process,
+                    source,
+                    phase,
+                    alive_before_cleanup,
+                    cleanup_action,
+                    cleanup_outcome,
+                    deadline=observation_deadline,
+                )
             )
-            for process, source in processes
-            if time.monotonic() <= observation_deadline
-        )
-        if truncated and observations:
-            observations = (
-                observations[0].validated_copy(
-                    update={
-                        "failures": (
-                            *observations[0].failures,
-                            "descendant_enumeration_truncated",
-                        )
-                    }
+        if not sampled:
+            failure = "observation_budget_exceeded" if truncated else "process_unavailable"
+            return (
+                ProcessObservation(
+                    pid=root_pid,
+                    discovery_source=ProcessDiscoverySource.ROOT,
+                    snapshot_phase=phase,
+                    cleanup_action=cleanup_action,
+                    cleanup_outcome=cleanup_outcome,
+                    failures=(failure,),
                 ),
-                *observations[1:],
             )
-        return observations
+        if truncated:
+            root = sampled[0]
+            sampled[0] = root.validated_copy(
+                update={"failures": (*root.failures, "descendant_enumeration_truncated")}
+            )
+        return tuple(sampled)
 
     def _enumerate_processes(
         self, root_pid: int, deadline: float
@@ -1045,58 +1053,47 @@ class SubprocessBroker:
         started = time.monotonic()
         observations: list[ProcessObservation] = []
         for pid, create_time, _source in identities:
-            if time.monotonic() > started + 2.0:
-                break
-            try:
-                process = psutil.Process(pid)
-            except psutil.Error:
-                observations.append(
-                    ProcessObservation(
-                        pid=pid,
-                        create_time=create_time,
-                        discovery_source=ProcessDiscoverySource.PREVIOUSLY_OBSERVED,
-                        snapshot_phase=phase,
-                        alive_before_cleanup=alive_before_cleanup,
-                        cleanup_action=cleanup_action,
-                        cleanup_outcome=cleanup_outcome,
-                        failures=("process_unavailable",),
-                    )
-                )
-                continue
-            current_create_time: float | None
-            try:
-                current_create_time = process.create_time()
-            except psutil.Error:
-                current_create_time = None
-            if (
-                create_time is not None
-                and current_create_time is not None
-                and create_time != current_create_time
-            ):
-                observations.append(
-                    ProcessObservation(
-                        pid=pid,
-                        create_time=current_create_time,
-                        discovery_source=ProcessDiscoverySource.PREVIOUSLY_OBSERVED,
-                        snapshot_phase=phase,
-                        alive_before_cleanup=alive_before_cleanup,
-                        cleanup_action=cleanup_action,
-                        cleanup_outcome=cleanup_outcome,
-                        failures=("pid_reused",),
-                    )
-                )
-                continue
+            source = ProcessDiscoverySource.PREVIOUSLY_OBSERVED
+            expired = time.monotonic() > started + 2.0
+            failure = "identity_unavailable"
+            if expired:
+                failure = "observation_budget_exceeded"
+            elif create_time is not None:
+                try:
+                    process = psutil.Process(pid)
+                    if process.create_time() != create_time:
+                        failure = "pid_reused"
+                    else:
+                        observation = self._observe_process(
+                            process,
+                            source,
+                            phase,
+                            alive_before_cleanup,
+                            cleanup_action,
+                            cleanup_outcome,
+                            deadline=started + 2.0,
+                        )
+                        # Attribute the reads only if the same process survived the sample.
+                        if observation.create_time == create_time and process.is_running():
+                            observations.append(observation)
+                            continue
+                except psutil.NoSuchProcess:
+                    failure = "process_unavailable"
+                except (psutil.Error, OSError):
+                    failure = "identity_unavailable"
             observations.append(
-                self._observe_process(
-                    process,
-                    ProcessDiscoverySource.PREVIOUSLY_OBSERVED,
-                    phase,
-                    alive_before_cleanup,
-                    cleanup_action,
-                    cleanup_outcome,
-                    deadline=started + 2.0,
+                ProcessObservation(
+                    pid=pid,
+                    create_time=create_time,
+                    discovery_source=source,
+                    snapshot_phase=phase,
+                    cleanup_action=cleanup_action,
+                    cleanup_outcome=cleanup_outcome,
+                    failures=(failure,),
                 )
             )
+            if expired:
+                break
         return tuple(observations)
 
     @staticmethod

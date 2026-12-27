@@ -1824,9 +1824,11 @@ async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
                 assert identity == "denied"
                 assert failure.code is ErrorCode.EXECUTION_FAILURE
                 process = failure.process
+                observations = failure.process_observations
             else:
                 assert identity != "denied"
                 process = outcome.process
+                observations = outcome.process_observations
             finally:
                 monkeypatch.undo()
             resources = process.resources
@@ -1836,6 +1838,7 @@ async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
             assert ("peak_rss_bytes" in resources.unavailable_metrics) == (
                 identity in {"denied", "group-denied"}
             )
+            _check_retained_observation(observations, retained, identity)
             if identity == "reused":
                 assert 1 <= retained_lookups <= 2
             elif identity == "unknown":
@@ -1845,6 +1848,24 @@ async def test_rss_and_cleanup_reacquire_only_verified_retained_processes(
         finally:
             if candidate.poll() is None:
                 candidate.kill()
+
+
+def _check_retained_observation(
+    observations: tuple[ProcessObservation, ...], retained: ProcessObservation, identity: str
+) -> None:
+    if identity not in {"unknown", "denied", "reused"}:
+        return
+    (receipt,) = [
+        item
+        for item in observations
+        if item.pid == retained.pid
+        and item.discovery_source == ProcessDiscoverySource.PREVIOUSLY_OBSERVED
+    ]
+    assert receipt.alive_before_cleanup is None
+    assert receipt.rss_bytes is None
+    assert receipt.name is None
+    assert receipt.create_time == retained.create_time
+    assert receipt.failures == ("pid_reused" if identity == "reused" else "identity_unavailable",)
 
 
 @pytest.mark.anyio
@@ -2067,3 +2088,80 @@ sys.exit({exit_code})
                     child = psutil.Process(int(pid))
                     if program in child.cmdline():
                         child.kill()
+
+
+@pytest.mark.parametrize("phase", [ProcessSnapshotPhase.RUNNING, ProcessSnapshotPhase.PRE_CLEANUP])
+@pytest.mark.parametrize("reason", ["expired", "unavailable", "partial"])
+def test_snapshot_reports_missing_process_evidence(
+    phase: ProcessSnapshotPhase, reason: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broker = SubprocessBroker()
+    pid = os.getpid()
+    deadline = 0.0 if reason == "expired" else None
+    if reason == "unavailable":
+
+        def unavailable(pid: int) -> None:
+            raise psutil.NoSuchProcess(pid)
+
+        monkeypatch.setattr(psutil, "Process", unavailable)
+    elif reason == "partial":
+
+        def denied(process: psutil.Process, recursive: bool = False) -> None:
+            raise psutil.AccessDenied(process.pid)
+
+        monkeypatch.setattr(psutil.Process, "children", denied)
+
+    (row,) = broker._snapshot_processes(pid, phase, True, None, None, deadline=deadline)
+    assert row.pid == pid
+    assert row.snapshot_phase == phase
+    if reason == "partial":
+        assert row.create_time == psutil.Process(pid).create_time()
+        assert "descendant_enumeration_truncated" in row.failures
+    else:
+        assert row.alive_before_cleanup is None
+        assert row.create_time is None
+        assert row.rss_bytes is None
+        assert row.failures == (
+            "process_unavailable" if reason == "unavailable" else "observation_budget_exceeded",
+        )
+
+
+@pytest.mark.parametrize(
+    "phase", [ProcessSnapshotPhase.POST_ROOT_EXIT, ProcessSnapshotPhase.POST_CLEANUP]
+)
+@pytest.mark.parametrize("outcome", ["same", "gone", "denied"])
+def test_followup_identity_must_survive_the_sample(
+    monkeypatch: pytest.MonkeyPatch, phase: ProcessSnapshotPhase, outcome: str
+) -> None:
+    owner = psutil.Process()
+    born = owner.create_time()
+    sampled: psutil.Process | None = None
+    original = psutil.Process.is_running
+
+    def read_name(process: psutil.Process) -> str:
+        nonlocal sampled
+        sampled = process
+        return "observed"
+
+    def check_identity(process: psutil.Process) -> bool:
+        if process is not sampled:
+            return original(process)
+        if outcome == "denied":
+            raise psutil.AccessDenied(process.pid)
+        return outcome == "same"
+
+    monkeypatch.setattr(psutil.Process, "name", read_name)
+    monkeypatch.setattr(psutil.Process, "is_running", check_identity)
+    (receipt,) = SubprocessBroker()._snapshot_known_processes(
+        ((owner.pid, born, ProcessDiscoverySource.ROOT),), phase, False, None, None
+    )
+    assert sampled is not None
+    assert (receipt.pid, receipt.create_time, receipt.snapshot_phase) == (owner.pid, born, phase)
+    if outcome == "same":
+        assert receipt.name == "observed"
+        assert receipt.rss_bytes is not None
+    else:
+        assert receipt.name is None
+        assert receipt.rss_bytes is None
+        assert receipt.alive_before_cleanup is None
+        assert receipt.failures == ("identity_unavailable",)

@@ -68,3 +68,21 @@ def test_caller_free_validator_messages_are_kept() -> None:
 def test_fixed_messages_that_cite_field_names_are_kept() -> None:
     failure = _failure(WindowArguments, {"start_ns": 5, "end_ns": 5})
     assert "end_ns must be greater than start_ns" in str(failure["message"])
+
+
+@given(peak=st.one_of(st.none(), st.integers(0, 2**63 - 1)))
+def test_process_receipt_updates_preserve_resource_coherence(peak: int | None) -> None:
+    from flameox.process_models import (
+        ProcessCancellationCause,
+        ProcessResult,
+        RuntimeResourceSummary,
+    )
+
+    summary = RuntimeResourceSummary(sampling_interval_ms=25, peak_rss_bytes=peak)
+    original = ProcessResult(resources=summary, peak_rss_bytes=peak)
+    failed = original.validated_copy(update={"cancellation_cause": "io_failure"})
+    assert failed.cancellation_cause is ProcessCancellationCause.IO_FAILURE
+    assert failed.resources == summary
+    assert original.cancellation_cause is None
+    with pytest.raises(ValidationError):
+        failed.validated_copy(update={"peak_rss_bytes": 0 if peak is None else peak + 1})
