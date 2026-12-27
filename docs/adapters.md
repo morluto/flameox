@@ -183,7 +183,8 @@ Support is honest rather than substitutive. A missing Trace Processor does not
 turn a Perfetto request into a JSON preview; a missing `ncu` does not become an
 empty kernel report.
 
-Memray attributes selected allocation records to their recorded Python frames. Selected records
+Memray attributes selected allocation records to their recorded Python frames. Rankings use descending
+inclusive bytes, descending self bytes and then frame ID, including at worker cutoffs. Records
 without a Python stack contribute to native byte totals and mark frame attribution incomplete.
 The native reader consumes a request-owned copy verified against the admitted size and digest.
 The copy stays available until verified worker outputs have been read.
