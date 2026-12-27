@@ -366,10 +366,19 @@ def test_nvbench_compare_does_not_pair_different_states(tmp_path: Path) -> None:
     }
 
 
-@pytest.mark.parametrize(
-    ("baseline_samples", "candidate_samples"), [([], [1.0]), ([1.0], []), ([], [])]
-)
+@settings(max_examples=5, deadline=None)
+@given(samples=st.lists(st.integers(1, 65536).map(float), min_size=1, max_size=6))
+@example(samples=[1.0])
+@example(samples=[])
 def test_nvbench_comparison_does_not_match_series_without_observations(
+    samples: list[float],
+) -> None:
+    for baseline, candidate in (([], samples), (samples, [])) if samples else (([], []),):
+        with TemporaryDirectory() as directory:
+            _check_empty_series(Path(directory), baseline, candidate)
+
+
+def _check_empty_series(
     tmp_path: Path, baseline_samples: list[float], candidate_samples: list[float]
 ) -> None:
     bundles = [
@@ -661,30 +670,6 @@ def test_nvbench_validates_native_discriminators_and_collection_shapes(
         runtime.close()
 
 
-@pytest.mark.parametrize("count", ["9" * 5_000, "0" * 5_000 + "2"])
-def test_nvbench_checks_size_bounds_before_decimal_conversion(tmp_path: Path, count: str) -> None:
-    bundle = _bundle(tmp_path / "bundle", [1.0, 2.0])
-    primary = bundle / "results.json"
-    document = json.loads(primary.read_text())
-    document["benchmarks"][0]["states"][0]["summaries"][0]["data"][1]["value"] = count
-    primary.write_text(json.dumps(document))
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        if count.startswith("9"):
-            with pytest.raises(RuntimeFailure) as failure:
-                runtime.analyze(
-                    "summarize_benchmarks", [PathSource(path=str(bundle), format="nvbench")], {}
-                )
-            assert failure.value.code == "LIMIT_EXCEEDED"
-        else:
-            summary = runtime.analyze(
-                "summarize_benchmarks", [PathSource(path=str(bundle), format="nvbench")], {}
-            )
-            assert summary["blocks"][0]["values"]["measurement_count"] == 2
-    finally:
-        runtime.close()
-
-
 @pytest.mark.parametrize("index", [float("nan"), float("inf")])
 def test_nvbench_rejects_nonfinite_state_identity(tmp_path: Path, index: float) -> None:
     bundle = _bundle(tmp_path / "bundle", [1.0])
@@ -700,11 +685,15 @@ def test_nvbench_rejects_nonfinite_state_identity(tmp_path: Path, index: float) 
         st.floats(width=32, min_value=0, allow_infinity=False), min_size=1, max_size=12
     ),
     change=st.sampled_from((-1, 0, 1)),
-    leading_zeros=st.integers(0, 32),
+    leading_zeros=st.one_of(st.integers(0, 32), st.integers(4301, 5200)),
 )
+@example(samples=[1.0, 2.0], change=0, leading_zeros=5000)
+@example(samples=[1.0, 2.0], change="huge", leading_zeros=0)
+@example(samples=[1.0], change="limit", leading_zeros=5000)
+@example(samples=[1.0], change="overflow", leading_zeros=5000)
 @settings(max_examples=30, deadline=None)
 def test_nvbench_decodes_exact_declared_sidecar_population(
-    samples: list[float], change: int, leading_zeros: int
+    samples: list[float], change: int | str, leading_zeros: int
 ) -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory)
@@ -712,7 +701,12 @@ def test_nvbench_decodes_exact_declared_sidecar_population(
         metadata = bundle / "results.json"
         document = json.loads(metadata.read_bytes())
         fields = document["benchmarks"][0]["states"][0]["summaries"][0]["data"]
-        fields[1]["value"] = "0" * leading_zeros + str(len(samples) + change)
+        digits = (
+            str(len(samples) + change)
+            if isinstance(change, int)
+            else {"limit": "1000000", "overflow": "1000001", "huge": "9" * 5000}[change]
+        )
+        fields[1]["value"] = "0" * leading_zeros + digits
         metadata.write_text(json.dumps(document))
         runtime = AnalysisRuntime(evidence_directory=root / "store")
         source = PathSource(path=str(bundle), format="nvbench")
@@ -720,7 +714,8 @@ def test_nvbench_decodes_exact_declared_sidecar_population(
             if change:
                 with pytest.raises(RuntimeFailure) as failure:
                     runtime.analyze("summarize_benchmarks", [source], {})
-                assert failure.value.code == "DECODE_FAILURE"
+                expected = "LIMIT_EXCEEDED" if change in ("overflow", "huge") else "DECODE_FAILURE"
+                assert failure.value.code == expected
             else:
                 result = runtime.analyze("summarize_benchmarks", [source], {})
                 assert [row["value_float"] for row in result["blocks"][1]["rows"]] == samples
@@ -861,9 +856,24 @@ def test_nvbench_decodes_only_admitted_bundle_members(member_name: str, sample: 
             runtime.close()
 
 
-def test_nvbench_resume_across_inputs_preserves_native_positions(tmp_path: Path) -> None:
-    first = _bundle(tmp_path / "times", [0.125])
-    second = _bundle(tmp_path / "freqs", [float(i) for i in range(1002)])
+@settings(max_examples=5, deadline=None)
+@given(times=st.integers(1, 1001), tail_size=st.integers(1, 8))
+@example(times=1, tail_size=2)
+@example(times=1001, tail_size=1)
+def test_nvbench_resume_across_inputs_preserves_native_positions(
+    times: int, tail_size: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        _resume_samples(Path(directory), times, tail_size)
+
+
+def _resume_samples(tmp_path: Path, times: int, tail_size: int) -> None:
+    # A bounded native projection holds 1001 rows. Move the source boundary
+    # through the projection, including an exact split between inputs.
+    split = 1001 - times
+    freqs = split + tail_size
+    first = _bundle(tmp_path / "times", [0.125] * times)
+    second = _bundle(tmp_path / "freqs", [float(i) for i in range(freqs)])
     report = second / "results.json"
     report.write_text(report.read_text().replace("file/sample_times", "file/sample_freqs"))
     sources = [PathSource(path=str(path), format="nvbench") for path in (first, second)]
@@ -871,23 +881,30 @@ def test_nvbench_resume_across_inputs_preserves_native_positions(tmp_path: Path)
     try:
         first_page = runtime.analyze("summarize_benchmarks", sources, {})
         metrics = first_page["blocks"][0]["values"]
-        assert metrics["sample_counts"] == {"sample_times": 1, "sample_freqs": 1002}
+        assert metrics["sample_counts"] == {"sample_times": times, "sample_freqs": freqs}
+        assert metrics["next_nvbench_offset"] == 1001
         args = {"nvbench_offset": metrics["next_nvbench_offset"]}
         tail = runtime.analyze("summarize_benchmarks", sources, args)
-        assert tail["coverage"] == {"complete": True, "rows_returned": 2, "rows_observed": 2}
+        assert tail["coverage"] == {
+            "complete": True,
+            "rows_returned": tail_size,
+            "rows_observed": tail_size,
+        }
         assert [
             (r["input_index"], r["value_index"], r["value_float"])
             for r in tail["blocks"][1]["rows"]
-        ] == [(1, 1000, 1000.0), (1, 1001, 1001.0)]
-        assert metrics["projected_sample_counts"] == {"sample_times": 1, "sample_freqs": 1000}
-        args = {"nvbench_series": "sample_freqs", "nvbench_offset": 1001}
+        ] == [(1, i, float(i)) for i in range(split, freqs)]
+        assert metrics["projected_sample_counts"] == (
+            {"sample_times": times, "sample_freqs": split} if split else {"sample_times": times}
+        )
+        args = {"nvbench_series": "sample_freqs", "nvbench_offset": freqs - 1}
         selected = runtime.analyze("summarize_benchmarks", sources, args)
         assert selected["blocks"][1]["rows"] == tail["blocks"][1]["rows"][-1:]
-        for end in ({"nvbench_offset": 1003}, {**args, "nvbench_offset": 1002}):
+        for end in ({"nvbench_offset": times + freqs}, {**args, "nvbench_offset": freqs}):
             with pytest.raises(RuntimeFailure) as boundary:
                 runtime.analyze("summarize_benchmarks", sources, end)
             assert boundary.value.code == "INVALID_INPUT"
-        next(first.rglob("*.bin")).write_bytes(struct.pack("<f", float("nan")))
+        next(first.rglob("*.bin")).write_bytes(struct.pack("<f", float("nan")) * times)
         with pytest.raises(RuntimeFailure) as error:
             runtime.analyze("summarize_benchmarks", sources, args)
         assert error.value.code == "DECODE_FAILURE"
