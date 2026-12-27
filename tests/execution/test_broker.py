@@ -374,79 +374,89 @@ async def test_broker_bounds_stdin_transfer_when_child_does_not_read(tmp_path: P
     assert error.value.process.cleanup_complete is True
 
 
+class _CleanupProbe(SubprocessBroker):
+    def __init__(self, cancel_at_exit: anyio.CancelScope | None = None) -> None:
+        super().__init__()
+        self.cancel_at_exit = cancel_at_exit
+        self.events: list[str] = []
+
+    async def on_cleanup(self, complete: bool) -> None:
+        assert complete
+        self.events.append("reported")
+
+    async def _terminate(
+        self,
+        process: asyncio.subprocess.Process,
+        request: ExecutionRequest,
+        tracked_descendants: dict[int, float | None],
+        *,
+        root_identity: psutil.Process | None,
+        finish_sampling: Callable[[], Awaitable[None]],
+    ) -> bool:
+        self.events.append("start")
+        if self.cancel_at_exit is not None:
+            # The root has exited and its observer is joining this task.
+            assert process.returncode is not None
+            self.cancel_at_exit.cancel()
+        complete = await super()._terminate(
+            process,
+            request,
+            tracked_descendants,
+            root_identity=root_identity,
+            finish_sampling=finish_sampling,
+        )
+        self.events.append("settled")
+        return complete
+
+
 @pytest.mark.anyio
 async def test_output_limit_settles_cleanup_and_interrupts_a_slow_resource_observer(
     tmp_path: Path,
 ) -> None:
-    cleanup_tasks: list[asyncio.Task[Any]] = []
-    competing_cleanup = asyncio.Event()
-    release_cleanup = asyncio.Event()
+    broker = _CleanupProbe()
+    with anyio.fail_after(5), pytest.raises(ProcessExecutionError) as error:
+        await broker.run(
+            request(
+                tmp_path,
+                "-c",
+                "import sys,time; time.sleep(0.1); "
+                "sys.stdout.write('x' * 100_000); sys.stdout.flush(); time.sleep(30)",
+                max_output_bytes=1_000,
+                timeout_seconds=None,
+                resource_policy=ResourcePolicy(
+                    filesystem_path=tmp_path,
+                    minimum_free_bytes=0,
+                    sampling_interval_ms=10_000,
+                ),
+            ),
+            on_cleanup=broker.on_cleanup,
+        )
 
-    class CleanupProbe(SubprocessBroker):
-        async def _terminate(
-            self,
-            process: asyncio.subprocess.Process,
-            request: ExecutionRequest,
-            tracked_descendants: dict[int, float | None],
-            *,
-            root_identity: psutil.Process | None,
-            finish_sampling: Callable[[], Awaitable[None]],
-        ) -> bool:
-            task = asyncio.current_task()
-            assert task is not None
-            cleanup_tasks.append(task)
-            if len(cleanup_tasks) > 1:
-                competing_cleanup.set()
-                await release_cleanup.wait()
-                return await super()._terminate(
-                    process,
-                    request,
-                    tracked_descendants,
-                    root_identity=root_identity,
-                    finish_sampling=finish_sampling,
-                )
-            complete = await super()._terminate(
-                process,
-                request,
-                tracked_descendants,
-                root_identity=root_identity,
-                finish_sampling=finish_sampling,
-            )
-            # A reaped root wakes the exit observer. Keep this teardown open while
-            # checking whether another teardown has been started for the same child.
-            with anyio.move_on_after(0.25):
-                await competing_cleanup.wait()
-            return complete
+    assert error.value.code is ErrorCode.LIMIT_EXCEEDED
+    assert error.value.process.cleanup_complete is True
+    assert broker.events == ["start", "settled", "reported"]
+    assert isinstance(error.value.details["process"], dict)
+    assert error.value.details["process"]["cancellation_cause"] == "output_limit"
+    assert any(item.snapshot_phase == "running" for item in error.value.process_observations)
+    assert error.value.stdout == b"x" * 1_000
+    assert error.value.stderr == b""
 
-    try:
-        with anyio.fail_after(5), pytest.raises(ProcessExecutionError) as error:
-            await CleanupProbe().run(
-                request(
-                    tmp_path,
-                    "-c",
-                    "import sys,time; time.sleep(0.1); "
-                    "sys.stdout.write('x' * 100_000); sys.stdout.flush(); time.sleep(30)",
-                    max_output_bytes=1_000,
-                    timeout_seconds=None,
-                    resource_policy=ResourcePolicy(
-                        filesystem_path=tmp_path,
-                        minimum_free_bytes=0,
-                        sampling_interval_ms=10_000,
-                    ),
-                )
-            )
 
-        assert error.value.code is ErrorCode.LIMIT_EXCEEDED
-        assert error.value.process.cleanup_complete is True
-        assert len(cleanup_tasks) == 1 and cleanup_tasks[0].done()
-        assert isinstance(error.value.details["process"], dict)
-        assert error.value.details["process"]["cancellation_cause"] == "output_limit"
-        assert any(item.snapshot_phase == "running" for item in error.value.process_observations)
-        assert error.value.stdout == b"x" * 1_000
-        assert error.value.stderr == b""
-    finally:
-        release_cleanup.set()
-        await asyncio.gather(*cleanup_tasks)
+@pytest.mark.anyio
+@settings(max_examples=5, deadline=None)
+@given(exit_code=st.integers(0, 127))
+async def test_cancellation_joins_cleanup_already_started_by_root_exit(exit_code: int) -> None:
+    with TemporaryDirectory() as directory:
+        workload = request(Path(directory).resolve(), "-c", f"raise SystemExit({exit_code})")
+        with anyio.fail_after(5), anyio.CancelScope() as scope:
+            broker = _CleanupProbe(scope)
+            with pytest.raises(ProcessCancelledError) as cancelled:
+                await broker.run(workload, on_cleanup=broker.on_cleanup)
+        receipt = cancelled.value.process
+        assert receipt.cancellation_cause is ProcessCancellationCause.CALLER_CANCELLED
+        assert receipt.termination == ExitedProcessTermination(exit_code=exit_code)
+        assert receipt.cleanup_complete
+        assert broker.events == ["start", "settled", "reported"]
 
 
 def test_run_cleans_up_descendants_after_parent_exits(tmp_path: Path) -> None:
