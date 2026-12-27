@@ -15,7 +15,7 @@ from flameox.runtime_contracts import PathSource, RequestLimits, RuntimeFailure
 @pytest.mark.parametrize("kind", ["analysis", "inventory"])
 @settings(max_examples=6, deadline=None)
 @given(depth=st.integers(1, 2048), position=st.integers(0, 60))
-@example(depth=2048, position=4)
+@example(depth=10_000, position=4)
 def test_page_readers_reject_damaged_tokens(kind: str, depth: int, position: int) -> None:
     with TemporaryDirectory() as directory:
         _check_tokens(Path(directory), kind, depth, position)
@@ -33,6 +33,9 @@ def _check_tokens(tmp_path: Path, kind: str, depth: int, position: int) -> None:
             if kind == "inventory"
             else runtime.analyze("preview_artifact", sources, {}, limits=limits, continuation=token)
         )
+        if kind == "analysis":
+            expected = {"reason": "row_limit", "next_offset": 1} if token is None else None
+            assert result["truncation"] == expected
         continuation: str | None = result["continuation"]
         return continuation
 
