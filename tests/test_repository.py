@@ -662,28 +662,49 @@ def test_repository_read_io_failure_retains_evidence_for_retry(
             runtime.close()
 
 
+@settings(max_examples=6, deadline=None)
+@given(
+    values=st.lists(st.integers(0, 100), min_size=1, max_size=4, unique=True),
+    attempts=st.integers(1, 3),
+)
+@example(values=[1], attempts=1)
 def test_interrupted_evidence_publication_never_exposes_partial_manifest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    values: list[int], attempts: int
 ) -> None:
-    artifact = tmp_path / "samples.json"
-    artifact.write_text('[{"value":1}]')
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        store = root / "store"
+        source = root / "bundle"
+        source.mkdir()
+        for i, value in enumerate(values):
+            (source / f"{i}.json").write_text(json.dumps([{"value": value}]))
+        runtime = AnalysisRuntime(evidence_directory=store)
+        try:
+            result = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
 
-    def interrupt_evidence(stage: Path, destination: Path, **kwargs: Any) -> None:
-        if "evidence" in destination.parts:
-            raise OSError(errno.EIO, "injected evidence publication interruption")
-        rename_exclusive(stage, destination, **kwargs)
+            def interrupt_evidence(stage: Path, destination: Path, **kwargs: Any) -> None:
+                if "evidence" in destination.relative_to(store).parts:
+                    raise OSError(errno.EIO, "injected evidence publication interruption")
+                rename_exclusive(stage, destination, **kwargs)
 
-    monkeypatch.setattr(repository_module, "rename_exclusive", interrupt_evidence)
-    try:
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.preserve_evidence(result["analysis_id"])
-        assert failure.value.code == "REPOSITORY_IO_FAILURE"
-        assert runtime.query_evidence()["evidence"] == []
-        assert not list((tmp_path / ".flameox" / "evidence").rglob("manifest.json"))
-    finally:
-        runtime.close()
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(repository_module, "rename_exclusive", interrupt_evidence)
+                for _ in range(attempts):
+                    with pytest.raises(RuntimeFailure) as failure:
+                        runtime.preserve_evidence(result["analysis_id"])
+                    assert failure.value.code == "REPOSITORY_IO_FAILURE"
+                    assert runtime.query_evidence()["evidence"] == []
+                    assert not list((store / "evidence").rglob("manifest.json"))
+
+            saved = runtime.preserve_evidence(result["analysis_id"])
+            (item,) = runtime.query_evidence()["evidence"]
+            assert item["evidence_id"] == saved["evidence_id"]
+            files = runtime.read_evidence(saved["evidence_id"])["body"]["artifacts"]
+            assert {f["sha256"] for f in files} == {
+                hashlib.sha256(p.read_bytes()).hexdigest() for p in source.iterdir()
+            }
+        finally:
+            runtime.close()
 
 
 def test_unpreserved_operations_create_no_durable_state(tmp_path: Path) -> None:
@@ -704,14 +725,22 @@ def test_unpreserved_operations_create_no_durable_state(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "mutation", ["file_contents", "directory_contents", "directory_member_symlink"]
 )
-def test_preservation_rejects_input_mutation(tmp_path: Path, mutation: str) -> None:
+@settings(max_examples=4, deadline=None)
+@given(value=st.integers(0, 9999))
+@example(value=0)
+def test_preservation_rejects_input_mutation(mutation: str, value: int) -> None:
+    with TemporaryDirectory() as directory:
+        _mutate_before_publication(Path(directory), mutation, value)
+
+
+def _mutate_before_publication(tmp_path: Path, mutation: str, value: int) -> None:
     artifact = tmp_path / "samples.json"
     source = artifact
     if mutation.startswith("directory"):
         source = tmp_path / "bundle"
         source.mkdir()
         artifact = source / "samples.json"
-    artifact.write_text("[]")
+    artifact.write_text(f'["{value:04}"]')
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
         result = runtime.analyze("preview_artifact", [PathSource(path=str(source))], {})
@@ -724,7 +753,9 @@ def test_preservation_rejects_input_mutation(tmp_path: Path, mutation: str) -> N
             except (OSError, NotImplementedError):
                 pytest.skip("The filesystem does not allow symlinks")
         else:
-            artifact.write_text('[{"changed":true}]')
+            before = artifact.stat()
+            artifact.write_text(f'["{9999 - value:04}"]')
+            os.utime(artifact, ns=(before.st_atime_ns, before.st_mtime_ns))
         with pytest.raises(RuntimeFailure) as failure:
             runtime.preserve_evidence(result["analysis_id"])
         assert failure.value.code == "MISSING_OR_CHANGED_INPUT"
@@ -1603,6 +1634,8 @@ def test_query_pages_survive_restart_and_expire_on_publication(
             assert unmatched["match_status"] == "no_matches"
             assert unmatched["evidence"] == [] and unmatched["continuation"] is None
             first = runtime.query_evidence(limit=1)
+            expected_digest = hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()
+            assert first["inventory_digest"] == expected_digest
         finally:
             runtime.close()
         cursor = first["continuation"]
@@ -1613,6 +1646,7 @@ def test_query_pages_survive_restart_and_expire_on_publication(
             for index in range(count):
                 size = sizes[index % len(sizes)]
                 page = runtime.query_evidence(limit=size, cursor=cursor)
+                assert page["inventory_digest"] == expected_digest
                 assert page["match_status"] == "matched"
                 assert page["inventory_size"] == count
                 assert 1 <= len(page["evidence"]) <= size
