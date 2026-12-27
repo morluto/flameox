@@ -131,3 +131,16 @@ def test_mcp_exposes_and_executes_optional_text_fragments(tmp_path: Path) -> Non
             assert result.structured_content["next_page"]["tool"] == "preview_artifact"
 
     anyio.run(exercise)
+
+
+@given(width=st.integers(1, 4096), extra=st.integers(1, 8192))
+def test_fragment_preview_never_materializes_the_remaining_line(width: int, extra: int) -> None:
+    # #291: checking only the emitted length cannot detect read-then-truncate.
+    from io import StringIO
+
+    from flameox.adapters.text_preview import iter_text_fragments
+
+    stream = StringIO("x" * (width + extra))
+    row = next(iter_text_fragments(stream, width))
+    assert row["text"] == "x" * width
+    assert stream.tell() == width

@@ -237,44 +237,55 @@ def test_pytest_stream_has_typed_summary_and_bounded_rows(tmp_path: Path) -> Non
 
 
 @pytest.mark.golden
-def test_pytest_failure_identities_precede_large_successful_population(tmp_path: Path) -> None:
-    events = tmp_path / "pytest.jsonl"
-    nodeids = [f"tests/test_large.py::test_{index:04d}" for index in range(1_472)]
-    failing = set(nodeids[-15:])
-    payloads = [{"event": "test_collected", "nodeid": nodeid} for nodeid in nodeids]
-    payloads.extend(
-        {
-            "event": "test_phase",
-            "nodeid": nodeid,
-            "phase": "call",
-            "outcome": "failed" if nodeid in failing else "passed",
-        }
-        for nodeid in nodeids
-    )
-    payloads.append({"event": "run_finished"})
-    events.write_text("\n".join(json.dumps(item) for item in payloads) + "\n")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "summarize_failures",
-            [PathSource(path=str(events), format="pytest")],
-            {},
-            limits=RequestLimits(max_rows=10),
+@settings(max_examples=6, deadline=None)
+@given(size=st.integers(1, 24), successes=st.integers(1002, 1600))
+@example(size=10, successes=1457)
+def test_pytest_failure_identities_precede_large_successful_population(
+    size: int, successes: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        events = tmp_path / "pytest.jsonl"
+        nodeids = [
+            f"tests/test_large.py::test_{index:04d}"
+            for index in range(successes + size + (size + 1) // 2)
+        ]
+        failing = set(nodeids[successes:])
+        payloads = [{"event": "test_collected", "nodeid": nodeid} for nodeid in nodeids]
+        payloads.extend(
+            {
+                "event": "test_phase",
+                "nodeid": nodeid,
+                "phase": "call",
+                "outcome": "failed" if nodeid in failing else "passed",
+            }
+            for nodeid in nodeids
         )
-        second = runtime.analyze(
-            "summarize_failures",
-            [PathSource(path=str(events), format="pytest")],
-            {},
-            limits=RequestLimits(max_rows=10),
-            continuation=result["continuation"],
-        )
-    finally:
-        runtime.close()
+        payloads.append({"event": "run_finished"})
+        events.write_text("\n".join(json.dumps(item) for item in payloads) + "\n")
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+        try:
+            result = runtime.analyze(
+                "summarize_failures",
+                [PathSource(path=str(events), format="pytest")],
+                {},
+                limits=RequestLimits(max_rows=size),
+            )
+            second = runtime.analyze(
+                "summarize_failures",
+                [PathSource(path=str(events), format="pytest")],
+                {},
+                limits=RequestLimits(max_rows=size),
+                continuation=result["continuation"],
+            )
+        finally:
+            runtime.close()
 
-    rows = [*result["blocks"][1]["rows"], *second["blocks"][1]["rows"]]
-    assert {row["nodeid"] for row in rows} == failing
-    assert all(row["classification"] == "failed" for row in rows)
-    assert second["coverage"]["complete"] is True
+        rows = [*result["blocks"][1]["rows"], *second["blocks"][1]["rows"]]
+        assert len(rows) == len(failing)
+        assert {row["nodeid"] for row in rows} == failing
+        assert all(row["classification"] == "failed" for row in rows)
+        assert second["coverage"]["complete"] is True
 
 
 @pytest.mark.process
@@ -1001,79 +1012,77 @@ def test_fixture_import_accepts_ordered_partial_invocations(
 
 
 @pytest.mark.golden
+@settings(max_examples=12, deadline=None)
+@given(
+    times=st.lists(
+        st.tuples(st.integers(0, 10000), st.none() | st.integers(0, 10000)), min_size=2, max_size=8
+    )
+)
+@example(times=[(10, 5), (12, None)])
 def test_pytest_fixture_projection_aggregates_workers_and_preserves_incomplete_runs(
-    tmp_path: Path,
+    times: list[tuple[int, int | None]],
 ) -> None:
-    events = tmp_path / "pytest.jsonl"
-    fixture_events = [
-        {
-            "event": "fixture_phase",
-            "fixture": "database",
-            "scope": "session",
-            "phase": "setup",
-            "outcome": "passed",
-            "duration_ns": 10,
-            "worker_id": "gw0",
-            "invocation_id": "gw0:1",
-            "nodeid": "",
-        },
-        {
-            "event": "fixture_phase",
-            "fixture": "database",
-            "scope": "session",
-            "phase": "teardown",
-            "outcome": "observed",
-            "duration_ns": 5,
-            "worker_id": "gw0",
-            "invocation_id": "gw0:1",
-            "nodeid": "",
-        },
-        {
-            "event": "fixture_phase",
-            "fixture": "database",
-            "scope": "session",
-            "phase": "setup",
-            "outcome": "passed",
-            "duration_ns": 12,
-            "worker_id": "gw1",
-            "invocation_id": "gw1:1",
-            "nodeid": "",
-        },
-        {
-            "event": "test_phase",
-            "phase": "teardown",
-            "outcome": "failed",
-            "worker_id": "gw1",
-            "nodeid": "test_other_worker",
-        },
-        {"event": "interrupted"},
-    ]
-    events.write_text("\n".join(json.dumps(event) for event in fixture_events) + "\n")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "inspect_pytest_fixtures", [PathSource(path=str(events), format="pytest")], {}
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        events = tmp_path / "pytest.jsonl"
+        fixture_events: list[dict[str, Any]] = []
+        for index, (setup, teardown) in enumerate(times):
+            identity = dict(
+                event="fixture_phase",
+                fixture="database",
+                scope="session",
+                worker_id=f"gw{index}",
+                invocation_id=f"gw{index}:1",
+                nodeid="",
+            )
+            fixture_events.append(
+                dict(identity, phase="setup", outcome="passed", duration_ns=setup)
+            )
+            if teardown is not None:
+                fixture_events.append(
+                    dict(identity, phase="teardown", outcome="observed", duration_ns=teardown)
+                )
+        fixture_events.extend(
+            [
+                dict(
+                    event="test_phase",
+                    phase="teardown",
+                    outcome="failed",
+                    worker_id="gw1",
+                    nodeid="test_other_worker",
+                ),
+                dict(event="interrupted"),
+            ]
         )
-    finally:
-        runtime.close()
+        setup_total = sum(t[0] for t in times)
+        teardown_total = sum(t[1] or 0 for t in times)
+        incomplete = sum(i == 1 or t[1] is None for i, t in enumerate(times))
+        events.write_text("\n".join(json.dumps(event) for event in fixture_events) + "\n")
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+        try:
+            result = runtime.analyze(
+                "inspect_pytest_fixtures", [PathSource(path=str(events), format="pytest")], {}
+            )
+        finally:
+            runtime.close()
 
-    metrics = result["blocks"][0]["values"]
-    assert metrics["completion"] == "interrupted"
-    assert metrics["worker_count"] == 2
-    assert metrics["invocation_count"] == 2
-    assert metrics["incomplete_invocation_count"] == 1
-    aggregate = result["blocks"][1]["rows"][0]
-    assert aggregate == {
-        "row_kind": "fixture_aggregate",
-        "fixture": "database",
-        "scope": "session",
-        "invocation_count": 2,
-        "worker_count": 2,
-        "setup_work_ns": 22,
-        "teardown_work_ns": 5,
-        "known_work_ns": 27,
-        "incomplete_invocation_count": 1,
-    }
+        metrics = result["blocks"][0]["values"]
+        assert metrics["completion"] == "interrupted"
+        assert metrics["worker_count"] == len(times)
+        assert metrics["invocation_count"] == len(times)
+        assert metrics["incomplete_invocation_count"] == incomplete
+        aggregate = result["blocks"][1]["rows"][0]
+        assert aggregate == {
+            "row_kind": "fixture_aggregate",
+            "fixture": "database",
+            "scope": "session",
+            "invocation_count": len(times),
+            "worker_count": len(times),
+            "setup_work_ns": setup_total,
+            "teardown_work_ns": teardown_total,
+            "known_work_ns": setup_total + teardown_total,
+            "incomplete_invocation_count": incomplete,
+        }
 
 
 @pytest.mark.process
