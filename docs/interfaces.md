@@ -159,7 +159,11 @@ operation/provider pairs before execution.
 
 `inspect_evidence` accepts an exact `evidence_id` and returns a validated, redacted projection of
 its canonical manifest inline. It includes ordered `analysis_sources`, logical source selectors,
-artifact identities, coverage, and capture/analysis status. Pass `analysis_sources` unchanged to a
+artifact identities, coverage, and capture/analysis status. For experiments,
+`body.capture_request.paired_comparisons` recomputes paired wall-time estimates from the
+validated receipts with the current estimator. The baseline and candidate fields reference
+zero-based declaration positions, matching each execution’s `case_index`. Case names remain
+private. These descriptive estimates do not establish semantic equivalence. Pass `analysis_sources` unchanged to a
 named analysis tool to replay native artifacts. If the original input set exceeds the request limit,
 `analysis_sources` is empty. Choose a bounded subset from `logical_sources`. The projection omits argv, environment values,
 working directories, and host paths. The local CLI `evidence show` command is the explicit

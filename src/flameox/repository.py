@@ -42,10 +42,12 @@ from flameox.evidence_models import (
     VersionHeader,
 )
 from flameox.evidence_query import EvidenceQueryFilters, creation_bounds_reversed
+from flameox.experiments import experiment_blocks
 from flameox.filesystem import BoundedFileSystem, rename_exclusive
 from flameox.native_input import NativeInputOrigin
 from flameox.pagination import decode_page_token, encode_page_token, page_offset
 from flameox.paths import resolve_parent_traversal
+from flameox.providers.contracts import canonical_result_value
 from flameox.runtime_contracts import (
     LOWERCASE_SHA256_PATTERN,
     MAX_INPUTS,
@@ -631,7 +633,7 @@ class EvidenceRepository:
         manifest = self._read_manifest(evidence_id)
         body = manifest.body
         capture = body.capture_request
-        safe_capture = None
+        safe_capture: dict[str, Any] | None = None
         if capture is not None:
             safe_capture = {
                 "request_sha256": hashlib.sha256(
@@ -653,6 +655,27 @@ class EvidenceRepository:
                     self._safe_execution_projection(item) for item in capture.executions
                 ],
             }
+            if capture.experiment is not None:
+                # Recompute from validated receipts. Use declaration order, never private labels.
+                indices = {case.name: i for i, case in enumerate(capture.experiment.cases)}
+                for projected, receipt in zip(
+                    safe_capture["executions"], capture.executions, strict=True
+                ):
+                    projected["case_index"] = indices[receipt.case]
+                blocks, _ = experiment_blocks(
+                    capture.experiment,
+                    [
+                        item.model_dump(
+                            include={"case", "block", "status", "returncode_scope", "wall_time_ns"}
+                        )
+                        for item in capture.executions
+                    ],
+                )
+                rows = blocks[1]["rows"]
+                for row in rows:
+                    for key in ("baseline_case", "candidate_case"):
+                        row[key] = indices[row[key]]
+                safe_capture["paired_comparisons"] = canonical_result_value(rows)
         analysis = body.analysis_request
         failure = {"code": analysis.failure.code} if analysis.failure is not None else None
         # Reconstruct the allowlisted signal even for captures saved by older versions.

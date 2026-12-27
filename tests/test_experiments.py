@@ -5,6 +5,7 @@ from fractions import Fraction
 from itertools import product
 from pathlib import Path
 from statistics import median
+from tempfile import TemporaryDirectory
 from typing import Literal
 
 import pytest
@@ -37,7 +38,17 @@ def test_signed_block_seed_orders_are_reproducible_across_zero(labels: list[str]
 
 @pytest.mark.anyio
 @pytest.mark.process
-async def test_signed_schedule_matches_workload_order_and_durable_receipts(tmp_path: Path) -> None:
+@settings(max_examples=3, deadline=None)
+@given(labels=st.permutations(list("ABCDE")))
+@example(labels=list("ABCDE"))
+async def test_signed_schedule_matches_workload_order_and_durable_receipts(
+    labels: list[str],
+) -> None:
+    with TemporaryDirectory() as directory:
+        await _verify_schedule(Path(directory), labels)
+
+
+async def _verify_schedule(tmp_path: Path, labels: list[str]) -> None:
     order_file = tmp_path / "order.txt"
     command = [
         sys.executable,
@@ -46,7 +57,7 @@ async def test_signed_schedule_matches_workload_order_and_durable_receipts(tmp_p
         str(order_file),
     ]
     design = ExperimentDesign(
-        cases=[ExperimentCase(name=name, argv=[*command, name]) for name in "ABCDE"],
+        cases=[ExperimentCase(name=name, argv=[*command, name]) for name in labels],
         blocks=2,
         seed=-2,
         metric="wall_time_ns",
@@ -67,12 +78,21 @@ async def test_signed_schedule_matches_workload_order_and_durable_receipts(tmp_p
     finally:
         runtime.close()
 
-    assert order_file.read_text() == "DABECCEDBA"
+    expected = [[labels[i] for i in order] for order in ((3, 0, 1, 4, 2), (2, 4, 3, 1, 0))]
+    assert order_file.read_text() == "".join(case for block in expected for case in block)
     reopened = AnalysisRuntime(evidence_directory=store)
     try:
         receipts = reopened.read_evidence(evidence_id)["body"]["capture_request"]["executions"]
         assert [(r["block"], r["case"]) for r in receipts] == [
-            (block, case) for block, cases in enumerate(("DABEC", "CEDBA"), 1) for case in cases
+            (block, case) for block, cases in enumerate(expected, 1) for case in cases
+        ]
+        inspected = reopened.read_evidence_agent_projection(evidence_id)["body"]["capture_request"]
+        assert [r["case_index"] for r in inspected["executions"]] == [
+            labels.index(r["case"]) for r in receipts
+        ]
+        assert inspected["paired_comparisons"] == [
+            {**row, "baseline_case": 0, "candidate_case": index}
+            for index, row in enumerate(captured["blocks"][-1]["rows"], 1)
         ]
     finally:
         reopened.close()
