@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import sys
 from collections.abc import Mapping, Sequence
 from typing import Annotated, Any
@@ -50,26 +51,22 @@ class _VllmMetrics(_Model):
     request_goodput: _VllmMeasurement | None = None
     output_throughput: _VllmMeasurement
     total_token_throughput: _VllmMeasurement
-    mean_ttft_ms: _VllmMeasurement
-    median_ttft_ms: _VllmMeasurement
-    std_ttft_ms: _VllmMeasurement
-    percentiles_ttft_ms: list[list[int | float]] = Field(default_factory=list)
-    mean_tpot_ms: _VllmMeasurement
-    median_tpot_ms: _VllmMeasurement
-    std_tpot_ms: _VllmMeasurement
-    percentiles_tpot_ms: list[list[int | float]] = Field(default_factory=list)
-    mean_itl_ms: _VllmMeasurement
-    median_itl_ms: _VllmMeasurement
-    std_itl_ms: _VllmMeasurement
-    percentiles_itl_ms: list[list[int | float]] = Field(default_factory=list)
-    mean_e2el_ms: _VllmMeasurement
-    median_e2el_ms: _VllmMeasurement
-    std_e2el_ms: _VllmMeasurement
-    percentiles_e2el_ms: list[list[int | float]] = Field(default_factory=list)
 
-    @field_validator(
-        "percentiles_ttft_ms", "percentiles_tpot_ms", "percentiles_itl_ms", "percentiles_e2el_ms"
-    )
+    @model_validator(mode="after")
+    def numbers_are_finite(self) -> _VllmMetrics:
+        for name, value in self:
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(f"{name} must contain only finite numbers")
+        return self
+
+
+class _VllmLatency(_Model):
+    mean: _VllmMeasurement
+    median: _VllmMeasurement
+    std: _VllmMeasurement
+    percentiles: list[list[int | float]]
+
+    @field_validator("percentiles")
     @classmethod
     def distinct_percentiles(cls, pairs: list[list[int | float]]) -> list[list[int | float]]:
         by_rank: dict[int | float, list[int | float]] = {}
@@ -80,12 +77,32 @@ class _VllmMetrics(_Model):
                 raise ValueError("a percentile rank has conflicting values for the same metric")
         return list(by_rank.values())
 
-    @model_validator(mode="after")
-    def numbers_are_finite(self) -> _VllmMetrics:
-        for name, value in self:
-            if isinstance(value, float) and not math.isfinite(value):
-                raise ValueError(f"{name} must contain only finite numbers")
-        return self
+
+def _vllm_latencies(raw: dict[str, Any], *, flat: bool) -> dict[str, _VllmLatency]:
+    """bench serve selects entire families and names percentile ranks in flat keys."""
+    ranks: dict[str, list[list[Any]]] = {}
+    if flat:
+        for key, value in raw.items():
+            if match := re.fullmatch(r"p([0-9]+(?:\.[0-9]+)?)_(ttft|tpot|itl|e2el)_ms", key):
+                ranks.setdefault(match[2], []).append([float(match[1]), value])
+    families = {}
+    for family in ("ttft", "tpot", "itl", "e2el"):
+        stats = {
+            stat: raw[key]
+            for stat in ("mean", "median", "std")
+            if (key := f"{stat}_{family}_ms") in raw
+        }
+        pairs = raw.get(f"percentiles_{family}_ms", [])
+        if not isinstance(pairs, list):
+            raise ValueError("Invalid vLLM percentile array")
+        if flat and not stats and not pairs and family not in ranks:
+            continue
+        families[family] = _VllmLatency.model_validate(
+            {**stats, "percentiles": [*pairs, *ranks.get(family, [])]}
+        )
+    if not families:
+        raise ValueError("No vLLM latency metrics")
+    return families
 
 
 class _VllmDocument(_Model):
@@ -247,7 +264,9 @@ class InferenceExportProvider:
             payload = json.loads(source.read_verified(), object_pairs_hook=unique_json_object)
             if not isinstance(payload, dict):
                 raise ValueError("vLLM benchmark must be a JSON object")
-            document = _VllmDocument.model_validate(self._normalize_vllm(payload))
+            normalized = self._normalize_vllm(payload)
+            document = _VllmDocument.model_validate(normalized)
+            latencies = _vllm_latencies(normalized["metrics"], flat="metrics" not in payload)
             planned = payload.get("num_prompts", document.total_requests)
             if type(planned) is not int or planned < 0:
                 raise ValueError("expected a nonnegative prompt count")
@@ -258,6 +277,8 @@ class InferenceExportProvider:
             payload,
             (
                 "model",
+                "model_id",
+                "tokenizer_id",
                 "served_model_name",
                 "tokenizer",
                 "backend",
@@ -268,13 +289,15 @@ class InferenceExportProvider:
             ),
         )
         system: dict[str, Any] = {
-            **(
-                {"model": observed.get("model", observed.get("served_model_name"))}
-                if "model" in observed or "served_model_name" in observed
-                else {}
-            ),
-            **{name: observed[name] for name in ("tokenizer", "backend") if name in observed},
+            key: observed[key] for key in ("model", "tokenizer", "backend") if key in observed
         }
+        for key, alias in (
+            ("model", "model_id"),
+            ("model", "served_model_name"),
+            ("tokenizer", "tokenizer_id"),
+        ):
+            if alias in observed:
+                system.setdefault(key, observed[alias])
         workload: dict[str, Any] = {
             "total_requests": document.total_requests,
             "total_input_tokens": metrics.total_input,
@@ -338,17 +361,13 @@ class InferenceExportProvider:
             ("itl", "inter_token_latency"),
             ("e2el", "end_to_end_latency"),
         ):
-            add(
-                f"vllm.{long_name}.mean_ms", getattr(metrics, f"mean_{short_name}_ms"), "ms", "mean"
-            )
-            add(
-                f"vllm.{long_name}.median_ms",
-                getattr(metrics, f"median_{short_name}_ms"),
-                "ms",
-                "median",
-            )
-            add(f"vllm.{long_name}.std_ms", getattr(metrics, f"std_{short_name}_ms"), "ms", "std")
-            for rank_value, metric_value in getattr(metrics, f"percentiles_{short_name}_ms"):
+            if short_name not in latencies:
+                continue
+            latency = latencies[short_name]
+            add(f"vllm.{long_name}.mean_ms", latency.mean, "ms", "mean")
+            add(f"vllm.{long_name}.median_ms", latency.median, "ms", "median")
+            add(f"vllm.{long_name}.std_ms", latency.std, "ms", "std")
+            for rank_value, metric_value in latency.percentiles:
                 rank = float(rank_value)
                 label = str(int(rank)) if rank.is_integer() else str(rank)
                 add(
@@ -396,6 +415,13 @@ class InferenceExportProvider:
             payload = json.loads(lines[0], object_pairs_hook=unique_json_object)
             if not isinstance(payload, dict) or not _SGLANG_REQUIRED.issubset(payload):
                 raise ValueError("SGLang aggregate fields are missing")
+            # Server metadata is opaque and may contain private configuration.
+            if isinstance(payload.get("server_info"), dict):
+                del payload["server_info"]
+            if payload.get("accept_length") is None:
+                payload.pop("accept_length", None)
+            if payload.get("request_rate") == math.inf:
+                payload["request_rate"] = "inf"
             if _SENSITIVE_SGLANG_FIELDS.intersection(payload) or any(
                 isinstance(value, list | dict) for value in payload.values()
             ):
