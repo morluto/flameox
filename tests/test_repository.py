@@ -1195,20 +1195,34 @@ def test_cleanup_preserves_an_occupied_claim(claim_id: UUID, native: bytes) -> N
             runtime.close()
 
 
-@pytest.mark.parametrize("owner", ["999999999999999999999-owner", "²-owner"])
+@settings(max_examples=10, deadline=None)
+@given(
+    owner=st.sampled_from(("0", "²", "999999999999999999999", "unknown")),
+    native=st.binary(max_size=32),
+)
+@example(owner="²", native=b"keep")
+@example(owner="999999999999999999999", native=b"keep")
 def test_cleanup_retains_staging_with_unverifiable_process_identity(
-    tmp_path: Path, owner: str
+    owner: str, native: bytes
 ) -> None:
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        runtime.repository.initialize()
-        path = runtime.repository.root / ".staging" / owner
-        path.mkdir()
-        (path / "keep").write_text("unverifiable owner")
-        runtime.repository.cleanup_abandoned_staging()
-        assert (path / "keep").read_text() == "unverifiable owner"
-    finally:
-        runtime.close()
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            runtime.repository.initialize()
+            staging = runtime.repository.root / ".staging"
+            path = staging / f"{owner}-owner"
+            path.mkdir()
+            (path / "keep").write_bytes(native)
+            link = staging / "2147483647-link"
+            if os.name == "posix":
+                link.symlink_to(path, target_is_directory=True)
+            runtime.repository.cleanup_abandoned_staging()
+            assert (path / "keep").read_bytes() == native
+            if os.name == "posix":
+                assert link.readlink() == path
+        finally:
+            runtime.close()
 
 
 def _rehash_bundle(bundle: Path, manifest: dict[str, Any]) -> Path:
