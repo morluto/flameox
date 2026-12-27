@@ -149,7 +149,17 @@ provides enough metadata. Known-different identities fail validation by default.
 Each comparison row describes its baseline and candidate, with the baseline digest first for each
 differing axis. vLLM and SGLang comparisons select a named metric. Within each vLLM latency metric, repeated
 entries for the same percentile rank count once. Conflicting values for one rank invalidate the
-export. Mooncake comparisons select a
+export.
+
+For vLLM and SGLang, summaries retain diagnostic metrics but mark coverage incomplete
+when no requests completed, vLLM reports failures, or the completed count differs from
+the declared prompt count. These exports cannot be compared, even with
+`allow_heterogeneous=true`. A flat vLLM export's native `failed` count takes precedence
+over inferring failures from `num_prompts`. The summary distinguishes `total_requests`
+from `planned_requests` (the declared `num_prompts`, or null). Without either count the reader can only
+assess the reported completions and cannot verify the planned population.
+
+Mooncake comparisons select a
 request measurement (timestamp, input length, output length, or prefix hash count).
 SGLang reports mean observed concurrency as the `sglang.concurrency` metric. Its configured
 `max_concurrency` is a workload identity field when present in the export.

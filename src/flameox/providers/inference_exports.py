@@ -183,6 +183,12 @@ class InferenceExportProvider:
                 "INVALID_INPUT", "compare_inference requires one compatible export format"
             )
         analyses = [self._summary(source, max_rows=max_rows) for source in sources]
+        if any(not analysis.source_complete for analysis in analyses):
+            raise ProviderFailure(
+                "INVALID_INPUT",
+                "Cannot compare empty or incomplete request populations. "
+                "Use summarize_inference to inspect each export.",
+            )
         return compare_inference_metric(
             analyses,
             arguments,
@@ -194,26 +200,41 @@ class InferenceExportProvider:
 
     def _summary(self, source: NativeSource, *, max_rows: int) -> ProviderAnalysis:
         if source.format == "vllm-benchmark":
-            return self._vllm(source, max_rows=max_rows)
-        if source.format == "sglang-benchmark":
-            return self._sglang(source, max_rows=max_rows)
-        return self._mooncake(source, max_rows=max_rows)
+            analysis = self._vllm(source, max_rows=max_rows)
+        elif source.format == "sglang-benchmark":
+            analysis = self._sglang(source, max_rows=max_rows)
+        else:
+            return self._mooncake(source, max_rows=max_rows)
+        if not analysis.source_complete:
+            analysis.limitations.append(
+                "Empty or incomplete request population. Metrics are diagnostic only."
+            )
+        return analysis
 
     @staticmethod
     def _normalize_vllm(payload: dict[str, Any]) -> dict[str, Any]:
         if "metrics" in payload:
             return payload
         completed = payload.get("completed")
-        total_requests = payload.get("num_prompts", completed)
-        if not isinstance(completed, int) or not isinstance(total_requests, int):
-            return payload
+        if type(completed) is not int:
+            raise ValueError("expected a completed request count")
+        if "failed" in payload:
+            failed = payload["failed"]
+            if type(failed) is not int:
+                raise ValueError("expected a failed request count")
+            total_requests = completed + failed
+        else:
+            total_requests = payload.get("num_prompts", completed)
+            if type(total_requests) is not int:
+                raise ValueError("expected a prompt count")
+            failed = total_requests - completed
         metrics = dict(payload)
         metrics.setdefault("total_input", metrics.get("total_input_tokens"))
         metrics.setdefault("total_output", metrics.get("total_output_tokens"))
         return {
             "metrics": metrics,
             "successful_requests": completed,
-            "failed_requests": max(0, total_requests - completed),
+            "failed_requests": failed,
             "total_requests": total_requests,
             "actual_duration": payload.get("duration"),
             "time_scale": 1.0,
@@ -227,6 +248,9 @@ class InferenceExportProvider:
             if not isinstance(payload, dict):
                 raise ValueError("vLLM benchmark must be a JSON object")
             document = _VllmDocument.model_validate(self._normalize_vllm(payload))
+            planned = payload.get("num_prompts", document.total_requests)
+            if type(planned) is not int or planned < 0:
+                raise ValueError("expected a nonnegative prompt count")
         except (ValueError, RecursionError) as error:
             raise ProviderFailure("DECODE_FAILURE", "Invalid vLLM benchmark export") from error
         metrics = document.metrics
@@ -334,6 +358,9 @@ class InferenceExportProvider:
                     "percentile",
                 )
         returned = rows[:max_rows]
+        complete = (
+            metrics.completed > 0 and metrics.completed == planned and not document.failed_requests
+        )
         return ProviderAnalysis(
             provider_id="vllm-benchmark",
             provider_version="aggregate-v1",
@@ -343,6 +370,8 @@ class InferenceExportProvider:
                     "values": {
                         "successful_requests": document.successful_requests,
                         "failed_requests": document.failed_requests,
+                        "total_requests": document.total_requests,
+                        "planned_requests": payload.get("num_prompts"),
                         "measurement_count": len(rows),
                         "comparison_identity": comparison_identity,
                         "comparison_identity_unavailable": unavailable,
@@ -352,6 +381,7 @@ class InferenceExportProvider:
             ],
             rows_observed=len(rows),
             complete=len(rows) <= max_rows,
+            source_complete=complete,
             limitations=["Raw prompts, generations, errors, and server endpoints are excluded."],
         )
 
@@ -413,6 +443,8 @@ class InferenceExportProvider:
                 ),
             }
         )
+        completed = selected["completed"]
+        complete = completed > 0 and completed == selected.get("num_prompts", completed)
         return ProviderAnalysis(
             provider_id="sglang-benchmark",
             provider_version="aggregate-v2",
@@ -430,6 +462,7 @@ class InferenceExportProvider:
             ],
             rows_observed=len(rows),
             complete=len(rows) <= max_rows,
+            source_complete=complete,
             limitations=["Detailed SGLang output is rejected to exclude prompts and generations."],
         )
 
