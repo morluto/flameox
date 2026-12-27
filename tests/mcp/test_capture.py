@@ -3,9 +3,12 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import anyio
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from mcp import Client
 from mcp_types import TextContent
 
@@ -95,46 +98,56 @@ def test_mcp_oracle_failure_does_not_become_a_workload_failure(tmp_path: Path) -
 
 
 @pytest.mark.process
-def test_failed_capture_returns_full_provenance_inline(tmp_path: Path) -> None:
-    directory = tmp_path / "store"
-    arguments = [f"native-argument-{index}:".ljust(16_384, "x") for index in range(8)]
+@settings(max_examples=3, deadline=None)
+@given(exit_code=st.integers(1, 125), count=st.integers(0, 8))
+@example(exit_code=7, count=8)
+def test_failed_capture_returns_full_provenance_inline(exit_code: int, count: int) -> None:
+    with TemporaryDirectory() as root:
+        tmp_path = Path(root)
+        directory = tmp_path / "store"
+        arguments = [f"native-argument-{index}:".ljust(16_384, "x") for index in range(count)]
 
-    async def exercise() -> str:
-        async with Client(
-            FlameoxServer(
-                evidence_directory=directory,
-            )
-        ) as client:
-            result = await client.call_tool(
-                "capture_and_preview_artifact",
-                {
-                    "target": {
-                        "argv": [sys.executable, "-c", "raise SystemExit(7)", *arguments],
-                        "cwd": str(tmp_path),
+        async def exercise() -> str:
+            async with Client(
+                FlameoxServer(
+                    evidence_directory=directory,
+                )
+            ) as client:
+                result = await client.call_tool(
+                    "capture_and_preview_artifact",
+                    {
+                        "target": {
+                            "argv": [
+                                sys.executable,
+                                "-c",
+                                f"raise SystemExit({exit_code})",
+                                *arguments,
+                            ],
+                            "cwd": str(tmp_path),
+                        },
+                        "provider": {"kind": "direct"},
                     },
-                    "provider": {"kind": "direct"},
-                },
-            )
-            assert not result.is_error
-            value = result.structured_content
-            assert value is not None, result.content
-            assert value["status"] == "partial"
-            inline = result.content[0]
-            assert isinstance(inline, TextContent)
-            assert json.loads(inline.text) == value
-            assert value["capture"]["executions"][0]["argv"][3:] == arguments
-            preserved = await client.call_tool(
-                "preserve_evidence", {"analysis_id": value["analysis_id"]}
-            )
-            assert not preserved.is_error
-            return str(preserved.structured_content["evidence_id"])
+                )
+                assert not result.is_error
+                value = result.structured_content
+                assert value is not None, result.content
+                assert value["status"] == "partial"
+                inline = result.content[0]
+                assert isinstance(inline, TextContent)
+                assert json.loads(inline.text) == value
+                assert value["capture"]["executions"][0]["argv"][3:] == arguments
+                preserved = await client.call_tool(
+                    "preserve_evidence", {"analysis_id": value["analysis_id"]}
+                )
+                assert not preserved.is_error
+                return str(preserved.structured_content["evidence_id"])
 
-    evidence_id = anyio.run(exercise)
-    manifest = EvidenceRepository(directory, "reader").read(evidence_id)
-    execution = manifest["body"]["capture_request"]["executions"][0]
-    assert execution["argv"][3:] == arguments
-    assert execution["returncode"] == 7
-    assert execution["status"] == "failed"
+        evidence_id = anyio.run(exercise)
+        manifest = EvidenceRepository(directory, "reader").read(evidence_id)
+        execution = manifest["body"]["capture_request"]["executions"][0]
+        assert execution["argv"][3:] == arguments
+        assert execution["returncode"] == exit_code
+        assert execution["status"] == "failed"
 
 
 @pytest.mark.integration

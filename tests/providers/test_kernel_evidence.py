@@ -304,42 +304,58 @@ def test_kernel_comparison_rejects_unrepresentable_derived_values(
         runtime.close()
 
 
-@pytest.mark.parametrize("difference", ["output", "wide_integer_type", "reserved_integer_tag"])
-def test_kernel_compare_requires_complete_semantic_identity(
-    tmp_path: Path, difference: str
-) -> None:
-    baseline = tmp_path / "baseline.json"
-    candidate = tmp_path / "candidate.json"
+@settings(max_examples=15, deadline=None)
+@given(
+    changes=st.one_of(
+        st.sets(st.sampled_from(["shape", "dtype", "device", "unit"]), min_size=1),
+        st.sampled_from([{"integer_type"}, {"reserved_tag"}]),
+    ),
+    wide=st.integers(2**53, 2**64 - 1),
+)
+@example(changes={"shape", "dtype", "unit"}, wide=2**63 + 42)
+@example(changes={"shape"}, wide=2**63 + 42)
+@example(changes={"dtype"}, wide=2**63 + 42)
+@example(changes={"device"}, wide=2**63 + 42)
+@example(changes={"unit"}, wide=2**63 + 42)
+@example(changes={"integer_type"}, wide=2**63 + 42)
+@example(changes={"reserved_tag"}, wide=2**63 + 42)
+def test_kernel_compare_requires_complete_semantic_identity(changes: set[str], wide: int) -> None:
     original = _kernel_document(0.0001)
     changed = _kernel_document(0.0002)
-    if difference == "output":
-        changed_output = changed["cases"][0]["outputs"][0]  # type: ignore[index]
-        changed_output["shape"] = [1_024]
-        changed_output["dtype"] = "int8"
-        changed_output["metrics"][0]["unit"] = "percent"
-    else:
-        wide_integer = 2**63 + 42
-        original["cases"][0]["dimensions"] = {"size": wide_integer}  # type: ignore[index]
-        distinct: object = (
-            str(wide_integer)
-            if difference == "wide_integer_type"
-            else {"$flameox.integer": str(wide_integer)}
-        )
-        changed["cases"][0]["dimensions"] = {"size": distinct}  # type: ignore[index]
-    baseline.write_text(json.dumps(original))
-    candidate.write_text(json.dumps(changed))
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "compare_kernel_validation",
-            [
-                PathSource(path=str(baseline), format="kernel-validation"),
-                PathSource(path=str(candidate), format="kernel-validation"),
-            ],
-            {"metric": "max_abs_error"},
-        )
-    finally:
-        runtime.close()
+    case = changed["cases"][0]  # type: ignore[index]
+    output = case["outputs"][0]
+    if "device" in changes:
+        case["device"] = "cuda:1-sm86"
+    if "shape" in changes:
+        output["shape"] = [1_024]
+    if "dtype" in changes:
+        output["dtype"] = "int8"
+    if "unit" in changes:
+        output["metrics"][0]["unit"] = "percent"
+    original["cases"][0]["dimensions"] = {"size": wide}  # type: ignore[index]
+    case["dimensions"] = {"size": wide}
+    if "integer_type" in changes:
+        case["dimensions"] = {"size": str(wide)}
+    if "reserved_tag" in changes:
+        case["dimensions"] = {"size": {"$flameox.integer": str(wide)}}
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        baseline = tmp_path / "baseline.json"
+        candidate = tmp_path / "candidate.json"
+        baseline.write_text(json.dumps(original))
+        candidate.write_text(json.dumps(changed))
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+        try:
+            result = runtime.analyze(
+                "compare_kernel_validation",
+                [
+                    PathSource(path=str(baseline), format="kernel-validation"),
+                    PathSource(path=str(candidate), format="kernel-validation"),
+                ],
+                {"metric": "max_abs_error"},
+            )
+        finally:
+            runtime.close()
 
     assert result["blocks"][1]["rows"] == []
     assert result["blocks"][0]["values"] == {
@@ -372,15 +388,51 @@ def test_kernel_validation_rejects_an_unknown_native_schema(tmp_path: Path) -> N
     assert failure.value.code == "UNSUPPORTED_FORMAT"
 
 
+@settings(max_examples=16, deadline=None)
+@given(
+    value=st.one_of(
+        st.integers(-100, 100), st.text(max_size=8), st.none(), st.just([]), st.just({})
+    ),
+    duplicate=st.booleans(),
+    metric_value=st.integers(0, 1000),
+)
+@example(value="false", duplicate=False, metric_value=0)
+@example(value=0, duplicate=True, metric_value=0)
 def test_kernel_validation_rejects_coerced_coverage_and_duplicate_metrics(
+    value: object, duplicate: bool, metric_value: int
+) -> None:
+    doc = _kernel_document(0.0)
+    if duplicate:
+        metrics = doc["cases"][0]["outputs"][0]["metrics"]  # type: ignore[index]
+        metrics.append(
+            {
+                **metrics[0],
+                "value": {"kind": "finite", "value": metric_value},
+                "status": "fail" if metric_value else "pass",
+            }
+        )
+    else:
+        doc["coverage_complete"] = value
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "invalid.json"
+        path.write_text(json.dumps(doc))
+        source = PathSource(path=str(path), format="kernel-validation")
+        runtime = AnalysisRuntime(evidence_directory=path.parent / "store")
+        try:
+            for operation, sources in (
+                ("inspect_kernel_validation", [source]),
+                ("compare_kernel_validation", [source, source]),
+            ):
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze(operation, sources, {})
+                assert failure.value.code == "DECODE_FAILURE"
+        finally:
+            runtime.close()
+
+
+def test_kernel_validation_rejects_malformed_status_comparator_and_overflow(
     tmp_path: Path,
 ) -> None:
-    coverage = _kernel_document(0.0)
-    coverage["coverage_complete"] = "false"
-    duplicate = _kernel_document(0.0)
-    duplicate_case = duplicate["cases"][0]  # type: ignore[index]
-    duplicate_output = duplicate_case["outputs"][0]
-    duplicate_output["metrics"].append(dict(duplicate_output["metrics"][0]))
     invalid_status = _kernel_document(0.0)
     invalid_status["status"] = []
     invalid_case = _kernel_document(0.0)
@@ -391,8 +443,6 @@ def test_kernel_validation_rejects_coerced_coverage_and_duplicate_metrics(
     runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
     try:
         for name, document, code in (
-            ("coverage", coverage, "DECODE_FAILURE"),
-            ("duplicate", duplicate, "DECODE_FAILURE"),
             ("status", invalid_status, "DECODE_FAILURE"),
             ("case", invalid_case, "DECODE_FAILURE"),
             ("comparator", invalid_comparator, "DECODE_FAILURE"),
@@ -412,33 +462,49 @@ def test_kernel_validation_rejects_coerced_coverage_and_duplicate_metrics(
         runtime.close()
 
 
-def test_kernel_validation_preserves_outputless_cases(tmp_path: Path) -> None:
-    artifact = tmp_path / "outputless.json"
+@settings(max_examples=15, deadline=None)
+@given(
+    statuses=st.lists(
+        st.sampled_from(("fail", "unsupported", "inconclusive")), min_size=1, max_size=12
+    )
+)
+@example(statuses=["unsupported"])
+@example(statuses=["fail", "unsupported"])
+def test_kernel_validation_preserves_outputless_cases(statuses: list[str]) -> None:
     document = _kernel_document(0.0, status="fail")
     case = document["cases"][0]  # type: ignore[index]
-    case["status"] = "unsupported"
-    case["outputs"] = []
-    artifact.write_text(json.dumps(document))
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "inspect_kernel_validation",
-            [PathSource(path=str(artifact), format="kernel-validation")],
-            {},
-        )
-    finally:
-        runtime.close()
+    document["cases"] = [
+        {**case, "case_id": str(i), "outputs": [], "status": status}
+        for i, status in enumerate(statuses)
+    ]
+    with TemporaryDirectory() as directory:
+        artifact = Path(directory) / "outputless.json"
+        artifact.write_text(json.dumps(document))
+        runtime = AnalysisRuntime(evidence_directory=artifact.parent / ".flameox")
+        try:
+            result = runtime.analyze(
+                "inspect_kernel_validation",
+                [PathSource(path=str(artifact), format="kernel-validation")],
+                {},
+            )
+        finally:
+            runtime.close()
 
-    assert result["coverage"] == {"rows_returned": 1, "rows_observed": 1, "complete": True}
+    assert result["coverage"] == {
+        "rows_returned": len(statuses),
+        "rows_observed": len(statuses),
+        "complete": True,
+    }
     assert result["blocks"][1]["rows"] == [
         {
             "evidence_kind": "case",
-            "case_id": "square-fp32-128",
-            "case_status": "unsupported",
+            "case_id": str(i),
+            "case_status": status,
             "dimensions": {"size": 128},
             "seed": 42,
             "device": "cuda:0-sm86",
         }
+        for i, status in enumerate(statuses)
     ]
 
 

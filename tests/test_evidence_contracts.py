@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import anyio
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from flameox.canonical import canonical_bytes
@@ -38,82 +38,106 @@ def preserve_bundle(root: Path, name: str = "bundle") -> dict[str, Any]:
         runtime.close()
 
 
+@settings(max_examples=8, deadline=None)
+@given(values=st.lists(st.integers(-1000, 1000), min_size=1, max_size=8))
+@example(values=[1])
 def test_live_session_evidence_can_be_rescued_before_corrupt_store_restart(
-    tmp_path: Path,
+    values: list[int],
 ) -> None:
-    artifact = tmp_path / "input.json"
-    artifact.write_text('[{"value": 1}]')
-    configured = tmp_path / "configured-store"
-    configured.mkdir()
-    (configured / "unexpected").write_text("corrupt")
-    rescue = tmp_path / "rescue-store"
-    runtime = AnalysisRuntime(evidence_directory=configured)
-    try:
-        result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.preserve_evidence(result["analysis_id"])
-        assert failure.value.code == "REPOSITORY_CORRUPTION"
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        artifact = tmp_path / "input.json"
+        artifact.write_text(json.dumps([{"value": value} for value in values]))
+        configured = tmp_path / "configured-store"
+        configured.mkdir()
+        (configured / "unexpected").write_text("corrupt")
+        rescue = tmp_path / "rescue-store"
+        runtime = AnalysisRuntime(evidence_directory=configured)
+        try:
+            result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.preserve_evidence(result["analysis_id"])
+            assert failure.value.code == "REPOSITORY_CORRUPTION"
+            assert str(configured) not in str(failure.value.details)
 
-        rescued = runtime.rescue_evidence(result["analysis_id"], str(rescue))
-        assert rescued["next_action"]["environment"] == {"FLAMEOX_DATA_DIR": str(rescue)}
-        assert (configured / "unexpected").read_text() == "corrupt"
-        rescued["next_action"]["environment"]["FLAMEOX_DATA_DIR"] = "mutated"
-        rescued = runtime.rescue_evidence(result["analysis_id"], str(rescue))
-        assert rescued["next_action"]["environment"] == {"FLAMEOX_DATA_DIR": str(rescue)}
-    finally:
-        runtime.close()
+            rescued = runtime.rescue_evidence(result["analysis_id"], str(rescue))
+            assert rescued["next_action"]["environment"] == {"FLAMEOX_DATA_DIR": str(rescue)}
+            assert (configured / "unexpected").read_text() == "corrupt"
+            rescued["next_action"]["environment"]["FLAMEOX_DATA_DIR"] = "mutated"
+            rescued = runtime.rescue_evidence(result["analysis_id"], str(rescue))
+            assert rescued["next_action"]["environment"] == {"FLAMEOX_DATA_DIR": str(rescue)}
+        finally:
+            runtime.close()
 
-    reopened = AnalysisRuntime(evidence_directory=rescue)
-    try:
-        manifest = reopened.read_evidence(rescued["evidence_id"])
-        assert manifest["body"]["operation"] == "preview_artifact"
-    finally:
-        reopened.close()
+        artifact.unlink()
+        reopened = AnalysisRuntime(evidence_directory=rescue)
+        try:
+            manifest = reopened.read_evidence(rescued["evidence_id"])
+            assert manifest["body"]["operation"] == "preview_artifact"
+            projection = reopened.read_evidence_agent_projection(rescued["evidence_id"])
+            result = reopened.analyze(
+                "preview_artifact",
+                [EvidenceSource.model_validate(item) for item in projection["analysis_sources"]],
+                {},
+            )
+            assert [row["value"] for row in result["blocks"][1]["rows"]] == values
+        finally:
+            reopened.close()
 
 
 @pytest.mark.integration
 @pytest.mark.process
 @pytest.mark.parametrize("provider", ["direct", "node-cpu-profile"])
+@settings(max_examples=3, deadline=None)
+@given(text=st.text(alphabet="ab 123雪", min_size=1, max_size=64))
+@example(text="retained evidence")
 def test_preserved_capture_can_be_rescued_after_scratch_is_released(
-    tmp_path: Path, provider: str
+    provider: str, text: str
 ) -> None:
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    operation = "preview_artifact" if provider == "direct" else "rank_cpu_hotspots"
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+        operation = "preview_artifact" if provider == "direct" else "rank_cpu_hotspots"
 
-    async def capture() -> dict[str, Any]:
-        return await runtime.capture_and_analyze(
-            CaptureTarget(
-                argv=[sys.executable, "-c", "print('retained evidence')"],
-                cwd=str(tmp_path),
-                provider_id=provider,
-            ),
-            operation,
-        )
-
-    try:
-        result = anyio.run(capture)
-        reference = runtime.preserve_evidence(result["analysis_id"])
-        assert all(not Path(item["path"]).exists() for item in result["inputs"])
-        rescued = runtime.rescue_evidence(result["analysis_id"], str(tmp_path / "rescue"))
-        assert rescued["evidence_id"] == reference["evidence_id"]
-        assert runtime.rescue_evidence(result["analysis_id"], str(tmp_path / "rescue")) == rescued
-        assert runtime.preserve_evidence(result["analysis_id"]) == reference
-    finally:
-        runtime.close()
-    reopened = AnalysisRuntime(evidence_directory=tmp_path / "rescue")
-    try:
-        projection = reopened.read_evidence_agent_projection(rescued["evidence_id"])
-        if provider == "direct":
-            reanalysis = reopened.analyze(
+        async def capture() -> dict[str, Any]:
+            return await runtime.capture_and_analyze(
+                CaptureTarget(
+                    argv=[sys.executable, "-c", f"print({text!r})"],
+                    cwd=str(tmp_path),
+                    provider_id=provider,
+                ),
                 operation,
-                [EvidenceSource.model_validate(item) for item in projection["analysis_sources"]],
-                {},
             )
-            assert reanalysis["blocks"][1]["rows"][0]["text"] == "retained evidence"
-        else:
-            assert projection["body"]["capture_request"]["executions"][0]["status"] == "failed"
-    finally:
-        reopened.close()
+
+        try:
+            result = anyio.run(capture)
+            reference = runtime.preserve_evidence(result["analysis_id"])
+            assert all(not Path(item["path"]).exists() for item in result["inputs"])
+            rescued = runtime.rescue_evidence(result["analysis_id"], str(tmp_path / "rescue"))
+            assert rescued["evidence_id"] == reference["evidence_id"]
+            assert (
+                runtime.rescue_evidence(result["analysis_id"], str(tmp_path / "rescue")) == rescued
+            )
+            assert runtime.preserve_evidence(result["analysis_id"]) == reference
+        finally:
+            runtime.close()
+        reopened = AnalysisRuntime(evidence_directory=tmp_path / "rescue")
+        try:
+            projection = reopened.read_evidence_agent_projection(rescued["evidence_id"])
+            if provider == "direct":
+                reanalysis = reopened.analyze(
+                    operation,
+                    [
+                        EvidenceSource.model_validate(item)
+                        for item in projection["analysis_sources"]
+                    ],
+                    {},
+                )
+                assert reanalysis["blocks"][1]["rows"][0]["text"] == text
+            else:
+                assert projection["body"]["capture_request"]["executions"][0]["status"] == "failed"
+        finally:
+            reopened.close()
 
 
 @pytest.mark.integration

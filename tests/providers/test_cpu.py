@@ -10,6 +10,7 @@ import pstats
 import signal
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import anyio
@@ -766,50 +767,52 @@ def test_perf_data_counts_native_leaf_symbols_without_aliasing(symbols: list[str
 
 
 @pytest.mark.process
-@pytest.mark.parametrize(
-    ("terminate", "expected_termination"),
-    [
-        ("raise SystemExit(7)", {"kind": "exited", "exit_code": 7}),
-        ("os.kill(os.getpid(), signal.SIGTERM)", {"kind": "signalled", "signal": signal.SIGTERM}),
-    ],
-    ids=["nonzero-exit", "signalled"],
-)
+@settings(max_examples=4, deadline=None)
+@given(code=st.integers(1, 255), count=st.integers(1, 32))
+@example(code=7, count=1)
+@example(code=None, count=1)
 def test_perf_decoder_failure_retains_diagnostics_and_discards_samples(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    terminate: str,
-    expected_termination: dict[str, object],
+    code: int | None, count: int
 ) -> None:
-    decoder = tmp_path / "perf"
-    decoder.write_text(
-        f"#!{sys.executable}\n"
-        "import os, signal, sys\n"
-        "print('app 1 [000] 1.000: cycles:')\n"
-        "print('        7f01 leaf+0x10 (/opt/app)', flush=True)\n"
-        "print('decoder failed', file=sys.stderr, flush=True)\n"
-        f"{terminate}\n"
-    )
-    decoder.chmod(0o755)
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    native = tmp_path / "perf.data"
-    native.write_bytes(b"native")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        with pytest.raises(RuntimeFailure) as failure:
-            runtime.analyze(
-                "rank_cpu_hotspots", [PathSource(path=str(native), format="perf-data")], {}
-            )
-        assert failure.value.code == "DECODE_FAILURE"
-        details = failure.value.details
-        assert details["decoder_exit_code"] == expected_termination.get("exit_code")
-        assert details["decoder_termination"] == expected_termination
-        assert details["stdout_bytes"] > 0
-        assert details["decoder_stderr"] == "decoder failed\n"
-        assert details["decoder_stderr_retained_bytes"] == 15
-        assert details["decoder_stderr_omitted_bytes"] == 0
-        assert not list((runtime.scratch / "conversions").iterdir())
-    finally:
-        runtime.close()
+    if code is None:
+        terminate = "os.kill(os.getpid(), signal.SIGTERM)"
+        expected_termination: dict[str, object] = {"kind": "signalled", "signal": signal.SIGTERM}
+    else:
+        terminate = f"raise SystemExit({code})"
+        expected_termination = {"kind": "exited", "exit_code": code}
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
+        tmp_path = Path(directory)
+        decoder = tmp_path / "perf"
+        decoder.write_text(
+            f"#!{sys.executable}\n"
+            "import os, signal, sys\n"
+            f"for _ in range({count}):\n"
+            "    print('app 1 [000] 1.000: cycles:')\n"
+            "    print('        7f01 leaf+0x10 (/opt/app)', flush=True)\n"
+            "print('decoder failed', file=sys.stderr, flush=True)\n"
+            f"{terminate}\n"
+        )
+        decoder.chmod(0o755)
+        monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+        native = tmp_path / "perf.data"
+        native.write_bytes(b"native")
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+        try:
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze(
+                    "rank_cpu_hotspots", [PathSource(path=str(native), format="perf-data")], {}
+                )
+            assert failure.value.code == "DECODE_FAILURE"
+            details = failure.value.details
+            assert details["decoder_exit_code"] == expected_termination.get("exit_code")
+            assert details["decoder_termination"] == expected_termination
+            assert details["stdout_bytes"] > 0
+            assert details["decoder_stderr"] == "decoder failed\n"
+            assert details["decoder_stderr_retained_bytes"] == 15
+            assert details["decoder_stderr_omitted_bytes"] == 0
+            assert not list((runtime.scratch / "conversions").iterdir())
+        finally:
+            runtime.close()
 
 
 @pytest.mark.process

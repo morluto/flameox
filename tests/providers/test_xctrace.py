@@ -29,17 +29,16 @@ def test_xctrace_toc_projects_a_bounded_native_format_example(tmp_path: Path) ->
 
 
 @pytest.mark.golden
-@pytest.mark.parametrize(
-    "native", ["<trace><run></trace>", '<?xml version="1.0" encoding="x-unknown"?><trace/>']
-)
-def test_xctrace_rejects_malformed_toc(tmp_path: Path, native: str) -> None:
-    toc = tmp_path / "toc.xml"
-    toc.write_text(native)
-
-    with pytest.raises(ProviderFailure, match="table-of-contents XML is invalid") as failure:
-        XctraceProvider.analyze(toc, max_rows=10, provider_version="fixture")
-
-    assert failure.value.code == "DECODE_FAILURE"
+@given(native=st.integers(0, 32).map(lambda depth: "<trace>" + "<run>" * depth + "<data></trace>"))
+@example(native="<trace><run></trace>")
+@example(native='<?xml version="1.0" encoding="x-unknown"?><trace/>')
+def test_xctrace_rejects_malformed_toc(native: str) -> None:
+    with TemporaryDirectory() as directory:
+        toc = Path(directory) / "toc.xml"
+        toc.write_text(native)
+        with pytest.raises(ProviderFailure, match="table-of-contents XML is invalid") as failure:
+            XctraceProvider.analyze(toc, max_rows=10, provider_version="fixture")
+        assert failure.value.code == "DECODE_FAILURE"
 
 
 @settings(max_examples=25, deadline=None)

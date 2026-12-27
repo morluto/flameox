@@ -1163,10 +1163,10 @@ def test_projection_cache_and_continuations_bind_external_reader_identity(
             blocks=[
                 {
                     "type": "table",
-                    "rows": [{"index": index, "reader": identity} for index in range(2)],
+                    "rows": [{"index": index, "reader": identity} for index in range(5)],
                 }
             ],
-            rows_observed=2,
+            rows_observed=5,
             complete=True,
             limitations=[],
         )
@@ -1175,6 +1175,19 @@ def test_projection_cache_and_continuations_bind_external_reader_identity(
     try:
         first = runtime.analyze(operation, sources, {}, limits=RequestLimits(max_rows=1))
         assert runtime.analyze(operation, sources, {}, limits=RequestLimits(max_rows=1)) == first
+        assert calls == 1
+        page = first
+        for index in range(1, 5):
+            assert page["continuation"]
+            page = runtime.analyze(
+                operation,
+                sources,
+                {},
+                limits=RequestLimits(max_rows=1),
+                continuation=page["continuation"],
+            )
+            assert page["blocks"][0]["rows"][0]["index"] == index
+        assert page["continuation"] is None
         assert calls == 1
         reader.write_text("#!/bin/sh\n# replacement reader\nexit 0\n")
         with pytest.raises(RuntimeFailure) as continuation_failure:

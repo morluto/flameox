@@ -1496,10 +1496,18 @@ def test_query_pages_survive_restart_and_expire_on_publication(
         ids = []
         runtime = AnalysisRuntime(evidence_directory=store)
         try:
+            assert runtime.query_evidence()["inventory_status"] == "absent"
+            runtime.repository.initialize()
+            assert runtime.query_evidence()["inventory_status"] == "empty"
             for index in range(count):
                 artifact.write_text(str(index))
                 result = runtime.analyze("preview_artifact", [PathSource(path=str(artifact))], {})
                 ids.append(runtime.preserve_evidence(result["analysis_id"])["evidence_id"])
+            unmatched = runtime.query_evidence(operation="rank_cpu_hotspots", limit=sizes[0])
+            assert unmatched["inventory_status"] == "available"
+            assert unmatched["inventory_size"] == count
+            assert unmatched["match_status"] == "no_matches"
+            assert unmatched["evidence"] == [] and unmatched["continuation"] is None
             first = runtime.query_evidence(limit=1)
         finally:
             runtime.close()
@@ -1511,6 +1519,8 @@ def test_query_pages_survive_restart_and_expire_on_publication(
             for index in range(count):
                 size = sizes[index % len(sizes)]
                 page = runtime.query_evidence(limit=size, cursor=cursor)
+                assert page["match_status"] == "matched"
+                assert page["inventory_size"] == count
                 assert 1 <= len(page["evidence"]) <= size
                 seen.extend(item["evidence_id"] for item in page["evidence"])
                 cursor = page["continuation"]

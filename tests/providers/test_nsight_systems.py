@@ -52,29 +52,35 @@ def test_parquet_rejects_duplicate_sibling_field_names(
 
 
 @pytest.mark.parametrize("collision", [False, True])
+@settings(max_examples=6, deadline=None)
+@given(native_id=st.integers(2**53, 2**64 - 1))
+@example(native_id=18_302_628_885_633_695_744)
+@example(native_id=2**53)
+@example(native_id=2**64 - 1)
 def test_nsight_systems_projects_native_uint64_identifiers_losslessly(
-    tmp_path: Path, collision: bool
+    native_id: int, collision: bool
 ) -> None:
-    parquetdir = tmp_path / "report.parquetdir"
-    parquetdir.mkdir()
-    native_id = 18_302_628_885_633_695_744
-    pq.write_table(
-        pa.table(
-            {"correlationId": pa.array([native_id], type=pa.uint64())}
-            | ({"table": ["native-table-value"]} if collision else {})
-        ),
-        parquetdir / "CUDA_GPU_KERN_SUM.parquet",
-    )
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
-    try:
-        result = runtime.analyze(
-            "inspect_gpu_launches",
-            [PathSource(path=str(parquetdir), format="nsys-parquet")],
-            {},
+    with TemporaryDirectory() as directory:
+        tmp_path = Path(directory)
+        parquetdir = tmp_path / "report.parquetdir"
+        parquetdir.mkdir()
+        pq.write_table(
+            pa.table(
+                {"correlationId": pa.array([native_id], type=pa.uint64())}
+                | ({"table": ["native-table-value"]} if collision else {})
+            ),
+            parquetdir / "CUDA_GPU_KERN_SUM.parquet",
         )
-        preserved = runtime.preserve_evidence(result["analysis_id"])
-    finally:
-        runtime.close()
+        runtime = AnalysisRuntime(evidence_directory=tmp_path / ".flameox")
+        try:
+            result = runtime.analyze(
+                "inspect_gpu_launches",
+                [PathSource(path=str(parquetdir), format="nsys-parquet")],
+                {},
+            )
+            preserved = runtime.preserve_evidence(result["analysis_id"])
+        finally:
+            runtime.close()
 
     row = result["blocks"][1]["rows"][0]
     assert row["table"] == "CUDA_GPU_KERN_SUM"

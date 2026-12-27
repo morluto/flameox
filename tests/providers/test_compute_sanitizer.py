@@ -206,3 +206,28 @@ def test_unknown_xml_encoding_returns_a_native_input_failure(encoding: str) -> N
             assert failure.value.code == "DECODE_FAILURE"
         finally:
             runtime.close()
+
+
+@given(
+    tail=st.lists(st.sampled_from(["--print-limit", "100", "--tool", "", "two words"]), max_size=6)
+)
+@example(tail=["--print-limit", "100"])
+def test_sanitizer_capture_disables_record_cap_without_changing_target(tail: list[str]) -> None:
+    from flameox.providers.capture import build_capture_invocation
+    from flameox.runtime_contracts import ComputeSanitizerCaptureArguments
+
+    target = ["./workload", *tail]
+    for tool in ComputeSanitizerCaptureArguments.model_json_schema()["properties"]["tool"]["enum"]:
+        command = build_capture_invocation(
+            "compute-sanitizer",
+            target,
+            {},
+            ComputeSanitizerCaptureArguments(tool=tool),
+            Path.cwd(),
+            lambda _, name: name,
+        ).argv
+        options = command[: -len(target)]
+        assert options.count("--print-limit") == 1
+        assert options[options.index("--print-limit") + 1] == "0"
+        assert options[options.index("--tool") + 1] == tool
+        assert command[-len(target) :] == tuple(target)
