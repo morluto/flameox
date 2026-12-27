@@ -343,6 +343,38 @@ def test_broker_preserves_literal_argument_vectors(arguments: list[str]) -> None
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("fd", [1, 2])
+async def test_root_exit_is_observable_before_draining_a_paused_pipe(fd: int) -> None:
+    # The writer fits in the OS pipe but exceeds twice the reader limit.
+    # Signal readiness on the other pipe and keep the root alive until we wait.
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        f"import os; os.write({fd}, b'x' * 4096); os.write({3 - fd}, b'!'); os.read(0, 1)",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        limit=512,
+    )
+    try:
+        assert process.stdin and process.stdout and process.stderr
+        data, ready = (
+            (process.stdout, process.stderr) if fd == 1 else (process.stderr, process.stdout)
+        )
+        async with asyncio.timeout(5):
+            assert await ready.readexactly(1) == b"!"
+            asyncio.get_running_loop().call_soon(process.stdin.close)
+            await SubprocessBroker._wait_root_exit(process)
+            assert process.returncode == 0
+            assert await data.read() == b"x" * 4096
+    finally:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+        await process.communicate()
+
+
+@pytest.mark.anyio
 async def test_broker_passes_bounded_stdin_to_jsonc_style_helpers(tmp_path: Path) -> None:
     outcome = await SubprocessBroker().run(
         request(
