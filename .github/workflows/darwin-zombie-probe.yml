@@ -1,0 +1,31 @@
+name: Verify Darwin zombie group cleanup
+on:
+  push:
+    branches: [verify/darwin-zombie-9002716]
+    paths: [.github/workflows/darwin-zombie-probe.yml]
+permissions:
+  contents: read
+jobs:
+  darwin:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - run: uv sync --locked --extra dev
+      - name: Require a real Darwin run and a passing assertion
+        run: |
+          uname -a
+          .venv/bin/python -m pytest -q --junitxml=result.xml tests/execution/test_broker.py::test_output_limit_retains_exit_when_group_is_already_zombie
+          .venv/bin/python - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          assert sys.platform == "darwin"
+          cases = ET.parse("result.xml").findall(".//testcase")
+          assert len(cases) == 1 and cases[0].find("skipped") is None
+          PY
