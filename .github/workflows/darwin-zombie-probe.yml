@@ -1,6 +1,6 @@
 name: Verify Darwin zombie group cleanup
 on:
-  push:
+  pull_request:
     branches: [verify/darwin-zombie-9002716]
 permissions:
   contents: read
