@@ -167,8 +167,7 @@ class NsightComputeProvider:
         maximum_rss_bytes: int,
         maximum_output_bytes: int,
     ) -> ProviderAnalysis:
-        metric_limit = max(1, (max_rows + 1) // 2)
-        observation_limit = max(1, max_rows - metric_limit)
+        observation_limit = max(1, max_rows // 2)
         with self.harness.run_staged_input_session(
             NSIGHT_COMPUTE_WORKER,
             NsightComputeWorkerRequest(
@@ -177,7 +176,7 @@ class NsightComputeProvider:
                 interface_size=reader.interface_size,
                 max_ranges=min(1_000, observation_limit),
                 max_actions=min(10_000, observation_limit),
-                max_metrics=metric_limit,
+                max_rows=max_rows,
                 max_observations=observation_limit,
             ),
             source,

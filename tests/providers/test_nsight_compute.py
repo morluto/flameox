@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import errno
 import sys
+from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 import pytest
@@ -19,7 +20,13 @@ from flameox.pagination import decode_page_token, encode_page_token
 from flameox.providers.contracts import ProviderFailure
 from flameox.providers.nsight_compute import NsightComputeProvider
 from flameox.runtime import AnalysisRuntime
-from flameox.runtime_contracts import CaptureTarget, EvidenceSource, PathSource, RuntimeFailure
+from flameox.runtime_contracts import (
+    CaptureTarget,
+    EvidenceSource,
+    PathSource,
+    RequestLimits,
+    RuntimeFailure,
+)
 from flameox.source_files import copy_verified_file
 from flameox.workers import nsight_compute as worker
 from flameox.workers.nsight_compute_contract import NSIGHT_COMPUTE_WORKER
@@ -72,7 +79,7 @@ def test_admitted_nsight_reader_distinguishes_io_from_change(
                     "interface_size": reader.interface_size,
                     "max_ranges": 1,
                     "max_actions": 1,
-                    "max_metrics": 1,
+                    "max_rows": 1,
                     "max_observations": 1,
                 },
             ).model_dump_json()
@@ -174,8 +181,6 @@ _local_collector = pytest.mark.skipif(
 def test_capture_and_continuation_use_the_admitted_vendor_reader(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str, staging_errno: int | None
 ) -> None:
-    from flameox.runtime_contracts import RequestLimits
-
     def install(root: Path, version: str) -> Path:
         executable = root / "bin" / "ncu"
         executable.parent.mkdir(parents=True)
@@ -289,8 +294,6 @@ def test_capture_and_continuation_use_the_admitted_vendor_reader(
 def test_saved_nsight_continuation_requires_the_original_projection(
     revision: str, tag: int
 ) -> None:
-    from flameox.runtime_contracts import RequestLimits
-
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as discovery:
         root = Path(directory).resolve()
         interface = root / "ncu_report.py"
@@ -371,8 +374,6 @@ def test_saved_nsight_continuation_requires_the_original_projection(
 def test_vendor_reader_symlink_loop_has_a_typed_unavailable_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from flameox.runtime_contracts import PathSource
-
     vendor = tmp_path / "vendor"
     interface = vendor / "2026.1" / "extras" / "python" / "ncu_report.py"
     interface.parent.mkdir(parents=True)
@@ -418,8 +419,6 @@ def test_vendor_discovery_ignores_unavailable_newer_reader(
 def test_report_completeness_tracks_omitted_observations(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ranges: int, extra_action: bool
 ) -> None:
-    from flameox.runtime_contracts import PathSource, RequestLimits
-
     interface = tmp_path / "2026.1" / "extras" / "python" / "ncu_report.py"
     interface.parent.mkdir(parents=True)
     interface.write_text(
@@ -457,6 +456,7 @@ def test_report_completeness_tracks_omitted_observations(
         ranges == 500 and extra_action
     )
     assert any("Ranges were truncated" in note for note in notes) is (ranges > 500)
+    assert any("rule_results_as_dicts" in item for item in result["limitations"]) is extra_action
 
 
 @pytest.mark.process
@@ -526,20 +526,27 @@ def test_bound_nsight_reader_only_loads_the_admitted_report(extension: str, digi
 
 
 @pytest.mark.process
-@settings(max_examples=5, deadline=None)
-@given(values=st.lists(st.integers(0, 2**64 - 1), min_size=1, max_size=8))
-@example(values=[0, 2**53 - 1, 2**53, 2**53 + 1, 2**63 + 1, 2**64 - 1])
-def test_unsigned_measurements_match_rule_focus_metrics(values: list[int]) -> None:
+@settings(max_examples=3, deadline=None)
+@given(
+    values=st.lists(st.integers(0, 2**64 - 1), min_size=1, max_size=8), count=st.integers(501, 999)
+)
+@example(values=[0, 2**53 - 1, 2**53, 2**53 + 1, 2**63 + 1, 2**64 - 1], count=763)
+@example(values=[0, 2**53 - 1, 2**53 + 1, 2**63 + 1, 2**64 - 1], count=999)
+@example(values=[2**64 - 1], count=997)
+@example(values=[2**53], count=998)
+def test_unsigned_measurements_match_rule_focus_metrics(values: list[int], count: int) -> None:
     # #273: traverse both official reader paths and the public JSON projection.
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
-        _verify_unsigned(Path(directory), patch, values)
+        _verify_unsigned(Path(directory), patch, values, count)
 
 
-def _verify_unsigned(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, values: list[int]) -> None:
+def _verify_unsigned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, values: list[int], count: int
+) -> None:
     interface = tmp_path / "2026.1" / "extras" / "python" / "ncu_report.py"
     interface.parent.mkdir(parents=True)
     interface.write_text(
-        f"values = {values!r}\n"
+        f"values = {values!r}\ncount = {count}\n"
         + """
 class Metric:
     ValueKind_UINT64 = 1
@@ -547,10 +554,24 @@ class Metric:
     def kind(self): return self.ValueKind_UINT64
     def as_uint64(self): return self.value
 
+class Instances(Metric):
+    def has_value(self): return False
+
+class Group:
+    ValueKind_STRING = 2
+    def kind(self): return self.ValueKind_STRING
+    def as_string(self): return "x" * 2001
+
 class Action:
     def name(self): return "test"
-    def metric_names(self): return [str(i) for i in range(len(values))]
-    def metric_by_name(self, name): return Metric(values[int(name)])
+    def metric_names(self):
+        yield from map(str, range(count))
+        yield "group"
+        yield "instances"
+    def metric_by_name(self, name):
+        if name == "group": return Group()
+        if name == "instances": return Instances(0)
+        return Metric(values[int(name) % len(values)])
     def rule_results_as_dicts(self):
         return [dict(rule_identifier="counter", section_identifier="test",
                      focus_metrics=[dict(name=str(i), value=v) for i,v in enumerate(values)])]
@@ -569,17 +590,77 @@ def load_report(path): return Report()
     monkeypatch.setenv("PATH", "")
     artifact = tmp_path / "report.ncu-rep"
     artifact.write_bytes(b"fixture")
-    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
-    try:
-        result = runtime.analyze(
-            "inspect_gpu_kernel_metrics",
-            [PathSource(path=str(artifact), format="nsight-compute")],
-            {},
-        )
-    finally:
-        runtime.close()
-    rows = result["blocks"][1]["rows"]
+    sources = [PathSource(path=str(artifact), format="nsight-compute")]
+    limits = RequestLimits(max_rows=500)
+    with closing(AnalysisRuntime(evidence_directory=tmp_path / "store", limits=limits)) as runtime:
+        rows = []
+        token = None
+        for _ in range(3):
+            result = runtime.analyze("inspect_gpu_kernel_metrics", sources, {}, continuation=token)
+            rows.extend(result["blocks"][1]["rows"])
+            if not (token := result["continuation"]):
+                break
+    assert token is None
+    assert result["coverage"]["complete"] is (count <= 997)
+    if count > 997:
+        assert result["truncation"]["reason"] == "provider_limit"
     expected = [v if v < 2**53 else str(v) for v in values]
-    assert [row["value"] for row in rows if row["evidence_kind"] == "measurement"] == expected
+    assert [row["value"] for row in rows if row["evidence_kind"] == "measurement"] == [
+        expected[i % len(expected)] for i in range(min(count, 997))
+    ]
+    group = next(row["value"] for row in rows if row.get("kind") == "profile.attribute")
+    assert group["value"] == "x" * 2000
+    assert any("Metric strings" in item for item in result["limitations"])
+    assert any("without scalar" in item for item in result["limitations"])
     rule = next(row["value"] for row in rows if row.get("kind") == "nsight_compute.rule")
     assert [metric["value"] for metric in rule["focus_metrics"]] == expected
+
+
+@pytest.mark.process
+@_local_collector
+@pytest.mark.parametrize(
+    ("token", "mode"),
+    [
+        ("ERR_NVGPUCTRPERM", "diagnostics"),
+        ("ERR_NVGPUCTRPERM", "full"),
+        ("ERR_NVGPUCTRPERM_OTHER", "full"),
+    ],
+)
+def test_counter_permission_evidence_is_specific_and_redacted(
+    tmp_path: Path, token: str, mode: Literal["diagnostics", "full"]
+) -> None:
+    ncu = tmp_path / "bin" / "ncu"
+    ncu.parent.mkdir()
+    ncu.write_text(
+        f"#!{sys.executable}\nprint('==ERROR== {token} - private detail')\nraise SystemExit(1)\n"
+    )
+    ncu.chmod(0o755)
+    reader = tmp_path / "extras" / "python" / "ncu_report.py"
+    reader.parent.mkdir(parents=True)
+    reader.touch()
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+
+    async def capture() -> None:
+        target = CaptureTarget(
+            argv=[sys.executable, "-V"],
+            cwd=str(tmp_path),
+            console_output=mode,
+            provider_id="nsight-compute",
+            environment={"PATH": str(ncu.parent)},
+        )
+        result = await runtime.capture_and_analyze(
+            target, "inspect_gpu_kernel_metrics", preserve=True
+        )
+        projection = runtime.read_evidence_agent_projection(result["preserved"]["evidence_id"])
+        assert "private detail" not in str(projection)
+        expected = token if token == "ERR_NVGPUCTRPERM" else None
+        assert result["analysis_failure"]["details"].get("collector_diagnostic") == expected
+        assert (
+            projection["body"]["analysis_request"]["failure"].get("collector_diagnostic")
+            == expected
+        )
+
+    try:
+        anyio.run(capture)
+    finally:
+        runtime.close()

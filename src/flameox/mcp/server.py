@@ -19,7 +19,7 @@ from mcp_types import CallToolResult, TextContent
 from pydantic import BaseModel, JsonValue, ValidationError
 
 import flameox.providers.environment as provider_setup
-from flameox import __version__
+from flameox import __version__, nsight_compute
 from flameox.mcp.descriptions import SERVER_DESCRIPTION, SERVER_INSTRUCTIONS
 from flameox.mcp.request_contracts import (
     AnalysisArguments,
@@ -513,6 +513,12 @@ class FlameoxServer(Server[AnalysisRuntime]):
                     arguments=cast(dict[str, JsonValue], {"analysis_id": value["analysis_id"]}),
                     message=message,
                 ).model_dump(mode="json")
+            if (
+                analysis_failure is not None
+                and analysis_failure["details"].get("collector_diagnostic")
+                == nsight_compute.COUNTER_PERMISSION
+            ):
+                value["next_action"]["message"] = nsight_compute.COUNTER_GUIDANCE
             return value
         if name == "preserve_evidence":
             preserve_args = cast(PreserveArguments, request)

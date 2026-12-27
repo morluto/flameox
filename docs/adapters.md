@@ -258,6 +258,13 @@ On POSIX, an operating system failure to start the admitted decoder reports `EXE
 Perfetto, AIPerf, and collapsed perf stacks finish checking the admitted bytes when a decoder rejects a prefix.
 A size or digest mismatch reports changed input. A decoder error on verified bytes
 reports a decode failure.
+The PyTorch summary includes Kineto `kernel`, `gpu_memcpy` and `gpu_memset` slices that carry a
+device or stream ID. `gpu_kernel_count` counts matching kernels before paging. A `gpu_kernel` row
+reports `operator_slice_id` and `operator_name` only when a unique incoming Perfetto flow leads
+back to a CUDA runtime or driver slice directly inside a CPU operator. These fields describe
+the native trace association. Repeated external or correlation IDs alone cannot establish
+a link. A missing link leaves the kernel visible. Kernel durations can overlap.
+
 For PyTorch, `source_slice_count` counts all positive-duration slices and `pytorch_event_count`
 counts the subset matching the PyTorch selection. `Bytes` and `Allocation Bytes` are alternative
 spellings of a slice allocation. Matching values contribute one signed byte count. Conflicting
@@ -273,6 +280,9 @@ Totals above JSON's safe-integer range use decimal strings.
 
 Perfetto slice rows preserve native `correlation_id` and `external_id` independently as text.
 Kineto can export a CUDA correlation ID and the ID of a linked CPU activity on the same slice.
+For ROCprof PFTrace, `corr_id` and `stream_ID` or `stream_id` supply the correlation and stream
+fields on relevant native slices. A kernel dispatch keeps its `agent` label in `device`.
+Queue IDs and copy endpoints do not establish a stream or a single device.
 An absent ID or disagreement between spellings of the same ID yields null for that field.
 
 Nsight Systems CUDA runtime, driver, and synchronization tables feed `summarize_trace_operations`.
@@ -283,6 +293,11 @@ contribute to operation counts. An empty event table contributes zero observed e
 kernels, memory transfers, and memory decompression; CUDA API calls and profiler overhead
 cannot establish that a GPU launch occurred. The native `CUPTI_ACTIVITY_KIND_*` table family
 contains both host and device evidence and must not be selected as one accelerator population.
+For CUPTI kernel and CUDA_KERNEL_RAW tables, launch rows keep integer name IDs and add
+`resolved_names` from the same export's StringIds table. Only requested IDs are retained.
+Missing or conflicting mappings and names longer than 4,096 characters produce
+`unresolved_kernel_names` instead of a guessed name. An ordered pair of nonnegative
+integer timestamps yields `duration_ns`. Native columns take precedence on collision.
 Lifecycle rows include session start, thread scheduling, and GPU context switches. Device inventory,
 target environment, process and thread names, and process streams are available in the general trace
 summary. See the [Nsight Systems export schema](https://docs.nvidia.com/nsight-systems/AnalysisGuide/).
@@ -387,6 +402,12 @@ version-pinned uvx environment returned in its launcher. The invocation's
 provider list is complete; Flameox retains no provider inventory or setup receipt.
 System and vendor packages remain externally installed. Setup creates no
 project state and is not a prerequisite for explicit-path analysis.
+When Nsight Compute fails without a report and emits its `ERR_NVGPUCTRPERM` error line,
+Flameox includes that token as `collector_diagnostic` in the analysis failure details
+and in the redacted inspection's analysis failure. The token reports the collector output.
+It cannot independently establish host permissions. The console text stays out of redacted
+inspection. Check counter access before retrying capture.
+
 Nsight Compute capture requires both the `ncu` executable and NVIDIA's vendor-shipped
 `extras/python/ncu_report.py` reader. Flameox resolves both before workload execution and returns
 external setup guidance if the installation is incomplete. Capture uses the admitted reader for
@@ -397,6 +418,14 @@ unreadable, they report `IO_FAILURE`. A missing or changed reader reports `MISSI
 Both capture and direct analysis give the reader a verified private copy of the admitted report.
 The worker path carries the vendor extension inferred from the report bytes, including when a
 preserved artifact's storage path has no extension.
+The report projection inspects up to 1,001 metric names across actions. It keeps up to 500
+observations, including rule results, and uses the remaining space in the 1,001-row
+projection for measurements. Page size controls how callers retrieve those rows.
+The metric ID inventory includes scanned names even when the reader reports no scalar
+value. The table omits those values. String metrics longer than 2,000 characters are
+shortened with a limitation. Consult the native report for full text and instance data.
+When the installed reader lacks `rule_results_as_dicts`, the limitations identify the
+missing interface. The absence of rule rows then says nothing about native warnings.
 Integer counters in Nsight Compute rule focus metrics use the same lossless projection as
 direct measurements. Compute Sanitizer classifies `InitcheckApiError` as uninitialized
 memory even when no diagnostic text accompanies the access fields.

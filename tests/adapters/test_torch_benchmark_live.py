@@ -150,24 +150,39 @@ def test_host_samples_include_work_completed_at_the_accelerator_barrier(
 
 def _supply_event_clock(
     patch: pytest.MonkeyPatch, torch: Any, backend: str, read: Callable[[], object]
-) -> None:
-    # ROCm and CUDA share the torch.cuda event API.
+) -> Callable[[], int]:
+    current = SimpleNamespace(cuda_stream=17)
+    pending: list[Event] = []
+    ready: list[Event] = []
+    allocated = 0
+
     class Event:
         def __init__(self, *, enable_timing: bool) -> None:
-            pass
+            nonlocal allocated
+            assert enable_timing
+            allocated += 1
 
-        def record(self) -> None:
-            pass
+        def record(self, stream: object) -> None:
+            assert stream is current
+            pending.append(self)
 
-        def elapsed_time(self, _end: Event) -> object:
+        def elapsed_time(self, end: Event) -> object:
+            assert ready == [self, end] and self is not end
+            ready.clear()
             return read()
+
+    def synchronize(device: int) -> None:
+        if device == 3:
+            ready.extend(pending)
+            pending.clear()
 
     patch.setattr(torch.version, "hip", "6.0" if backend == "hip" else None)
     patch.setattr(torch.cuda, "is_available", lambda: True)
-    patch.setattr(torch.cuda, "current_device", lambda: 0)
-    patch.setattr(torch.cuda, "current_stream", lambda: None)
-    patch.setattr(torch.cuda, "synchronize", lambda: None)
+    patch.setattr(torch.cuda, "current_device", lambda: 3)
+    patch.setattr(torch.cuda, "current_stream", lambda: current)
+    patch.setattr(torch.cuda, "synchronize", synchronize)
     patch.setattr(torch.cuda, "Event", Event)
+    return lambda: allocated
 
 
 @pytest.mark.parametrize("clock", ["host", "cuda"])
@@ -240,19 +255,19 @@ def test_event_series_uses_the_active_backend_and_requested_threads(
                 "cuda_event_timing": True,
                 "min_run_time_seconds": 0.001,
                 "num_threads": threads,
-                "max_samples": 1,
+                "max_samples": 2,
             }
         ),
     )
 
-    interrupted = False
+    readings = iter((0.125, 0.25))
 
     def read_event() -> float:
-        if interrupted:
+        if (value := next(readings, None)) is None:
             raise RuntimeError("event timing failed")
-        return 0.125
+        return value
 
-    _supply_event_clock(monkeypatch, torch, backend, read_event)
+    event_count = _supply_event_clock(monkeypatch, torch, backend, read_event)
     seen: set[int] = set()
     torch_benchmark("op", lambda: seen.add(torch.get_num_threads()))
     host, device = json.loads(output.read_bytes())["benchmarks"]
@@ -264,7 +279,9 @@ def test_event_series_uses_the_active_backend_and_requested_threads(
     assert device["device"]["type"] == backend
 
     saved = output.read_bytes()
-    interrupted = True
+    assert device["samples"] == [125_000, 250_000]
+    assert event_count() == 2
+    assert device["device"] == {"type": backend, "index": 3, "stream": "17"}
     with pytest.raises(RuntimeError, match="event timing failed"):
         torch_benchmark("interrupted", lambda: None)
     assert torch.get_num_threads() == prior

@@ -101,7 +101,12 @@ measured callable. Duplicate configuration keys are invalid even when both value
 The host timer synchronizes the current PyTorch accelerator before each clock reading when one
 is available. The series records this as `device_synchronize`, including on MPS.
 Integral JSON numbers such as `2.0` are valid sample and thread counts. Enabling CUDA-event
-timing adds a device series alongside the host series. ROCm builds of PyTorch use the
+timing adds a separate series measured on the recording stream. Both events use the stream
+selected at the start of the series. The barrier after the end event waits for completion
+without changing the interval. When a callable launches work on a second stream, use
+`torch.cuda.current_stream().wait_stream(other)` on the recording stream before returning
+to include that work. A small event interval alone cannot establish a faster workload.
+ROCm builds of PyTorch use the
 `.hip_event` suffix, `hip_event` clock and `hip` device type. Both run with the requested intra-op
 thread count. Readings must be nonnegative floating-point values that convert to finite
 nanoseconds. An invalid reading aborts publication of that measurement. Each series records
@@ -149,7 +154,11 @@ provides enough metadata. Known-different identities fail validation by default.
 Each comparison row describes its baseline and candidate, with the baseline digest first for each
 differing axis. vLLM and SGLang comparisons select a named metric. Within each vLLM latency metric, repeated
 entries for the same percentile rank count once. Conflicting values for one rank invalidate the
-export.
+export. Flat `vllm bench serve` summaries include only the selected latency families.
+A reported family must have a mean, median and standard deviation. The reader accepts
+flat ranks such as `p99.5_ttft_ms` and validates them alongside percentile arrays.
+Omitted families have no rows. Native `model_id` and `tokenizer_id` supply missing identity
+fields without exposing the identifiers.
 
 For vLLM and SGLang, summaries retain diagnostic metrics but mark coverage incomplete
 when no requests completed, vLLM reports failures, or the completed count differs from
@@ -161,8 +170,12 @@ assess the reported completions and cannot verify the planned population.
 
 Mooncake comparisons select a
 request measurement (timestamp, input length, output length, or prefix hash count).
-SGLang reports mean observed concurrency as the `sglang.concurrency` metric. Its configured
-`max_concurrency` is a workload identity field when present in the export.
+SGLang aggregate exports can contain a null `accept_length` when speculative decoding
+is unavailable. This produces no measurement. The reader discards opaque `server_info`
+metadata, rejects detailed request records and treats an unbounded request rate
+(`Infinity`) as the `inf` workload setting. SGLang reports mean observed concurrency as
+the `sglang.concurrency` metric. Its configured `max_concurrency` is a workload identity
+field when present in the export.
 Mooncake summaries count every timestamp regression across the trace and report the zero-based
 line index of the first one, including when it falls beyond the requested page.
 Missing identity axes produce `partial`, not a

@@ -301,14 +301,22 @@ def _metric_value(
         return ("float32" if kind == float_kind else "float64"), float(value)
     if kind == getattr(metric, "ValueKind_STRING", object()):
         value = _call(metric, "as_string", limitations=limitations)
-        return ("string", _bounded_text(value)) if value is not None else ("missing", None)
-    value = _call(metric, "value", limitations=limitations)
+        if value is None:
+            return "missing", None
+        value = str(value)
+    else:
+        value = _call(metric, "value", limitations=limitations)
     if isinstance(value, int) and not isinstance(value, bool):
         return "integer", value
     if isinstance(value, float) and math.isfinite(value):
         return "float", value
     if isinstance(value, str):
-        return "string", value[:2_000]
+        return "string", _normalized_text(
+            value,
+            limit=2_000,
+            limitation="Metric strings were bounded to 2000 characters.",
+            limitations=limitations,
+        )
     return "unknown", None
 
 
@@ -584,7 +592,7 @@ def _extract(  # noqa: C901 - bounded traversal mirrors the official report hier
     interface_size: int,
     max_ranges: int,
     max_actions: int,
-    max_metrics: int,
+    max_rows: int,
     max_observations: int,
 ) -> dict[str, object]:
     module = _load_report_reader(interface_path, interface_sha256, interface_size)
@@ -594,6 +602,7 @@ def _extract(  # noqa: C901 - bounded traversal mirrors the official report hier
 
     measurements: list[dict[str, object]] = []
     observations: list[dict[str, object]] = []
+    extra_attributes: list[dict[str, object]] = []
     limitations: list[str] = []
     section_ids: set[str] = set()
     metric_ids: set[str] = set()
@@ -651,7 +660,7 @@ def _extract(  # noqa: C901 - bounded traversal mirrors the official report hier
                 }
             )
 
-            remaining_metrics = max_metrics - metric_seen
+            remaining_metrics = max_rows - metric_seen
             raw_metric_names = action.metric_names() or ()
             metric_names = tuple(islice(raw_metric_names, remaining_metrics + 1))
             for raw_metric_name in metric_names[:remaining_metrics]:
@@ -719,19 +728,30 @@ def _extract(  # noqa: C901 - bounded traversal mirrors the official report hier
                         {**common, "provider_value_kind": value_kind, "value": value}
                     )
                 elif value_kind == "string":
-                    observe(
-                        {
-                            "kind": "profile.attribute",
-                            "name": metric_name[:500],
-                            "value": {**common, "value": value},
-                        }
-                    )
+                    # Attributes from the extended scan must not displace rules,
+                    # source markers or actions that already fit the observation budget.
+                    attribute: dict[str, object] = {
+                        "kind": "profile.attribute",
+                        "name": metric_name[:500],
+                        "value": {**common, "value": value},
+                    }
+                    if metric_seen > max_rows - max_observations:
+                        extra_attributes.append(attribute)
+                    else:
+                        observe(attribute)
+                elif value_kind == "missing":
+                    limitations.append("Metrics without scalar values are omitted from the table.")
                 elif value_kind == "unknown":
                     limitations.append(f"Unsupported metric value type: {metric_name[:200]}.")
             if len(metric_names) > remaining_metrics:
                 metrics_truncated = True
-                limitations.append(f"Metrics were truncated to {max_metrics} entries.")
+                limitations.append(f"Metrics were truncated to {max_rows} entries.")
 
+            if not callable(getattr(action, "rule_results_as_dicts", None)):
+                limitations.append(
+                    "This ncu_report reader lacks rule_results_as_dicts. "
+                    "Inspect the native report for rule results."
+                )
             rules = _call(action, "rule_results_as_dicts", (), limitations=limitations) or ()
             rule_budget = max(0, max_observations - len(observations))
             try:
@@ -857,6 +877,14 @@ def _extract(  # noqa: C901 - bounded traversal mirrors the official report hier
         if actions_in_range < action_total:
             actions_truncated = True
 
+    for attribute in extra_attributes:
+        observe(attribute)
+    # Only the observations actually emitted need space in the shared projection.
+    measurement_limit = max(0, max_rows - len(observations))
+    if len(measurements) > measurement_limit:
+        del measurements[measurement_limit:]
+        metrics_truncated = True
+        limitations.append(f"Measurements were bounded to {measurement_limit} entries.")
     if range_total > max_ranges:
         limitations.append(f"Ranges were truncated to {max_ranges} entries.")
     if actions_truncated:
@@ -920,7 +948,7 @@ def main() -> int:
             interface_size=request.interface_size,
             max_ranges=request.max_ranges,
             max_actions=request.max_actions,
-            max_metrics=request.max_metrics,
+            max_rows=request.max_rows,
             max_observations=request.max_observations,
         )
         return NsightComputeWorkerResult(
