@@ -562,7 +562,9 @@ install to the selected release before changing MCP pins. It preserves uv extras
 requirements, and the receipt's Python version, then verifies the new executable with
 `flameox --version`. Exact version pins are replaced with `uv tool install --force` or
 `pipx install --force` so a new pin can be selected, including rollback with `--version`.
-A CLI install failure leaves MCP registrations unchanged. An editable checkout, `uvx` or
+Both legacy requirement strings and structured uv index requirements are supported. Ambiguous
+receipts, direct references in uv requirements and unreadable editable-install metadata leave
+the installation unmanaged. A CLI install failure leaves MCP registrations unchanged. An editable checkout, `uvx` or
 `npx` copy, project virtualenv, or system install is left unmanaged; update those copies
 with the tool that owns them, or rerun `npx flameox@latest update`. pipx injected packages
 are not preserved. Setup still never upgrades or removes an independently managed PATH CLI.
