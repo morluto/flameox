@@ -129,17 +129,21 @@ def _observed_scalars(payload: Mapping[str, Any], names: Sequence[str]) -> dict[
 
 _SGLANG_REQUIRED = {"duration", "completed", "total_input_tokens", "total_output_tokens"}
 _SGLANG_COUNTS = {"completed", "num_prompts", "total_input_tokens", "total_output_tokens"}
-_SGLANG_SCALARS = {
-    *_SGLANG_REQUIRED,
-    "num_prompts",
-    "request_throughput",
-    "input_throughput",
-    "output_throughput",
-    "total_throughput",
-    "accept_length",
-    "concurrency",
-    *{
-        f"{stat}_{family}_ms"
+# SGLang aggregate-v2: admit a scalar only with a reviewed unit and aggregation.
+_SGLANG_METRICS = {
+    "duration": ("s", "aggregate"),
+    "completed": ("requests", "count"),
+    "num_prompts": ("requests", "count"),
+    "total_input_tokens": ("tokens", "sum"),
+    "total_output_tokens": ("tokens", "sum"),
+    "request_throughput": ("requests/sec", "rate"),
+    "input_throughput": ("tokens/sec", "rate"),
+    "output_throughput": ("tokens/sec", "rate"),
+    "total_throughput": ("tokens/sec", "rate"),
+    "accept_length": ("tokens", "mean"),
+    "concurrency": ("dimensionless", "mean"),
+    **{
+        f"{stat}_{family}_ms": ("ms", stat if stat in {"mean", "median", "std"} else "percentile")
         for family in ("e2e_latency", "ttft", "tpot", "itl")
         for stat in ("mean", "median", "std", "p90", "p95", "p99")
     },
@@ -396,11 +400,18 @@ class InferenceExportProvider:
             payload = json.loads(lines[0], object_pairs_hook=unique_json_object)
             if not isinstance(payload, dict) or not _SGLANG_REQUIRED.issubset(payload):
                 raise ValueError("SGLang aggregate fields are missing")
+            # The exporter includes optional structured metadata alongside scalar results.
+            # Discard it before admission. Never project server configuration or detailed rows.
+            for section in ("server_info", "steady_state", "cache_report"):
+                if isinstance(payload.get(section), dict):
+                    del payload[section]
+            if payload.get("accept_length") is None:
+                payload.pop("accept_length", None)
             if _SENSITIVE_SGLANG_FIELDS.intersection(payload) or any(
                 isinstance(value, list | dict) for value in payload.values()
             ):
                 raise ValueError("SGLang detailed output is not accepted")
-            selected = {key: payload[key] for key in _SGLANG_SCALARS.intersection(payload)}
+            selected = {key: payload[key] for key in _SGLANG_METRICS.keys() & payload.keys()}
             if any(
                 isinstance(value, bool)
                 or not isinstance(value, int | float)
@@ -468,24 +479,7 @@ class InferenceExportProvider:
 
     @staticmethod
     def _sglang_row(name: str, value: int | float) -> dict[str, Any]:
-        if name == "duration":
-            unit, aggregation = "s", "aggregate"
-        elif name in {"completed", "num_prompts"}:
-            unit, aggregation = "requests", "count"
-        elif name in {"total_input_tokens", "total_output_tokens"}:
-            unit, aggregation = "tokens", "sum"
-        elif "throughput" in name:
-            unit = "requests/sec" if name == "request_throughput" else "tokens/sec"
-            aggregation = "rate"
-        elif name == "accept_length":
-            unit, aggregation = "tokens", "mean"
-        elif name == "concurrency":
-            unit, aggregation = "dimensionless", "mean"
-        else:
-            unit = "ms"
-            aggregation = (
-                "percentile" if name.startswith(("p90_", "p95_", "p99_")) else name.split("_", 1)[0]
-            )
+        unit, aggregation = _SGLANG_METRICS[name]
         return {
             "name": f"sglang.{name}",
             "value": value,
