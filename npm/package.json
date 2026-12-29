@@ -1,6 +1,6 @@
 {
   "name": "flameox",
-  "version": "0.2.10",
+  "version": "0.2.11",
   "description": "Configure and update local Flameox MCP clients through uvx",
   "homepage": "https://github.com/morluto/flameox#readme",
   "bugs": {
