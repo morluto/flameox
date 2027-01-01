@@ -570,6 +570,75 @@ def test_node_fork_capture_and_saved_reanalysis_never_rerun_workload(
     assert marker.read_text() == "run\n"
 
 
+def test_distributed_steps_preserve_and_resume_across_cli_and_stdio(tmp_path: Path) -> None:
+    store = tmp_path / "evidence"
+    operation = "inspect_distributed_steps"
+    paths = [tmp_path / "zero.json", tmp_path / "one.json"]
+    for rank, path in enumerate(paths):
+        events = [
+            {"name": f"ProfilerStep#{i}", "cat": "user_annotation", "ph": "X", "ts": i, "dur": 1}
+            for i in range(2 - rank)
+        ]
+        path.write_text(
+            json.dumps(
+                {
+                    "distributed_run_id": "distributed-test",
+                    "distributedInfo": {"rank": rank, "world_size": 2},
+                    "traceEvents": events,
+                }
+            )
+        )
+    page = run_cli(
+        store,
+        "analyze",
+        operation,
+        *map(str, paths),
+        "--format",
+        "pytorch",
+        "--limits",
+        '{"max_rows":1}',
+        "--preserve",
+    )
+    assert page["blocks"][0]["values"]["steps_missing_ranks"] == 1
+    assert page["blocks"][1]["rows"][0]["missing_ranks"] == []
+    for path in paths:
+        path.unlink()
+    continued = run_cli(store, *page["next_page"]["argv"])
+    assert continued["blocks"][1]["rows"][0]["missing_ranks"] == [1]
+    assert not continued["coverage"]["complete"]
+    assert continued["continuation"] is None
+
+    async def exercise() -> None:
+        parameters = StdioServerParameters(
+            command=str(Path(sys.executable).with_name("flameox")),
+            args=["mcp", "serve"],
+            cwd=tmp_path,
+            env={"FLAMEOX_DATA_DIR": str(store)},
+        )
+        async with stdio_client(parameters) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            detail = await session.call_tool(
+                "inspect_evidence", {"evidence_id": page["preserved"]["evidence_id"]}
+            )
+            assert detail.structured_content is not None
+            sources = detail.structured_content["analysis_sources"]
+            duplicate = await session.call_tool(operation, {"sources": [sources[0], sources[0]]})
+            await session.validate_tool_result(operation, duplicate)
+            assert duplicate.is_error and duplicate.structured_content is not None
+            assert duplicate.structured_content["code"] == "INVALID_INPUT"
+            first = await session.call_tool(operation, {"sources": sources, "page_size": 1})
+            await session.validate_tool_result(operation, first)
+            assert not first.is_error and first.structured_content is not None
+            assert first.structured_content["blocks"] == page["blocks"]
+            resume = first.structured_content["next_page"]
+            second = await session.call_tool(resume["tool"], resume["arguments"])
+            await session.validate_tool_result(operation, second)
+            assert not second.is_error and second.structured_content is not None
+            assert second.structured_content["blocks"] == continued["blocks"]
+
+    anyio.run(exercise)
+
+
 @pytest.mark.optional
 @pytest.mark.requires_torch
 @pytest.mark.parametrize("finish_schedule", [True, False], ids=["completed", "early_exit"])

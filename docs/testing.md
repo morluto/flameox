@@ -265,8 +265,12 @@ The maintained workflows cover these boundaries:
 Node replay uses a workload marker to prove it does not execute the target again. Fork coverage
 checks separate parent/child artifacts and hotspots after successful and nonzero exits, plus
 preservation of a completed child profile when the parent times out. This does not establish
-profile flushing on forced termination or profiling arbitrary descendants. PyTorch trace replay
-needs PyTorch and a local Perfetto reader. Simulated vendor-exporter failures establish
+profile flushing on forced termination or profiling arbitrary descendants. The single-trace PyTorch replay
+test needs PyTorch and a local Perfetto reader. Distributed step tests use
+synthetic overlapping kernels, independent clock offsets, an integer timeline
+oracle, and CLI-to-MCP replay. The optional two-process PyTorch test uses CPU
+Gloo on one host. GPU name coverage, cross-host clocks and causal attribution
+remain unverified. Simulated vendor-exporter failures establish
 cleanup and retry behavior, not installed xctrace or Nsight compatibility. Setup/update workflows
 do not establish project or administrator policy precedence, Windows behavior, or private-index
 resolution. The managed-provider stdio test follows both required and conditional reconnect

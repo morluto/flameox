@@ -1197,6 +1197,15 @@ OPERATIONS = (
         EmptyArguments,
     ),
     Operation(
+        "inspect_distributed_steps",
+        "Align numbered host steps from PyTorch Chrome JSON exports with distributedInfo "
+        "and a shared distributed_run_id. Compare local durations and activity overlaps "
+        "without assuming synchronized clocks.",
+        ("pytorch",),
+        EmptyArguments,
+        maximum_sources=MAX_INPUTS,
+    ),
+    Operation(
         "summarize_trace_operations",
         "Summarize bounded operation timing from OTLP or Nsight Systems traces.",
         ("otlp", "nsys-rep", "nsys-parquet"),
@@ -1360,7 +1369,7 @@ OPERATION_BY_NAME = {item.name: item for item in OPERATIONS}
 def compatible_capture_providers(spec: Operation) -> tuple[CaptureProviderContract, ...]:
     """Return capture providers whose artifacts can feed an operation."""
 
-    if spec.name.startswith("compare_"):
+    if spec.name.startswith("compare_") or spec.name == "inspect_distributed_steps":
         return ()
     return tuple(
         contract
