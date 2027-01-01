@@ -168,6 +168,13 @@ _GOODPUT_UNKNOWN = "The vLLM goodput objective is unverified without flameox_goo
 _RAMP_FIELDS = ("ramp_up_strategy", "ramp_up_start_rps", "ramp_up_end_rps")
 
 
+def _slo_threshold(token: str) -> float:
+    value = float(token)
+    if value == 0 and re.search("[1-9]", token.lower().partition("e")[0]):
+        raise ValueError("vLLM goodput threshold underflows to zero")
+    return value
+
+
 def _vllm_goodput_digest(payload: dict[str, Any]) -> str | None:
     """Only an explicit declaration names the entire set of SLOs used by bench serve."""
     if "flameox_goodput_slo_ms" not in payload:
@@ -175,7 +182,9 @@ def _vllm_goodput_digest(payload: dict[str, Any]) -> str | None:
     declaration = payload["flameox_goodput_slo_ms"]
     if not isinstance(declaration, str) or len(declaration) > 4096:
         raise ValueError("Expected bounded vLLM goodput metadata")
-    policy = json.loads(declaration, object_pairs_hook=unique_json_object)
+    policy = json.loads(
+        declaration, object_pairs_hook=unique_json_object, parse_float=_slo_threshold
+    )
     if not isinstance(policy, dict) or not policy or not policy.keys() <= {"ttft", "tpot", "e2el"}:
         raise ValueError("Invalid vLLM goodput objective")
     if any(
@@ -204,14 +213,17 @@ class _VllmTraffic(_Model):
     def unbounded(cls, value: Any) -> Any:
         return "inf" if value == math.inf else value
 
-    def identity(self) -> tuple[dict[str, Any], tuple[str, ...]]:
+    def identity(self, dataset_name: object) -> tuple[dict[str, Any], tuple[str, ...]]:
         fields: tuple[str, ...] = ("request_rate", "burstiness", "max_concurrency")
         traffic = self.model_dump(exclude_none=True)
+        # bench serve records the configuration even when timestamps override it.
+        # Only timed_trace supports this mode. The export omits the actual choice.
+        may_replay = not isinstance(dataset_name, str) or dataset_name == "timed_trace"
+        if may_replay:
+            fields += ("self_timed",)
         if self.model_fields_set.intersection(_RAMP_FIELDS):
             fields += _RAMP_FIELDS
-        elif self.burstiness is not None:
-            # bench serve emits burstiness for all runs and the ramp triplet only for ramps.
-            # A legacy export without either cannot establish fixed traffic.
+        elif self.burstiness is not None and not may_replay:
             traffic["ramp_up_strategy"] = None
             fields += ("ramp_up_strategy",)
         return traffic, fields
@@ -358,7 +370,7 @@ class InferenceExportProvider:
             normalized = self._normalize_vllm(payload)
             document = _VllmDocument.model_validate(normalized)
             objective = _vllm_goodput_digest(payload)
-            traffic, traffic_fields = _VllmTraffic.model_validate(payload).identity()
+            arrivals = _VllmTraffic.model_validate(payload)
             latencies = _vllm_latencies(normalized["metrics"], flat="metrics" not in payload)
             planned = payload.get("num_prompts", document.total_requests)
             if type(planned) is not int or planned < 0:
@@ -389,6 +401,7 @@ class InferenceExportProvider:
         ):
             if alias in observed:
                 system.setdefault(key, observed[alias])
+        traffic, traffic_fields = arrivals.identity(observed.get("dataset_name"))
         workload: dict[str, Any] = {
             "total_requests": document.total_requests,
             "total_input_tokens": metrics.total_input,

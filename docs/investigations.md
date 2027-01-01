@@ -171,9 +171,12 @@ Omitted families have no rows. Native `model_id` and `tokenizer_id` supply missi
 fields without exposing the identifiers.
 
 vLLM aggregate-v2 includes burstiness and any reported ramp strategy, start and
-end rates in workload identity. A `bench serve` export with burstiness and no
-ramp fields describes fixed traffic, even at an unbounded request rate.
-A missing burstiness field or an incomplete ramp leaves identity partial.
+end rates in workload identity. The `timed_trace` dataset can schedule requests
+by timestamp or use `--no-self-timed`. Both modes export the configured rate
+and burstiness. For `timed_trace` or an unknown dataset the reader marks
+`workload.self_timed` unavailable. For other named datasets, burstiness
+with no ramp fields identifies fixed configuration. Missing burstiness
+or an incomplete ramp also leaves identity partial unless another axis differs.
 Positive infinity in request rate or burstiness and the string `inf` name
 the same setting. Numeric traffic parameters must be finite and nonnegative
 apart from these two unbounded settings. Burstiness must be positive.
@@ -186,8 +189,9 @@ set alongside `--goodput` when running `vllm bench serve`. For example, use
 `--goodput ttft:100 tpot:5 --metadata 'flameox_goodput_slo_ms={"ttft":100,"tpot":5}'`.
 This optional top-level metadata string must contain a JSON object of at most
 4,096 characters with one or more distinct keys from `ttft`, `tpot` and `e2el`.
-Use finite, nonnegative millisecond thresholds. Malformed declarations invalidate
-the export. The summary exposes only `goodput_slo_ms_digest` or null.
+Use finite, nonnegative millisecond thresholds. Malformed declarations and
+nonzero thresholds that underflow to zero invalidate the export. The summary
+exposes only `goodput_slo_ms_digest` or null.
 
 Only `vllm.request_goodput` comparisons check `objective.goodput_slo_ms`.
 The reader can compare declarations but cannot verify that the producer

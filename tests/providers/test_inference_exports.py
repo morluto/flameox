@@ -191,6 +191,31 @@ def test_vllm_unbounded_fixed_traffic_differs_from_ramp(tmp_path: Path) -> None:
         runtime.close()
 
 
+@pytest.mark.parametrize("dataset", ["timed_trace", None])
+def test_vllm_configured_rate_cannot_identify_a_possible_trace_schedule(
+    tmp_path: Path, dataset: str | None
+) -> None:
+    # #1020: timestamps [0, 0.8] and --no-self-timed [0, 0] can emit the same fields.
+    sources = [
+        _serve_source(tmp_path, name, dataset_name=dataset, request_rate="inf")
+        for name in ("default", "override")
+    ]
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        summary = runtime.analyze("summarize_inference", sources[:1], {})
+        values = summary["blocks"][0]["values"]
+        assert "workload.ramp_up_strategy" not in values["comparison_identity"]
+        for exploratory in (False, True):
+            result = runtime.analyze(
+                "compare_inference", sources, {"allow_heterogeneous": exploratory}
+            )
+            for item in (result["blocks"][0]["values"], result["blocks"][1]["rows"][0]):
+                assert item["compatibility"] == "partial"
+                assert "workload.self_timed" in item["identity_unavailable"]
+    finally:
+        runtime.close()
+
+
 def test_vllm_goodput_compares_only_declared_objectives(tmp_path: Path) -> None:
     baseline = _serve_source(
         tmp_path, "base", flameox_goodput_slo_ms='{"ttft":100,"tpot":5}', request_goodput=1
@@ -198,6 +223,7 @@ def test_vllm_goodput_compares_only_declared_objectives(tmp_path: Path) -> None:
     same = _serve_source(tmp_path, "same", flameox_goodput_slo_ms='{"tpot":5.0,"ttft":100.0}')
     relaxed = _serve_source(tmp_path, "relaxed", flameox_goodput_slo_ms='{"ttft":200,"tpot":5}')
     unknown = _serve_source(tmp_path, "unknown", ttft_slo_ms="100")
+    zero = _serve_source(tmp_path, "zero", flameox_goodput_slo_ms='{"ttft":0.0e-999}')
     runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
     args = {"metric": "vllm.request_goodput"}
     try:
@@ -228,6 +254,8 @@ def test_vllm_goodput_compares_only_declared_objectives(tmp_path: Path) -> None:
         throughput = runtime.analyze("compare_inference", sources, {})
         assert throughput["blocks"][0]["values"]["compatibility"] == "compatible"
         assert "goodput objective" not in json.dumps(throughput)
+        exact = runtime.analyze("compare_inference", [zero, zero], args)
+        assert exact["blocks"][0]["values"]["compatibility"] == "compatible"
     finally:
         runtime.close()
 
@@ -240,6 +268,8 @@ def test_vllm_goodput_compares_only_declared_objectives(tmp_path: Path) -> None:
         '{"ttft":-1}',
         '{"ttft":true}',
         '{"ttft":1e999}',
+        '{"ttft":-1e-999}',
+        '{"ttft":1E-999}',
         '{"other":5}',
         pytest.param('{"ttft":1}' + (" " * 4096), id="over-limit"),
     ],
@@ -461,6 +491,7 @@ def test_vllm_summary_and_comparison_are_prompt_free(tmp_path: Path) -> None:
         "workload.max_concurrency",
         "workload.num_prompts",
         "workload.request_rate",
+        "workload.self_timed",
     ]
 
 
