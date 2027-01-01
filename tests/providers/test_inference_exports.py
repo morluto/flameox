@@ -60,6 +60,201 @@ def _vllm_payload(*, throughput: float = 5.0, input_tokens: int = 20) -> dict[st
     }
 
 
+def _serve_source(root: Path, name: str, **settings: object) -> PathSource:
+    metrics = _vllm_payload(throughput=2)["metrics"]
+    assert isinstance(metrics, dict)
+    payload = dict(
+        metrics,
+        duration=1,
+        model_id="model",
+        tokenizer_id="tok",
+        backend="vllm",
+        dataset_name="synthetic",
+        num_prompts=2,
+        request_rate=2,
+        burstiness=1,
+        max_concurrency=2,
+    )
+    path = root / f"{name}.json"
+    path.write_text(json.dumps({**payload, **settings}))
+    return PathSource(path=str(path), format="vllm-benchmark")
+
+
+@settings(max_examples=16, deadline=None)
+@given(
+    flat=st.booleans(),
+    throughput=st.integers(min_value=0, max_value=2**56),
+    goodput=st.integers(min_value=0, max_value=2**56),
+)
+@example(flat=True, throughput=2, goodput=3)
+@example(flat=False, throughput=2**53, goodput=2**53 + 1)
+@example(flat=False, throughput=2, goodput=0)
+@example(flat=True, throughput=2, goodput=2)
+def test_vllm_goodput_is_bounded_by_completed_throughput(
+    flat: bool, throughput: int, goodput: int
+) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        payload = _vllm_payload(throughput=throughput)
+        metrics = payload["metrics"]
+        assert isinstance(metrics, dict)
+        metrics["request_goodput"] = goodput
+        path = root / "export.json"
+        path.write_text(json.dumps(dict(metrics, duration=1) if flat else payload))
+        source = PathSource(path=str(path), format="vllm-benchmark")
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            if goodput > throughput:
+                with pytest.raises(RuntimeFailure) as failure:
+                    runtime.analyze("summarize_inference", [source], {})
+                assert failure.value.code == "DECODE_FAILURE"
+            else:
+                result = runtime.analyze("summarize_inference", [source], {})
+                rows = result["blocks"][1]["rows"]
+                value = next(r["value"] for r in rows if r["name"] == "vllm.request_goodput")
+                assert int(value) == goodput
+        finally:
+            runtime.close()
+
+
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("burstiness", 0.25),
+        ("burstiness", math.inf),
+        ("ramp_up_strategy", "exponential"),
+        ("ramp_up_start_rps", 2),
+        ("ramp_up_end_rps", 30),
+    ],
+)
+def test_vllm_traffic_identity_is_digest_only(
+    tmp_path: Path, field: str, replacement: str | float
+) -> None:
+    ramp = dict(
+        request_rate="inf", ramp_up_strategy="linear", ramp_up_start_rps=1, ramp_up_end_rps=3
+    )
+    sources = [
+        _serve_source(tmp_path, "baseline", **ramp),
+        _serve_source(tmp_path, "replay", **dict(ramp, burstiness=1.0, ramp_up_end_rps=3.0)),
+        _serve_source(tmp_path, "changed", **{**ramp, field: replacement}),
+    ]
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze("compare_inference", sources, {})
+        assert failure.value.code == "INVALID_INPUT"
+        assert failure.value.details == {"differing_fields": [f"workload.{field}"]}
+        result = runtime.analyze("compare_inference", sources, {"allow_heterogeneous": True})
+        same, changed = result["blocks"][1]["rows"]
+        assert same["compatibility"] == "compatible"
+        assert changed["compatibility"] == "heterogeneous"
+        digests = changed["identity_differences"][f"workload.{field}"]
+        assert all(d.startswith("sha256:") for d in digests)
+        assert digests[0] != digests[1]
+        assert "exponential" not in json.dumps(result)
+    finally:
+        runtime.close()
+
+
+def test_vllm_unbounded_fixed_traffic_differs_from_ramp(tmp_path: Path) -> None:
+    fixed = _serve_source(tmp_path, "fixed", request_rate="inf")
+    ramp = _serve_source(
+        tmp_path,
+        "ramp",
+        request_rate="inf",
+        ramp_up_strategy="linear",
+        ramp_up_start_rps=1,
+        ramp_up_end_rps=3,
+    )
+    old = _serve_source(tmp_path, "legacy", request_rate="inf", burstiness=None)
+    incomplete = _serve_source(tmp_path, "partial", request_rate="inf", ramp_up_strategy="linear")
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze("compare_inference", [fixed, ramp], {})
+        assert failure.value.details == {"differing_fields": ["workload.ramp_up_strategy"]}
+        legacy = runtime.analyze("compare_inference", [old, ramp], {})
+        row = legacy["blocks"][1]["rows"][0]
+        assert row["compatibility"] == "partial"
+        assert "workload.burstiness" in row["identity_unavailable"]
+        partial = runtime.analyze("compare_inference", [incomplete, ramp], {})
+        assert partial["blocks"][0]["values"]["identity_unavailable"] == [
+            "workload.ramp_up_end_rps",
+            "workload.ramp_up_start_rps",
+        ]
+        for bad in [0, False, -1, "opaque", math.nan]:
+            invalid = _serve_source(tmp_path, "invalid", burstiness=bad)
+            with pytest.raises(RuntimeFailure) as failure:
+                runtime.analyze("summarize_inference", [invalid], {})
+            assert failure.value.code == "DECODE_FAILURE"
+    finally:
+        runtime.close()
+
+
+def test_vllm_goodput_compares_only_declared_objectives(tmp_path: Path) -> None:
+    baseline = _serve_source(
+        tmp_path, "base", flameox_goodput_slo_ms='{"ttft":100,"tpot":5}', request_goodput=1
+    )
+    same = _serve_source(tmp_path, "same", flameox_goodput_slo_ms='{"tpot":5.0,"ttft":100.0}')
+    relaxed = _serve_source(tmp_path, "relaxed", flameox_goodput_slo_ms='{"ttft":200,"tpot":5}')
+    unknown = _serve_source(tmp_path, "unknown", ttft_slo_ms="100")
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    args = {"metric": "vllm.request_goodput"}
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze("compare_inference", [baseline, relaxed], args)
+        assert failure.value.code == "INVALID_INPUT"
+        assert failure.value.details == {"differing_fields": ["objective.goodput_slo_ms"]}
+        sources = [baseline, same, relaxed, unknown]
+        result = runtime.analyze(
+            "compare_inference", sources, {**args, "allow_heterogeneous": True}
+        )
+        replay, changed, missing = result["blocks"][1]["rows"]
+        assert replay["compatibility"] == "compatible"
+        assert changed["compatibility"] == "heterogeneous"
+        summary = runtime.analyze("summarize_inference", [baseline], {})
+        values = summary["blocks"][0]["values"]
+        assert values["goodput_slo_ms_digest"].startswith("sha256:")
+        assert (
+            values["goodput_slo_ms_digest"]
+            == changed["identity_differences"]["objective.goodput_slo_ms"][0]
+        )
+        assert changed["ratio"] == 2
+        assert missing["compatibility"] == "partial"
+        assert missing["identity_unavailable"] == ["objective.goodput_slo_ms"]
+        assert "goodput objective" in json.dumps(result["limitations"])
+        unverified = runtime.analyze("compare_inference", [unknown, unknown], args)
+        assert unverified["blocks"][0]["values"]["compatibility"] == "partial"
+        throughput = runtime.analyze("compare_inference", sources, {})
+        assert throughput["blocks"][0]["values"]["compatibility"] == "compatible"
+        assert "goodput objective" not in json.dumps(throughput)
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "{}",
+        '{"ttft":0,"ttft":1}',
+        '{"ttft":-1}',
+        '{"ttft":true}',
+        '{"ttft":1e999}',
+        '{"other":5}',
+        pytest.param('{"ttft":1}' + (" " * 4096), id="over-limit"),
+    ],
+)
+def test_vllm_rejects_malformed_explicit_objectives(tmp_path: Path, invalid: str) -> None:
+    source = _serve_source(tmp_path, "malformed", flameox_goodput_slo_ms=invalid)
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        with pytest.raises(RuntimeFailure) as failure:
+            runtime.analyze("summarize_inference", [source], {})
+        assert failure.value.code == "DECODE_FAILURE"
+    finally:
+        runtime.close()
+
+
 @settings(max_examples=18, deadline=None)
 @given(
     layout=st.sampled_from(("flat", "nested", "sglang")),
@@ -261,6 +456,7 @@ def test_vllm_summary_and_comparison_are_prompt_free(tmp_path: Path) -> None:
         "system.backend",
         "system.model",
         "system.tokenizer",
+        "workload.burstiness",
         "workload.dataset_name",
         "workload.max_concurrency",
         "workload.num_prompts",
@@ -476,6 +672,7 @@ def test_inference_row_compatibility_depends_on_its_pair(
                 tokenizer="t",
                 dataset_name="d",
                 request_rate=1,
+                burstiness=1,
                 max_concurrency=1,
                 num_prompts=2,
             )
