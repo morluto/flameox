@@ -97,6 +97,7 @@ from flameox.providers.otlp import OtlpProvider
 from flameox.providers.perf import PERF_SCRIPT_FIELDS, rank_script_output
 from flameox.providers.perfetto import PerfettoProvider
 from flameox.providers.preparation import ProviderDependencies
+from flameox.providers.pytorch_steps import inspect_distributed_steps
 from flameox.providers.reliability import ReliabilityProvider
 from flameox.providers.source_evidence import SourceEvidenceProvider
 from flameox.providers.structured_workers import StructuredWorkerProviders
@@ -2841,6 +2842,8 @@ class AnalysisRuntime:
                 )
             ):
                 return reliability
+            if operation == "inspect_distributed_steps":
+                return inspect_distributed_steps(sources, max_rows=max_rows)
             if (
                 len(sources) == 1
                 and sources[0].format == "otlp"

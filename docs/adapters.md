@@ -283,6 +283,9 @@ back to a CUDA runtime or driver slice directly inside a CPU operator. These fie
 the native trace association. Repeated external or correlation IDs alone cannot establish
 a link. A missing link leaves the kernel visible. Kernel durations can overlap.
 
+For step alignment across ranks, see
+[Distributed PyTorch step windows](#distributed-pytorch-step-windows).
+
 For PyTorch, `source_slice_count` counts all positive-duration slices and `pytorch_event_count`
 counts the subset matching the PyTorch selection. `Bytes` and `Allocation Bytes` are alternative
 spellings of a slice allocation. Matching values contribute one signed byte count. Conflicting
@@ -405,6 +408,58 @@ files inside an evidence bundle, not rows in a durable database.
 When capture-time preservation is requested, native outputs are published independently of
 downstream normalization success. A decoder failure is retained as a typed analysis failure next
 to authoritative native bytes rather than causing the capture to disappear.
+
+### Distributed PyTorch step windows
+
+Use `inspect_distributed_steps` on one uncompressed PyTorch Chrome JSON export per
+rank. During a scheduled capture, after the profiler starts recording, call
+`profiler.add_metadata("distributed_run_id", run_id)` on every rank. Choose one
+new identifier per run or retry (1 to 256 characters). Initialize the process group
+before profiling so the exports include `distributedInfo.rank` and
+`distributedInfo.world_size`. Use consistent step numbering across ranks.
+Call `profiler.step()` once per step and export each rank to its own file.
+
+```console
+flameox analyze inspect_distributed_steps /data/rank0.json /data/rank1.json --format pytorch
+```
+
+This analysis-only reader streams JSON directly. It accepts up to 32 files and
+128 MiB in total. Each trace may have up to 2,048 host steps and 250,000 positive
+activity intervals. The reader rejects nesting deeper than 64 levels.
+The projection retains up to 1,001 step rows. Its aggregate counts still cover
+all observed steps. Use a shorter capture for `LIMIT_EXCEEDED` or `provider_limit`.
+Each rank from 0 through world size minus one can occur once. World size must be
+2 to 32. Run identifiers and world sizes must agree across traces. Only the digest
+of the run identifier appears in normalized output.
+
+The reader selects complete (`X`) `user_annotation` events named `ProfilerStep#N`.
+Host windows must be positive, distinct, ordered by number and disjoint.
+Selected times are nonnegative Chrome microseconds at nanosecond precision.
+Each output row describes one observed step, including ties and missing ranks.
+Missing ranks make coverage incomplete even when no more pages remain. A step
+absent from every input cannot be detected. The producer owns the meaning of
+the step numbers and run ID.
+
+For each rank, the reader clips intervals to its local host window and counts
+each covered nanosecond once per category, across all devices and streams.
+
+- `kernel_active_ns` is the union of `kernel` events. `kernel_active_fraction`
+  divides this by the host duration and is null if the trace has no measured
+  kernels. This measures recorded activity, with no information about SM load,
+  memory transfers or which step launched a kernel.
+- Kernel names beginning with `ncclKernel_` or `ncclDevKernel_` supply
+  `nccl_kernel_ns`. The rest supply `other_kernel_ns`. Their overlap is the sum
+  of the two union lengths minus `kernel_active_ns`. Unrecognized collective
+  kernels may appear in the other group.
+- `gloo_annotation_ns` counts `gloo:` user annotations. `cuda_sync_api_ns`
+  counts host synchronization calls for CUDA device, context, stream and event
+  APIs. These intervals may overlap GPU activity. Neither identifies network
+  transfer time or bytes.
+
+The longest observed host duration is a lower bound on the span from the
+earliest step start to the latest finish. No clock offset bound is available,
+so the upper bound and clock uncertainty stay null. A rank with a long duration
+may have waited for another rank. The rows cannot establish a causal critical path.
 
 ## Isolation and conversion
 
