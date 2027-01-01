@@ -382,7 +382,9 @@ comparison.
 Comparison operations consume explicit artifacts; they do not capture their inputs. A caller captures
 representative baseline and candidate summaries separately, preserves them when durable provenance
 is needed, and supplies at least two sources with operation `compare_benchmarks`,
-`compare_inference`, or `compare_kernel_validation`. Capture admission rejects these operations: experiment
+`compare_inference`, or `compare_kernel_validation`. For exactly two structured samples files with
+declared blocks and work counters, use
+[`compare_paired_metrics`](investigations.md#paired-native-metrics). Capture admission rejects these operations: experiment
 capture reports the declared cases' effect but does not create the
 case-grouped native inputs required by artifact comparison.
 

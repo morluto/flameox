@@ -12,7 +12,7 @@ from flameox.workers.protocol import WorkerDefinition, WorkerOperationId
 class BenchmarkSamplesWorkerRequest(ContractModel):
     source: WorkerInputFile
     max_rows: Annotated[int, Field(gt=0, le=100_000)]
-    projection: Literal["samples", "comparison", "scaling"] = "samples"
+    projection: Literal["samples", "comparison", "scaling", "paired"] = "samples"
     metric: str | None = Field(default=None, min_length=1, max_length=200)
 
 
@@ -33,5 +33,5 @@ BENCHMARK_SAMPLES_WORKER = WorkerDefinition(
     request=TypeAdapter(BenchmarkSamplesWorkerRequest),
     response=TypeAdapter(BenchmarkSamplesWorkerResult),
     name="benchmark samples",
-    implementation="flameox.workers.benchmark_samples/v5",
+    implementation="flameox.workers.benchmark_samples/v6",
 )

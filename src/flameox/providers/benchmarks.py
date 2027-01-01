@@ -10,6 +10,7 @@ from flameox.canonical import canonical_identity_bytes
 from flameox.providers.benchmark_comparison import AggregateSeries, compare_series
 from flameox.providers.benchmark_scaling import scaling_projection
 from flameox.providers.contracts import ProviderAnalysis, ProviderFailure
+from flameox.providers.paired_metrics import compare_paired_metrics
 from flameox.source_files import NativeSource
 from flameox.workers.benchmark_samples_contract import (
     BENCHMARK_SAMPLES_WORKER,
@@ -45,13 +46,14 @@ class BenchmarkProvider:
             "summarize_benchmarks",
             "analyze_benchmark_scaling",
             "compare_benchmarks",
+            "compare_paired_metrics",
         }:
             return None
         if all(source.format == "samples" for source in sources):
             return self._structured_samples(
                 sources,
-                compare_arguments=arguments if operation == "compare_benchmarks" else None,
-                scaling_arguments=arguments if operation == "analyze_benchmark_scaling" else None,
+                operation=operation,
+                arguments=arguments,
                 max_rows=max_rows,
                 timeout_seconds=timeout_seconds,
                 maximum_rss_bytes=maximum_rss_bytes,
@@ -133,21 +135,20 @@ class BenchmarkProvider:
         self,
         sources: Sequence[NativeSource],
         *,
-        compare_arguments: Mapping[str, Any] | None,
-        scaling_arguments: Mapping[str, Any] | None,
+        operation: str,
+        arguments: Mapping[str, Any],
         max_rows: int,
         timeout_seconds: float,
         maximum_rss_bytes: int,
         maximum_output_bytes: int,
     ) -> ProviderAnalysis:
-        projection_arguments = (
-            compare_arguments if compare_arguments is not None else scaling_arguments
-        )
-        projection: Literal["samples", "comparison", "scaling"] = "samples"
-        if compare_arguments is not None:
+        projection: Literal["samples", "comparison", "scaling", "paired"] = "samples"
+        if operation == "compare_benchmarks":
             projection = "comparison"
-        elif scaling_arguments is not None:
+        elif operation == "analyze_benchmark_scaling":
             projection = "scaling"
+        elif operation == "compare_paired_metrics":
+            projection = "paired"
         parsed = [
             self.harness.run_typed_sync(
                 BENCHMARK_SAMPLES_WORKER,
@@ -155,11 +156,7 @@ class BenchmarkProvider:
                     source=WorkerInputFile.from_native_source(source),
                     max_rows=_MAX_AGGREGATE_SERIES if projection != "samples" else max_rows,
                     projection=projection,
-                    metric=(
-                        projection_arguments.get("metric")
-                        if projection_arguments is not None
-                        else None
-                    ),
+                    metric=arguments.get("metric"),
                 ),
                 timeout_seconds=timeout_seconds,
                 maximum_rss_bytes=maximum_rss_bytes,
@@ -168,20 +165,17 @@ class BenchmarkProvider:
             for source in sources
         ]
         limitations = list(dict.fromkeys(note for item in parsed for note in item.limitations))
-        if projection_arguments is not None:
+        if projection != "samples":
             if any(item.truncated for item in parsed):
-                operation = (
-                    "compare_benchmarks"
-                    if compare_arguments is not None
-                    else "analyze_benchmark_scaling"
-                )
                 raise ProviderFailure(
                     "LIMIT_EXCEEDED", f"{operation} exceeds the bounded semantic-series limit"
                 )
-            if compare_arguments is not None:
+            if projection == "paired":
+                analysis = compare_paired_metrics(parsed, arguments, max_rows=max_rows)
+            elif projection == "comparison":
                 analysis = self._compare_row_sets(
                     [item.rows for item in parsed],
-                    compare_arguments,
+                    arguments,
                     max_rows=max_rows,
                     provider_id="benchmark-samples",
                     provider_version="flameox.benchmark-samples.v1",
@@ -189,7 +183,7 @@ class BenchmarkProvider:
             else:
                 analysis = scaling_projection(
                     [dict(row) for item in parsed for row in item.rows],
-                    projection_arguments,
+                    arguments,
                     provider_id="benchmark-samples",
                     provider_version="flameox.benchmark-samples.v1",
                     max_rows=max_rows,
