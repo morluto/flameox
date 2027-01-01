@@ -81,6 +81,9 @@ def test_inner_samples_never_outvote_blocks(tmp_path: Path) -> None:
     summary = result["blocks"][0]["values"]
     assert summary["median_improvement"] == -10
     assert summary["paired_blocks"] == 3
+    assert summary["distinct_work_profiles"] == 2
+    assert summary["aggregate_exclusions"] == []
+    assert any("Declared work varies" in note for note in result["limitations"])
     assert summary["interval"] is None
     assert [row["improvement"] for row in result["blocks"][1]["rows"]] == [1, -10, -10]
 
@@ -167,8 +170,8 @@ def test_missing_and_mismatched_work_suppress_even_a_partial_estimate(tmp_path: 
 @pytest.mark.parametrize(
     ("change", "reason"),
     [
-        ({"phase": "startup"}, "candidate.incompatible_identity"),
-        ({"loop_count": 2}, "candidate.incompatible_identity"),
+        ({"phase": "startup"}, "incompatible_identity"),
+        ({"loop_count": 2}, "incompatible_identity"),
         ({"samples": [5, 0]}, "candidate.nonpositive_measurement"),
         ({"warmups": []}, "mismatched_warmup_count"),
         ({"synchronization": "unknown"}, "candidate.unverified_timing"),
@@ -287,3 +290,42 @@ def test_ratio_means_are_differenced_before_projection(tmp_path: Path) -> None:
     finally:
         runtime.close()
     assert result["blocks"][0]["values"]["median_improvement"] == -0.5
+
+
+@pytest.mark.process
+@pytest.mark.parametrize("mixed", [False, True])
+def test_local_pairs_do_not_depend_on_the_first_planned_block(tmp_path: Path, mixed: bool) -> None:
+    sources = _sources(tmp_path)
+    for source in sources if mixed else sources[:1]:
+        path = Path(source.path)
+        document = json.loads(path.read_text())
+        row = next(row for row in document["benchmarks"] if row["block_id"] == "a")
+        if mixed:
+            row["dimensions"]["model"] = "another"
+        else:
+            row["phase"] = "warmup"
+        path.write_text(json.dumps(document))
+
+    runtime = AnalysisRuntime(evidence_directory=tmp_path / "store")
+    try:
+        results = [
+            runtime.analyze(_OPERATION, sources, dict(_ARGUMENTS, block_ids=list(plan)))
+            for plan in ("abc", "bca", "cab")
+        ]
+    finally:
+        runtime.close()
+    counts = [result["blocks"][0]["values"]["paired_blocks"] for result in results]
+    assert counts == [3 if mixed else 2] * 3
+    for result in results:
+        summary = result["blocks"][0]["values"]
+        rows = {row["block_id"]: row for row in result["blocks"][1]["rows"]}
+        assert rows["b"]["exclusions"] == rows["c"]["exclusions"] == []
+        assert summary["median_improvement"] is None
+        assert summary["interval"] is None
+        assert not result["coverage"]["complete"]
+        if mixed:
+            assert rows["a"]["exclusions"] == []
+            assert summary["aggregate_exclusions"] == ["incompatible_block_identities"]
+        else:
+            assert "baseline.unmeasured_phase" in rows["a"]["exclusions"]
+            assert summary["aggregate_exclusions"] == ["excluded_blocks"]

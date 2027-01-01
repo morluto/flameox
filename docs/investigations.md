@@ -100,8 +100,12 @@ Supply these as user dimensions containing canonical nonnegative decimal integer
 At least one must be positive. In a pair, require equal work, equal measured sample
 counts and equal warmup counts. Exclude warmups from the mean. Missing blocks, missing
 or mismatched work, nonpositive measurements, unknown timing, and incompatible identities
-appear under row `exclusions`. Any exclusion suppresses the overall estimate and interval.
-The result remains incomplete after the last page.
+appear under row `exclusions`. Each pair is checked independently. Across locally matched
+pairs, `distinct_work_profiles` counts distinct tuples of declared work counts. Different
+counts across blocks are allowed. If other dimensions or protocol fields vary across these
+pairs, `aggregate_exclusions` reports `incompatible_block_identities`. The individual
+pairs remain visible. Any row or aggregate exclusion suppresses the overall estimate and
+interval. The result remains incomplete after the last page.
 
 For each block, subtract the candidate sample mean from the baseline mean for `lower`.
 Reverse the subtraction for `higher`. Positive values favor the candidate. The result

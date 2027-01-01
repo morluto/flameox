@@ -80,7 +80,6 @@ def _compare_block(
     baseline: Row | None,
     candidate: Row | None,
     arguments: Row,
-    reference: Row | None,
     producer_matches: bool,
 ) -> tuple[dict[str, Any], Fraction | None]:
     reasons: list[str] = []
@@ -93,8 +92,6 @@ def _compare_block(
             reasons.append(f"missing_{side}")
             continue
         reasons.extend(f"{side}.{issue}" for issue in _issues(series, arguments))
-        if _identity(series, counters) != reference:
-            reasons.append(f"{side}.incompatible_identity")
         work = {name: series["dimensions"].get(name) for name in counters}
         for name, count in work.items():
             if count is None:
@@ -113,6 +110,8 @@ def _compare_block(
         }
     if baseline is None or candidate is None:
         return row, None
+    if _identity(baseline, counters) != _identity(candidate, counters):
+        reasons.append("incompatible_identity")
     if baseline["variant_id"] == candidate["variant_id"]:
         reasons.append("same_variant")
     for key in ("sample_count", "warmup_count"):
@@ -166,27 +165,38 @@ def compare_paired_metrics(
         and bool(baseline.producer.strip())
         and baseline.producer_version == candidate.producer_version
     )
-    reference = next(
-        (_identity(left[key], arguments["work_counters"]) for key in planned if key in left),
-        None,
-    )
-    rows, differences = [], []
+    rows, differences, identities = [], [], []
+    work_profiles = set()
+    counters = arguments["work_counters"]
     for block in planned:
         row, difference = _compare_block(
-            block, left.get(block), right.get(block), arguments, reference, producer_matches
+            block, left.get(block), right.get(block), arguments, producer_matches
         )
         rows.append(row)
         if difference is not None:
             differences.append(difference)
-    comparable = len(differences) == len(planned)
+            identities.append(_identity(left[block], counters))
+            work_profiles.add(tuple(left[block]["dimensions"][name] for name in counters))
+
+    aggregate_exclusions = []
+    if len(differences) < len(planned):
+        aggregate_exclusions.append("excluded_blocks")
+    if any(identity != identities[0] for identity in identities[1:]):
+        aggregate_exclusions.append("incompatible_block_identities")
+    comparable = not aggregate_exclusions
     interval = _median_interval(differences) if comparable else None
     limitations = [
         "Work counters and pairings are producer declarations, not a semantic oracle.",
         "Positive improvement favors the candidate. A median interval assumes independent, "
         "identically distributed paired differences and does not establish causality.",
     ]
+    if len(work_profiles) > 1:
+        limitations.append(
+            "Declared work varies between matched pairs. Each block receives equal weight. "
+            "Check the distribution of paired differences before interpreting an interval."
+        )
     if not comparable:
-        limitations.append("Excluded blocks prevent an overall estimate. Inspect row exclusions.")
+        limitations.append("Inspect aggregate_exclusions and row exclusions before comparing.")
     elif interval is None:
         limitations.append("Fewer than six pairs cannot bound a two-sided 95% median interval.")
     return ProviderAnalysis(
@@ -201,6 +211,8 @@ def compare_paired_metrics(
                     "direction": arguments["direction"],
                     "planned_blocks": len(planned),
                     "paired_blocks": len(differences),
+                    "distinct_work_profiles": len(work_profiles),
+                    "aggregate_exclusions": aggregate_exclusions,
                     "excluded_blocks": len(planned) - len(differences),
                     "median_improvement": _number(median(differences)) if comparable else None,
                     "interval": interval,
