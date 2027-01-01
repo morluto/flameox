@@ -69,6 +69,57 @@ both sources to the named `compare_benchmarks`, `compare_inference`, or
 `compare_kernel_validation` tool. Comparison requires explicit artifact identity. An experiment
 owns randomized case order and repeated measurements within one request.
 
+## Paired native metrics
+
+Use `compare_paired_metrics` for two existing `flameox.benchmark-samples.v1` files.
+Pass baseline first, candidate second. Each selected series represents a whole block
+on one variant. For example, one baseline series can contain the following measurements.
+
+```json
+{
+  "name": "latency", "unit": "ns", "block_id": "a", "variant_id": "base",
+  "dimensions": {"completed": "2", "model": "example"},
+  "measurement_clock": "host_monotonic", "synchronization": "not_required",
+  "warmups": [200], "samples": [10, 12]
+}
+```
+
+Include every planned ID in the request, even if both variants failed that block.
+For example, for three planned blocks use
+
+```console
+flameox analyze compare_paired_metrics /data/base.json /data/new.json --format samples --arguments '{"metric":"latency","unit":"ns","direction":"lower","work_counters":["completed"],"block_ids":["a","b","c"]}'
+```
+
+Declare distinct variant IDs and the same producer and version. Each file must have
+a single variant for the selected metric. Duplicate or unplanned blocks and ambiguous
+variant labels fail admission to the comparison. Use one measured phase and compatible
+timing, synchronization, scope, loop, worker, device and thread settings across the run.
+Use a fixed set of workload dimensions. Only declared work counts may vary across blocks.
+Supply these as user dimensions containing canonical nonnegative decimal integers.
+At least one must be positive. In a pair, require equal work, equal measured sample
+counts and equal warmup counts. Exclude warmups from the mean. Missing blocks, missing
+or mismatched work, nonpositive measurements, unknown timing, and incompatible identities
+appear under row `exclusions`. Each pair is checked independently. Across locally matched
+pairs, `distinct_work_profiles` counts distinct tuples of declared work counts. Different
+counts across blocks are allowed. If other dimensions or protocol fields vary across these
+pairs, `aggregate_exclusions` reports `incompatible_block_identities`. The individual
+pairs remain visible. Any row or aggregate exclusion suppresses the overall estimate and
+interval. The result remains incomplete after the last page.
+
+For each block, subtract the candidate sample mean from the baseline mean for `lower`.
+Reverse the subtraction for `higher`. Positive values favor the candidate. The result
+reports the median of these differences in the requested native unit. It weights each
+block once. For example, observed improvements of 1, −10 and −10 ns give −10 ns even
+if the first block has 100 times more inner samples. Differences are computed before
+rounding fractional values for display. Retrieve the inputs for individual samples.
+
+For at least six pairs, the two-sided 95% sign interval uses the largest rank k with
+P[Binomial(n, 1/2) < k] ≤ 0.025. Its limits are the kth smallest and kth largest
+improvements. It assumes independent, identically distributed paired differences.
+Neither block IDs nor matching counts verify that assumption, correct outputs, randomized
+order, or completed work. Use a semantic oracle and retain the original schedule.
+
 ## Scaling
 
 `analyze_benchmark_scaling` is distinct from both workflows. The caller names a declared numeric benchmark

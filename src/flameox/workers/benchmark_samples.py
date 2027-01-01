@@ -103,6 +103,9 @@ def _handle(
                 totals = _sample_totals(
                     series.samples, positive_only=request.projection == "scaling"
                 )
+                if request.projection == "paired":
+                    totals["warmup_count"] = len(series.warmups)
+                    totals["nonpositive_count"] = sum(value <= 0 for value in series.samples)
                 rows.append({**fields, **totals})
             continue
         for is_warmup, values in ((True, series.warmups), (False, series.samples)):

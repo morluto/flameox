@@ -19,6 +19,7 @@ from pydantic import (
     model_validator,
 )
 
+from flameox.benchmark_samples import RESERVED_DIMENSIONS, is_reserved_dimension
 from flameox.environment_policy import blocked_environment_override, is_valid_environment_entry
 
 MAX_INPUTS = 32
@@ -383,6 +384,68 @@ class CompareArguments(StrictModel):
     )
 
 
+type PairedName = Annotated[
+    str, Field(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+]
+
+
+class PairedMetricArguments(StrictModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "metric": "latency",
+                    "unit": "ns",
+                    "direction": "lower",
+                    "work_counters": ["completed"],
+                    "block_ids": ["a", "b", "c"],
+                }
+            ]
+        }
+    )
+
+    metric: PairedName = Field(description="One native benchmark series name.")
+    unit: Literal["ns", "bytes", "count", "ratio"] = Field(
+        description="Required native unit for both variants."
+    )
+    direction: Literal["lower", "higher"] = Field(
+        description="Which direction means improvement for this metric."
+    )
+    work_counters: list[PairedName] = Field(
+        description="Matching decimal work dimensions. At least one must be positive per block.",
+        min_length=1,
+        max_length=32,
+        json_schema_extra={
+            "uniqueItems": True,
+            "not": {
+                "contains": {
+                    "anyOf": [{"enum": list(RESERVED_DIMENSIONS)}, {"pattern": r"^device\."}]
+                }
+            },
+        },
+    )
+    block_ids: list[PairedName] = Field(
+        description="Planned block IDs. Include failed and missing trials.",
+        min_length=1,
+        max_length=1000,
+        json_schema_extra={"uniqueItems": True},
+    )
+
+    @field_validator("work_counters")
+    @classmethod
+    def user_dimensions(cls, names: list[str]) -> list[str]:
+        if any(is_reserved_dimension(name) for name in names):
+            raise ValueError("Reserved native dimensions cannot declare work.")
+        return names
+
+    @field_validator("block_ids", "work_counters")
+    @classmethod
+    def distinct_names(cls, names: list[str]) -> list[str]:
+        if len(set(names)) != len(names):
+            raise ValueError("Names must be unique.")
+        return names
+
+
 class InferenceCompareArguments(CompareArguments):
     allow_heterogeneous: bool = Field(
         default=False,
@@ -403,6 +466,7 @@ ArgumentModel = type[
     | StaticArguments
     | WindowArguments
     | CompareArguments
+    | PairedMetricArguments
     | InferenceCompareArguments
 ]
 
@@ -1277,6 +1341,15 @@ OPERATIONS = (
         CompareArguments,
         minimum_sources=2,
         maximum_sources=MAX_INPUTS,
+    ),
+    Operation(
+        "compare_paired_metrics",
+        "Compare paired benchmark samples by block ID and work counters, baseline first. "
+        "Withhold the median improvement if any planned block is incompatible or missing.",
+        ("samples",),
+        PairedMetricArguments,
+        minimum_sources=2,
+        maximum_sources=2,
     ),
     Operation(
         "summarize_inference",

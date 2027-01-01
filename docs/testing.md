@@ -260,6 +260,7 @@ The maintained workflows cover these boundaries:
 | Native analysis and capture | Forked Node CPU/heap capture, failed exits and saved-input replay, Python profiles, inference and benchmark exports, pytest, coverage, streaming traces | Supplied artifacts do not establish every producer release or complete vendor capture lifecycle |
 | Processes and storage | Cancellation, descendant cleanup, output and scratch bounds, FIFO substitution, corruption, source-kind changes, immutable publication | Sampled resource observations are not strict OS quotas |
 | Comparisons | Native identities, exclusions, oracle outcomes, incompatible and partial coverage | Profiles alone do not establish causality or improvement |
+| Paired metrics | Unequal inner populations, exact differences, sign interval ranks, exclusions and saved CLI/MCP pages | Producer-declared pairings and counts cannot prove equivalent work or independent blocks |
 | Scale | Publication and paginated queries across 1,000 real manifests after restart | Timings depend on corpus, workload, environment, semantic oracle, and metric |
 
 Node replay uses a workload marker to prove it does not execute the target again. Fork coverage

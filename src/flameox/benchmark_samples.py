@@ -32,6 +32,11 @@ MetricName = Annotated[
 ]
 DimensionValue = Annotated[str, StringConstraints(max_length=200)]
 SampleValue = StrictInt | StrictFloat
+RESERVED_DIMENSIONS = ("measurement_clock", "producer", "producer_version", "synchronization")
+
+
+def is_reserved_dimension(name: str) -> bool:
+    return name in RESERVED_DIMENSIONS or name.startswith("device.")
 
 
 def benchmark_series_identity(
@@ -64,10 +69,7 @@ class BenchmarkSeriesLabel(ContractModel):
     @field_validator("dimensions")
     @classmethod
     def user_dimensions(cls, dimensions: dict[str, str]) -> dict[str, str]:
-        reserved = {"measurement_clock", "producer", "producer_version", "synchronization"}
-        if conflicts := sorted(
-            key for key in dimensions if key in reserved or key.startswith("device.")
-        ):
+        if conflicts := sorted(key for key in dimensions if is_reserved_dimension(key)):
             raise ValueError("benchmark dimensions use reserved keys: " + ", ".join(conflicts))
         return dimensions
 
