@@ -2,6 +2,17 @@
 
 All notable changes to flameox are documented in this file.
 
+## [0.2.12] - 2027-01-01
+
+### Bug Fixes
+
+- **pstats:** Flag negative timings before filtering and ranking (#1018) ([#1018](https://github.com/morluto/flameox/pull/1018))
+- **inference:** Compare vLLM traffic and declared goodput objectives (#1015) ([#1015](https://github.com/morluto/flameox/pull/1015))
+
+### Features
+
+- **benchmarks:** Compare native metrics by planned work-matched blocks (#1016) ([#1016](https://github.com/morluto/flameox/pull/1016))
+- **trace:** Align PyTorch host steps across distributed ranks (#1017) ([#1017](https://github.com/morluto/flameox/pull/1017))
 ## [0.2.11] - 2026-12-28
 
 ### Bug Fixes
