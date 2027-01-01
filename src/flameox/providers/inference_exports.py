@@ -6,7 +6,7 @@ import math
 import re
 import sys
 from collections.abc import Mapping, Sequence
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     AfterValidator,
@@ -53,10 +53,12 @@ class _VllmMetrics(_Model):
     total_token_throughput: _VllmMeasurement
 
     @model_validator(mode="after")
-    def numbers_are_finite(self) -> _VllmMetrics:
+    def validate_rates(self) -> _VllmMetrics:
         for name, value in self:
             if isinstance(value, float) and not math.isfinite(value):
                 raise ValueError(f"{name} must contain only finite numbers")
+        if self.request_goodput is not None and self.request_goodput > self.request_throughput:
+            raise ValueError("Good requests must be a subset of completed requests")
         return self
 
 
@@ -162,6 +164,71 @@ def _observed_scalars(payload: Mapping[str, Any], names: Sequence[str]) -> dict[
     return observed
 
 
+_GOODPUT_UNKNOWN = "The vLLM goodput objective is unverified without flameox_goodput_slo_ms."
+_RAMP_FIELDS = ("ramp_up_strategy", "ramp_up_start_rps", "ramp_up_end_rps")
+
+
+def _slo_threshold(token: str) -> float:
+    value = float(token)
+    if value == 0 and re.search("[1-9]", token.lower().partition("e")[0]):
+        raise ValueError("vLLM goodput threshold underflows to zero")
+    return value
+
+
+def _vllm_goodput_digest(payload: dict[str, Any]) -> str | None:
+    """Only an explicit declaration names the entire set of SLOs used by bench serve."""
+    if "flameox_goodput_slo_ms" not in payload:
+        return None
+    declaration = payload["flameox_goodput_slo_ms"]
+    if not isinstance(declaration, str) or len(declaration) > 4096:
+        raise ValueError("Expected bounded vLLM goodput metadata")
+    policy = json.loads(
+        declaration, object_pairs_hook=unique_json_object, parse_float=_slo_threshold
+    )
+    if not isinstance(policy, dict) or not policy or not policy.keys() <= {"ttft", "tpot", "e2el"}:
+        raise ValueError("Invalid vLLM goodput objective")
+    if any(
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not 0 <= value <= sys.float_info.max
+        for value in policy.values()
+    ):
+        raise ValueError("Expected finite nonnegative millisecond thresholds")
+    return digest_model(
+        {name: _preserve_vllm_number(value) for name, value in policy.items()},
+        projection="flameox.inference.objective.goodput_slo_ms/v1",
+    )
+
+
+class _VllmTraffic(_Model):
+    request_rate: _VllmMeasurement | Literal["inf"] | None = None
+    burstiness: Annotated[_VllmMeasurement, Field(gt=0)] | Literal["inf"] | None = None
+    max_concurrency: _VllmMeasurement | None = None
+    ramp_up_strategy: Literal["linear", "exponential"] | None = None
+    ramp_up_start_rps: _VllmMeasurement | None = None
+    ramp_up_end_rps: _VllmMeasurement | None = None
+
+    @field_validator("request_rate", "burstiness", mode="before")
+    @classmethod
+    def unbounded(cls, value: Any) -> Any:
+        return "inf" if value == math.inf else value
+
+    def identity(self, dataset_name: object) -> tuple[dict[str, Any], tuple[str, ...]]:
+        fields: tuple[str, ...] = ("request_rate", "burstiness", "max_concurrency")
+        traffic = self.model_dump(exclude_none=True)
+        # bench serve records the configuration even when timestamps override it.
+        # Only timed_trace supports this mode. The export omits the actual choice.
+        may_replay = not isinstance(dataset_name, str) or dataset_name == "timed_trace"
+        if may_replay:
+            fields += ("self_timed",)
+        if self.model_fields_set.intersection(_RAMP_FIELDS):
+            fields += _RAMP_FIELDS
+        elif self.burstiness is not None and not may_replay:
+            traffic["ramp_up_strategy"] = None
+            fields += ("ramp_up_strategy",)
+        return traffic, fields
+
+
 _SGLANG_REQUIRED = {"duration", "completed", "total_input_tokens", "total_output_tokens"}
 _SGLANG_COUNTS = {"completed", "num_prompts", "total_input_tokens", "total_output_tokens"}
 # SGLang aggregate-v2: admit a scalar only with a reviewed unit and aggregation.
@@ -221,25 +288,37 @@ class InferenceExportProvider:
             raise ProviderFailure(
                 "INVALID_INPUT", "compare_inference requires one compatible export format"
             )
-        analyses = [self._summary(source, max_rows=max_rows) for source in sources]
+        metric = str(arguments.get("metric") or default_metrics[sources[0].format])
+        goodput = metric == "vllm.request_goodput"
+        analyses = [
+            self._summary(source, max_rows=max_rows, compare_goodput=goodput) for source in sources
+        ]
         if any(not analysis.source_complete for analysis in analyses):
             raise ProviderFailure(
                 "INVALID_INPUT",
                 "Cannot compare empty or incomplete request populations. "
                 "Use summarize_inference to inspect each export.",
             )
+        scope = "Comparisons use arithmetic means of prompt-free normalized metrics."
+        if goodput and any(
+            analysis.blocks[0]["values"].get("goodput_slo_ms_digest") is None
+            for analysis in analyses
+        ):
+            scope += " " + _GOODPUT_UNKNOWN
         return compare_inference_metric(
             analyses,
             arguments,
-            metric=str(arguments.get("metric") or default_metrics[sources[0].format]),
+            metric=metric,
             metric_values=self._values,
             max_rows=max_rows,
-            measurement_scope="Comparisons use arithmetic means of prompt-free normalized metrics.",
+            measurement_scope=scope,
         )
 
-    def _summary(self, source: NativeSource, *, max_rows: int) -> ProviderAnalysis:
+    def _summary(
+        self, source: NativeSource, *, max_rows: int, compare_goodput: bool = False
+    ) -> ProviderAnalysis:
         if source.format == "vllm-benchmark":
-            analysis = self._vllm(source, max_rows=max_rows)
+            analysis = self._vllm(source, max_rows=max_rows, compare_goodput=compare_goodput)
         elif source.format == "sglang-benchmark":
             analysis = self._sglang(source, max_rows=max_rows)
         else:
@@ -279,7 +358,9 @@ class InferenceExportProvider:
             "time_scale": 1.0,
         }
 
-    def _vllm(self, source: NativeSource, *, max_rows: int) -> ProviderAnalysis:
+    def _vllm(
+        self, source: NativeSource, *, max_rows: int, compare_goodput: bool
+    ) -> ProviderAnalysis:
         try:
             if source.size_bytes > _VLLM_MAX_BYTES:
                 raise ValueError("vLLM benchmark exceeds its document-size bound")
@@ -288,6 +369,8 @@ class InferenceExportProvider:
                 raise ValueError("vLLM benchmark must be a JSON object")
             normalized = self._normalize_vllm(payload)
             document = _VllmDocument.model_validate(normalized)
+            objective = _vllm_goodput_digest(payload)
+            arrivals = _VllmTraffic.model_validate(payload)
             latencies = _vllm_latencies(normalized["metrics"], flat="metrics" not in payload)
             planned = payload.get("num_prompts", document.total_requests)
             if type(planned) is not int or planned < 0:
@@ -305,8 +388,6 @@ class InferenceExportProvider:
                 "tokenizer",
                 "backend",
                 "dataset_name",
-                "request_rate",
-                "max_concurrency",
                 "num_prompts",
             ),
         )
@@ -320,15 +401,15 @@ class InferenceExportProvider:
         ):
             if alias in observed:
                 system.setdefault(key, observed[alias])
+        traffic, traffic_fields = arrivals.identity(observed.get("dataset_name"))
         workload: dict[str, Any] = {
             "total_requests": document.total_requests,
             "total_input_tokens": metrics.total_input,
             "total_output_tokens": metrics.total_output,
             "time_scale": document.time_scale,
+            **traffic,
             **{
-                name: observed[name]
-                for name in ("dataset_name", "request_rate", "max_concurrency", "num_prompts")
-                if name in observed
+                name: observed[name] for name in ("dataset_name", "num_prompts") if name in observed
             },
         }
         comparison_identity, unavailable = field_identities(
@@ -342,13 +423,17 @@ class InferenceExportProvider:
                         "total_output_tokens",
                         "time_scale",
                         "dataset_name",
-                        "request_rate",
-                        "max_concurrency",
+                        *traffic_fields,
                         "num_prompts",
                     ),
                 ),
             }
         )
+        if compare_goodput:
+            if objective is None:
+                unavailable.append("objective.goodput_slo_ms")
+            else:
+                comparison_identity["objective.goodput_slo_ms"] = objective
         rows: list[dict[str, Any]] = []
 
         def add(name: str, value: int | float | None, unit: str, aggregation: str) -> None:
@@ -395,9 +480,12 @@ class InferenceExportProvider:
         complete = (
             metrics.completed > 0 and metrics.completed == planned and not document.failed_requests
         )
+        limitations = ["Raw prompts, generations, errors, and server endpoints are excluded."]
+        if metrics.request_goodput is not None and objective is None:
+            limitations.append(_GOODPUT_UNKNOWN)
         return ProviderAnalysis(
             provider_id="vllm-benchmark",
-            provider_version="aggregate-v1",
+            provider_version="aggregate-v2",
             blocks=[
                 {
                     "type": "metrics",
@@ -406,6 +494,7 @@ class InferenceExportProvider:
                         "failed_requests": document.failed_requests,
                         "total_requests": document.total_requests,
                         "planned_requests": payload.get("num_prompts"),
+                        "goodput_slo_ms_digest": objective,
                         "measurement_count": len(rows),
                         "comparison_identity": comparison_identity,
                         "comparison_identity_unavailable": unavailable,
@@ -416,7 +505,7 @@ class InferenceExportProvider:
             rows_observed=len(rows),
             complete=len(rows) <= max_rows,
             source_complete=complete,
-            limitations=["Raw prompts, generations, errors, and server endpoints are excluded."],
+            limitations=limitations,
         )
 
     def _sglang(self, source: NativeSource, *, max_rows: int) -> ProviderAnalysis:
