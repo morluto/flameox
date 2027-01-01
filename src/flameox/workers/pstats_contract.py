@@ -19,7 +19,17 @@ class PstatsWorkerRequest(ContractModel):
     max_rows: Annotated[int, Field(gt=0, le=1_001)]
 
 
+class PstatsTimingCounts(ContractModel):
+    """Entire input, before caller selection or row limits."""
+
+    negative_function_self_time_count: Annotated[int, Field(ge=0)]
+    negative_function_cumulative_time_count: Annotated[int, Field(ge=0)]
+    negative_edge_self_time_count: Annotated[int, Field(ge=0)]
+    negative_edge_cumulative_time_count: Annotated[int, Field(ge=0)]
+
+
 class PstatsWorkerResult(ContractModel):
+    timings: PstatsTimingCounts
     reader_version: str = Field(min_length=1, max_length=100)
     metric: PstatsMetric
     function_count: Annotated[int, Field(ge=0)]
@@ -35,5 +45,5 @@ PSTATS_WORKER = WorkerDefinition(
     request=TypeAdapter(PstatsWorkerRequest),
     response=TypeAdapter(PstatsWorkerResult),
     name="pstats",
-    implementation="flameox.workers.pstats/v5",
+    implementation="flameox.workers.pstats/v6",
 )

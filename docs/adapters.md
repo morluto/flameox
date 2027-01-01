@@ -98,6 +98,14 @@ include every invocation and primitive calls exclude recursive re-entry. The sta
 `profile` producer records only total calls for each caller edge. These edges report null
 primitive counts and timings and sort after edges with a measured cumulative time, including
 a measured zero. Function-level hotspot counts remain available from both producers.
+Both pstats operations count negative timings across the whole profile before filtering or
+limiting rows. The four metrics are `negative_function_self_time_count`,
+`negative_function_cumulative_time_count`, `negative_edge_self_time_count` and
+`negative_edge_cumulative_time_count`. A row can contribute to both of its time counts.
+Any nonzero count adds a limitation. Check the clock and calibration before relying on
+timing ranks. The reader preserves signed measurements and call counts. Untimed edges
+and zero durations do not contribute.
+
 Flameox requires a top-level `samples` array for V8 CPU and sampling heap rankings.
 A CPU export may omit it, in which case sample counts are unavailable. An explicit
 empty array reports zero samples even if CPU nodes carry `hitCount` metadata.

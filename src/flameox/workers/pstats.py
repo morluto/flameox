@@ -10,7 +10,12 @@ from pydantic import JsonValue
 
 from flameox.workers.input_file import open_verified_worker_input
 from flameox.workers.protocol import WorkerApplication, WorkerFailureKind, run_typed_worker
-from flameox.workers.pstats_contract import PSTATS_WORKER, PstatsWorkerRequest, PstatsWorkerResult
+from flameox.workers.pstats_contract import (
+    PSTATS_WORKER,
+    PstatsTimingCounts,
+    PstatsWorkerRequest,
+    PstatsWorkerResult,
+)
 
 
 def _handle(request: PstatsWorkerRequest, _job_root: Path) -> PstatsWorkerResult:
@@ -18,20 +23,31 @@ def _handle(request: PstatsWorkerRequest, _job_root: Path) -> PstatsWorkerResult
         stats = marshal.load(stream)
     if not isinstance(stats, dict) or not stats:
         raise ValueError("pstats functions must be a nonempty mapping")
+    function_self = function_cumulative = edge_self = edge_cumulative = 0
     for key, values in stats.items():
         if not isinstance(values, list | tuple) or len(values) != 5:
             raise ValueError("pstats functions must have five measurement fields")
         _validate_function_key(key)
-        _measurements(*values[:4])
+        _, _, own, total = _measurements(*values[:4])
+        function_self += own < 0
+        function_cumulative += total < 0
         if not isinstance(values[4], dict):
             raise ValueError("pstats callers must be an object")
         for caller, edge in values[4].items():
             _validate_function_key(caller)
             if caller not in stats:
                 raise ValueError("pstats caller does not reference a recorded function")
-            _edge_values(edge)
+            _, _, edge_own, edge_total = _edge_values(edge)
+            edge_self += edge_own is not None and edge_own < 0
+            edge_cumulative += edge_total is not None and edge_total < 0
+    timings = PstatsTimingCounts(
+        negative_function_self_time_count=function_self,
+        negative_function_cumulative_time_count=function_cumulative,
+        negative_edge_self_time_count=edge_self,
+        negative_edge_cumulative_time_count=edge_cumulative,
+    )
     if request.projection == "call_graph":
-        return _call_graph(request, stats)
+        return _call_graph(request, stats, timings)
     rows: list[dict[str, Any]] = []
     for (filename, line, function), values in stats.items():
         primitive_calls, total_calls, self_time, cumulative_time, _callers = values
@@ -48,6 +64,7 @@ def _handle(request: PstatsWorkerRequest, _job_root: Path) -> PstatsWorkerResult
         )
     rows.sort(key=lambda row: (-row[request.metric], str(row["file"]), int(row["line"])))
     return PstatsWorkerResult(
+        timings=timings,
         reader_version=".".join(map(str, sys.version_info[:3])),
         metric=request.metric,
         function_count=len(rows),
@@ -62,7 +79,9 @@ def _handle(request: PstatsWorkerRequest, _job_root: Path) -> PstatsWorkerResult
     )
 
 
-def _call_graph(request: PstatsWorkerRequest, stats: dict[Any, Any]) -> PstatsWorkerResult:
+def _call_graph(
+    request: PstatsWorkerRequest, stats: dict[Any, Any], timings: PstatsTimingCounts
+) -> PstatsWorkerResult:
     rows: list[dict[str, Any]] = []
     for callee_key, values in stats.items():
         callee = _identity(callee_key)
@@ -107,6 +126,7 @@ def _call_graph(request: PstatsWorkerRequest, stats: dict[Any, Any]) -> PstatsWo
             "unavailable. These edges follow edges with measured cumulative time."
         )
     return PstatsWorkerResult(
+        timings=timings,
         reader_version=".".join(map(str, sys.version_info[:3])),
         metric=request.metric,
         function_count=len(stats),

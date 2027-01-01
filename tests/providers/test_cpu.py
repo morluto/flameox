@@ -1183,3 +1183,57 @@ def test_speedscope_equivalent_time_units_produce_identical_rank_weights(
         ("a", expected),
         ("z", expected),
     ]
+
+
+@pytest.mark.process
+@settings(max_examples=6, deadline=None)
+@given(
+    times=st.lists(
+        st.tuples(*(st.sampled_from((-1.0, -1e-12, -0.0, 2.0)) for _ in range(4))),
+        min_size=1,
+        max_size=6,
+    )
+)
+@example(times=[(0.0, -0.0, 0.0, 2.0)])
+@example(times=[(-1.0, 2.0, 0.0, -1e-12), (-1.0, -1.0, 1.0, 1.0)])
+def test_pstats_timing_diagnostics_cover_unprojected_rows(
+    times: list[tuple[float, float, float, float]],
+) -> None:
+    from flameox.runtime_contracts import RequestLimits
+
+    caller = ("app.py", 1, "outer")
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "profile.pstats"
+        rows: dict[object, Any] = {caller: (1, 1, 3.0, 3.0, {caller: 1})}
+        for i, (own, cumulative, edge_own, edge_cumulative) in enumerate(times):
+            rows[("app.py", i + 2, "inner")] = (
+                1,
+                1,
+                own,
+                cumulative,
+                {caller: (1, 1, edge_own, edge_cumulative)},
+            )
+        path.write_bytes(marshal.dumps(rows))
+        source = PathSource(path=str(path), format="pstats")
+        expected = [sum(t < 0 for t in column) for column in zip(*times, strict=True)]
+        runtime = AnalysisRuntime(evidence_directory=root / "store")
+        try:
+            for operation in ("rank_cpu_hotspots", "inspect_cpu_callers"):
+                hotspots = operation == "rank_cpu_hotspots"
+                result = runtime.analyze(
+                    operation,
+                    [source],
+                    {} if hotspots else {"function": "absent"},
+                    limits=RequestLimits(max_rows=1),
+                )
+                metrics = result["blocks"][0]["values"]
+                assert [
+                    metrics[f"negative_{scope}_{field}_count"]
+                    for scope in ("function", "edge")
+                    for field in ("self_time", "cumulative_time")
+                ] == expected
+                assert any("negative" in msg for msg in result["limitations"]) == any(expected)
+                assert len(result["blocks"][1]["rows"]) == int(hotspots)
+        finally:
+            runtime.close()
