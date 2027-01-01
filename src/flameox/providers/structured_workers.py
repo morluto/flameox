@@ -142,7 +142,15 @@ class StructuredWorkerProviders:
                 maximum_rss_bytes=maximum_rss_bytes,
                 maximum_writable_growth_bytes=maximum_output_bytes,
             )
+            timing_counts = pstats_result.timings.model_dump()
+            limitations = list(pstats_result.limitations)
+            if any(timing_counts.values()):
+                limitations.append(
+                    "The full profile contains negative timings. Check the timer and profiler "
+                    "calibration before interpreting timing ranks. Counts include filtered rows."
+                )
             metrics: dict[str, object] = {
+                **timing_counts,
                 "function_count": pstats_result.function_count,
                 "reader_python_version": pstats_result.reader_version,
             }
@@ -168,7 +176,7 @@ class StructuredWorkerProviders:
                     else pstats_result.function_count
                 ),
                 complete=not pstats_result.truncated,
-                limitations=list(pstats_result.limitations),
+                limitations=limitations,
             )
         if (operation, format_name) in {
             ("rank_cpu_hotspots", "cpuprofile"),
